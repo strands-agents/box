@@ -335,6 +335,12 @@ pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut 
     }
 }
 
+/// Whether the wire forms of a credential under `inject` are scanned together over the original
+/// bytes, so overlapping spellings are masked under one marker, rather than one after another.
+pub(crate) fn scans_forms_together(inject: &InjectMode) -> bool {
+    matches!(inject, InjectMode::QueryParam { .. })
+}
+
 /// List each wire form of `secret` under `inject`, in the order a response scrub scans them.
 pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<String>> {
     let mut forms = Vec::with_capacity(3);

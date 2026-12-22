@@ -197,10 +197,16 @@ impl Redactions {
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
-        for form in &forms {
-            let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-            if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
-                body = Some(Zeroizing::new(redacted));
+        if crate::legs::scans_forms_together(inject) {
+            // Spellings that overlap are masked together against the original bytes, as in a header.
+            body = mask_in_bytes(res.body, forms.iter().map(|form| form.as_bytes()))
+                .map(Zeroizing::new);
+        } else {
+            for form in &forms {
+                let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+                if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
+                    body = Some(Zeroizing::new(redacted));
+                }
             }
         }
         let body = body.map(|mut body| std::mem::take(&mut *body));
@@ -264,6 +270,43 @@ pub(crate) fn mask_in_str<'a>(
         written = end;
     }
     masked.push_str(&value[written..]);
+    Some(masked)
+}
+
+/// Mask every stretch of `value` that any of `forms` covers with one marker, as [`mask_in_str`]
+/// does for a header value, returning `None` when none appears.
+pub(crate) fn mask_in_bytes<'a>(
+    value: &[u8],
+    forms: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<Vec<u8>> {
+    // Every start is tried, so overlapping copies of one form all count.
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for form in forms.into_iter().filter(|form| !form.is_empty()) {
+        covered.extend(
+            value
+                .windows(form.len())
+                .enumerate()
+                .filter(|(_, window)| window == &form)
+                .map(|(start, _)| (start, start + form.len())),
+        );
+    }
+    if covered.is_empty() {
+        return None;
+    }
+    covered.sort_unstable();
+    let mut masked = Vec::with_capacity(value.len());
+    let mut written = 0;
+    let mut covered = covered.into_iter().peekable();
+    while let Some((start, mut end)) = covered.next() {
+        // Overlapping ranges merge under one marker; touching ones keep a marker each.
+        while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
+            end = end.max(next_end);
+        }
+        masked.extend_from_slice(&value[written..start]);
+        masked.extend_from_slice(REDACTION.as_bytes());
+        written = end;
+    }
+    masked.extend_from_slice(&value[written..]);
     Some(masked)
 }
 
