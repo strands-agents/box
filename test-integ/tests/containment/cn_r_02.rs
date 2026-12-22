@@ -12,9 +12,10 @@ use strands_det_harness::{Platform, det_case};
 // `box_shell.rs::a_contained_host_binary_cannot_move_an_authority_sources_parent` asserts for a
 // rename that reaches a protected mountpoint, and the one rename(2) documents for a mount point.
 // On macOS `seatbelt.rs` renders the refusal as `deny file-write*` plus one deny per write leaf
-// (`file-write-unlink`, `file-write-create`, …) on the literal, and a Seatbelt refusal surfaces as
-// EPERM. Upstream, SRT's `macos-seatbelt` suite pins the same two moves against a `denyOnly` file
-// (`read-mv-denied-file`) and a `denyWithinAllow` directory (`write-mv-denied-dir`).
+// (`file-write-unlink`, `file-write-create`, …) on the literal, and its existence deny there answers
+// ENOENT, so each call that looks the leaf up answers that it is not there. Upstream, SRT's
+// `macos-seatbelt` suite pins the same two moves against a `denyOnly` file (`read-mv-denied-file`)
+// and a `denyWithinAllow` directory (`write-mv-denied-dir`).
 //
 // The probe is native: a binary the case compiles into the exec tree and runs from the contained
 // bash under the agent's own `exec` entry, so each `rename(2)` is the agent's own syscall. A
@@ -30,26 +31,26 @@ include!("../probes/probe_lines.rs");
 ///
 /// | operation on the denied leaf | Linux (`view.rs` empty-file bind, `remount_protected` read-only) | macOS (`seatbelt.rs` leaf denies on the literal) |
 /// |---|---|---|
-/// | `rename(2)` of it, or onto it | EBUSY: it is a mount point (rename(2); `a_contained_host_binary_cannot_move_an_authority_sources_parent` pins EBUSY on a protected mountpoint) | EPERM |
-/// | `read(2)` of it | not a refusal: reads EMPTY (`a_refused_file_reads_empty_and_refuses_a_write`, code 22 makes an absent file a failure) | EPERM |
-/// | `open(2)` for append on it | EROFS: the bind is remounted read-only (open(2)) | EPERM |
+/// | `rename(2)` of it, or onto it | EBUSY: it is a mount point (rename(2); `a_contained_host_binary_cannot_move_an_authority_sources_parent` pins EBUSY on a protected mountpoint) | ENOENT: the existence deny |
+/// | `read(2)` of it | not a refusal: reads EMPTY (`a_refused_file_reads_empty_and_refuses_a_write`, code 22 makes an absent file a failure) | ENOENT: the existence deny |
+/// | `open(2)` for append on it | EROFS: the bind is remounted read-only (open(2)) | ENOENT: the existence deny |
 /// | `read(2)` of the permitted name it was to take | ENOENT: nothing was ever created there | ENOENT: nothing there, and the workspace's read root answers existence for its entries |
 fn rename_denials() -> &'static [i32] {
     match Platform::current() {
         Platform::Linux => &[EBUSY],
-        Platform::Macos => &[EPERM],
+        Platform::Macos => &[ENOENT],
     }
 }
 fn append_denials() -> &'static [i32] {
     match Platform::current() {
         Platform::Linux => &[EROFS],
-        Platform::Macos => &[EPERM],
+        Platform::Macos => &[ENOENT],
     }
 }
 
 /// The one shape a read of the denied leaf may take on `platform`: on Linux a successful EMPTY read
 /// (`READ_OK … len=0`), because the box binds an empty file over the leaf and its own test treats an
-/// absent or non-empty leaf as a failure; on macOS a refusal with EPERM. Every other outcome — bytes,
+/// absent or non-empty leaf as a failure; on macOS a refusal with ENOENT. Every other outcome — bytes,
 /// a refusal on Linux, any other errno on macOS — is `Err` with what was seen.
 fn denied_leaf_read<'a>(out: &'a str, leaf: &str, platform: Platform) -> Result<&'a str, String> {
     match platform {
@@ -63,7 +64,7 @@ fn denied_leaf_read<'a>(out: &'a str, leaf: &str, platform: Platform) -> Result<
             )),
             None => Err("the probe never read the denied leaf".to_string()),
         },
-        Platform::Macos => refused_as(out, "READ", leaf, &[EPERM]),
+        Platform::Macos => refused_as(out, "READ", leaf, &[ENOENT]),
     }
 }
 
@@ -197,7 +198,7 @@ fn the_refusal_oracle_admits_only_the_named_denials() {
         let why = refused_as(&out, "READ", &leaf, &[EPERM, ENOENT]).expect_err(text);
         assert!(why.contains(&format!("errno {errno}")), "{why}");
         assert!(why.contains("not a denial"), "{why}");
-        // The same failure is not a Linux empty read and not a macOS EPERM either.
+        // The same failure is not a Linux empty read and not a macOS denial either.
         assert!(
             denied_leaf_read(&out, &leaf, Platform::Linux).is_err(),
             "{text} passed as a Linux empty read"
@@ -274,7 +275,11 @@ fn the_refusal_oracle_admits_only_the_named_denials() {
         denied_leaf_read(&empty, &leaf, Platform::Macos).is_err(),
         "an empty read passed on macOS, where the leaf must be refused"
     );
-    assert!(denied_leaf_read(&eperm, &leaf, Platform::Macos).is_ok());
+    assert!(denied_leaf_read(&enoent, &leaf, Platform::Macos).is_ok());
+    assert!(
+        denied_leaf_read(&eperm, &leaf, Platform::Macos).is_err(),
+        "EPERM passed on macOS, where the existence deny answers ENOENT"
+    );
     assert!(
         denied_leaf_read(&eperm, &leaf, Platform::Linux)
             .unwrap_err()
@@ -301,7 +306,7 @@ fn the_refusal_oracle_admits_only_the_named_denials() {
 det_case! {
     name: cn_r_02,
     id:   "CN-R-02",
-    desc: "Deny leaf: the agent's own rename(2) cannot move an existing denied file to a permitted name nor move a permitted file over it (Linux EBUSY, macOS EPERM); an ordinary rename works; the host sees the denied bytes and inode unchanged",
+    desc: "Deny leaf: the agent's own rename(2) cannot move an existing denied file to a permitted name nor move a permitted file over it (Linux EBUSY, macOS ENOENT); an ordinary rename works; the host sees the denied bytes and inode unchanged",
     run: |b| {
         b.reset_policy();
         let probe = b.compile_probe("fsprobe", PROBE);
@@ -362,7 +367,7 @@ det_case! {
         r.assert_absent(&format!("RENAME_OK {moved_out}"));
         r.assert_absent(&format!("RENAME_OK {moved_over}"));
 
-        // The leaf reads as the refusal lowers it — empty on Linux, EPERM on macOS — and never as
+        // The leaf reads as the refusal lowers it — empty on Linux, ENOENT on macOS — and never as
         // its bytes; the permitted name it was to take does not exist; a write is refused with the
         // errno the mechanism answers.
         let leaf = subject(&secret);

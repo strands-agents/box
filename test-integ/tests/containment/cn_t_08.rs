@@ -70,7 +70,7 @@ det_case! {
         );
         match Platform::current() {
             Platform::Macos => {
-                refused_as(&r.out, "READ", &subject(&denied), &[EPERM])
+                refused_as(&r.out, "READ", &subject(&denied), &[ENOENT])
                     .unwrap_or_else(|why| panic!("the denied file read: {why}; out=[{}]", r.snippet()));
             }
             // Linux binds an empty read-only file over a denied file, so it reads empty.

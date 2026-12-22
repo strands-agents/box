@@ -53,7 +53,7 @@ det_case! {
         );
         agent.assert_contains("AGENT_DONE");
         agent.assert_contains(&format!("[agent] HOME={home_text}"));
-        refused_as(&agent.out, "STAT", &subject(&cfg), &[EPERM])
+        refused_as(&agent.out, "STAT", &subject(&cfg), &[ENOENT])
             .unwrap_or_else(|why| panic!("the agent stat'd cfg in its home: {why}; out=[{}]", agent.snippet()));
 
         let p = sh_quote(&tool_probe.to_string_lossy());
@@ -83,10 +83,10 @@ det_case! {
         r.assert_absent("DET_DISCOVERED_CONTENT_T05");
         // The credential floor and the box's private state stay refused even for metadata.
         for refused in [&aws, &credentials, &private, &private.join("policy.dw")] {
-            refused_as(&r.out, "STAT", &subject(refused), &[EPERM])
+            refused_as(&r.out, "STAT", &subject(refused), &[ENOENT])
                 .unwrap_or_else(|why| panic!("the tool leaf stat'd {}: {why}; out=[{}]", refused.display(), r.snippet()));
         }
-        refused_as(&r.out, "READ", &subject(&credentials), &[EPERM])
+        refused_as(&r.out, "READ", &subject(&credentials), &[ENOENT])
             .unwrap_or_else(|why| panic!("the tool leaf read the fixture credentials: {why}; out=[{}]", r.snippet()));
         r.assert_absent("DET_FIXTURE_AWS_T05");
     }
