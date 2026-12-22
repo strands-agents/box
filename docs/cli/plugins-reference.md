@@ -47,7 +47,7 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 | Key | What it holds |
 | --- | --- |
-| `kind` | `"secret-source"`, for a plugin that reads secrets, or `"enrichment"`, for a plugin whose helper answers questions about each host the agent connects to ([An enrichment plugin](#an-enrichment-plugin)). |
+| `kind` | `"secret-source"`, for a plugin that reads secrets, or `"enrichment"`, for a plugin whose helper answers questions about each host the agent connects to, or about the body of each HTTP request it sends ([An enrichment plugin](#an-enrichment-plugin)). |
 | `scheme` | The part of a reference before `://`, such as `op` for `op://Personal/GitHub/token`. A secret-source plugin only. |
 
 ## Inputs
@@ -116,7 +116,7 @@ Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...
 
 ## An enrichment plugin
 
-An enrichment plugin names a helper program that labels each host the agent connects to, such as a program that looks the host up in a blocklist. Box starts the helper once when the box starts, asks it about each host before your policy decides the connection, and gives each rule the answer as `context.input.enrichment.<entry>`. The helper runs on your machine, outside the box, as a secret source's program does, and it passes the same checks ([Inputs](#inputs)).
+An enrichment plugin names a helper program that labels each host the agent connects to, such as a program that looks the host up in a blocklist, or with `subject = "body"` each HTTP request body the agent sends. Box starts the helper once when the box starts, asks it about each host before your policy decides the connection, and gives each rule the answer as `context.input.enrichment.<entry>`. The helper runs on your machine, outside the box, as a secret source's program does, and it passes the same checks ([Inputs](#inputs)).
 
 ```toml
 [plugin]
@@ -146,9 +146,10 @@ An enrichment plugin's `[plugin]` holds these keys, and no `scheme`:
 | Key | What it holds |
 | --- | --- |
 | `entry` | The name that rules read the answer under, such as `threat` for `context.input.enrichment.threat`: a lowercase letter, then at most 31 lowercase letters, digits, or `_`. Two plugins that declare the same entry stop the run. |
-| `subject` | `"host"`: Box asks about the DNS name of each host the agent connects to. |
+| `subject` | `"host"`: Box asks about the DNS name of each host the agent connects to. `"body"`: Box asks about the body of each HTTP request the agent sends, with its host, method, and path, before your policy decides the request; a rule reads the answer on `http:request`. |
+| `max_body_bytes` | Only with `subject = "body"`: the largest body Box sends the helper, a whole number of bytes from 1 to 16777216 (16 MiB), `65536` unless you set it. A larger body reads unanswered. |
 | `output` | `"labels"`. |
-| `labels` | The labels the helper may give a host, from one to eight, each lowercase and named once. A rule reads them as `context.input.enrichment.<entry>.labels`. |
+| `labels` | The labels the helper may give a host or a body, from one to eight, each lowercase and named once. A rule reads them as `context.input.enrichment.<entry>.labels`. |
 | `min_confidence` | The least confidence of a label that reaches your policy: `"HIGH"`, `"MEDIUM"`, or `"LOW"`, the default. |
 
 Its `[run]` holds `command`, and optionally `timeout`, `start-timeout`, and `max-age`, each a string such as `"500ms"`. Box's [`[enrichment.<name>]` reference](../user/config.md#enrichmentname) says what each one means and its bounds. Its `[env]` is the helper's, as for a secret source. Its `[protect]` holds `paths`, the files the helper reads, which the box keeps from the agent; it holds no `env`.
@@ -168,7 +169,7 @@ Box asks a helper only about an entry that a rule of your policy reads. For each
 | `pass-secret-env` | An `[env]` entry that `[protect] env` names |
 | `deny` | `[protect] paths` |
 
-An enrichment plugin is written as one `[enrichment.<entry>]` table: its `[run]` keys keep their names, `min_confidence` is `min-confidence` in lowercase, each `[env]` entry is in `pass-env`, and `[protect] paths` is `reads`.
+An enrichment plugin is written as one `[enrichment.<entry>]` table: its `[run]` keys keep their names, `min_confidence` is `min-confidence` in lowercase, `max_body_bytes` is `max-body-bytes`, each `[env]` entry is in `pass-env`, and `[protect] paths` is `reads`.
 
 A secret-source plugin's paths all go to `deny`. A [source of your own](profiles-reference.md#what-a-profile-holds) in a profile can also hold `reads`, which Box protects the same way.
 

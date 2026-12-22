@@ -51,10 +51,18 @@ pub(crate) const HEADER_KEYS: &[&str] = &[
     "output",
     "labels",
     "min_confidence",
+    "max_body_bytes",
 ];
 
 /// The keys of a `[plugin]` header that only an enrichment plugin holds.
-const ENRICHMENT_HEADER_KEYS: &[&str] = &["entry", "subject", "output", "labels", "min_confidence"];
+const ENRICHMENT_HEADER_KEYS: &[&str] = &[
+    "entry",
+    "subject",
+    "output",
+    "labels",
+    "min_confidence",
+    "max_body_bytes",
+];
 
 /// The keys of a plugin's `[run]`, which Box Core's table holds under the same names.
 const RUN_KEYS: &[&str] = &["command", "output"];
@@ -337,9 +345,9 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
 }
 
 /// Refuse the `[plugin]` header of an enrichment plugin whose `entry` is not a lowercase name,
-/// whose `subject` is not `host`, whose `output` is not `labels`, whose `labels` are not one to
-/// eight unique lowercase names, whose `min_confidence` is not HIGH, MEDIUM, or LOW, or that names
-/// a `scheme`.
+/// whose `subject` is not `host` or `body`, whose `max_body_bytes` is not a positive number on a
+/// `body` subject, whose `output` is not `labels`, whose `labels` are not one to eight unique
+/// lowercase names, whose `min_confidence` is not HIGH, MEDIUM, or LOW, or that names a `scheme`.
 fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
     if header.contains_key("scheme") {
         return Err(Refusal::at(
@@ -379,24 +387,38 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
             ));
         }
     }
-    match header.get("subject").and_then(toml::Value::as_str) {
-        Some("host") => {}
-        Some("body") => {
+    let body = match header.get("subject").and_then(toml::Value::as_str) {
+        Some("host") => false,
+        Some("body") => true,
+        _ => {
             return Err(Refusal::at(
                 format!(
-                    "`[{HEADER}] subject` is \"host\"; Box does not yet ask a helper about a \
-                     request body"
+                    "`[{HEADER}]` of a plugin of kind {ENRICHMENT:?} needs `subject`: \"host\" to \
+                     ask the program about each host that the workload connects to, or \"body\" \
+                     to ask it about the body of each HTTP request the workload sends"
                 ),
                 &[HEADER, "subject"],
             ));
         }
-        _ => {
+    };
+    match header.get("max_body_bytes") {
+        None => {}
+        Some(toml::Value::Integer(bytes)) if body && *bytes > 0 => {}
+        Some(_) if !body => {
             return Err(Refusal::at(
                 format!(
-                    "`[{HEADER}]` of a plugin of kind {ENRICHMENT:?} needs `subject = \"host\"`: \
-                     Box asks the program about each host that the workload connects to"
+                    "`[{HEADER}] max_body_bytes` belongs to a plugin whose `subject` is \"body\""
                 ),
-                &[HEADER, "subject"],
+                &[HEADER, "max_body_bytes"],
+            ));
+        }
+        Some(_) => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}] max_body_bytes` is a positive whole number of bytes, such as \
+                     65536"
+                ),
+                &[HEADER, "max_body_bytes"],
             ));
         }
     }
@@ -779,6 +801,9 @@ fn enrichment_translated(mut file: toml::Table, text: &str) -> toml::Table {
         field("min_confidence").and_then(|level| level.as_str().map(str::to_string))
     {
         table.insert("min-confidence".into(), level.to_ascii_lowercase().into());
+    }
+    if let Some(bytes) = field("max_body_bytes") {
+        table.insert("max-body-bytes".into(), bytes);
     }
     if let Some(toml::Value::Table(run)) = file.remove(RUN) {
         table.extend(run);
@@ -1950,7 +1975,8 @@ mod tests {
             (
                 format!("{header}engine = \">=0.1.0\"\n{op}"),
                 "`[plugin]` holds the unknown key `engine`; `[plugin]` holds `name`, `version`, \
-                 `kind`, `scheme`, `entry`, `subject`, `output`, `labels`, `min_confidence`",
+                 `kind`, `scheme`, `entry`, `subject`, `output`, `labels`, `min_confidence`, \
+                 `max_body_bytes`",
             ),
             (
                 format!(
@@ -2561,7 +2587,32 @@ mod tests {
     }
 
     #[test]
-    fn an_enrichment_plugins_header_names_one_entry_a_host_subject_and_its_labels() {
+    fn a_body_plugin_reaches_box_core_with_its_subject_and_body_limit() {
+        let shelf = Shelf::new();
+        shelf.enrichment(
+            "classifier",
+            "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\n\
+             labels = [\"secret\", \"government_id\"]\nmax_body_bytes = 4096\n",
+            BLOCKLIST_BODY,
+        );
+        let layers = shelf
+            .layers("plugins = [\"@box/classifier\"]")
+            .expect("a chain");
+        let wanted: toml::Value = toml::from_str(
+            "[pii]\nprotocol = \"box.enrichment.v1\"\nsubject = \"body\"\n\
+             labels = [\"secret\", \"government_id\"]\nmax-body-bytes = 4096\n\
+             command = [\"${{ inputs.blocklist.path }}\", \"--quiet\"]\n",
+        )
+        .expect("TOML");
+        assert_eq!(
+            layers[0].table[ENRICHMENT], wanted,
+            "the header's body subject and limit reach Box Core's table, the limit in Core's \
+             spelling"
+        );
+    }
+
+    #[test]
+    fn an_enrichment_plugins_header_names_one_entry_a_subject_and_its_labels() {
         let shelf = Shelf::new();
         let refused = |header: &str, body: &str| {
             shelf.enrichment("blocklist", header, body);
@@ -2584,12 +2635,28 @@ mod tests {
             ),
             (
                 "entry = \"dns\"\noutput = \"labels\"\nlabels = [\"malware\"]\n".to_string(),
-                "needs `subject = \"host\"`",
+                "needs `subject`: \"host\"",
             ),
             (
-                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n"
+                "entry = \"pii\"\nsubject = \"file\"\noutput = \"labels\"\nlabels = [\"x\"]\n"
                     .to_string(),
-                "does not yet ask a helper about a request body",
+                "needs `subject`: \"host\"",
+            ),
+            (
+                format!("{DNS_HEADER}max_body_bytes = 4096\n"),
+                "`[plugin] max_body_bytes` belongs to a plugin whose `subject` is \"body\"",
+            ),
+            (
+                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
+                 max_body_bytes = 0\n"
+                    .to_string(),
+                "`[plugin] max_body_bytes` is a positive whole number",
+            ),
+            (
+                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
+                 max_body_bytes = \"64k\"\n"
+                    .to_string(),
+                "`[plugin] max_body_bytes` is a positive whole number",
             ),
             (
                 "entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n".to_string(),
