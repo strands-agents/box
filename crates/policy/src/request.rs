@@ -279,7 +279,8 @@ pub enum Request<'a> {
         /// operator's home, canonical elsewhere. The effect runs against the identity the Shell
         /// decided, never against this value and never against a re-resolution through `PATH`.
         program_path: &'a str,
-        /// Exact credential path spellings this leaf receives.
+        /// The credential stores this leaf receives, each spelled `~/…` under the operator's home
+        /// and absolute elsewhere, as [`reported_under`](crate::reported_under) spells a path.
         credential_reads: &'a [String],
         /// The command's arguments, after expansion, without the program.
         args: &'a [String],

@@ -1539,7 +1539,7 @@ impl Record {
             .collect()
     }
 
-    /// Credential path spellings keyed by the canonical identity of each tool's program, the
+    /// The credential stores a decision reads, keyed by the canonical identity of each tool's program, the
     /// identity a `shell:spawn` decision names; tools sharing one identity share one entry.
     pub(crate) fn tool_credential_paths(&self) -> BTreeMap<String, Vec<String>> {
         let Ok(operator_home) = crate::record::layout::operator_home_directory() else {
@@ -1554,7 +1554,7 @@ impl Record {
             };
             let identity = program.granted_path().to_string_lossy().into_owned();
             let spellings = paths.entry(identity).or_default();
-            for (_, spelling) in spec.credential_store_entries(&operator_home) {
+            for spelling in spec.credential_reads(&operator_home) {
                 if !spellings.contains(&spelling) {
                     spellings.push(spelling);
                 }

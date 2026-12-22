@@ -535,19 +535,12 @@ impl McpLeafLauncher {
             .is_some_and(|contained| contained.spec.native_egress())
     }
 
-    /// The credential-store spellings `server`'s filesystem lists grant its leaf.
+    /// The credential stores `server`'s filesystem lists grant its leaf, as a decision reads them.
     pub(crate) fn credential_reads(&self, server: &str, operator_home: &Path) -> Vec<String> {
         self.record
             .contained_mcp
             .get(server)
-            .map(|contained| {
-                contained
-                    .spec
-                    .credential_store_entries(operator_home)
-                    .into_iter()
-                    .map(|(_, spelling)| spelling)
-                    .collect()
-            })
+            .map(|contained| contained.spec.credential_reads(operator_home))
             .unwrap_or_default()
     }
 
@@ -4359,6 +4352,153 @@ while :; do :; done"#
             !paths.contains_key("aws-link") && !paths.contains_key("aws"),
             "{paths:?}"
         );
+    }
+
+    /// What a `forbid` over the credential store `literal` does when the `[tool.git]` lists name
+    /// `entry`: `Err` with the refusal of the load, or whether the start of the tool is denied.
+    #[cfg(unix)]
+    async fn credential_rule_denies(
+        home: &Path,
+        entry: &str,
+        literal: &str,
+        action: &str,
+    ) -> Result<bool, String> {
+        let state = tempfile::tempdir().expect("a box root");
+        let root = crate::record::layout::testing::box_root(state.path(), "stores");
+        let program = state.path().canonicalize().expect("canonical").join("git");
+        install_program(&program);
+        let mut record = grammar_record(&root, &program);
+        let tool = record.tool.get_mut("git").expect("the tool");
+        tool.filesystem.read = vec![PathBuf::from(entry)];
+        if action.starts_with("Box::") {
+            tool.grammar = None;
+        }
+        let credentials = crate::test_support::with_operator_home(home, || {
+            ApprovedReach::judge(&record, &[]).expect("the box grants the entry");
+            record.tool_credential_paths()
+        });
+        let engine = HostedBox::prepare_policy(
+            &root,
+            &policy::Operator::unanchored().anchored_at(home),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: format!(
+                    r#"permit (principal, action == {action}, resource);
+                       @id("stores")
+                       forbid (principal, action == {action}, resource)
+                       when {{ context.input has credential_reads
+                               && context.input.credential_reads.contains({literal:?}) }};"#
+                ),
+            }],
+            crate::record::config::grammar::tool_grammars(&record.tool).expect("the grammar loads"),
+            crate::record::config::Enforcement::Enforce,
+        )
+        .map_err(|error| error.to_string())?;
+        let commands = ConfiguredCommands::load(&record).expect("the commands load");
+        let search_path = program.parent().expect("a directory").as_os_str();
+        let engine = HostedBox::bind_tool_grammars(engine, &record, &commands, search_path)
+            .expect("the tool binds");
+        let started =
+            policy::ShellPolicyInterceptor::into_handle_reporting_under_with_spawn_credentials(
+                Arc::new(engine),
+                Principal::agent(),
+                GovernedBox::assigned("example"),
+                home,
+                credentials,
+            )
+            .intercept(&box_shell::EffectAttempt::ShellSpawn {
+                command: "git status",
+                program: "git",
+                program_path: &program.display().to_string(),
+                args: &["status".to_string()],
+                literal: &[],
+                cwd: "/",
+            })
+            .await;
+        Ok(match started {
+            Ok(_) => false,
+            Err(error) => {
+                assert!(error.to_string().contains("stores"), "{error}");
+                true
+            }
+        })
+    }
+
+    /// **A rule over a credential store decides an entry spelled `~/…`, absolute, with a trailing
+    /// slash, or with a `.` segment**, and the load refuses the other spellings in the rule.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rule_over_a_credential_store_decides_each_spelling_of_the_entry() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base = directory.path().canonicalize().expect("canonical");
+        let home = base.join("home");
+        let linked = base.join("home-link");
+        std::fs::create_dir_all(home.join(".aws")).expect("a credential store");
+        std::os::unix::fs::symlink(&home, &linked).expect("a link to the home");
+        let absolute = home.join(".aws").display().to_string();
+
+        for action in [
+            r#"Box::Action::"shell:spawn""#,
+            r#"Tool::git::Action::"status""#,
+        ] {
+            for home in [&home, &linked] {
+                for entry in ["~/.aws", "~/.aws/", "~/./.aws", &absolute] {
+                    let case = format!("{action}, HOME {}, entry {entry:?}", home.display());
+                    assert_eq!(
+                        credential_rule_denies(home, entry, "~/.aws", action).await,
+                        Ok(true),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        credential_rule_denies(home, entry, "~/.ssh", action).await,
+                        Ok(false),
+                        "a rule over another store leaves the tool alone: {case}"
+                    );
+                }
+                for literal in ["~/.aws/", "~/./.aws", &absolute] {
+                    let refused = credential_rule_denies(home, "~/.aws", literal, action)
+                        .await
+                        .expect_err("the load refuses the spelling");
+                    assert!(refused.contains("write \"~/.aws\""), "{refused}");
+                }
+            }
+        }
+    }
+
+    /// A local MCP server's start reads its credential stores in the spelling a tool's start does.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_servers_credential_stores_are_spelled_under_the_home() {
+        let directory = tempfile::tempdir().expect("operator home");
+        let operator = directory.path().canonicalize().expect("canonical");
+        let root = crate::record::layout::testing::box_root(&operator, "stores");
+        std::fs::create_dir(operator.join(".aws")).expect("a credential store");
+        let mut record = record_with_mcp(&root, Vec::new());
+        let mut spec = record.agent.clone().expect("agent spec");
+        spec.filesystem.read = vec![operator.join(".aws")];
+        spec.filesystem.write = vec![PathBuf::from("~/.aws/")];
+        record.contained_mcp.insert(
+            "alpha".to_string(),
+            crate::record::config::process::ContainedMcp { spec },
+        );
+        let approved = crate::test_support::with_operator_home(&operator, || {
+            ApprovedReach::judge(&record, &[]).expect("startup approval")
+        });
+        let launcher = McpLeafLauncher::new(
+            selection_attachment(),
+            root,
+            record,
+            Arc::new(approved),
+            Vec::new(),
+            operator.clone(),
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
+            None,
+        );
+
+        assert_eq!(launcher.credential_reads("alpha", &operator), ["~/.aws"]);
     }
 
     /// **A tool starts in the caller's directory only inside its own reach**: the agent's workspace

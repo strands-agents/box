@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ConfigError;
 
 use super::env::{refusal_reason, refused_name, refused_native_egress_name, refused_value};
+use super::filesystem::under_home;
 use super::grammar::GrammarTable;
 
 /// One process declaration, shared by `[agent]` and every `[tool.<name>]`.
@@ -436,26 +437,54 @@ impl ProcessSpec {
 
     /// The `filesystem` spellings that name a credential store, with their list.
     pub(crate) fn credential_store_entries(&self, operator_home: &Path) -> Vec<(Grant, String)> {
+        self.credential_stores(operator_home)
+            .into_iter()
+            .map(|(kind, entry, _)| (kind, entry.display().to_string()))
+            .collect()
+    }
+
+    /// The credential stores the `filesystem` lists name, each once, as a policy decision reads
+    /// them in `context.input.credential_reads`.
+    pub(crate) fn credential_reads(&self, operator_home: &Path) -> Vec<String> {
+        let mut reads = Vec::new();
+        for (_, _, reported) in self.credential_stores(operator_home) {
+            if !reads.contains(&reported) {
+                reads.push(reported);
+            }
+        }
+        reads
+    }
+
+    /// Each entry that names a credential store, with its list and its [`reported_entry`] spelling.
+    fn credential_stores(&self, operator_home: &Path) -> Vec<(Grant, &Path, String)> {
+        // An absolute entry is under the canonical home, and `HOME` can be a link to it.
+        let canonical = operator_home.canonicalize().ok();
+        let homes: Vec<&Path> = std::iter::once(operator_home)
+            .chain(canonical.as_deref())
+            .collect();
         self.filesystem
             .entries()
             .filter(|(kind, _)| !matches!(kind, Grant::Deny | Grant::DenyWrite))
             .filter_map(|(kind, entry)| {
-                let spelling = entry.display().to_string();
-                let relative = match spelling.strip_prefix("~/") {
-                    Some(relative) => Some(format!("~/{relative}")),
-                    None => entry
-                        .strip_prefix(operator_home)
-                        .ok()
-                        .map(|rest| format!("~/{}", rest.display())),
-                };
-                relative
-                    .filter(|home_relative| {
-                        containment::home_relative_path_refusal(home_relative).is_some()
-                    })
-                    .map(|_| (kind, spelling))
+                let reported = reported_entry(entry, operator_home, &homes)?;
+                containment::home_relative_path_refusal(&reported)
+                    .is_some()
+                    .then_some((kind, entry, reported))
             })
             .collect()
     }
+}
+
+/// `entry` as a policy decision spells a path under one of `homes`: `~/…`, with no `.` or empty
+/// segment and no trailing slash. `None` when the entry is under none of them.
+fn reported_entry(entry: &Path, operator_home: &Path, homes: &[&Path]) -> Option<String> {
+    let named: PathBuf = under_home(entry.to_str()?, operator_home)?
+        .components()
+        .collect();
+    homes
+        .iter()
+        .map(|home| policy::reported_under(&named, home))
+        .find(|reported| reported.starts_with("~/"))
 }
 
 /// Refuse a spelling no list may carry: empty, patterned, relative, or naming a box's own authority.
@@ -805,6 +834,35 @@ mod tests {
                 (Grant::Write, "~/.aws/sso/cache".to_string()),
             ],
             "a denial is not a punch-through, and an ordinary dotfile is not a store"
+        );
+    }
+
+    /// A decision reads one spelling of each store, and the announcement keeps the operator's.
+    #[test]
+    fn credential_reads_spell_each_store_once_under_the_home() {
+        let parsed = spec(
+            "command = [\"aws\"]\n[filesystem]\nread = [\"~/./.aws\", \"/Users/me/.ssh/\", \
+             \"~/.kube/config\", \"/mnt/.gnupg\", \"~//.docker\", \"~/.gitconfig\"]\n\
+             write = [\"/Users/me/.aws\"]\ndeny = [\"~/.netrc\"]",
+        );
+        assert_eq!(
+            parsed.credential_reads(Path::new("/Users/me")),
+            ["~/.aws", "~/.ssh", "~/.kube/config"],
+            "an entry outside the home names no store, and `~//.docker` names `/.docker`"
+        );
+        let announced: Vec<String> = parsed
+            .credential_store_entries(Path::new("/Users/me"))
+            .into_iter()
+            .map(|(_, spelling)| spelling)
+            .collect();
+        assert_eq!(
+            announced,
+            [
+                "~/./.aws",
+                "/Users/me/.ssh/",
+                "~/.kube/config",
+                "/Users/me/.aws"
+            ]
         );
     }
 }

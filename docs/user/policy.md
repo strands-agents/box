@@ -733,9 +733,10 @@ outside the operator's home keeps its absolute path. Every reported path is cano
 `/` or `~`, holds no `//`, `.`, or `..` segment, and has no trailing slash. A rule that compares a path
 spelled any other way, such as `"secret.env"` or `"/tmp/../etc/passwd"`, can never match, so Box refuses
 the rule. To match a name in any directory, start the pattern with `*/`. The check also covers
-`context.input.program_path` on `shell:spawn` and `context.input.cwd` on `shell:exec` and
-`shell:spawn`. It doesn't cover a path in a temporal predicate. The refusal names the spelling to
-write:
+`context.input.cwd` on `shell:exec` and `shell:spawn`. On `shell:spawn` and on the actions of a
+[tool grammar](tool-grammars.md), it covers `context.input.program_path` and each path that a rule
+compares `context.input.credential_reads` with. It doesn't cover a path in a temporal predicate. The
+refusal names the spelling to write:
 
 ```text
 @id("project_read")
@@ -784,6 +785,10 @@ attribute, does not load:
 ```text
 policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
 ```
+
+`credential_reads` is a set, so a rule compares it with string literals through `.contains`,
+`.containsAny`, `.containsAll`, `==`, or `!=`, as in `["~/.aws"].containsAll(context.input.credential_reads)`,
+or tests it with `.isEmpty()`. A rule that reads it another way does not load.
 
 A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
 `"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for
@@ -988,7 +993,9 @@ above.
 A `when temporal` clause is not judged either. History keeps the spelling each event was recorded
 with, so a temporal clause can still need an older one. Earlier shell events can carry an absolute
 `cwd` below the operator's home. A predicate on `~/project` does not match those events, and Box does
-not translate their stored values.
+not translate their stored values. Earlier events also carry each `credential_reads` path as
+`box.toml` spelled it, so a predicate that compares it with `context.input.credential_reads` can miss
+them.
 
 An absolute `cwd` predicate below the operator home can match older events but misses new
 `shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
