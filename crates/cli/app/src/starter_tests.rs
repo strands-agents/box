@@ -1492,6 +1492,10 @@ fn a_short_name_in_with_finds_the_shipped_pack_with_no_starter() {
         .and_then(|profile| profile.create())
         .expect("created");
     assert_eq!(created.profile().packs()[..2], ["@box/pi", "@box/bedrock"]);
+    // the default of each input that has a warning
+    let recorded = &created.profile().table["options"];
+    assert_eq!(recorded["bedrock"]["sign-in"].as_str(), Some("aws"));
+    assert_eq!(recorded["pi"]["import-mcp"].as_str(), Some("false"));
 }
 
 #[cfg(target_os = "macos")]
