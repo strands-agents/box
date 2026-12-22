@@ -496,9 +496,10 @@ For a linked folder below the link's own folder, such as `current` in `helper ->
 path asked for through it, `current/file`, is granted the same way, because macOS tests that path's
 existence before it follows `current`. A linked folder anywhere else, such as `current` in
 `~/.local/bin/java -> ~/.sdkman/candidates/java/current/bin/java` or `/tmp` in a link to
-`/tmp/build/out`, gets no such path, so on macOS the link's own name may still fail to open. The grant is built from one lookup of the link, compared
-with the file the run approved, so a hop swapped after the spawn check is refused rather than
-granted. We rejected granting the folders that hold the links, such as
+`/tmp/build/out`, gets no such path, so on macOS the link's own name may still fail to open. The same
+goes for a target that passes through a folder that holds no link, such as `../lib/sub/../cli`. The
+grant is built from one lookup of the link, compared with the file the run approved, so a hop swapped
+after the spawn check is refused rather than granted. We rejected granting the folders that hold the links, such as
 `/usr/bin` or `/etc/alternatives`, because that grants every file in them. The link must sit in its
 own real folder, and every other list still refuses a link. A link inside a credential store is
 refused, because the store exception resolves the entry again at each spawn, and the link could be
