@@ -312,6 +312,8 @@ pub(crate) struct CompiledRun {
     pub(crate) resolved: Resolved,
     /// What each `[[storage.hooks]]` row imports for this run.
     pub(crate) hooks: Vec<crate::storage_hooks::Imported>,
+    /// The run's claim on the port of the agent's own server.
+    pub(crate) own_port: Option<std::net::UdpSocket>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) discovery: Discovery,
     pub(crate) packs: Vec<(String, String)>,
@@ -329,6 +331,8 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// The agent's own port of the running box, which a compile during the run keeps.
+    pub(crate) own_port: Option<u16>,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -405,6 +409,25 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
+    let mut own_port = None;
+    if let Some(own) = resolved.own_server.clone() {
+        let executable = crate::installation::executable()
+            .map_err(|source| io_error("find", Path::new("box"), source))?;
+        let port = match settings.own_port {
+            Some(port) => port,
+            None => {
+                let (port, claim) = crate::own_server::port_for(&source.profile.path, workspace)?;
+                own_port = Some(claim);
+                port
+            }
+        };
+        crate::own_server::give_the_agent_its_own_server(
+            &mut resolved.agent,
+            &own,
+            &executable,
+            port,
+        )?;
+    }
     let declared = plugin::sources(&layers)
         .into_iter()
         .map(|(scheme, plugin)| {
@@ -444,6 +467,7 @@ pub(crate) fn compile_run(
         compiled,
         resolved,
         hooks,
+        own_port,
         #[cfg(any(test, feature = "test-support"))]
         discovery: sources.discovery,
         packs,
@@ -529,6 +553,7 @@ pub struct Launch {
     display: Display,
     policy: policy::ProfilePolicy,
     _claim: Arc<RunClaim>,
+    _own_port: Option<Arc<std::net::UdpSocket>>,
 }
 
 /// A run's lock on its run folder, shared with the telemetry journal.
@@ -1187,6 +1212,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    own_port: None,
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1203,6 +1229,7 @@ impl Launcher {
                 compiled,
                 resolved,
                 hooks,
+                own_port,
                 ..
             } = run;
             let moved = if reused {
@@ -1315,6 +1342,7 @@ impl Launcher {
                 display: launcher.display,
                 policy: refresh,
                 _claim: Arc::new(RunClaim(claim)),
+                _own_port: own_port.map(Arc::new),
             })
         })();
         if prepared.is_err() && !reused {
@@ -1878,6 +1906,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                own_port: None,
             },
         )?;
         let CopyLines {
@@ -2935,6 +2964,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    own_port: None,
                 },
             )
             .unwrap()

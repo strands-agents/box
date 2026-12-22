@@ -30,6 +30,8 @@ pub(super) struct ProfilePolicy {
     instance: Instance,
     protected: Vec<PathBuf>,
     config: String,
+    /// The agent's own port of this run, which each compile keeps so that `config` stays the same.
+    own_port: Option<u16>,
     text: String,
     /// The forbids in `text` that `box` writes for every box, which stay while policy is off.
     generated: String,
@@ -69,6 +71,7 @@ impl ProfilePolicy {
             instance,
             protected,
             config: run.compiled.box_toml.clone(),
+            own_port: run.resolved.agent.loopback_ports.first().copied(),
             text: run.compiled.policy.clone(),
             generated: run.compiled.box_forbids.clone(),
         }
@@ -114,6 +117,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                own_port: self.own_port,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -394,6 +398,9 @@ pub(super) mod tests {
         _root: tempfile::TempDir,
         folder: PathBuf,
         pub(in crate::run) profile: ProfilePolicy,
+        /// The run's claim on its own server's port, so a compile that picks a port again picks
+        /// another one.
+        _own_port: Option<Arc<std::net::UdpSocket>>,
     }
 
     impl Scene {
@@ -422,6 +429,7 @@ pub(super) mod tests {
                 _root: root,
                 folder,
                 profile: launch.policy,
+                _own_port: launch._own_port,
             }
         }
 
@@ -450,6 +458,56 @@ pub(super) mod tests {
                 _root: root,
                 folder,
                 profile: launch.policy,
+                _own_port: launch._own_port,
+            }
+        }
+
+        /// A run of a profile whose agent pack starts the agent's own server.
+        fn own_server() -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("bx")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let home = root.path().canonicalize().unwrap().join("home");
+            let workspace = home.join("project");
+            let folder = home.join(".strands/box/profiles/served");
+            let pack = home.join(".strands/box/packs/served/pack.toml");
+            let bin = home.join("bin");
+            for dir in [
+                &workspace,
+                &folder,
+                &bin,
+                &pack.parent().unwrap().to_path_buf(),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::copy("/usr/bin/true", bin.join("agent")).unwrap();
+            std::fs::write(
+                &pack,
+                "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
+                 [inputs.agent.path]\ntype = \"program\"\nprogram = \"agent\"\n\
+                 search = [\"${{ home }}/bin\"]\n[run]\ncommand = [\"${{ inputs.agent.path }}\"]\n\
+                 [own-server]\narguments = [\"serve\"]\nport-flag = \"--port\"\n\
+                 ready-key = \"url\"\nclient-flag = \"--server\"\n\
+                 password-variable = \"AGENT_PASSWORD\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join("profile.toml"),
+                "packs = [\"served\"]\npolicies = [\"policy.dw\"]\n",
+            )
+            .unwrap();
+            std::fs::write(folder.join("policy.dw"), "").unwrap();
+            let launcher = Launcher::from_host()
+                .home(home)
+                .environment(&[])
+                .search_path("/usr/bin:/bin");
+            let launch = launcher.prepare("served", &workspace, None).unwrap();
+            Self {
+                _root: root,
+                folder,
+                profile: launch.policy,
+                _own_port: launch._own_port,
             }
         }
 
@@ -497,6 +555,29 @@ pub(super) mod tests {
             received(&reloads).contains("latest"),
             "the reload reads the file"
         );
+    }
+
+    /// **A policy edit in a run with its own server loads with no restart**: the watcher's compile
+    /// keeps the run's own port, so the configuration stays the run's and only the policy is new.
+    #[test]
+    fn a_policy_edit_in_a_run_with_its_own_server_needs_no_restart() {
+        let scene = Scene::own_server();
+        assert!(scene._own_port.is_some(), "the run holds its claim");
+        assert_eq!(
+            scene.profile.compile(),
+            Ok(None),
+            "an unchanged profile compiles to the run's own configuration"
+        );
+        scene.save(
+            "policy.dw",
+            "@id(\"latest\") forbid (principal, action, resource);",
+        );
+        let pending = scene
+            .profile
+            .compile()
+            .expect("the edit compiles with no restart")
+            .expect("the edit is new");
+        assert!(pending.text.contains("latest"), "{}", pending.text);
     }
 
     /// **A profile file's folder that is removed and made again still reloads**, as a `git checkout`

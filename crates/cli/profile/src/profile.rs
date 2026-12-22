@@ -93,6 +93,9 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
+    /// How the agent's program serves its own client, from a pack's `[own-server]`.
+    #[serde(skip)]
+    pub own_server: Option<crate::own_server::OwnServer>,
 }
 
 /// The experimental features a profile can select.
@@ -221,6 +224,9 @@ pub struct Process {
     /// The agent's `[[agent.ingress]]` entries, which Box Core validates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) ingress: Vec<toml::Table>,
+    /// The agent's own loopback ports, which a run with an own server picks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loopback_ports: Vec<u16>,
 }
 
 /// The `[tool.<name>.network]` table of one tool.

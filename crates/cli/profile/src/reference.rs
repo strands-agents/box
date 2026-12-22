@@ -397,6 +397,7 @@ fn resolve_tools(
     }
     resolved.storage = expanded.storage;
     resolved.inputs = expanded.inputs;
+    resolved.own_server = expanded.own_server;
     resolved.policy = policy;
     resolved.source_owners = owners;
     tools.dropped.extend(expanded.dropped);

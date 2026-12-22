@@ -623,6 +623,36 @@ names `[agent]` and `[tool.<name>]`
 ([decisions.md](decisions.md#a-profile-uses-box-core-table-names)). A profile's top-level
 `[filesystem]` with a key other than `deny`, `deny_write`, or `when` stops it too.
 
+#### The agent's own server
+
+`lang::check_kind` takes `[own-server]` in an agent pack only, and `OwnServer::of` reads it
+([the keys](../../cli/packs-reference.md#the-agents-own-server)). `compile_run` then picks the port
+and wraps the agent's command in the hidden verb `box __own-server`, which runs in the agent's
+sandbox with the agent's grants. Box Core opens the one port, as `[agent] loopback_ports`.
+
+`own_server::port_for` draws the port from the profile's path and the workspace, so the pair has the
+same port on each run. The run holds a UDP socket of the same number until it ends. No TCP bind
+conflicts with that socket, and a second run that draws the port finds it taken before the first
+run's server listens. A policy edit compiles the profile again and keeps the run's port, or the edit
+would need a restart.
+
+The launcher ends the client before the server:
+
+| What happens | What the launcher does |
+| --- | --- |
+| The client exits | It opens one last connection, waits for the server to close it, and closes the server's standard input. The side of a connection that closes first keeps the port for up to a minute, and macOS delivers a client's last packets after its exit. A server that stopped at once would close first, and the next run would get another port. |
+| `SIGTERM` or `SIGHUP` | The client gets it first, and the server after the client is gone or after half a second; when no client runs, the server gets it at once, or when its last connection closes, at most 0.4 s later. Whatever is left 0.9 s after the first signal is killed, also when the client had already exited: Box Core kills the launcher at one second, and on macOS nothing else ends the server then. A `SIGHUP` that `nohup` turned off stays off. |
+| Ctrl-C while no client runs | Before the client starts and after it exits, it ends the server and the run. While the client runs, the client answers it, and the server doesn't get it. |
+| The server exits | It kills the client at once, before the client sends the password to whatever takes the port next. A client that had already exited keeps its status. |
+| `box run` is killed | It sees that its parent changed, and ends both. A killed box on macOS ends none of its agent's processes. |
+
+A command under `starts-its-own` asks the kernel for a port, and no grant on macOS can name a port
+that is not known yet. Such a program finds itself by the path that it was started under, so the
+launcher starts a copy in `TMPDIR` and then renames a script over it. The script is
+`#!<box> __own-server`, and its second line holds the server's command with the run's port. The agent
+gains no reach: it can already write and run files in that folder, and the port is its own. The
+launcher waits for that program only, so the program must end its server itself.
+
 ### Tool packs
 
 A tool pack is a pack of kind `tool`. Its `[run] command` is one element, the pack's `program`

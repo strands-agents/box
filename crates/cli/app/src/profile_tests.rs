@@ -15948,6 +15948,50 @@ fn an_agent_pack_declares_no_ingress() {
     assert!(error.to_string().contains("ingress"), "{error}");
 }
 
+/// **Only an agent pack holds `[own-server]`**, which starts the agent's own program: a support pack, a
+/// tool pack, and a profile are refused.
+#[test]
+fn only_an_agent_pack_holds_an_own_server() {
+    const OWN: &str = "\n[own-server]\narguments = [\"serve\"]\nport-flag = \"--port\"\n\
+         ready-key = \"url\"\nclient-flag = \"--server\"\npassword-variable = \"AGENT_PASSWORD\"\n";
+    let scene = Scene::new();
+    let pack = |name: &str, rest: &str| {
+        scene.share_raw(
+            name,
+            &format!("[pack]\nname = \"@box/{name}\"\nversion = 1\n{rest}{OWN}"),
+        );
+    };
+    pack("srv", "kind = \"agent\"\n[run]\ncommand = [\"/bin/srv\"]\n");
+    let own = scene
+        .resolve(&profile("packs = [\"@box/srv\"]"))
+        .expect("an agent pack with its own server")
+        .own_server
+        .expect("its own server");
+    assert_eq!(own.arguments, ["serve"]);
+
+    pack("extra", "kind = \"support\"\n");
+    pack(
+        "t",
+        "kind = \"tool\"\n[inputs.t.path]\ntype = \"program\"\nprogram = \"t\"\n\
+         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.t.path }}\"]\n",
+    );
+    let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
+    for (text, said) in [
+        (
+            format!("packs = [\"@box/extra\"]\n{agent}"),
+            "`[own-server]` belongs in an agent pack",
+        ),
+        (
+            format!("packs = [\"@box/t\"]\n{agent}"),
+            "put `[own-server]` in another pack",
+        ),
+        (format!("{agent}{OWN}"), "`own-server`"),
+    ] {
+        let reason = scene.refusal(&text);
+        assert!(reason.contains(said), "{text}: {reason}");
+    }
+}
+
 /// **A profile's `[[agent.ingress]]` entries add to a pack's**, packs first, and an active profile
 /// row replaces the pack rows for its `workload_port`.
 #[test]

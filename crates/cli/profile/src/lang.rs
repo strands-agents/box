@@ -35,6 +35,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    crate::own_server::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -67,7 +68,14 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
+const NOT_IN_A_TOOL_PACK: &[&str] = &[
+    "agent",
+    "egress",
+    "mcp",
+    "tool",
+    "telemetry",
+    crate::own_server::TABLE,
+];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1401,7 +1409,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                crate::own_server::TABLE,
+            ],
         )
     } else {
         (
@@ -1437,6 +1453,18 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_project(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
+    }
+    if layer.shared
+        && crate::own_server::OwnServer::of(&layer.table)?.is_some()
+        && !is_agent_pack(&layer.table)
+    {
+        return Err(Refusal::at(
+            format!(
+                "`[{}]` belongs in an agent pack: it starts the agent's own program as its server",
+                crate::own_server::TABLE
+            ),
+            &[crate::own_server::TABLE],
+        ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
     if let Some(key) = layer
@@ -4226,6 +4254,8 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    /// How the agent's program serves its own client, from `[own-server]`.
+    pub(crate) own_server: Option<crate::own_server::OwnServer>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4371,6 +4401,8 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
+    let own_server =
+        crate::own_server::OwnServer::of(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4499,6 +4531,7 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
+        own_server,
     })
 }
 

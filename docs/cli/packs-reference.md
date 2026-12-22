@@ -18,6 +18,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
+| `[own-server]` | Agent packs. | How the agent's program also runs as the server that the agent calls. See [The agent's own server](#the-agents-own-server). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
@@ -67,6 +68,53 @@ A pack can select [incoming storage mounts](profiles-reference.md#incoming-stora
 in its process's `[filesystem] receive_mounts` list. These selections add to the profile's list
 for that process and grant no access. Guard the setting with `when = "linux"` when the pack
 also runs on macOS.
+
+### The agent's own server
+
+Some agents are a client of their own server: the agent's program runs a second time as a server
+on the loopback, and the agent calls it over HTTP. `[own-server]` tells `box` how. `box` gives the
+agent one port from 20000 to 32767 and starts the server first. The agent starts once the server
+says it serves that port, and the two end together. A profile keeps the same port in a project
+folder from run to run, so an agent that remembers things by its server's address finds them again.
+When that port is in use, `box` takes the next one for that run: another run of the profile in the
+folder has it, another program does, or the last run's server closed a connection itself less than
+a minute ago, as one that crashes does.
+
+```toml
+[own-server]
+arguments = ["serve", "--stdio"]
+port-flag = "--port"
+ready-key = "url"
+client-flag = "--server"
+password-variable = "AGENT_PASSWORD"
+direct-commands = ["serve", "debug paths"]
+starts-its-own = ["editor"]
+```
+
+| Key | What it does |
+| --- | --- |
+| `arguments` | The arguments that start the agent's program as its server. `box` adds `port-flag` and the port after them. |
+| `port-flag` | The server's flag that takes the port, such as `--port`. |
+| `ready-key` | The server's first line on standard output is a JSON object, and this key holds the URL it serves, such as `{"url":"http://127.0.0.1:23456"}`. Any other first line, or none, stops the run with exit status 3 and prints what the server last wrote to standard error, and the agent never starts. |
+| `client-flag` | The agent's flag that takes the server's URL. `box` puts it and the URL after the agent's program. |
+| `password-variable` | The variable that holds a new random password for each run, which `box` gives to the server and the agent. A program that one of them starts gets it too, unless they take it out. A `direct-commands` or `starts-its-own` command gets none from `box`. It cannot be `HOME`, `PATH`, `SHELL`, `TMPDIR`, or a name that Box Core sets. |
+| `direct-commands` | Optional. The agent's commands that call no server, each as its words with no flag, such as `"debug paths"`. When the arguments after the agent's program start with one, after any flags with no separate value such as `--verbose`, `box` starts no server and adds no `client-flag`, and the command runs as given. |
+| `starts-its-own` | Optional. The agent's commands that start the server themselves, by running the agent's program again with `arguments`, `port-flag`, and port `0`, written as in `direct-commands`. Such a command must give its server a password of its own. On Linux they run as given. On macOS the box allows no port that the kernel picks, so `box` runs the command from a copy of the program in the agent's `TMPDIR`, puts a small script in the copy's place once the program has started, and the script gives the server the run's port. Any other start of the program passes through unchanged. The agent's program must be a compiled program, not a script, and the box must let the agent run programs from the folder that `TMPDIR` names. `box` removes the copy when the command ends, and the command must end its server itself. |
+
+Each key but `direct-commands` and `starts-its-own` is required, and each holds literal text, with no placeholders.
+What the server writes to standard error doesn't reach your terminal while it works. When the agent
+exits, the server's standard input closes, which tells it to stop. Ctrl-C reaches the agent and not
+the server. When the server exits first, `box` ends the agent at once, prints what the server last
+wrote to standard error, and the run exits with status 4; an agent that had already exited keeps its
+own status. The server and the agent also end when the `box` process is killed. When the run is told
+to stop, both have a second to end; Ctrl-C while the server starts ends the run.
+
+On macOS the port is on the Mac's loopback, so another program can call it; the server's password is
+what keeps such a caller out. The server must listen on `127.0.0.1` and set neither `SO_REUSEADDR` nor
+`SO_REUSEPORT`, which the box refuses on every socket of the agent there. Servers in Node, Python, Go
+and Java set one by default, so they fail with `Operation not permitted`; a server that Bun runs sets
+none unless its code asks for one. Box Core's [`loopback_ports`](../user/config.md#loopback_ports)
+has the whole rule.
 
 ## `[pack]`
 

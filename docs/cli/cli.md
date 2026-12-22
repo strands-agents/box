@@ -598,4 +598,5 @@ variables, listed in [Installer variables](install.md#installer-variables).
 | `2` | The command line is wrong, such as an unknown flag. |
 | `130` | You pressed Ctrl+C at a prompt. |
 
-`box run` exits with the agent's status.
+`box run` exits with the agent's status. An agent that calls [its own server](packs-reference.md#the-agents-own-server)
+adds two: `3` when the server doesn't name its URL, and `4` when it exits before the agent.

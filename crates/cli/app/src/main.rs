@@ -440,6 +440,11 @@ fn agent_help() -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
+    // In the agent's sandbox, before anything reads the box home.
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(std::ffi::OsStr::new(strands_box_cli::OWN_SERVER_VERB)) {
+        return strands_box_cli::launch_own_server(arguments.collect());
+    }
     let mut command = command_style(cli());
     command.build();
     let parse_error = |error: clap::Error| {

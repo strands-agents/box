@@ -1216,6 +1216,86 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
     assert_eq!(stdout(&output), "saved|typed\n");
 }
 
+/// The program of an agent that is a client of its own server: `served serve --port <port>` is the
+/// server, and `served --server <url> ...` prints what the client got.
+const SERVED: &str = r#"#!/bin/bash
+if [ "$1" = serve ]; then
+  printf '{"url":"http://127.0.0.1:%s"}\n' "$3"
+  while read -r _; do :; done
+  exit 0
+fi
+echo "$* ${#AGENT_PASSWORD}"
+exit 7
+"#;
+
+/// **An agent whose pack has `[own-server]` starts after its server, inside the box**, with the server's
+/// URL and a password. The URL's port is the one that Box Core opens, and a later run has it again.
+#[test]
+fn an_agent_starts_after_its_own_server_on_its_profiles_port() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scene = Scene::new();
+    let bin = scene.home().join("bin");
+    std::fs::create_dir(&bin).expect("a folder of programs");
+    std::fs::write(bin.join("served"), SERVED).expect("the agent's program");
+    std::fs::set_permissions(bin.join("served"), std::fs::Permissions::from_mode(0o755))
+        .expect("a program");
+    scene.pack(
+        "served",
+        r#"
+[pack]
+name = "served"
+version = 1
+kind = "agent"
+
+[inputs.served.path]
+type = "program"
+program = "served"
+search = ["${{ home }}/bin"]
+
+[run]
+command = ["${{ inputs.served.path }}"]
+
+[own-server]
+arguments = ["serve"]
+port-flag = "--port"
+ready-key = "url"
+client-flag = "--server"
+password-variable = "AGENT_PASSWORD"
+
+[env]
+PATH = "/usr/bin:/bin"
+TMPDIR = "${{ workspace }}"
+
+[filesystem]
+read_file = ["${{ inputs.served.path }}"]
+exec = ["/bin/bash"]
+"#,
+    );
+    scene.profile("served", "packs = [\"served\"]", PROBE_POLICY);
+    for _ in 0..2 {
+        let output = scene
+            .command(&scene.workspace(), "served", &["hi"])
+            .output()
+            .expect("box runs");
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let ports: std::collections::BTreeSet<String> = scene
+            .runs()
+            .iter()
+            .map(|run| {
+                let text = std::fs::read_to_string(run.join("box.toml")).expect("box.toml");
+                let file: toml::Table = toml::from_str(&text).expect("TOML");
+                file["agent"]["loopback_ports"].to_string()
+            })
+            .collect();
+        assert_eq!(ports.len(), 1, "each run has the profile's port: {ports:?}");
+        let port = ports.first().expect("a port").replace(['[', ']'], "");
+        assert_eq!(
+            stdout(&output),
+            format!("--server http://127.0.0.1:{port} hi 43\n")
+        );
+    }
+}
+
 #[test]
 fn the_workloads_exit_status_and_streams_reach_the_caller() {
     let scene = Scene::new();

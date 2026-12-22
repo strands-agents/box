@@ -193,8 +193,9 @@ Until it's fixed, run the server outside the box, or check the work another way,
 project's tests.
 
 The agent's own server is the one exception. A profile can give the agent ports to serve on, with
-`ingress` in [the `[agent]` table](profiles-reference.md#the-agent-table). A tool such as `uv` or
-`npm` can't take `ingress`, so a server that a tool starts still can't listen.
+`ingress` in [the `[agent]` table](profiles-reference.md#the-agent-table), and an agent pack can give
+it one port for [the agent's own server](packs-reference.md#the-agents-own-server). A tool such as
+`uv` or `npm` can't take either, so a server that a tool starts still can't listen.
 
 ## Tools in the box run project code too
 
