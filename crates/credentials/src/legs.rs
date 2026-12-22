@@ -523,12 +523,12 @@ pub(crate) fn derive_service_region(host: &str) -> Option<(String, String)> {
             Some(("execute-api".to_string(), (*region).to_string()))
         }
         // {graph-id}.{region}.neptune-graph.amazonaws.com — Neptune Analytics data plane. The service
-        // label comes last, after the region. The id is AWS-assigned, so a customer cannot serve the
-        // host from their own backend (it stays out of `is_customer_created_host`).
+        // label comes last, after the region. The id is AWS-assigned, so the host stays out of
+        // `is_customer_created_host`; `a_neptune_analytics_host_is_not_customer_created` pins that.
         [_, region, "neptune-graph"] => Some(("neptune-graph".to_string(), (*region).to_string())),
-        // Any other multi-label form is non-standard → fail closed. A re-routed backend whose host is
-        // not derivable (a gateway or custom domain) carries an explicit scope on its `aws://` auth
-        // instead (`RouteSpec::aws_scope`), so Box holds no per-vendor host shapes.
+        // Any other multi-label form is non-standard → fail closed. Box holds only the shapes listed
+        // above; a re-routed backend on any other host (a gateway or custom domain) carries an
+        // explicit scope on its `aws://` auth instead (`RouteSpec::aws_scope`).
         _ => None,
     }
 }
@@ -878,12 +878,8 @@ mod tests {
         );
     }
 
-    /// **A Neptune Analytics data-plane host derives `(neptune-graph, <region>)`.**
-    ///
-    /// The host is `<graph-id>.<region>.neptune-graph.amazonaws.com`: the service label comes LAST,
-    /// after the region, unlike API Gateway's `<api-id>.execute-api.<region>`. While only the
-    /// API Gateway order was recognised, `aws://` signing of any graph query was refused with
-    /// "cannot derive an AWS service/region from host". The SigV4 signing name is `neptune-graph`.
+    /// A Neptune Analytics data-plane host, `<graph-id>.<region>.neptune-graph.amazonaws.com`, derives
+    /// `(neptune-graph, <region>)`.
     #[test]
     fn a_neptune_analytics_data_plane_host_is_derived() {
         assert_eq!(
@@ -901,8 +897,7 @@ mod tests {
         );
     }
 
-    /// Hosts that look like the Neptune Analytics shape but are not it stay underivable: the
-    /// service label must be exactly `neptune-graph`, in the last position.
+    /// A host that only resembles the Neptune Analytics shape stays underivable.
     #[test]
     fn a_lookalike_of_the_neptune_analytics_host_is_not_derived() {
         assert_eq!(
@@ -921,8 +916,7 @@ mod tests {
         );
     }
 
-    /// A graph id is assigned by AWS, so a customer cannot serve a Neptune Analytics host from
-    /// their own backend. It therefore stays out of the customer-created set, unlike API Gateway.
+    /// A graph id is assigned by AWS, so a Neptune Analytics host stays out of the customer-created set.
     #[test]
     fn a_neptune_analytics_host_is_not_customer_created() {
         assert!(!is_customer_created_host(
@@ -930,7 +924,7 @@ mod tests {
         ));
     }
 
-    /// S3 Vectors uses the `.api.aws` suffix, which already derives.
+    /// Regression pin: an S3 Vectors host already derives through the `.api.aws` suffix.
     #[test]
     fn an_s3_vectors_host_is_derived() {
         assert_eq!(
