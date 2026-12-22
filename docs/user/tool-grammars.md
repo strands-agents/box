@@ -215,10 +215,10 @@ program = "cargo"
 usage = "cargo test"
 ```
 
-The `read` list names the folders cargo reads inside `~/.cargo`, not `~/.cargo` itself. Box refuses
-a grant on `~/.cargo`, because cargo keeps its login file, `~/.cargo/credentials.toml`, there. Box
-also refuses a path that does not exist, and `~/.cargo/registry` appears only after cargo first
-downloads a crate. On a new install, run `mkdir -p ~/.cargo/registry` first.
+The `read` list names the folders cargo reads inside `~/.cargo`, not `~/.cargo` itself. That
+folder also holds cargo's login file, `~/.cargo/credentials.toml`, and a grant on a folder reaches
+every file in it. Box refuses a path that does not exist, and `~/.cargo/registry` appears only after
+cargo first downloads a crate. On a new install, run `mkdir -p ~/.cargo/registry` first.
 
 With rustup, `~/.cargo/bin/cargo` is a link to `rustup`, and so are `rustc` and `cargo-clippy`.
 The cargo grammar decides only the name `cargo`. A spawn of `rustc` or `cargo-clippy` is still a

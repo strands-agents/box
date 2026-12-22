@@ -632,40 +632,6 @@ mod tests {
                 CredentialStore,
                 &[],
             ),
-            (
-                "~/.cargo/credentials.toml",
-                AnyOverlap,
-                CredentialStore,
-                &[],
-            ),
-            ("~/.cargo/credentials", AnyOverlap, CredentialStore, &[]),
-            ("~/.m2/settings.xml", AnyOverlap, CredentialStore, &[]),
-            (
-                "~/.m2/settings-security.xml",
-                AnyOverlap,
-                CredentialStore,
-                &[],
-            ),
-            (
-                "~/.gradle/gradle.properties",
-                AnyOverlap,
-                CredentialStore,
-                &[],
-            ),
-            ("~/.gem/credentials", AnyOverlap, CredentialStore, &[]),
-            (
-                "~/.local/share/gem/credentials",
-                AnyOverlap,
-                CredentialStore,
-                &[],
-            ),
-            (
-                "~/.terraform.d/credentials.tfrc.json",
-                AnyOverlap,
-                CredentialStore,
-                &[],
-            ),
-            ("~/.azure", AnyOverlap, CredentialStore, &[]),
         ];
 
         let loaded: Vec<(&str, Match, ForbiddenClass, Vec<Permit>)> = forbidden_paths()

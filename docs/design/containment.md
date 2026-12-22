@@ -226,11 +226,6 @@ floors](decisions.md#the-deny-only-floors-run-beneath-every-backend). The floors
   browser profile, and the box does not start. An operator can grant read or write access by naming
   the store itself or a path inside it. Box reports that grant at startup. See [one forbidden-path
   list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule).
-- A build tool's login file is a credential store of one file, such as `~/.cargo/credentials.toml`,
-  `~/.m2/settings.xml`, or `~/.gradle/gradle.properties`. A grant on the folder where the tool
-  keeps that file is refused, whether or not the file is there yet. A grant on another folder
-  inside, such as `~/.cargo/registry`, is not. RubyGems keeps a new login in
-  `~/.local/share/gem/credentials`, so a grant on `~/.local/share` is refused as well.
 - Box refuses grants over the whole filesystem, every home, or system trees such as `/System` and
   `/etc`. It also refuses grants that reach the password database, `sudo` configuration, or machine
   keychains.
