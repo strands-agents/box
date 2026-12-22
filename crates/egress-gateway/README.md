@@ -27,7 +27,7 @@ behind the `tls-intercept` feature:
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
-| Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
+| Errors | `FailureCategory`, `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
 `AuditDecision` is the one renamed export: the item is `audit::Decision`.
@@ -331,6 +331,11 @@ can still block shutdown.
 | `403` | `ControlDenied` |
 | `502` | `UpstreamConnect`, `Intercept`, `ResponseLimit`, `Io` |
 | `503` | `Config`, `Bind` |
+| its inner error's | `Classified` |
+
+A failure the gateway answers itself carries `x-strands-box-egress: failed` and a body of one
+`FailureCategory` word, never the error's text. `Classified` records the category where the
+failure happened; `ProxyError::category` gives `could-not-complete` for any other variant.
 
 `ProxyError` is `#[non_exhaustive]`. `Result<T>` is the crate alias for
 `std::result::Result<T, ProxyError>`.

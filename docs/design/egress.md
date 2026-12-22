@@ -213,7 +213,8 @@ starts TLS. A policy refusal of a request to an HTTP MCP server gets a JSON-RPC 
 request inside a `CONNECT` that the gateway can't read gets a 400 with the same header.
 
 A request the gateway doesn't refuse but can't complete gets a 502 with the header
-`x-strands-box-egress: failed`, and a body that says why. The header says that the gateway wrote
+`x-strands-box-egress: failed`, and a body of one word naming why, such as `did-not-resolve`, from
+`FailureCategory`. The header says that the gateway wrote
 the response. It doesn't say whether the request reached the server.
 
 ### WebSocket

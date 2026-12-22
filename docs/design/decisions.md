@@ -2146,8 +2146,12 @@ tunnel would reach the Shell as an ordinary HTTP status. `curl` exits 0 for any 
 caller passes `-f`. The gateway therefore adds a header to each response it writes: `refused` on a
 refusal, and `failed` on a request it didn't refuse but couldn't complete. Box's kernel wrapper
 converts a refusal to a permission-denied error, so `curl` prints one reason line and exits 1. It
-converts a failure to a transport error, so `curl` prints `curl: (6)` and the reason, and exits 6. A
-script can tell the two apart by exit status. The marker identifies who wrote the response. It does
+converts a failure to a transport error, so `curl` prints `curl: (6)` and the failure's category,
+and exits 6. The failure header is on every failure the gateway writes, including the `502` for a
+host that does not resolve or a dial that fails, so a plain `http://` failure never reads as a
+response. Its body is one category word, never the failure's text, which can carry words a server
+chose. A script can tell a refusal from a failure by exit status. The marker identifies who wrote
+the response. It does
 not authorize the request. `a_marked_refusal_fails_curl` pins it for `http://`,
 `a_marked_refusal_inside_a_tunnel_fails_curl` for `https://`, and
 `a_marked_failure_fails_curl_as_a_transport_error_on_both_schemes` for a failure.
