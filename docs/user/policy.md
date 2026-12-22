@@ -1042,7 +1042,8 @@ it beside the one on `program`, as in
 `context.input.program == "git" || context.input.program_path like "*/git"`. The warning shows that
 comparison behind `context.input has program_path`. The guard is needed only when the rule also
 names an action that carries no `program_path`, such as `shell:exec`. A comparison in an `unless`
-clause, or a pattern that starts with a wildcard, prints no warning:
+clause or under a negation such as `!=`, or a pattern that starts with a wildcard, prints no
+warning:
 
 ```text
 @id("no_git")

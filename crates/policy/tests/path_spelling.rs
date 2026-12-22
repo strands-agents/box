@@ -499,6 +499,46 @@ fn a_request_path_literal_under_a_not_equal_comparison_warns_too() {
     );
 }
 
+/// The load lowers an `unless` body and a `!=` to a negated `when`. A `program` comparison there
+/// only narrows what the rule exempts, so it earns no warning, and one beside it in `when` does.
+#[test]
+fn a_spawn_forbid_that_names_program_only_under_a_negation_has_no_warning() {
+    let home = Home::new();
+    for (index, (clauses, warns)) in [
+        (r#"unless { context.input.program == "git" }"#, false),
+        (r#"when { context.input.program != "git" }"#, false),
+        (r#"when { !(context.input.program == "git") }"#, false),
+        (
+            r#"when { context.input.program like "g*" } unless { context.input.program == "gh" }"#,
+            true,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let engine = home
+            .open(
+                &format!("spawn-forbid-negated-{index}"),
+                &format!(
+                    r#"@id("no_git")
+                    forbid(principal, action == Box::Action::"shell:spawn", resource)
+                    {clauses};"#
+                ),
+            )
+            .unwrap_or_else(|error| panic!("{clauses} must load: {error}"));
+        let warned = matches!(
+            engine.warnings(),
+            [PolicyWarning::SpawnForbidOnProgramAlone { .. }]
+        );
+        assert_eq!(warned, *warns, "{clauses}: {:?}", engine.warnings());
+        assert!(
+            engine.warnings().len() <= 1,
+            "{clauses}: {:?}",
+            engine.warnings()
+        );
+    }
+}
+
 /// A history clause does not change the judgement: the condition still names `program` alone.
 #[test]
 fn a_spawn_forbid_with_a_history_clause_warns_on_program_alone_too() {

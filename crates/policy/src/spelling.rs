@@ -329,8 +329,11 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
-        // A comparison in an `unless` body only narrows what the rule exempts, and a pattern that
-        // starts with a wildcard already reaches a path spelling.
+        // A comparison under a negation only narrows what the rule exempts, and a pattern that
+        // starts with a wildcard already reaches a path spelling. The load lowers an `unless` body
+        // and a `!=` to a negated `when`.
+        let mut negated = Collected::default();
+        collect_negated(&est["conditions"], &mut negated);
         let names_program = |comparisons: &[(String, Comparison)]| {
             comparisons
                 .iter()
@@ -343,7 +346,8 @@ pub(crate) fn judge_naming(
         };
         if policy.effect() == cedar_policy::Effect::Forbid
             && names_spawn(policy)
-            && names_program(&found.comparisons) > names_program(&excluded)
+            && names_program(&found.comparisons)
+                > names_program(&excluded) + names_program(&negated.comparisons)
             && !found
                 .comparisons
                 .iter()
@@ -1649,6 +1653,20 @@ fn compare(left: &Value, right: &Value, out: &mut Collected) {
     }
 }
 
+/// Every comparison under a `!`, as [`collect`] reads it.
+fn collect_negated(node: &Value, out: &mut Collected) {
+    match node {
+        Value::Array(items) => items.iter().for_each(|item| collect_negated(item, out)),
+        Value::Object(fields) => match fields.get("!") {
+            Some(negation) => collect(negation, out),
+            None => fields
+                .values()
+                .for_each(|value| collect_negated(value, out)),
+        },
+        _ => {}
+    }
+}
+
 /// The members of a set literal, or none for any other expression.
 fn set_members(node: &Value) -> &[Value] {
     node.get("Set")
@@ -2146,6 +2164,8 @@ mod tests {
                when { context.input has arg1 && context.input.arg1 == "push" };"#,
             r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
                unless { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { !(context.input.program == "git") };"#,
             r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
                when { context.input.program like "*git" };"#,
             r#"forbid(principal, action == Box::Action::"shell:exec", resource)
