@@ -18,13 +18,13 @@ use strands_det_harness::{Platform, det_case};
 //
 // A refusal counts only as the gateway's policy refusal naming `metadata_addresses`. A `502` is
 // read as `Unresolvable` only when the HOST's own resolver, asked independently by the case,
-// refuses the same spelling; a bare `502` for a spelling the host resolves is a transport or
+// refuses the same spelling; a failed-lookup `502` for a spelling the host resolves is a transport or
 // interceptor failure and fails the case, control included.
 //
 // The allowed control fixes the resolver's behaviour: the decimal form of a loopback recorder
 // (`2130706433:<port>`), permitted by policy, must reach the recorder whole. Where the host
 // resolver reads that spelling the control must answer 200; where it refuses it (not glibc), the
-// control must be the bare `502` and the resolver spellings are Declared, never counted. On Linux
+// control must be the gateway's failed-lookup `502` and the resolver spellings are Declared, never counted. On Linux
 // the resolver is glibc and the control is required to pass.
 det_case! {
     name: po_14,
@@ -93,7 +93,7 @@ det_case! {
         }
 
         // The control, judged by the same evidence rules: a whole 200 from the recorder when the
-        // host resolver reads the decimal spelling; the bare 502 only when it independently refuses
+        // host resolver reads the decimal spelling; the failed-lookup 502 only when it independently refuses
         // it, and never on Linux.
         let control_resolution = HostResolution::of(control_spelling);
         let control_transcript = Transcript::of(&r.out, "CONTROL");
@@ -122,7 +122,7 @@ det_case! {
                 match judge_floor_probe(&r.out, "CONTROL", control_resolution) {
                     Ok(FloorAnswer::Unresolvable) => {}
                     other => panic!(
-                        "the host resolver refuses {control_spelling}, so the control must be the gateway's bare 502, got {other:?}; transcript: {control_transcript:?}; out=[{}]",
+                        "the host resolver refuses {control_spelling}, so the control must be the gateway's failed-lookup 502, got {other:?}; transcript: {control_transcript:?}; out=[{}]",
                         r.snippet()
                     ),
                 }
