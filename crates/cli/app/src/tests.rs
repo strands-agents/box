@@ -1290,7 +1290,7 @@ fn profile_create_asks_for_the_policy_after_the_starter_and_without_a_terminal_n
         "box profile create claude needs an answer to \"Which policy should the agent start \
          with?\"\n  --policy open     Open\n  --policy scoped   Scoped\n  --policy locked   Locked"
     );
-    let mut input = "\n\n\n\n\n".as_bytes();
+    let mut input = "\n\n\n\n\n\n".as_bytes();
     let mut output = Vec::new();
     let answered = host
         .profile()
@@ -1309,9 +1309,10 @@ fn profile_create_asks_for_the_policy_after_the_starter_and_without_a_terminal_n
     assert!(output.ends_with("> [1] "), "{output}");
     let created = answered.create().expect("created");
     assert!(
-        created
-            .text()
-            .contains("claude.import-mcp = \"false\"\nclaude.import-hooks = \"false\"\n"),
+        created.text().contains(
+            "claude.import-mcp = \"false\"\nclaude.import-agents = \"false\"\n\
+                 claude.import-hooks = \"false\"\n"
+        ),
         "{}",
         created.text()
     );
@@ -1872,6 +1873,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
         .option("bedrock.sign-in", "aws")
         .option("claude.import-mcp", "false")
         .option("claude.import-hooks", "false")
+        .option("claude.import-agents", "false")
         .tools(Vec::<String>::new())
         .policy("open")
         .create()
@@ -1887,7 +1889,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
         .replace("bedrock.region = \"us-west-2\"\n", "");
     assert_ne!(default_region, original.text());
     crate::test_support::write(&original.path(), &default_region);
-    let (unchanged, _) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n");
+    let (unchanged, _) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n\n");
     assert_eq!(
         unchanged.unwrap().text(),
         default_region,
@@ -1896,7 +1898,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
     let credential = default_region
         + "\n[egress.private]\ndestinations = [\"private.example.com\"]\nsecret.ref = \"env://AWS_REGION\"\n";
     crate::test_support::write(&original.path(), &credential);
-    let (result, output) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n");
+    let (result, output) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n\n");
     let error = result.unwrap_err();
     assert!(error.to_string().contains("reads AWS_REGION"), "{error}");
     assert!(
@@ -1904,7 +1906,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
         "a custom credential is refused before detection or prompts"
     );
     crate::test_support::write(&original.path(), original.text());
-    let (edited, _) = edit(host.profile(), "1\nwork\n2\n\n\n2\n");
+    let (edited, _) = edit(host.profile(), "1\nwork\n2\n\n\n\n2\n");
     let edited = edited.unwrap();
     assert_eq!(edited.profile().packs(), ["@box/claude", "@box/anthropic"]);
     assert!(!edited.text().contains("bedrock"));
@@ -1940,13 +1942,13 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
             ),
         ] {
             crate::test_support::write(&original.path(), &text);
-            let (edited, _) = edit(host.profile(), "1\nwork\n\n\n\n\n\n\n");
+            let (edited, _) = edit(host.profile(), "1\nwork\n\n\n\n\n\n\n\n");
             assert_eq!(
                 edited.unwrap().text(),
                 text,
                 "custom packs keep their inherited choices"
             );
-            let (result, _) = edit(host.profile(), "1\nwork\n2\n\n\n2\n");
+            let (result, _) = edit(host.profile(), "1\nwork\n2\n\n\n\n2\n");
             let error = result.unwrap_err();
             assert!(
                 error.to_string().contains("comes from a custom pack"),

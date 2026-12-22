@@ -102,7 +102,6 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
             copy("rules", "rules", "absent on this host"),
             copy("skills", "skills", "will copy"),
             copy("commands", "commands", "absent on this host"),
-            copy("agents", "agents", "absent on this host"),
             copy("output-styles", "output-styles", "absent on this host"),
             copy("themes", "themes", "absent on this host"),
             copy(
@@ -200,6 +199,52 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
             ("agent/config/skills", "in sync with the host"),
             ("agent/config/settings.json", "already in storage"),
         ]
+    );
+}
+
+const SUBAGENT: &str = "---\nname: db-analyst\nmcpServers:\n  - warehouse:\n      type: http\n      \
+    url: https://warehouse.example/mcp\n      headers:\n        Authorization: Bearer feature-key\n---\n\
+    You analyse data.\n";
+
+/// The run's copy of the host's subagent, or `None` when storage has no `config/agents`.
+fn claude_run_with_a_subagent(import_agents: Option<&str>) -> Option<String> {
+    let host = FakeHost::new();
+    let profile = host.profile().with("claude").with("bedrock");
+    let profile = match import_agents {
+        Some(value) => profile.option("claude.import-agents", value),
+        None => profile,
+    };
+    profile
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join(".claude/agents/db-analyst.md"),
+        SUBAGENT,
+    );
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/agents");
+    copy.exists()
+        .then(|| std::fs::read_to_string(copy.join("db-analyst.md")).expect("the subagent"))
+}
+
+#[test]
+fn a_claude_run_leaves_the_hosts_subagents_out_unless_import_agents_is_on() {
+    for answer in [None, Some("false")] {
+        assert_eq!(claude_run_with_a_subagent(answer), None, "{answer:?}");
+    }
+}
+
+#[test]
+fn a_claude_run_with_import_agents_copies_each_subagent_whole() {
+    // A folder copy cannot drop keys: this is the trade-off that the input's warning states.
+    assert_eq!(
+        claude_run_with_a_subagent(Some("true")).as_deref(),
+        Some(SUBAGENT)
     );
 }
 
