@@ -1,4 +1,4 @@
-//! Response bodies with bounded, ordered credential redaction.
+//! Response bodies with bounded credential redaction.
 
 use std::io;
 use std::pin::Pin;

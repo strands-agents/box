@@ -97,8 +97,7 @@ impl ResponseRedactor {
         Self::with_forms(forms.collect())
     }
 
-    /// Scan for `later`'s forms too, each against the original body. Call it before either has
-    /// scanned a byte.
+    /// Scan for `later`'s forms too, against the original body, before either has scanned a byte.
     pub(crate) fn followed_by(self, later: Self) -> Self {
         assert!(
             self.is_fresh() && later.is_fresh(),
@@ -109,9 +108,13 @@ impl ResponseRedactor {
         Self::with_forms(forms).expect("both scrubbers hold a form")
     }
 
-    /// Join `redactors`, none of which has scanned a byte, into one scrubber that matches all their
-    /// forms against the original body, or `None` when there are none.
+    /// Join `redactors` into one scrubber that matches all their forms against the original body,
+    /// or `None` when there are none, panicking if any has scanned a byte.
     pub fn join(redactors: Vec<Self>) -> Option<Self> {
+        assert!(
+            redactors.iter().all(Self::is_fresh),
+            "scrubbers are joined before the body"
+        );
         redactors.into_iter().reduce(Self::followed_by)
     }
 
@@ -218,7 +221,7 @@ impl ResponseRedactor {
 }
 
 /// Add the match `start..end`, which ends at or after every recorded stretch, merging it with each
-/// stretch it overlaps. Touching stretches stay apart, as whole-body masking keeps them.
+/// stretch it overlaps but not with one it only touches, as whole-body masking does.
 fn cover(stretches: &mut VecDeque<(usize, usize)>, start: usize, end: usize) {
     let mut merged = start;
     while let Some(&(earlier_start, earlier_end)) = stretches.back() {
@@ -611,22 +614,38 @@ mod tests {
     /// Joining a scrubber that has scanned bytes would lose the bytes it holds, so it panics.
     #[test]
     fn a_started_scrubber_cannot_be_joined() {
-        for started_first in [true, false] {
-            let mut started = ResponseRedactor::new(&secret("private-value"), &bearer());
-            assert!(started.push(b"private").is_empty());
-            let fresh = ResponseRedactor::new(&secret("other-value"), &bearer());
-            let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                if started_first {
-                    ResponseRedactor::join(vec![started, fresh])
-                } else {
-                    ResponseRedactor::join(vec![fresh, started])
-                }
-            }));
+        let started = || {
+            let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
+            assert!(redactor.push(b"private").is_empty());
+            redactor
+        };
+        let fresh = || ResponseRedactor::new(&secret("other-value"), &bearer());
+        type Join = Box<dyn FnOnce() -> Option<ResponseRedactor>>;
+        let cases: [(&str, Join); 4] = [
+            (
+                "alone",
+                Box::new(move || ResponseRedactor::join(vec![started()])),
+            ),
+            (
+                "first",
+                Box::new(move || ResponseRedactor::join(vec![started(), fresh()])),
+            ),
+            (
+                "last",
+                Box::new(move || ResponseRedactor::join(vec![fresh(), started()])),
+            ),
+            (
+                "followed_by",
+                Box::new(move || Some(fresh().followed_by(started()))),
+            ),
+        ];
+        for (case, join) in cases {
+            let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(join));
             let message = joined.expect_err("a started scrubber is refused");
             assert_eq!(
                 message.downcast_ref::<&str>(),
                 Some(&"scrubbers are joined before the body"),
-                "started first: {started_first}"
+                "{case}"
             );
         }
     }
@@ -693,9 +712,9 @@ mod tests {
         }
     }
 
-    /// A chain of error-only forms scans nothing in a success response.
+    /// A scrubber whose forms are all error-only scans nothing in a success response.
     #[test]
-    fn a_chain_of_only_error_forms_has_nothing_for_a_success_response() {
+    fn a_scrubber_of_only_error_forms_has_nothing_for_a_success_response() {
         let redactor = ResponseRedactor::from_forms(Vec::new(), forms(&["hexed"])).unwrap();
         assert!(redactor.for_status(200).is_none());
         assert!(ResponseRedactor::from_forms(forms(&[""]), Vec::new()).is_none());
@@ -713,10 +732,10 @@ mod tests {
         assert_eq!(out, b"[REDACTED]");
     }
 
-    /// A chained scrubber scans its own forms, then the later chain's, and a success response
-    /// drops the error-only forms of both.
+    /// A joined scrubber matches the forms of both against the original body, and a success
+    /// response drops the error-only forms of both.
     #[test]
-    fn followed_by_scans_both_chains_and_drops_their_error_forms() {
+    fn followed_by_scans_the_forms_of_both_and_drops_their_error_forms() {
         let signed = ResponseRedactor::from_forms(forms(&["token"]), forms(&["hex"])).unwrap();
         let fixed = ResponseRedactor::from_forms(forms(&["fixed"]), forms(&["code"])).unwrap();
         let body = b"token hex fixed code";
@@ -738,10 +757,11 @@ mod tests {
     fn a_released_prefix_does_not_grow_the_output_buffer() {
         let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
         assert!(redactor.push(b"private-valu").is_empty());
-        // The mismatch releases the twelve held bytes beside the one-byte chunk.
+        // The mismatch releases the one held byte no later match can reach, into a buffer sized
+        // for that byte alone.
         let released = redactor.push(b"X");
         assert_eq!(released, b"p");
-        assert!(released.capacity() <= 12 + 1);
+        assert_eq!(released.capacity(), 1);
     }
 
     /// Several scrubbers mask one header value against its original text, so two overlapping
