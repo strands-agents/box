@@ -27,7 +27,7 @@ fn uvx_in_a_shared_bin_does_not_read_sibling_credentials() {
             .tools(Vec::<String>::new())
             .generate()
             .expect("uvx as a tool and MCP server");
-        let config: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+        let config = box_toml(&generated);
         for (name, process) in [
             ("tool", &config["tool"]["uvx"]),
             ("MCP server", &config["mcp"]["probe"]),

@@ -248,8 +248,10 @@ impl Program {
         }
         let previous = before.to_string_lossy().into_owned();
         let current = self.shell.proc.cwd.to_string_lossy().into_owned();
-        self.shell.proc.set_env("OLDPWD", previous);
-        self.shell.proc.set_env("PWD", current);
+        // Exported, as `cd` exports them. `PWD` already is from the Shell's start; `OLDPWD` would
+        // otherwise stay hidden from the programs the call runs.
+        self.shell.set_env("OLDPWD", previous);
+        self.shell.set_env("PWD", current);
         Ok(())
     }
 }

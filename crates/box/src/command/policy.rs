@@ -35,7 +35,7 @@ pub(crate) async fn generate_schema(
     let (entries, tables) = read_secret_sources(&config)?;
     let references = remote_servers
         .iter()
-        .filter_map(|server| server.secret.as_ref())
+        .flat_map(|server| &server.credentials)
         .map(|secret| secret.reference.as_str());
     let secrets = SecretSources::check_for_references(
         &entries,
@@ -44,8 +44,10 @@ pub(crate) async fn generate_schema(
         ::diagnostics::stderr(),
     )?;
     for server in &remote_servers {
-        if let Some(secret) = &server.secret
-            && secrets.reads(&secret.reference)
+        for secret in server
+            .credentials
+            .iter()
+            .filter(|secret| secrets.reads(&secret.reference))
         {
             // A placement that discovery cannot use is refused before a program starts for it.
             header_placement(&server.name, secret)?;
@@ -70,10 +72,11 @@ pub(crate) async fn generate_schema(
     // client, not spawned. There is no gateway before `run`, so the credential is resolved and
     // attached here rather than injected as a phantom.
     for server in remote_servers {
-        let auth = match &server.secret {
-            Some(secret) => Some(resolve_auth(&server.name, secret, &secrets)?),
-            None => None,
-        };
+        let auth = server
+            .credentials
+            .iter()
+            .map(|secret| resolve_auth(&server.name, secret, &secrets))
+            .collect::<Result<Vec<_>, _>>()?;
         let response = crate::run::broker::mcp_remote::list_tools(&server.url, auth)
             .await
             .map_err(|source| McpSchemaError::Discover {

@@ -351,6 +351,10 @@ in before it is used, and an unset or empty `from` variable falls through to the
 does a list that holds no value for `key`. [Inputs](../../cli/packs-reference.md#inputs) says which
 lists and values stop the run.
 
+A `default` table, `{ linux = "...", macos = "..." }`, gives the value for the OS that `box` runs
+on (`lang::per_os_default`), for a folder whose usual place differs by OS. It needs both keys and
+holds no others, so a pack states each OS it runs on.
+
 An input with no value from any source stops the run. `box` then checks the value against
 the declaration, whatever its source: a `bool` is `true` or `false`, the value is in each `values`
 list, and it matches each `pattern`. `box profile show` prints each input that a run reads, its
@@ -481,6 +485,10 @@ read_file = [
   grant on a missing path, so a pack that runs on many hosts needs this. In a tool table that
   names a `program`, every grant entry is optional, and a literal `*` in one path component
   matches each existing name (see [Tools](#tools)). A `deny` entry is kept as written.
+- `missing`: text for a path that does not exist, such as how to create it. `box run` stops with
+  "`<entry>` names `<path>`, which is not there." followed by the text, and `box profile create`
+  saves the profile and lists the same text as a step before running. In a tool table, the entry
+  stops the run instead of being dropped. It cannot go with `optional`.
 - `when`: the entry applies only when the condition holds.
 
 An entry table has no other keys.

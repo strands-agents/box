@@ -331,8 +331,11 @@ impl MountView {
             .collect();
         let mut dependency_sources = BTreeMap::new();
         let mut missing = MissingReads::default();
+        let mut walked_images = BTreeSet::new();
         for executable in exec_files {
-            for mut dependency in collect_elf_dependencies(&executable, config, &mut missing)? {
+            for mut dependency in
+                collect_elf_dependencies(&executable, config, &mut missing, &mut walked_images)?
+            {
                 dependency.path = in_view(&dependency.path);
                 if covering
                     .iter()
@@ -856,9 +859,6 @@ impl MountView {
                 } else {
                     libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC
                 };
-                // **`writable` was ignored here until 2026-08-19, and every fresh mount was
-                // writable.** That was harmless while the only fresh mounts were `/proc`, `/tmp`,
-                // and the root while the launcher builds it.
                 if !entry.writable {
                     fresh_flags |= libc::MS_RDONLY;
                 }
@@ -1815,16 +1815,34 @@ fn elf_dependencies(
     config: &ContainmentConfig,
 ) -> Result<Vec<Dependency>, ContainmentError> {
     let mut missing = MissingReads::default();
-    let dependencies = collect_elf_dependencies(executable, config, &mut missing)?;
+    let dependencies =
+        collect_elf_dependencies(executable, config, &mut missing, &mut BTreeSet::new())?;
     missing.require_complete(MECHANISM)?;
     Ok(dependencies)
 }
 
+/// An executable whose closure a plan has walked.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct WalkedImage {
+    /// The opened image's device.
+    device: u64,
+    /// The opened image's inode.
+    inode: u64,
+    /// The directory that `$ORIGIN` names.
+    origin: Option<PathBuf>,
+    /// Whether the workload can write the image.
+    restricted: bool,
+}
+
+/// The closure of `executable`, or none when `walked_images` already holds the same image.
 fn collect_elf_dependencies(
     executable: &Path,
     config: &ContainmentConfig,
     missing: &mut MissingReads,
+    walked_images: &mut BTreeSet<WalkedImage>,
 ) -> Result<Vec<Dependency>, ContainmentError> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let mut dependencies: Vec<Dependency> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut walked = BTreeSet::new();
@@ -1836,6 +1854,22 @@ fn collect_elf_dependencies(
         ))
     })?;
     let file = Rc::new(open_dependency(&resolved)?);
+    // Hard links of one image in one directory, such as the interpreter aliases, share a closure.
+    let opened = file.metadata().map_err(|error| {
+        refusal(format!(
+            "dependency '{}' cannot be granted: {error}",
+            executable.display()
+        ))
+    })?;
+    let walked_image = WalkedImage {
+        device: opened.dev(),
+        inode: opened.ino(),
+        origin: executable.parent().map(Path::to_path_buf),
+        restricted,
+    };
+    if walked_images.contains(&walked_image) {
+        return Ok(dependencies);
+    }
     let mut pending =
         std::collections::VecDeque::from([(executable.to_path_buf(), file, None, restricted)]);
     while let Some((image, file, inherited_rpath, restricted)) = pending.pop_front() {
@@ -1911,6 +1945,10 @@ fn collect_elf_dependencies(
                 });
             }
         }
+    }
+    // Only a plan with no missing read records a walk, so a refusal still names every link.
+    if missing.is_empty() {
+        walked_images.insert(walked_image);
     }
     Ok(dependencies)
 }
@@ -5366,6 +5404,92 @@ mod tests {
         assert!(
             !entries.iter().any(|entry| entry.target == root.join("lib")),
             "the library directory itself is not bound: {entries:#?}"
+        );
+    }
+
+    /// **Hard links of one image in two directories each bring their own `$ORIGIN` libraries**,
+    /// so a plan walks an image once per directory, not once per inode.
+    #[test]
+    fn hard_links_in_two_directories_each_pull_their_own_origin_libraries() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical");
+        let first = planted_image(
+            &root,
+            "first/app",
+            &synthetic_elf(None, &["libapp.so"], Some("$ORIGIN/lib")),
+        );
+        std::fs::create_dir(root.join("second")).expect("the second directory");
+        let second = root.join("second/app");
+        std::fs::hard_link(&first, &second).expect("a hard link");
+        let libraries = ["first", "second"].map(|parent| {
+            planted_image(
+                &root,
+                &format!("{parent}/lib/libapp.so"),
+                &synthetic_elf(None, &[], None),
+            )
+        });
+        let config = ContainmentConfig::new()
+            .allow(&first, Operation::Exec, Scope::File)
+            .expect("execute grant")
+            .allow(&second, Operation::Exec, Scope::File)
+            .expect("execute grant");
+
+        let entries = planned(&config);
+
+        for library in &libraries {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.target == *library && entry.origin == MountOrigin::Library),
+                "{} must be planned: {entries:#?}",
+                library.display()
+            );
+        }
+    }
+
+    /// **A second name of an image in the same directory is not walked again**: the plan already
+    /// holds its closure.
+    #[test]
+    fn a_hard_link_in_the_same_directory_is_walked_once() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical");
+        let first = planted_image(
+            &root,
+            "bin/app",
+            &synthetic_elf(None, &["libapp.so"], Some("$ORIGIN/lib")),
+        );
+        let alias = root.join("bin/alias");
+        std::fs::hard_link(&first, &alias).expect("a hard link");
+        let library = planted_image(&root, "bin/lib/libapp.so", &synthetic_elf(None, &[], None));
+        let config = ContainmentConfig::new()
+            .allow(&first, Operation::Exec, Scope::File)
+            .expect("execute grant")
+            .allow(&alias, Operation::Exec, Scope::File)
+            .expect("execute grant");
+        let mut missing = MissingReads::default();
+        let mut walked_images = BTreeSet::new();
+
+        let first_walk =
+            collect_elf_dependencies(&first, &config, &mut missing, &mut walked_images)
+                .expect("the first name's closure");
+        let second_walk =
+            collect_elf_dependencies(&alias, &config, &mut missing, &mut walked_images)
+                .expect("the second name");
+
+        let paths = |walk: &[Dependency]| -> Vec<PathBuf> {
+            walk.iter()
+                .map(|dependency| dependency.path.clone())
+                .collect()
+        };
+        assert!(
+            paths(&first_walk).contains(&library),
+            "the first name pulls its library: {:?}",
+            paths(&first_walk)
+        );
+        assert!(
+            second_walk.is_empty(),
+            "the second name is not walked again: {:?}",
+            paths(&second_walk)
         );
     }
 

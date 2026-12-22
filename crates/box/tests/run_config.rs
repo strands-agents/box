@@ -212,9 +212,6 @@ fn a_relative_config_path_selects_the_box() {
 
 /// **An absent `box_dir` is refused, and Box sites no box for the caller.**
 ///
-/// It used to select `~/.strands-box/b/<name>` and create the namespace on first use. Box now owns
-/// no namespace, so there is nothing to default to.
-///
 /// Three things are asserted, because the first two alone would pass against a box that refused for
 /// an unrelated reason and still wrote state: the refusal fires, it names the missing key, and
 /// neither the product directory nor any part of it exists afterwards.

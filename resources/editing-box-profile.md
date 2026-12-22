@@ -702,7 +702,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
 can change it; name the real path. A missing required path can resolve but
-Box Core refuses it when the run starts. Use an entry table for a path that is optional or
+Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
+with its text. Use an entry table for a path that is optional or
 conditional:
 
 ```toml
@@ -712,8 +713,9 @@ read_file = [
 ]
 ```
 
-The only entry keys are required `path`, optional `optional` (default `false`), and `when`.
-An optional missing path or broken link is dropped.
+The only entry keys are required `path`, optional `optional` (default `false`), `missing`, and `when`.
+An optional missing path or broken link is dropped. `missing` is text that a refusal of a missing path
+adds after naming it, such as how to create it, and an entry cannot have both `missing` and `optional`.
 A `read_file` or `write_file` entry for an existing file inside a folder that the same table's
 `read` or `write` names is dropped too, unless the file is a link that points outside that
 folder. The folder entry covers the file, and a `deny` entry still refuses it.
@@ -738,7 +740,8 @@ command = [
 ```
 
 This replaces the complete inherited command; retain its other required arguments in a real
-edit. Element 0 has no `when`. A route's `secret` also has no `when`; condition the entire route.
+edit. Element 0 has no `when`. A route's `secret` and `credential`, and each credential in it, also have
+no `when`; condition the entire route.
 A `when` on `[agent.env]` removes all merged variables when false, so condition individual
 variables when only those should change. A pack's MCP grants accept conditions on filesystem
 entries, not on the MCP table.
@@ -764,6 +767,8 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.ref` | `env://<NAME>` reads a host variable; `aws://<profile>` signs with an AWS profile; `aws://` with no profile signs with the host's default AWS credential chain. A reference in a scheme that a plugin or the profile declares is read by that source's program. Input/environment `from` uses `env:<NAME>` instead. |
 | `secret.header` | Optional HTTP header, such as `x-api-key` |
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
+| `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
+| `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
 also forward the credential in `env` or through an input. Give a credentialed route one

@@ -22,9 +22,6 @@ A standalone build of this package exports **65 names with `--all-features`, and
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
 
-`PrincipalKind` left on 2026-08-18. The three enforcement-point principals collapsed into one
-`Agent`, so a kind enum named a distinction that no longer exists.
-
 | Item | Role |
 |---|---|
 | `Policy` | One authored policy document: caller-trusted text with a diagnostic origin. |

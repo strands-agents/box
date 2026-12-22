@@ -101,7 +101,6 @@ jobs:
       contents: read
     outputs:
       release_sha: ${{ steps.scan.outputs.release_sha }}
-      prev_tag: ${{ steps.scan.outputs.prev_tag }}
       new_tag: ${{ steps.scan.outputs.new_tag }}
       linux_preview: ${{ steps.scan.outputs.linux_preview }}
       prerelease: ${{ steps.scan.outputs.prerelease }}
@@ -377,7 +376,7 @@ jobs:
         run: rustup target add ${{ matrix.target.triple }}
 
       - name: Install cargo-edit
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-edit
 
@@ -646,7 +645,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/signing-venv"
           "$RUNNER_TEMP/signing-venv/bin/pip" install boto3==1.42.61 requests==2.32.5
       - name: Obtain temporary signing credentials
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
           role-to-assume: ${{ vars.CD_SIGNER_CALLER_ROLE }}
           aws-region: ${{ vars.CD_SIGNER_REGION }}

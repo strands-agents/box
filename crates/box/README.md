@@ -74,8 +74,7 @@ the process working directory. Box canonicalizes it before use.
 **The operator home is not a workspace, and `run` refuses it.** A policy scoped to
 the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/config`, `~/.ssh`, and
 every harness's stored credentials, through an interpreter that runs outside containment. The
-refusal tells the operator to make a directory for the workspace and to work there, and
-`the_operator_home_is_not_a_project` pins it.
+refusal tells the operator to make a directory for the workspace and to work there.
 
 The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
 `[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
@@ -389,7 +388,9 @@ secret.ref   = "aws://prod"
 | `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard, an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
 | `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
-| `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom, or a list of variables that each hold the same phantom. Required with a declared scheme. With `env://NAME` it is optional and equals or lists `NAME`; the box reads only `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.required` | `true` | For a credential with a phantom: `false` maps to `PhantomCheck::Optional`, which forwards a request with no phantom without this credential and still refuses a foreign one. Refused beside `inject = "always"`. |
+| `credential` | none | A named map of credentials, `[egress.<name>.credential.<id>]`, each taking the `secret.*` keys. One route names each secret once and attaches each at its own place; at most one signs, and it signs last. Refused beside `secret` and beside a backend. |
 | `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
 | `backends.url` | — | A single backend this destination re-routes to, as `scheme://host[:port][/prefix]` (`https` or `http`; a path prefix is allowed, a query or fragment is not). Box dials the backend, presents the backend host (SNI, certificate, and `Host`), prepends the `url`'s path prefix to the agent's path, and keeps the original destination and path in policy and audit. At most one. |
 | `backends.auth.ref` | — | `env://NAME`, or a reference in a declared scheme, for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `env`, `inject`, or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
@@ -435,7 +436,11 @@ unambiguous credential.
 An `env://` credential mints one phantom and places it in the workload's
 environment under that name; the real secret is read by the box and never crosses
 the boundary, and the proxy swaps the phantom back at the edge. Every destination that names
-one variable, in one route or in several, shares that one phantom.
+one variable, in one route or in several, shares that one phantom. A `secret.env` list places that
+one phantom under each name. Each `credential.<id>` of a route opens its own vault on the route's
+destinations, so the gateway runs one `CredentialCapability` per credential on one pattern.
+A configuration with a credential table, an env list, or `required` stores record version 46,
+which an older build refuses; one without them stores the version and content it stored before.
 
 **Every process in the box gets every route.** The agent, each tool, and each MCP server receive
 every phantom and every signing placeholder the box provisions. No table selects a subset, because
@@ -621,7 +626,7 @@ that boundary honest:
 | The alias image has no serving role at all | The workload can exec the alias, so a `--serve` flag would let it start its own Shell with no policy. The role is gone rather than guarded |
 | The alias derives its socket from its own path | An argument would let the workload aim requests at a socket it controls |
 | The hosted Shell has no network of its own | It is not behind the proxy, so egress there would bypass the only governed route |
-| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. `a_snapshotted_bind_refuses_to_serve` pins that a bind which drifts from its snapshot refuses to serve |
+| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. |
 
 The floors are not the bind scope. The product-state floor refuses the box product directory and
 every authority source this run loaded, whatever a rule permits. The authority-source floor refuses mutations to the exact configuration and

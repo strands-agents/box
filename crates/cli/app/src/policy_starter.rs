@@ -7,7 +7,7 @@ use crate::error::Error;
 use crate::files::io_error;
 use crate::lang::{Lookup, VENDORED};
 use crate::profile::ProjectAccess;
-use crate::starter::{CONFIG_FILE, Terminal, columns};
+use crate::starter::{CONFIG_FILE, Terminal, columns, read_toml, resources_root, string_list};
 
 /// The folder beside the packs that holds one folder for each policy starter.
 pub(crate) const POLICIES: &str = "policies";
@@ -62,6 +62,13 @@ fn operator_has(lookup: &Lookup, short: &str) -> bool {
             .is_some_and(|root| std::fs::symlink_metadata(root.join(short)).is_ok())
 }
 
+/// The refusal of `name`, which is not a policy starter's folder name.
+fn not_a_policy_name(name: &str) -> String {
+    format!(
+        "{name:?} is not a policy name; a policy folder name uses lowercase letters, digits, and -"
+    )
+}
+
 /// The full name of the policy starter `name`: a name with `/` as it is, a plain name of the
 /// operator's own policy starter as it is, else `@box/<name>`.
 pub(crate) fn full_name(name: &str, lookup: &Lookup) -> String {
@@ -77,14 +84,11 @@ impl PolicyStarter {
     /// the operator's nor shipped names both missing folders.
     pub(crate) fn find(name: &str, lookup: &Lookup) -> Result<Self, String> {
         if !name.contains('/') && !is_policy_name(name) {
-            return Err(format!(
-                "{name:?} is not a policy name; a policy folder name uses lowercase letters, \
-                 digits, and -"
-            ));
+            return Err(not_a_policy_name(name));
         }
         let full = full_name(name, lookup);
         match Self::load(&full, lookup) {
-            Err(_) if full != name && is_policy_name(name) => Err(format!(
+            Err(_) if full != name => Err(format!(
                 "no policy named {name}; neither {} nor {} exists",
                 operator_root(lookup)
                     .map(|root| root.join(name).join(STARTER_FILE).display().to_string())
@@ -110,12 +114,7 @@ impl PolicyStarter {
             ),
             (None, Some(found)) => match found? {
                 (collection, short) if is_policy_name(short) => (collection.join(POLICIES), short),
-                _ => {
-                    return Err(format!(
-                        "{name:?} is not a policy name; a policy folder name uses lowercase \
-                         letters, digits, and -"
-                    ));
-                }
+                _ => return Err(not_a_policy_name(name)),
             },
             (None, None) if is_policy_name(name) => (
                 operator_root(lookup).ok_or("the box home has no parent folder")?,
@@ -133,12 +132,13 @@ impl PolicyStarter {
         let text = match crate::starter::read_unlinked(&folder, &path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(match name.starts_with(VENDORED) {
-                    true => format!(
+                return Err(if name.starts_with(VENDORED) {
+                    format!(
                         "box ships no policy named {name}; {} is missing",
                         path.display()
-                    ),
-                    false => format!("no policy named {name}; {} is missing", path.display()),
+                    )
+                } else {
+                    format!("no policy named {name}; {} is missing", path.display())
                 });
             }
             Err(error) => return Err(format!("{}: {error}", path.display())),
@@ -164,19 +164,22 @@ impl PolicyStarter {
                  `description`, and `project`"
             )));
         }
-        let project = match header.get("project") {
-            None => None,
-            Some(value) => Some(value.as_str().and_then(ProjectAccess::parse).ok_or_else(
-                || {
-                    invalid(format!(
-                        "`[policy] project` is one of {}",
-                        ProjectAccess::VALUES
-                            .map(|value| format!("{value:?}"))
-                            .join(", ")
-                    ))
-                },
-            )?),
-        };
+        let project = header
+            .get("project")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(ProjectAccess::parse)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "`[policy] project` is one of {}",
+                            ProjectAccess::VALUES
+                                .map(|value| format!("{value:?}"))
+                                .join(", ")
+                        ))
+                    })
+            })
+            .transpose()?;
         let text_of = |key: &str| {
             header
                 .get(key)
@@ -235,11 +238,6 @@ impl PolicyStarter {
     pub(crate) fn flag_name(&self) -> &str {
         &self.flag
     }
-}
-
-/// The `resources/` directory that holds the packs of `lookup`.
-fn resources_root(lookup: &Lookup) -> Option<&Path> {
-    lookup.vendored.as_deref().and_then(Path::parent)
 }
 
 /// The policy starters that `box profile create` offers, in menu order, and the one that Enter
@@ -472,16 +470,13 @@ fn remove(
 /// The `[policy-starters]` table of the `config.toml` at `path`, or `None` when the file or the
 /// table is absent.
 fn read_table(path: &Path) -> Result<Option<Table>, Error> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(io_error("read", path, source)),
+    let Some(table) = read_toml(path)? else {
+        return Ok(None);
     };
     let invalid = |reason: String| Error::Config {
         path: path.to_path_buf(),
         reason,
     };
-    let table: toml::Table = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
     let Some(menu) = table.get(MENU_KEY) else {
         return Ok(None);
     };
@@ -498,23 +493,14 @@ fn read_table(path: &Path) -> Result<Option<Table>, Error> {
         )));
     }
     let list = |key: &str| -> Result<Option<Vec<String>>, Error> {
-        match menu.get(key) {
-            None => Ok(None),
-            Some(value) => value
-                .as_array()
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .map(|item| item.as_str().map(str::to_string))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .map(Some)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "`[{MENU_KEY}] {key}` is not a list of policy names"
-                    ))
-                }),
-        }
+        let Some(value) = menu.get(key) else {
+            return Ok(None);
+        };
+        string_list(value).map(Some).ok_or_else(|| {
+            invalid(format!(
+                "`[{MENU_KEY}] {key}` is not a list of policy names"
+            ))
+        })
     };
     let only = list("only")?;
     let add = list("add")?.unwrap_or_default();
@@ -601,19 +587,16 @@ pub(crate) fn choose(
 /// Ask the policy question until the operator picks a policy starter. Enter picks the default.
 fn ask(menu: &PolicyMenu, terminal: &mut Terminal<'_>) -> Result<usize, Error> {
     terminal.question(QUESTION);
-    for (index, starter) in menu
-        .starters
-        .iter()
-        .enumerate()
-        .filter(|_| !terminal.choice_controls)
-    {
-        let _ = writeln!(
-            terminal.output,
-            "  {}. {}: {}",
-            index + 1,
-            starter.label,
-            starter.description
-        );
+    if !terminal.choice_controls {
+        for (index, starter) in menu.starters.iter().enumerate() {
+            let _ = writeln!(
+                terminal.output,
+                "  {}. {}: {}",
+                index + 1,
+                starter.label,
+                starter.description
+            );
+        }
     }
     let count = menu.starters.len();
     let labels: Vec<&str> = menu
@@ -655,9 +638,7 @@ fn ask(menu: &PolicyMenu, terminal: &mut Terminal<'_>) -> Result<usize, Error> {
             }
         }
     };
-    if let Some(session) = &mut terminal.session {
-        session.accept((answer + 1).to_string());
-    }
+    terminal.accept((answer + 1).to_string());
     Ok(answer)
 }
 

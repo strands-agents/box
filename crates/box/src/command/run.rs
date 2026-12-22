@@ -288,6 +288,32 @@ fn write_monty_disclosures(
     Ok(())
 }
 
+/// One line for each `[tool]` whose bare name the Shell implements, which the tool then never answers.
+fn write_shell_command_disclosures(
+    record: &Record,
+    mut output: impl std::io::Write,
+) -> std::io::Result<()> {
+    use crate::record::config::grammar::bound_name;
+    let escaped = |text: &str| -> String { text.chars().flat_map(char::escape_default).collect() };
+    for (label, spec) in &record.tool {
+        // Monty's own lines cover `python3` and `python`, which `monty = false` gives back to tools.
+        let Some(name) = bound_name(spec).filter(|name| !matches!(*name, "python" | "python3"))
+        else {
+            continue;
+        };
+        if box_shell::implements_program(name) {
+            ::diagnostics::diag!(
+                into output,
+                B0208,
+                "[tool.{label}]: not used for a bare `{}`, because the Shell implements it; name \
+                 the program by its path to run the tool",
+                escaped(name)
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// One line for each `[tool]` this run leaves out because its program is not installed.
 fn write_left_out_tools(
     left_out: &[crate::run::commands::LeftOut],
@@ -567,6 +593,8 @@ async fn hosted(
     let names = commands.bare_names(&locked.record, &search_path);
     write_bare_name_disclosures(&names, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
+    write_shell_command_disclosures(&locked.record, ::diagnostics::stderr().lock())
+        .map_err(|source| ConfigError::Disclosure { source })?;
     write_monty_disclosures(
         &locked.record,
         &names,
@@ -823,9 +851,7 @@ fn prepare_contract(
         commit_record_and_open_history(&mut root, &request.record, existed, inputs)?;
 
     let aliased = request.record.mcp.clone();
-    if !existed || !project_matches_record(&request, &root)? {
-        crate::run::configure::write(&root, &request, &owned)?;
-        let state = if existed { "updated" } else { "created" };
+    if let Some(state) = store_configuration(&root, &request, existed, &owned)? {
         ::diagnostics::diag!(
             B0301,
             "box {} {state} · config {}",
@@ -873,10 +899,46 @@ fn acquire_run_lock(root: &BoxRoot) -> Result<Lock, BoxError> {
     })
 }
 
-fn project_matches_record(request: &ConfigureRequest, root: &BoxRoot) -> Result<bool, BoxError> {
-    if root.read_record()? != request.record {
-        return Ok(false);
+/// Store this configuration unless the box already holds it, and say whether the box was
+/// `created` or `updated`; `None` when the stored configuration already matches.
+fn store_configuration(
+    root: &BoxRoot,
+    request: &ConfigureRequest,
+    existed: bool,
+    owned: &Lock,
+) -> Result<Option<&'static str>, BoxError> {
+    let state = store_record(root, request, existed)?;
+    if state.is_some() {
+        crate::run::configure::write(root, request, owned)?;
     }
+    Ok(state)
+}
+
+/// Commit `request.record` when it differs from the box's committed record, and say whether the
+/// configuration needs writing.
+///
+/// A new box's record is not committed again: its first use committed these same bytes, and the
+/// history file it opened next made its own name durable (`BoxRoot::open_dogwood_database`).
+/// A policy-only change leaves the committed record in place.
+fn store_record(
+    root: &BoxRoot,
+    request: &ConfigureRequest,
+    existed: bool,
+) -> Result<Option<&'static str>, BoxError> {
+    if !existed {
+        return Ok(Some("created"));
+    }
+    let record_matches = root.read_record()? == request.record;
+    if record_matches && policy_matches(request, root)? {
+        return Ok(None);
+    }
+    if !record_matches {
+        root.write_committed_record(&request.record.to_toml()?)?;
+    }
+    Ok(Some("updated"))
+}
+
+fn policy_matches(request: &ConfigureRequest, root: &BoxRoot) -> Result<bool, BoxError> {
     let stored_policy = root.read_policy()?;
     let authored_policy = request.policy.as_ref().map(|source| source.text.clone());
     Ok(stored_policy == authored_policy)
@@ -912,6 +974,137 @@ mod tests {
             telemetry: BTreeMap::new(),
             secret_source: Default::default(),
         }
+    }
+
+    /// A box directory after the first use that a run commits for `record`.
+    #[cfg(unix)]
+    fn first_used_box(name: &str) -> (tempfile::TempDir, BoxRoot, ConfigureRequest) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().expect("operator home");
+        let parent = home.path().join("boxes");
+        std::fs::create_dir(&parent).expect("box parent");
+        let path = parent
+            .canonicalize()
+            .expect("canonical parent")
+            .join("probe");
+        std::fs::create_dir(&path).expect("caller-owned box directory");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("private root mode");
+        let mut root = crate::test_support::with_operator_home(home.path(), || {
+            BoxRoot::open_directory(&path).expect("empty box opens")
+        });
+        root.settle_identity(None).expect("box identity");
+        let mut record = record_with(None, BTreeMap::new());
+        record.box_id = root.box_id().to_string();
+        record.box_dir = path.clone();
+        record.name = name.to_string();
+        root.initialize_first_use(&record)
+            .expect("first use completes");
+        let request = ConfigureRequest {
+            policy: None,
+            record,
+            grammars: Default::default(),
+            sources: Vec::new(),
+        };
+        (home, root, request)
+    }
+
+    /// Run `store_configuration` on `root` as a run holding its lock does; `None` when no alias
+    /// image is installed beside the test binary to materialize.
+    #[cfg(unix)]
+    fn store(
+        root: &BoxRoot,
+        request: &ConfigureRequest,
+        existed: bool,
+    ) -> Option<Option<&'static str>> {
+        if crate::run::installation::TrustedInstallation::load().is_err() {
+            eprintln!("skipping: no alias image is installed beside the test binary");
+            return None;
+        }
+        let owned = Lock::try_acquire(&root.lock())
+            .expect("the lock file opens")
+            .expect("nothing else holds the box");
+        Some(
+            store_configuration(root, request, existed, &owned)
+                .expect("the configuration is stored"),
+        )
+    }
+
+    #[cfg(unix)]
+    fn record_inode(root: &BoxRoot) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+
+        root.record()
+            .metadata()
+            .expect("the committed record")
+            .ino()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_box_keeps_the_record_its_first_use_committed() {
+        let (_home, root, request) = first_used_box("probe");
+        let committed = record_inode(&root);
+
+        let Some(state) = store(&root, &request, false) else {
+            return;
+        };
+        assert_eq!(state, Some("created"));
+        assert_eq!(
+            record_inode(&root),
+            committed,
+            "the first use's record stays installed: committing it again would rename a new \
+             copy into place and repeat its disk syncs"
+        );
+        assert_eq!(
+            root.read_record().expect("the record reads"),
+            request.record
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_box_commits_only_a_changed_record() {
+        let (_home, root, mut request) = first_used_box("probe");
+        let committed = record_inode(&root);
+
+        let Some(state) = store(&root, &request, true) else {
+            return;
+        };
+        assert_eq!(state, None);
+        assert_eq!(
+            record_inode(&root),
+            committed,
+            "an unchanged record is not committed"
+        );
+
+        request.policy = Some(policy::Policy {
+            origin: PathBuf::from("/box/policy.dw"),
+            text: "permit(principal, action, resource);".to_string(),
+        });
+        assert_eq!(store(&root, &request, true), Some(Some("updated")));
+        assert_eq!(
+            record_inode(&root),
+            committed,
+            "a policy-only change is not committed to the record"
+        );
+        assert_eq!(
+            root.read_policy().expect("the policy reads").as_deref(),
+            Some("permit(principal, action, resource);")
+        );
+
+        request.record.name = "renamed".to_string();
+        assert_eq!(store(&root, &request, true), Some(Some("updated")));
+        assert_ne!(
+            record_inode(&root),
+            committed,
+            "a changed record is committed"
+        );
+        assert_eq!(
+            root.read_record().expect("the record reads").name,
+            "renamed"
+        );
     }
 
     fn spec(command: &str, read: &[&str], write: &[&str]) -> ProcessSpec {
@@ -1129,6 +1322,34 @@ mod tests {
                 python.display()
             )
         );
+    }
+
+    /// A tool whose file name the Shell implements is reported unused for that bare name, whatever
+    /// its label; a tool under another name, and `python3` or `python`, which Monty's lines cover or
+    /// `monty = false` gives back to tools, get no such line.
+    #[test]
+    fn startup_says_a_tool_under_a_shell_command_name_is_unused() {
+        let tools = BTreeMap::from([
+            ("stat".to_string(), spec("/usr/bin/stat", &[], &[])),
+            ("reader".to_string(), spec("/usr/bin/cat", &[], &[])),
+            ("git".to_string(), spec("/usr/bin/git", &[], &[])),
+            ("python".to_string(), spec("/venv/bin/python", &[], &[])),
+            ("python3".to_string(), spec("/venv/bin/python3", &[], &[])),
+        ]);
+        let mut record = record_with(None, tools);
+        let lines = |record: &Record| {
+            let mut output = Vec::new();
+            write_shell_command_disclosures(record, &mut output).expect("the notes write");
+            String::from_utf8(output).expect("UTF-8")
+        };
+        let expected = "strands-box: note[B0208]: [tool.reader]: not used for a bare `cat`, because \
+                        the Shell implements it; name the program by its path to run the tool\n\
+                        strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because \
+                        the Shell implements it; name the program by its path to run the tool\n";
+
+        assert_eq!(lines(&record), expected);
+        record.monty = false;
+        assert_eq!(lines(&record), expected);
     }
 
     #[test]

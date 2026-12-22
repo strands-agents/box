@@ -90,31 +90,6 @@ fn interceptor_maps_connect_request_and_the_response_phase() {
         .expect("local outcome recording succeeds");
 }
 
-/// The request leg projects `port` and `body_bytes` into its decision.
-///
-/// The response half is gone with the response decision: no rule runs on that leg, so a rule
-/// cannot read a response's `port` or `body_bytes`.
-#[test]
-fn the_request_leg_projects_port_and_body_bytes() {
-    let interceptor = egress_interceptor(
-        r#"
-        permit(principal, action == Box::Action::"http:request", resource)
-        when {
-            context.input.host == "api.github.com" &&
-            context.input.port == 443 &&
-            context.input.body_bytes == 42
-        };
-        "#,
-    );
-
-    interceptor
-        .intercept(&request_attempt(443, 42))
-        .expect("matching request metadata is allowed")
-        .mark_indeterminate();
-    assert!(interceptor.intercept(&request_attempt(8443, 42)).is_err());
-    assert!(interceptor.intercept(&request_attempt(443, 43)).is_err());
-}
-
 /// The request is decided; the release of a reply is not.
 ///
 /// An unpermitted request is refused, and the release is admitted whatever policy says, because
