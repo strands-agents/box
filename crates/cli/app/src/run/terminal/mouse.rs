@@ -87,6 +87,11 @@ impl Click {
         self.button & !0x1c == 0 && self.release
     }
 
+    /// Whether the pointer only moved, with no button down.
+    pub(super) fn hover(&self) -> bool {
+        self.button & !0x1c == 35
+    }
+
     pub(super) fn scroll(&self) -> Option<i32> {
         if self.release {
             return None;
