@@ -885,7 +885,7 @@ loopback_ports = [30123]
   it closes when the program sets `SO_REUSEADDR`.
 - A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
 - A secret on `host.box.internal:<port>` is refused. On macOS the gateway would carry it to the
-  agent's own server.
+  agent's own server. Linux refuses it too, so that a configuration loads the same on both.
 
 At startup on macOS the box prints each port:
 
