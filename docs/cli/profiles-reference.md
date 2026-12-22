@@ -409,7 +409,7 @@ names the version to update to. A requirement that this `box` does not know is r
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
 cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
-the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
+`[storage] runnable`, the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.
 

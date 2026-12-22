@@ -264,11 +264,36 @@ your project. Each profile gets one storage folder, which every project it runs 
 | Key | What it does |
 | --- | --- |
 | `[storage] directories` | The names of the storage directories. Each name is one folder name, with no `/`. |
+| `[storage] runnable` | Optional, in an agent pack only. The names of the `directories` whose files the agent may run as programs and load as libraries, such as `["cache", "tmp"]`. See [Let the agent run what it writes](#let-the-agent-run-what-it-writes). |
 
 - Each directory is `~/.strands/box/storage/<profile>/default/agent/<dir>/`, and `${{ storage.<dir> }}`
   names it. `box profile show` prints the folder on its `storage` line.
 - `box run` creates each directory and gives the agent read and write on it, so do not add that
   access yourself.
+
+### Let the agent run what it writes
+
+By default, the agent can't run a program, or load a library, from a folder it can write. Some agents
+do that in normal use: they unpack native libraries from their own program file, or install a helper
+or a formatter, and then run it. Name the storage directories where the agent does this:
+
+```toml
+[storage]
+directories = ["config", "cache", "tmp"]
+runnable = ["cache", "tmp"]
+```
+
+A program there runs inside the agent's own sandbox, with the agent's files and network and nothing
+more. It stays in storage, so a later run of the same profile can start it too. Name only the
+directories that the agent needs, and leave the key out for an agent that runs nothing it writes.
+
+- `box run` stops when a tool or an MCP server can write one of these directories.
+- When the box starts, Box Core prints a warning for each one: `<folder> is both writable and
+  executable`.
+- On Linux, a library or a program there also needs each system library that it links. Let the agent read
+  the folder that holds them, such as `{ path = "/usr/lib64", optional = true, when = "linux" }` in
+  `[filesystem] read`.
+- `box` still finds no program of its own there, such as a tool or the value of a `program` input.
 
 ### Copy files into storage
 

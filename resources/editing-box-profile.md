@@ -432,7 +432,7 @@ extends both instead.
 | Tables and scalar values | Tables merge by key, except for tool replacement below; a later scalar replaces the earlier value. A later table cannot remove an inherited key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces a pack's tool of that name that uses `program`, including its settings and grammar. Supply the command tool's own settings and policy permit. |
 | Operator commands | A command without `program` in an operator pack replaces a shipped program-form tool in either order. All shipped settings and grammar for that tool are omitted. Other tool tables and other pack settings keep the normal merge rules. |
-| Filesystem lists and `[storage] directories` | Append and deduplicate. An empty list does not revoke inherited entries. Change the owning pack or its controlling input to remove them. |
+| Filesystem lists, `[storage] directories`, and `[storage] runnable` | Append and deduplicate. An empty list does not revoke inherited entries. Change the owning pack or its controlling input to remove them. |
 | `[[storage.files]]` | Rows append. Active rows with equal or overlapping targets fail; see [Stored files](#stored-files-and-settings). |
 | `[[storage.hooks]]` | Rows append. Two rows with one target fail. |
 | `[[agent.ingress]]` | Rows append, packs before the profile. A profile row whose `when` holds replaces every pack row for its `workload_port`, so a profile can move or narrow a pack's listener; a row whose `when` is false replaces nothing. Two packs never replace each other's rows, so Box Core refuses two pack rows for one port. |
@@ -984,6 +984,11 @@ when { context.input.program_path == "/usr/bin/jq" };
 Each lives under `~/.strands/box/storage/<profile>/default/agent/` and is shared by all projects and runs of
 that profile. `${{ storage.config }}` names the example directory. Box creates it, rejects a
 symlink in its place, and supplies agent read/write grants and policy automatically.
+
+`[storage] runnable` lists declared directories whose files the agent may run as programs and load as
+libraries, such as `runnable = ["cache", "tmp"]`. Only an agent pack takes it, for an agent that
+unpacks or installs code and then runs it. A tool or MCP server that can write one of them stops the
+run. Every other folder that the agent can write stays not runnable.
 
 Read the existing copy and its source before changing a `[[storage.files]]` row. Changing the
 host source alone does not update an existing ordinary copy.

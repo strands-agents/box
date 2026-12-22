@@ -396,6 +396,19 @@ pub enum Error {
         grant: PathBuf,
     },
 
+    /// Another process writes a storage folder that the agent runs code from.
+    #[error(
+        "the agent runs code from its storage folder {folder}, and `[{writer}]` holds the write grant {grant}, so it could change what the agent runs; remove that write entry"
+    )]
+    WriteUnderRunnable {
+        /// The folder that `[storage] runnable` names.
+        folder: PathBuf,
+        /// The write grant.
+        grant: PathBuf,
+        /// The process that holds the write grant.
+        writer: String,
+    },
+
     /// A write grant reaches a directory that later runs trust.
     #[error(
         "the agent could change files that box trusts\n\n  \

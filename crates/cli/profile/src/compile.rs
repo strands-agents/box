@@ -186,9 +186,16 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .iter()
         .map(|directory| utf8(directory))
         .collect::<Result<_, _>>()?;
+    let runnable: Vec<String> = profile
+        .storage
+        .runnable
+        .iter()
+        .map(|directory| utf8(directory))
+        .collect::<Result<_, _>>()?;
     let filesystem = &mut profile.agent.filesystem;
     filesystem.read.extend(storage.iter().cloned());
     filesystem.write.extend(storage.iter().cloned());
+    filesystem.exec.extend(runnable);
     filesystem.read = first(access.reads().then_some(&workspace), &filesystem.read);
     filesystem.write = first(access.writes().then_some(&workspace), &filesystem.write);
     for list in [
@@ -1414,6 +1421,12 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
         .iter()
         .map(|cache| (run.resolve)(cache))
         .collect();
+    let runnable: Vec<PathBuf> = profile
+        .storage
+        .runnable
+        .iter()
+        .map(|directory| (run.resolve)(directory))
+        .collect();
     let scratch = (run.resolve)(&run.instance.directory.join(crate::tool::SCRATCH));
     for reach in &reaches {
         let own_cache = reach
@@ -1447,7 +1460,31 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             }
         }
     }
+    // The agent runs what it writes in these folders, and nothing that another process writes. The
+    // loop above refused a grant that holds one, because a grant over storage holds box's own state.
+    for folder in &runnable {
+        let writer = reaches
+            .iter()
+            .filter(|reach| reach.table != "agent")
+            .find_map(|reach| {
+                let grant = reach
+                    .write
+                    .iter()
+                    .map(|entry| expand(entry))
+                    .find(|grant| within(grant, folder))?;
+                Some((grant, reach.table.clone()))
+            });
+        if let Some((grant, writer)) = writer {
+            return Err(Error::WriteUnderRunnable {
+                folder: folder.clone(),
+                grant,
+                writer,
+            });
+        }
+    }
     for reach in &reaches {
+        let runs_what_it_writes =
+            |exec: &PathBuf| reach.table == "agent" && runnable.contains(exec);
         let receiving: Vec<PathBuf> = reach
             .receive_mounts
             .iter()
@@ -1455,7 +1492,7 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             .collect();
         for exec in reach.exec.iter().map(|entry| expand(entry)) {
             // Selecting this directory explicitly accepts native read, write, and execute access.
-            if receiving.contains(&exec) {
+            if receiving.contains(&exec) || runs_what_it_writes(&exec) {
                 continue;
             }
             if let Some(selected) = receiving.iter().find(|selected| within(selected, &exec)) {
@@ -1491,12 +1528,10 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                         || expand(program).is_file())
             })
             .map(|(_, program)| program)
-            .chain(
-                reach
-                    .exec
-                    .iter()
-                    .filter(|entry| !receiving.contains(&expand(entry))),
-            )
+            .chain(reach.exec.iter().filter(|entry| {
+                let exec = expand(entry);
+                !receiving.contains(&exec) && !runs_what_it_writes(&exec)
+            }))
             .map(|entry| expand(entry))
             .chain(argument_files(&reach.arguments, run))
             .chain(
