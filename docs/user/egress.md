@@ -674,7 +674,7 @@ failure's own text, which can carry words the server chose:
 | `certificate-refused` | The server's certificate was refused for another reason. |
 | `tls-handshake-failed` | The TLS handshake with the server failed. |
 | `closed-without-reply` | The server closed the connection before it replied. |
-| `dropped-mid-response` | The connection dropped part way through the reply. |
+| `dropped-mid-response` | The connection dropped part way through a reply the gateway had to read whole before relaying, such as an encoded reply on a credential route. When the reply is already on its way, Shell `curl` reports this itself. |
 | `response-too-large` | The reply broke one of the gateway's limits. |
 | `could-not-complete` | Any other failure, including the box's policy check failing. |
 

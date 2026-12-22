@@ -139,6 +139,15 @@ impl FailureCategory {
         }
     }
 
+    /// This category for a response body that stopped part way: a timeout stays a timeout, and
+    /// anything else is a drop, since the reply had begun.
+    pub const fn mid_body(self) -> Self {
+        match self {
+            Self::TimedOut => Self::TimedOut,
+            _ => Self::DroppedMidResponse,
+        }
+    }
+
     /// The category of a connect or exchange that failed with `kind` and no finer cause.
     pub fn of_kind(kind: std::io::ErrorKind) -> Self {
         use std::io::ErrorKind;

@@ -108,10 +108,7 @@ pub(super) fn category_of(error: &(dyn std::error::Error + 'static)) -> FailureC
 
 /// The category of a body that stopped part way: timed out, or dropped.
 pub(super) fn body_category(error: &(dyn std::error::Error + 'static)) -> FailureCategory {
-    match category_of(error) {
-        FailureCategory::TimedOut => FailureCategory::TimedOut,
-        _ => FailureCategory::DroppedMidResponse,
-    }
+    category_of(error).mid_body()
 }
 
 /// An error and each of its sources, joined for the operator.

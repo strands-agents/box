@@ -494,8 +494,9 @@ async fn run_l7_legs(
     if controls.requires_empty_body {
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| {
+                let kind = crate::transport::socket::error_kind(&error);
                 ProxyError::Io(format!("upstream body: {error}"))
-                    .classified(crate::FailureCategory::DroppedMidResponse)
+                    .classified(crate::FailureCategory::of_kind(kind).mid_body())
             })?;
             if frame.data_ref().is_some_and(|data| !data.is_empty()) {
                 return Ok(WorkloadResponse::refusal(
