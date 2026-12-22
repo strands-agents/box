@@ -43,7 +43,9 @@ Eleven actions in four categories, and one generated action per MCP tool:
 - **[Filesystem](#filesystem)**, raised by Strands Shell (the box's shell) and by Monty (the box's
   Python interpreter).
   - `fs:read`: reading content or metadata, listing a directory, reading a symlink target, changing
-    directory, and testing a file for execution.
+    directory, and testing a file for execution. The test for execution is not the spawn: a
+    `forbid` on it does not stop the program from running, because the `shell:spawn` rule decides
+    that.
   - `fs:write`: writing content, creating a directory, changing permission bits, and creating a
     symlink.
   - `fs:delete`: removing a file or an empty directory.
@@ -184,6 +186,13 @@ On `shell:spawn`, `program` holds the first word after expansion, as the agent t
 `/usr/bin/git` are two values of `program` for one binary, and `program_path` is the same for both.
 A `forbid` on a spawned program compares `program_path`. A `forbid` on `shell:spawn` that compares
 `program` and not `program_path` loads with a warning.
+
+`credential_reads` covers twelve credential stores under the operator's home: `~/.aws`, `~/.ssh`,
+`~/.gnupg`, `~/.netrc`, `~/.docker`, `~/.kube`, `~/.config/gcloud`, `~/.config/google-chrome`,
+`~/.mozilla`, `~/Library/Keychains`, `~/Library/Application Support/Google/Chrome`, and
+`~/Library/Application Support/Firefox`. A `[tool.<name>]` filesystem entry that grants one of
+these stores, or a path inside one, sets the attribute. A `deny` or `deny_write` entry does not set
+it, and neither does an entry for a path outside this list, such as `~/.npmrc`.
 
 On `shell:spawn`, `cwd` names the program's launch directory. For programs launched through
 Strands Shell, the selected `[tool.<name>]` or `[agent]` table's `workspace` takes precedence.
