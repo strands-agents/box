@@ -89,7 +89,20 @@ fn probe(box_: &fixture::Configured, host: &str) -> String {
 
 /// Each value of `strands.box.enrichment.<name>.<field>` on the run's decision records.
 fn attribute_values(root: &Path, name: &str, field: &str) -> Vec<serde_json::Value> {
-    let key = format!("strands.box.enrichment.{name}.{field}");
+    values_of(root, &format!("strands.box.enrichment.{name}.{field}"))
+}
+
+/// Each rule the run's decision records name, so a test reads which rule refused a request from
+/// the record, since the gateway's refusal carries only its status.
+fn rules(root: &Path) -> Vec<String> {
+    values_of(root, "strands.box.policy.rule")
+        .into_iter()
+        .filter_map(|value| value["stringValue"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Each value of the attribute `key` on the run's decision records.
+fn values_of(root: &Path, key: &str) -> Vec<serde_json::Value> {
     let text = std::fs::read_to_string(root.join("private/telemetry/records.jsonl"))
         .expect("the run drains its decision records");
     text.lines()
@@ -109,7 +122,7 @@ fn attribute_values(root: &Path, name: &str, field: &str) -> Vec<serde_json::Val
                 .flat_map(|scope| scope["logRecords"].as_array().cloned().unwrap_or_default())
                 .flat_map(|record| record["attributes"].as_array().cloned().unwrap_or_default())
         })
-        .filter(|attribute| attribute["key"] == key.as_str())
+        .filter(|attribute| attribute["key"] == key)
         .map(|attribute| attribute["value"].clone())
         .collect()
 }
@@ -132,7 +145,7 @@ fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
 
     let labelled = probe(&box_, "evil.invalid");
     assert!(
-        labelled.contains("status=403") && labelled.contains("block_malware"),
+        labelled.contains("status=403") && rules(&box_.root()).contains(&"block_malware".into()),
         "the policy refuses the labelled name at CONNECT: {labelled}"
     );
     assert!(
@@ -156,7 +169,10 @@ fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
     );
 
     let skipped = probe(&box_, "c2vjcmv0.exfil.invalid");
-    assert!(skipped.contains("no_exfil"), "{skipped}");
+    assert!(
+        skipped.contains("status=403") && rules(&box_.root()).contains(&"no_exfil".into()),
+        "{skipped}"
+    );
     assert_eq!(
         helper.asked(),
         ["evil.invalid", "clean.invalid"],
@@ -191,7 +207,7 @@ fn a_helper_that_does_not_answer_in_time_reads_unanswered() {
 
     let output = probe(&box_, "slow.invalid");
     assert!(
-        output.contains("status=403") && output.contains("require_answer"),
+        output.contains("status=403") && rules(&box_.root()).contains(&"require_answer".into()),
         "{output}"
     );
     assert_eq!(helper.asked(), ["slow.invalid"]);
@@ -225,7 +241,7 @@ fn a_helper_that_does_not_start_reads_unanswered() {
         "{output}"
     );
     assert!(
-        output.contains("status=403") && output.contains("require_answer"),
+        output.contains("status=403") && rules(&box_.root()).contains(&"require_answer".into()),
         "{output}"
     );
 }
@@ -287,9 +303,14 @@ fn a_table_no_rule_reads_is_never_asked() {
 fn a_grant_that_can_change_the_helper_is_refused() {
     let helper = Helper::new();
     let writable = tempfile::tempdir().expect("a writable directory");
+    // A grant names the path the kernel checks, which on macOS is not the temporary path itself.
+    let granted = writable
+        .path()
+        .canonicalize()
+        .expect("the directory resolves");
     let started = tempfile::tempdir().expect("a directory for the start marker");
     let marker = started.path().join("started");
-    let program = writable.path().join("helper");
+    let program = granted.join("helper");
     // The helper notes that it started, outside the agent's grants, before it runs the blocklist.
     std::fs::write(
         &program,
@@ -310,8 +331,8 @@ fn a_grant_that_can_change_the_helper_is_refused() {
         &program.display().to_string(),
     );
     let (configured, output) = Request::with_config("enrichment-writable", THREAT_POLICY, &table)
-        .agent_read(&[writable.path()])
-        .agent_write(&[writable.path()])
+        .agent_read(&[granted.as_path()])
+        .agent_write(&[granted.as_path()])
         .attempt();
     let text = seen(&output);
     assert!(!output.status.success(), "{text}");
