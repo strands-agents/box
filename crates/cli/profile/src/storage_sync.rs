@@ -102,7 +102,8 @@ pub fn lock(root: &Path, wait: Duration) -> Result<std::fs::File, Error> {
 }
 
 /// Read the record in `root`. A record that is missing, unreadable, a link, a linked file, or not
-/// this version reads as empty, so each copy keeps what the box left in it.
+/// this version reads as empty, so a copied file keeps what the box left in it, and a kept value
+/// takes the host's.
 pub fn load(root: &Path) -> Result<Record, Error> {
     let directory = match open_directory(root) {
         Ok(directory) => directory,
