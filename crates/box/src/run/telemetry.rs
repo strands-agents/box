@@ -2657,6 +2657,40 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
         )
     }
 
+    /// The wrapper asks the policy adapter about a path, and an adapter with no answer refuses.
+    #[test]
+    fn a_path_check_reaches_the_wrapped_interceptor() {
+        struct AnyPath;
+        impl EgressEffectInterceptor for AnyPath {
+            fn check_ambiguous_http_path(
+                &self,
+                _request: egress_gateway::HttpPathContext<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn intercept(
+                &self,
+                _effect: &EgressEffectAttempt<'_>,
+            ) -> io::Result<Box<dyn EgressEffectPermit>> {
+                Ok(Box::new(DiscardPermit))
+            }
+        }
+        let check = |inner: Arc<dyn EgressEffectInterceptor>| {
+            EgressDecisionInterceptor::over(inner, DecisionRecorder::discarding())
+                .check_ambiguous_http_path(egress_gateway::HttpPathContext {
+                    host: "api.example.com",
+                    port: 443,
+                    method: "GET",
+                    body_bytes: 0,
+                    intercepted: true,
+                    websocket: false,
+                })
+        };
+        check(Arc::new(AnyPath)).expect("the wrapped answer is kept");
+        check(Arc::new(ObservedProbe)).expect_err("no answer refuses");
+    }
+
     /// A permit whose policy observer reads the reply, as a per-tool rule's does.
     struct ObservedProbe;
 

@@ -1285,6 +1285,35 @@ mod tests {
     }
 
     #[test]
+    fn http_path_scope_finds_a_recorded_path_at_any_depth_of_a_history_rule() {
+        let path = r#"Box::Action::"http:request"::request{ input.path: "/catalog" }"#;
+        let method = r#"Box::Action::"http:request"::request{ input.method: "HEAD" }"#;
+        for history in [
+            format!("!(formerly within 1h ({path}))"),
+            format!("!{path} since within 1h {method}"),
+            format!("!{method} since within 1h {path}"),
+            format!(
+                "exists (total: Long). ((count for (t: Timepoint). where (
+                    formerly within 1h ({path} && tp(t)))) == total && total >= 2)"
+            ),
+            // false for this request's host, and true for a later one
+            format!(r#"formerly within 1h (context.input.host == "prints.example" && {path})"#),
+        ] {
+            let policy = interceptor(&format!(
+                r#"permit(principal, action == Box::Action::"http:request", resource);
+                forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.host == "prints.example" }} when temporal {{ {history} }};"#
+            ));
+            assert!(
+                policy
+                    .check_ambiguous_http_path(catalog_request("textures.example"))
+                    .is_err(),
+                "{history}"
+            );
+        }
+    }
+
+    #[test]
     fn http_path_scope_ignores_a_path_rule_that_cannot_change_the_decision() {
         let rule = |effect: &str, condition: &str| {
             format!(

@@ -402,7 +402,12 @@ mod tests {
         ] {
             assert_eq!(HttpPathContext::ambiguous_spelling(path), None, "{path}");
         }
-        for path in ["/labels//blue", "/labels%C0%AFblue"] {
+        for path in [
+            "/labels//blue",
+            "/labels%3Fblue",
+            "/labels%23blue",
+            "/labels%C0%AFblue",
+        ] {
             assert!(
                 HttpPathContext::ambiguous_spelling(path).is_some(),
                 "{path}"

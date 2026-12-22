@@ -1989,6 +1989,39 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
         );
     }
 
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_retained_tool_rule_that_reads_a_recorded_path_counts_while_its_server_rediscovers() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("history.redb");
+        let open = || {
+            let rules = source(
+                r#"
+permit(principal, action == Box::Action::"http:request", resource);
+permit(principal, action == beta::Action::"read", resource);
+forbid(principal, action == beta::Action::"read", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.path: "/catalog" } ) };
+"#,
+            );
+            Authority::open_staged(&Operator::unanchored(), rules, &path).expect("history opens")
+        };
+        let first = open();
+        accept_schema(&first, "beta", &generated("beta", "read", "value"));
+        drop(first);
+
+        let request = egress_gateway::HttpPathContext {
+            host: "textures.example",
+            port: 443,
+            method: "GET",
+            body_bytes: 0,
+            intercepted: true,
+            websocket: false,
+        };
+        open()
+            .check_ambiguous_http_path(&Principal::agent(), request)
+            .expect_err("the retained rule can read this request's path from history");
+    }
+
     #[test]
     fn source_views_keep_degraded_tools_held_after_discovery_finishes() {
         let history = tempfile::tempdir().expect("history directory");
