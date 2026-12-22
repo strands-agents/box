@@ -394,6 +394,11 @@ fn an_unanchored_operator_judges_no_literal_against_a_home() {
 }
 
 fn requests(engine: &PolicyEngine, path: &str) -> bool {
+    requests_as(engine, path, false)
+}
+
+/// Whether `path` is allowed as an HTTP request, or as a WebSocket handshake when `websocket`.
+fn requests_as(engine: &PolicyEngine, path: &str, websocket: bool) -> bool {
     engine
         .decide(
             &GovernedBox::assigned("spelling"),
@@ -405,7 +410,7 @@ fn requests(engine: &PolicyEngine, path: &str) -> bool {
                 path,
                 body_bytes: 0,
                 intercepted: true,
-                websocket: false,
+                websocket,
             },
         )
         .0
@@ -446,6 +451,61 @@ fn a_filesystem_path_rule_stays_off_an_http_request_with_the_same_path() {
         "the filesystem rule leaves the request to the permit"
     );
     assert!(requests(&engine, "/v1/notes"));
+}
+
+/// The gateway presents a request path in canonical form, so a literal in any other spelling
+/// forbids nothing; the load says so and names the spelling that does.
+#[test]
+fn a_request_path_literal_in_another_spelling_warns_and_its_canonical_form_forbids() {
+    let home = Home::new();
+    for (action, websocket) in [("http:request", false), ("websocket:connect", true)] {
+        for (index, literal) in ["/v1/users/../admin", "/v1/%61dmin"].iter().enumerate() {
+            let rules = |path: &str| {
+                format!(
+                    r#"permit(principal == Box::Agent::"self", action == Box::Action::"{action}", resource);
+                    @id("no_admin")
+                    forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ context.input.path == "{path}" }};"#
+                )
+            };
+            let engine = home
+                .open(
+                    &format!("request-path-{websocket}-{index}"),
+                    &rules(literal),
+                )
+                .unwrap_or_else(|error| panic!("{action} {literal} must load: {error}"));
+            let [warning] = engine.warnings() else {
+                panic!(
+                    "{action} {literal}: one warning, got {:?}",
+                    engine.warnings()
+                );
+            };
+            assert!(
+                matches!(warning, PolicyWarning::RequestPathNotCanonical { rule, literal: written, .. }
+                    if rule == "rule @id(\"no_admin\")" && written == literal),
+                "{action} {literal}: {warning:?}"
+            );
+            assert_eq!(warning.code().as_str(), "P0105");
+            assert!(
+                warning.to_string().ends_with("write \"/v1/admin\""),
+                "{action} {literal}: {warning}"
+            );
+            assert!(
+                requests_as(&engine, "/v1/admin", websocket),
+                "{action} {literal}: the literal equals no path the gateway presents"
+            );
+
+            let engine = home
+                .open(
+                    &format!("request-path-{websocket}-{index}-canonical"),
+                    &rules("/v1/admin"),
+                )
+                .expect("the canonical spelling loads");
+            assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+            assert!(!requests_as(&engine, "/v1/admin", websocket), "{action}");
+            assert!(requests_as(&engine, "/v1/users", websocket), "{action}");
+        }
+    }
 }
 
 #[test]

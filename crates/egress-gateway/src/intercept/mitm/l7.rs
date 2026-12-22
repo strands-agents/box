@@ -19,7 +19,8 @@ use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Ups
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
-    McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
+    McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_request_path,
+    mcp_denial_response,
 };
 use crate::proxy::websocket::{self, Handshake};
 
@@ -836,16 +837,6 @@ pub(crate) fn deny(
         correlation,
     );
     refusal
-}
-
-/// The RFC 3986 normal form of an origin-form request path, `/` when it is empty, or why it is refused.
-fn canonicalize_request_path(path: &str) -> std::result::Result<String, String> {
-    let normal = normalize_path(path)?;
-    Ok(if normal.is_empty() {
-        "/".to_string()
-    } else {
-        normal
-    })
 }
 
 struct ListRequest {

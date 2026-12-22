@@ -1,4 +1,4 @@
-//! RFC 3986 canonicalization of an MCP resource URI.
+//! RFC 3986 canonicalization of an MCP resource URI and of an HTTP request path.
 
 use std::net::Ipv6Addr;
 
@@ -383,7 +383,7 @@ fn is_unreserved(byte: u8) -> bool {
 }
 
 /// The RFC 3986 normal form of a path, or why the path is refused: unreserved escapes decoded, hex uppercased, and dot-segments removed from an absolute path.
-pub(crate) fn normalize_path(path: &str) -> Result<String, String> {
+fn normalize_path(path: &str) -> Result<String, String> {
     let prefix = if path.is_empty() || path.starts_with('/') {
         "s://h"
     } else {
@@ -402,6 +402,16 @@ pub(crate) fn normalize_path(path: &str) -> Result<String, String> {
         return Err("a path that is not RFC 3986 is refused: it holds a `?` or `#`".to_string());
     }
     Ok(parsed.normalize().path().as_str().to_string())
+}
+
+/// The RFC 3986 normal form of an origin-form request path, `/` when it is empty, or why it is refused.
+pub fn canonicalize_request_path(path: &str) -> Result<String, String> {
+    let normal = normalize_path(path)?;
+    Ok(if normal.is_empty() {
+        "/".to_string()
+    } else {
+        normal
+    })
 }
 
 /// Every string up to four bytes over an escape-heavy alphabet, plus seeded longer ones.

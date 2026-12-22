@@ -429,7 +429,10 @@ The inert-rule check sorts each rule into one of three classes:
   ip` is statically false; the validator then never typechecks the comparison behind that guard, and
   the rule would load and enforce nothing. The refusal names both replacements.
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
-  a conditional `permit`. A `like` pattern that starts with `/` and can match the home or a path
+  a conditional `permit`. A `path` literal on `http:request` or `websocket:connect` that differs
+  from what the gateway's own path canonicalizer returns for it also warns, because the gateway
+  presents only that form.
+  A `like` pattern that starts with `/` and can match the home or a path
   under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
   the absolute spelling and a decision reports the home as `~/…`, but it still matches paths
   outside the home, so it is not provably inert. The warning runs after every refusal, so a pattern

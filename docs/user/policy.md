@@ -334,6 +334,14 @@ uppercase hex digits, and removes `.` and `..` segments. `/v1/./admin`, `/v1/%61
 `/v1/users/../admin` all reach policy as `/v1/admin`, and `/v1/admin%2fexport` reaches it as
 `/v1/admin%2Fexport`.
 
+So write a `path` literal in canonical form. A rule on `http:request` or `websocket:connect` that
+compares `path` with another spelling, such as `"/v1/users/../admin"`, equals no request path. It
+loads with a warning that names the spelling to write:
+
+```text
+policy: warning[P0105]: rule @id("no_admin") compares context.input.path with "/v1/users/../admin", which no request path equals: a decision reads a request path in its canonical spelling; write "/v1/admin"
+```
+
 The gateway keeps repeated slashes and `%2F`, and the server receives them. Servers disagree about
 such a path: some serve `/v1//admin` as `/v1/admin`, and others, such as S3, treat `a//b` and `a/b`
 as two different keys. A `forbid` on `/v1/admin` beside a permit on `/v1/*` therefore leaves
@@ -1011,9 +1019,10 @@ Plan how to preserve active budgets before upgrading a box with these predicates
 build carries one address field, and a predicate on `ip4` or `ip6` does not match it. There is no
 rewind, so a counting rule that spans such a build starts its count again.
 
-Two spellings load with a warning. The first compares `program` with a path. `program` holds the
-name the first word resolved to; a binary of the surrounding OS is a `shell:spawn`, and its resolved
-path is in `program_path`:
+The two spellings below load with a warning, as does
+[a URL path that is not in canonical form](#forbid-one-url-path-on-a-host). The first compares
+`program` with a path. `program` holds the name the first word resolved to; a binary of the
+surrounding OS is a `shell:spawn`, and its resolved path is in `program_path`:
 
 ```text
 @id("no_bin_rm")

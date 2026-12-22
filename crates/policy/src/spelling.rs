@@ -1,11 +1,13 @@
-//! Load-time judgement of the path, program, host, address, and resource uri literals a rule compares.
+//! Load-time judgement of the path, program, host, address, request path, and resource uri literals a rule compares.
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
-use egress_gateway::{canonicalize_resource_uri, is_bindable_host, normalize_host};
+use egress_gateway::{
+    canonicalize_request_path, canonicalize_resource_uri, is_bindable_host, normalize_host,
+};
 use serde_json::Value;
 
 use crate::PolicyError;
@@ -134,6 +136,15 @@ pub enum PolicyWarning {
         /// Both rules, by `@id` when each has one, and why the budget may be inert.
         finding: String,
     },
+    /// A request `path` literal is not the spelling a decision reads, so no request path equals it.
+    RequestPathNotCanonical {
+        /// The rule, by `@id` when it has one.
+        rule: String,
+        /// The literal as written.
+        literal: String,
+        /// The spelling to write, or why no request path can be the literal.
+        advice: String,
+    },
 }
 
 impl PolicyWarning {
@@ -144,6 +155,7 @@ impl PolicyWarning {
             Self::ProgramSpelledAsPath { .. } => diagnostics::Code::P0102,
             Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
             Self::PatternAboveHome { .. } => diagnostics::Code::P0104,
+            Self::RequestPathNotCanonical { .. } => diagnostics::Code::P0105,
         }
     }
 }
@@ -204,6 +216,15 @@ impl std::fmt::Display for PolicyWarning {
                  resolved binary"
             ),
             Self::InertTemporalPermit { finding } => formatter.write_str(finding),
+            Self::RequestPathNotCanonical {
+                rule,
+                literal,
+                advice,
+            } => write!(
+                formatter,
+                "{rule} compares context.input.{PATH} with \"{literal}\", which no request path \
+                 equals: {advice}"
+            ),
         }
     }
 }
@@ -292,6 +313,18 @@ pub(crate) fn judge_naming(
         let excluded = unless.comparisons;
         for (attribute, comparison) in found.comparisons {
             let Some(checks) = scope.checks(&attribute) else {
+                // A request path is never refused: only a literal is held to the gateway's spelling.
+                if scope == Scope::Network
+                    && attribute == PATH
+                    && let Comparison::Equals(literal) = comparison
+                    && let Some(advice) = request_path_advice(&literal)
+                {
+                    warnings.push(PolicyWarning::RequestPathNotCanonical {
+                        rule: rule.clone(),
+                        literal,
+                        advice,
+                    });
+                }
                 continue;
             };
             let finding = match comparison {
@@ -780,6 +813,21 @@ fn judge_uri_literal(subject: &str, literal: &str, spelled: fn(&str) -> String) 
             "compares context.input.{URI} with {subject}, which no resource read can equal: \
              {reason}"
         )),
+    }
+}
+
+/// What to write in place of a request path literal, or `None` when the literal is its own
+/// [`canonicalize_request_path`] form, the only spelling of a path the gateway presents.
+fn request_path_advice(literal: &str) -> Option<String> {
+    match canonicalize_request_path(literal) {
+        // The canonicalizer keeps a relative path as it is, and the gateway presents none: a
+        // request names `*` or a path from the root.
+        Ok(canonical) if canonical == literal => (literal != "*" && !literal.starts_with('/'))
+            .then(|| "a request path starts with \"/\"".to_string()),
+        Ok(canonical) => Some(format!(
+            "a decision reads a request path in its canonical spelling; write \"{canonical}\""
+        )),
+        Err(reason) => Some(reason),
     }
 }
 
@@ -2097,6 +2145,90 @@ mod tests {
             when { context.input.path == "/v1/models/" || context.input.path == "/Users/me/api" };"#,
         );
         assert!(judge(&url, &anchored()).is_ok());
+    }
+
+    /// The one warning a rule on `action` gets when it compares the request path with `literal`.
+    fn request_path_warning(action: &str, literal: &str) -> String {
+        let policies = parsed(&format!(
+            r#"@id("admin")
+            forbid(principal, action == Box::Action::"{action}", resource)
+            when {{ context.input.path == "{literal}" }};"#
+        ));
+        let warnings = judge(&policies, &anchored()).expect("a warning, not a refusal");
+        let [warning] = warnings.as_slice() else {
+            panic!("{action} {literal:?}: expected one warning, got {warnings:?}");
+        };
+        assert!(
+            matches!(warning, PolicyWarning::RequestPathNotCanonical { rule, literal: written, .. }
+                if rule == "rule @id(\"admin\")" && written == literal),
+            "{action} {literal:?}: {warning:?}"
+        );
+        assert_eq!(warning.code(), diagnostics::Code::P0105);
+        warning.to_string()
+    }
+
+    #[test]
+    fn a_request_path_literal_that_is_not_canonical_warns_and_names_the_canonical_spelling() {
+        for action in ["http:request", "websocket:connect"] {
+            for (literal, canonical) in [
+                ("/v1/./admin", "/v1/admin"),
+                ("/v1/users/../admin", "/v1/admin"),
+                ("/v1/%61dmin", "/v1/admin"),
+                ("/v1/admin%2fexport", "/v1/admin%2Fexport"),
+                ("", "/"),
+            ] {
+                let text = request_path_warning(action, literal);
+                assert!(
+                    text.ends_with(&format!("write \"{canonical}\"")),
+                    "{action} {literal:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_path_literal_the_gateway_refuses_warns_and_says_why() {
+        for action in ["http:request", "websocket:connect"] {
+            for (literal, reason) in [
+                ("/v1/%zz", "an invalid percent-escape at byte 4"),
+                ("/v1/a b", "a character a URI path does not allow at byte 5"),
+                ("/v1/admin?all", "it holds a `?` or `#`"),
+                ("v1/admin", "a request path starts with \"/\""),
+                (
+                    "https://api.example.com/v1/admin",
+                    "a request path starts with \"/\"",
+                ),
+            ] {
+                let text = request_path_warning(action, literal);
+                assert!(text.ends_with(reason), "{action} {literal:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_canonical_request_path_literal_has_no_warning() {
+        for action in ["http:request", "websocket:connect"] {
+            for literal in [
+                "/",
+                "*",
+                "/v1/admin",
+                "/v1/models/",
+                "/v1//admin",
+                "/v1/admin%2Fexport",
+                "/model/a.b-v1%3A0/converse",
+                "/Users/me/api",
+            ] {
+                let policies = parsed(&format!(
+                    r#"forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ context.input.path == "{literal}" }};"#
+                ));
+                assert_eq!(
+                    judge(&policies, &anchored()).expect("the rule loads"),
+                    vec![],
+                    "{action} {literal:?}"
+                );
+            }
+        }
     }
 
     #[test]
