@@ -85,6 +85,8 @@
     { "anchor": "~/.m2/settings-security.xml", "rule": "overlap", "class": "credential_store" },
     { "anchor": "~/.gradle/gradle.properties", "rule": "overlap", "class": "credential_store" },
     { "anchor": "~/.gem/credentials", "rule": "overlap", "class": "credential_store" },
+    { "anchor": "~/.local/share/gem/credentials", "rule": "overlap",
+      "class": "credential_store" },
     { "anchor": "~/.terraform.d/credentials.tfrc.json", "rule": "overlap",
       "class": "credential_store" },
     { "anchor": "~/.azure", "rule": "overlap", "class": "credential_store" }

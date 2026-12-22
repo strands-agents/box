@@ -1338,6 +1338,11 @@ mod tests {
             ),
             ("~/.gem", "~/.gem/credentials", "~/.gem/specs"),
             (
+                "~/.local/share",
+                "~/.local/share/gem/credentials",
+                "~/.local/share/uv",
+            ),
+            (
                 "~/.terraform.d",
                 "~/.terraform.d/credentials.tfrc.json",
                 "~/.terraform.d/plugins",
@@ -1987,6 +1992,7 @@ mod tests {
             ".m2/settings-security.xml",
             ".gradle/gradle.properties",
             ".gem/credentials",
+            ".local/share/gem/credentials",
             ".terraform.d/credentials.tfrc.json",
             ".azure",
         ]

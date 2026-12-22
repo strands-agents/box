@@ -654,6 +654,12 @@ mod tests {
             ),
             ("~/.gem/credentials", AnyOverlap, CredentialStore, &[]),
             (
+                "~/.local/share/gem/credentials",
+                AnyOverlap,
+                CredentialStore,
+                &[],
+            ),
+            (
                 "~/.terraform.d/credentials.tfrc.json",
                 AnyOverlap,
                 CredentialStore,

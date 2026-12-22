@@ -205,6 +205,7 @@
 (deny file-test-existence (subpath "{ROOT}/operator/.m2/settings-security.xml"))
 (deny file-test-existence (subpath "{ROOT}/operator/.gradle/gradle.properties"))
 (deny file-test-existence (subpath "{ROOT}/operator/.gem/credentials"))
+(deny file-test-existence (subpath "{ROOT}/operator/.local/share/gem/credentials"))
 (deny file-test-existence (subpath "{ROOT}/operator/.terraform.d/credentials.tfrc.json"))
 (deny file-test-existence (subpath "{ROOT}/operator/.azure"))
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.aws"))
@@ -225,6 +226,7 @@
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.m2/settings-security.xml"))
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.gradle/gradle.properties"))
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.gem/credentials"))
+(deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.local/share/gem/credentials"))
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.terraform.d/credentials.tfrc.json"))
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/.azure"))
 
