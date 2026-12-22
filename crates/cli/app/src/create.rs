@@ -443,14 +443,13 @@ impl Settings {
                 _ => None,
             })
             .unwrap_or_default();
-        let sources = HostSources::new(&self.host, path, &process_env);
         egress.retain(|name, route| {
             let holds =
                 |key: &str| input_condition(route.get(key)?, &profile.table, &merged.declarations);
             // A run leaves out an optional route with no key here, so no step asks for one
             holds("when") != Some(false)
                 && (holds(OPTIONAL) != Some(true)
-                    || names_key(name, route, |variable| sources.env(variable)))
+                    || names_key(name, route, |variable| self.host.variable(variable)))
         });
         Ok(Draft {
             profile,
