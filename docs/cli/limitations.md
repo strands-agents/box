@@ -310,13 +310,16 @@ opens:
 - **The sign-in of your vault stays out, with two gaps.** With a
   [plugin](plugins.md) in the profile, `box` leaves out a server that reads or sets
   a variable that the plugin keeps from the agent, such as `OP_SERVICE_ACCOUNT_TOKEN`, and a server
-  whose settings hold your value of it: the `env` or the arguments of a local server, and a
+  whose settings hold your value of it: the `env` of a local server, its variable names
+  included, its arguments, its `command`, and another setting of it, such as `cwd` or `url`, and a
   header, the URL, or another setting of a remote server. The agent's copy of that server's
-  settings loses each setting that holds the value, and a remote server whose URL holds it isn't
-  in the copy. `box` also leaves out a remote server that takes its key from another variable
-  with that value. `box` finds the value as you wrote it and in percent-encoded form, such as
-  `%2F` for `/` in a URL. `box` doesn't look for that value in the `command` or another setting of a
-  local server, so don't paste one there. And a server that the box saved with such a setting
+  settings loses each setting that holds the value, and a server whose URL holds it isn't in the
+  copy. `box` also leaves out a remote server that takes its key from another variable with that
+  value. `box` finds the value as you wrote it, in percent-encoded form, such as `%2F` for `/` in a
+  URL, and in base64, such as the `user:password` of an `Authorization: Basic` header or a query
+  value. It doesn't find the value encoded twice, such as `%252F`, written with a JSON backslash, such as `\/`,
+  with `+` for a space, or split across two settings, so don't paste one there in another form.
+  And a server that the box saved with such a setting
   before you listed the plugin keeps it. `box` reports the saved settings as different, except
   when no server is left to import into them. To drop the setting, follow the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
