@@ -7,6 +7,7 @@ use strands_shell::os::{HttpRequest, HttpResponse};
 
 use crate::run::broker::shell::EgressRouting;
 
+mod failure;
 mod tunnel;
 
 #[cfg(test)]
@@ -69,6 +70,7 @@ async fn send(egress: &EgressRouting, req: HttpRequest) -> io::Result<HttpRespon
     {
         return tunnel::send(egress, method, &url, req).await;
     }
+    let authority = authority_of(&req.url);
     let mut request = gateway_client(egress)?.request(method, &req.url);
     for (name, value) in &req.headers {
         request = request.header(name.as_str(), value.as_str());
@@ -79,11 +81,28 @@ async fn send(egress: &EgressRouting, req: HttpRequest) -> io::Result<HttpRespon
     if let Some(body) = req.body {
         request = request.body(body);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))?;
-    shell_response(response.into(), req.max_response).await
+    let response = request.send().await.map_err(|error| {
+        let step = if error.is_connect() {
+            failure::Step::Connect
+        } else {
+            failure::Step::Request
+        };
+        let category = failure::category_of(&error);
+        failure::transport(step, &authority, category, error)
+    })?;
+    shell_response(response.into(), req.max_response, &authority).await
+}
+
+/// The `host:port` a URL names, for a failure message; the URL as given when it names none.
+fn authority_of(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => match (parsed.host(), parsed.port_or_known_default()) {
+            (Some(url::Host::Ipv6(address)), Some(port)) => format!("[{address}]:{port}"),
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            _ => "the requested URL".to_string(),
+        },
+        Err(_) => "the requested URL".to_string(),
+    }
 }
 
 /// Whether `req` carries an empty body that no header states the length of.
@@ -99,13 +118,14 @@ fn needs_zero_length(req: &HttpRequest) -> bool {
 async fn shell_response<B>(
     response: hyper::Response<B>,
     max_response: usize,
+    authority: &str,
 ) -> io::Result<HttpResponse>
 where
     B: hyper::body::Body<Data = bytes::Bytes>,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + Send + Sync + 'static,
 {
     if let Some(kind) = gateway_error_kind(response.headers()) {
-        return Err(read_gateway_error(kind, response.into_body()).await);
+        return Err(read_gateway_error(kind, response.into_body(), authority).await);
     }
     let status = response.status();
     let version = match response.version() {
@@ -118,7 +138,7 @@ where
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_string()))
         .collect();
-    let body = read_body(response.into_body(), max_response).await?;
+    let body = read_body(response.into_body(), max_response, authority).await?;
     Ok(HttpResponse {
         status: status.as_u16(),
         headers,
@@ -143,7 +163,7 @@ fn gateway_error_kind(headers: &hyper::HeaderMap) -> Option<io::ErrorKind> {
 const MAX_GATEWAY_ERROR: usize = 16 * 1024;
 
 /// The `kind` error a gateway-originated `body` states, read to `MAX_GATEWAY_ERROR` bytes at most.
-async fn read_gateway_error<B>(kind: io::ErrorKind, body: B) -> io::Error
+async fn read_gateway_error<B>(kind: io::ErrorKind, body: B, authority: &str) -> io::Error
 where
     B: hyper::body::Body<Data = bytes::Bytes>,
 {
@@ -158,23 +178,31 @@ where
             read.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
     }
-    gateway_error(kind, &String::from_utf8_lossy(&read))
+    gateway_error(kind, &String::from_utf8_lossy(&read), authority)
 }
 
 /// Read `body`, refusing one longer than `limit` bytes when `limit` is not zero.
-async fn read_body<B>(body: B, limit: usize) -> io::Result<Vec<u8>>
+async fn read_body<B>(body: B, limit: usize, authority: &str) -> io::Result<Vec<u8>>
 where
     B: hyper::body::Body<Data = bytes::Bytes>,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + Send + Sync + 'static,
 {
     use http_body_util::BodyExt as _;
     let mut body = std::pin::pin!(body);
     let mut read = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| io::Error::other(error.to_string()))?;
+        let frame = frame.map_err(|error| {
+            let category = failure::body_category(&error);
+            failure::transport(failure::Step::Body, authority, category, error)
+        })?;
         if let Ok(chunk) = frame.into_data() {
             if limit > 0 && read.len() + chunk.len() > limit {
-                return Err(io::Error::other("response body too large"));
+                let category = egress_gateway::FailureCategory::ResponseTooLarge;
+                return Err(io::Error::other(failure::message(
+                    failure::Step::Body,
+                    category,
+                    authority,
+                )));
             }
             read.extend_from_slice(&chunk);
         }
@@ -182,13 +210,13 @@ where
     Ok(read)
 }
 
-/// The `kind` error a gateway-originated `body` states, as the workload reads it.
-fn gateway_error(kind: io::ErrorKind, body: &str) -> io::Error {
-    let fallback = if kind == io::ErrorKind::PermissionDenied {
-        "the egress gateway refused this request"
-    } else {
-        "the egress gateway could not complete this request"
-    };
+/// The `kind` error a gateway-originated `body` states, as the workload reads it: a refusal keeps
+/// the policy's own words, and a failure becomes the template for the category it names.
+fn gateway_error(kind: io::ErrorKind, body: &str, authority: &str) -> io::Error {
+    if kind != io::ErrorKind::PermissionDenied {
+        return failure::reported(failure::Step::Gateway, body, authority);
+    }
+    let fallback = "the egress gateway refused this request";
     let reason = body
         .lines()
         .map(str::trim)
