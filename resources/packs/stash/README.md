@@ -26,7 +26,7 @@ reaches the tools of every mount, with the credentials of their sources.
   @id("stash_only_my_mount")
   forbid (principal, action == Box::Action::"shell:spawn", resource)
   when {
-    context.input.program == "stash" &&
+    (context.input.program == "stash" || context.input.program_path like "*/stash") &&
     !(context.input.command like "stash search my-mount *" ||
       context.input.command == "stash status my-mount" ||
       context.input.command == "stash tool list my-mount" ||
@@ -36,5 +36,10 @@ reaches the tools of every mount, with the credentials of their sources.
       context.input.command like "stash hook --name my-mount *")
   };
   ```
+
+  The rule names `stash` by `program`, the first word of the command, and by `program_path`, the
+  file that runs. So it also applies when the command names a file called `stash` by its path.
+  When the `stash` on your `PATH` is a link to a file with another name, which an npm install can
+  be, compare that file's path as well.
 
 - This pack supports only the `stash` CLI, not the MCP server of `stash`.
