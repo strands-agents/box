@@ -172,7 +172,7 @@ fn with_the_switch_a_protected_object_a_refused_path_and_an_outside_path_stay_re
         .expect("the refused fixture")
         .mtime();
     fixture.expect(&[
-        ("expect-ok", "not-there", &fixture.refused),
+        ("expect-deny", "not-there", &fixture.refused),
         ("expect-deny", "write", &fixture.refused),
         ("expect-deny", "utimensat-unseen", &fixture.refused),
         ("expect-deny", "write", &fixture.protected),

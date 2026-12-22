@@ -215,7 +215,7 @@
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator/Library/Application Support/Firefox") (with errno 2))
 
 ; Refused trees remain closed to content reads, writes, and execution. A lookup there answers
-; ENOENT, as an absent path does.
+; EPERM inside a tree that the workload lists, and ENOENT, as an absent path does, anywhere else.
 (deny file-read* (subpath "{ROOT}/operator/.claude"))
 (deny file-write* (subpath "{ROOT}/operator/.claude"))
 (deny file-write-data (subpath "{ROOT}/operator/.claude"))

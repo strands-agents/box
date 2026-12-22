@@ -102,8 +102,8 @@ pub use verdict::CaseSpec;
 
 /// A denied filesystem / exec / egress operation surfaces one of these markers.
 /// Linux: a denied read of an absent operator path is ENOENT; a seccomp/namespace
-/// refusal is EPERM. macOS (Seatbelt) refusals surface as EPERM, and a refused lookup
-/// (an ungranted path under the operator home, or a refused path) as ENOENT. The policy engine
+/// refusal is EPERM. macOS (Seatbelt) refusals surface as EPERM, and a lookup of a name that the
+/// process cannot list (under the operator home, or refused there) as ENOENT. The policy engine
 /// and egress gateway also print their own markers. Used by `assert_allow` (which
 /// requires their absence) and `assert_kernel_marker`; on its own a marker is not a
 /// deny — `No such file or directory` is also what a wrong interpreter prints.

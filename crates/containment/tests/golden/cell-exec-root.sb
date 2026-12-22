@@ -133,7 +133,7 @@
 (allow file-test-existence (subpath "{ROOT}/tools"))
 
 ; Refused trees remain closed to content reads, writes, and execution. A lookup there answers
-; ENOENT, as an absent path does.
+; EPERM inside a tree that the workload lists, and ENOENT, as an absent path does, anywhere else.
 
 
 ; Metadata and existence lookup for identity-checked files and their ancestors.

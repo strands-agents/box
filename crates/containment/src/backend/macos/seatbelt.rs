@@ -797,31 +797,45 @@ pub(crate) fn render_profile_with_streams(
     }
 
     // Each refused tree or file keeps every spelling, its data-volume twin included, closed to
-    // content reads, writes, and execution, whether or not the path exists. A lookup there
-    // answers `NOT_THERE`.
+    // content reads, writes, and execution, whether or not the path exists. A name inside a tree that
+    // the workload lists is on that listing, so a lookup of it answers `EPERM`, and git keeps a
+    // tracked file that it may not read. A lookup of any other name answers `NOT_THERE`.
+    let listed = |name: &std::path::Path| {
+        config.authorizations().iter().any(|granted| {
+            granted.scope == Scope::Root
+                && matches!(granted.operation, Operation::Read | Operation::List)
+                && name.starts_with(&granted.resolved)
+        })
+    };
     for refused in config.refusals() {
         let filter = if refused.scope == Scope::File {
             "literal"
         } else {
             "subpath"
         };
-        let mut spellings: Vec<std::path::PathBuf> = Vec::new();
-        for path in refused.reachable_paths() {
-            let twin = data_volume_spelling(&path);
-            for spelling in std::iter::once(path).chain(twin) {
-                if !spellings.contains(&spelling) {
-                    spellings.push(spelling);
+        // A refused link has two names, its own and its target's, and each answers for itself.
+        let mut spellings: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for name in refused.reachable_paths() {
+            let answer = if listed(&name) {
+                String::new()
+            } else {
+                format!(" {NOT_THERE}")
+            };
+            let twin = data_volume_spelling(&name);
+            for spelling in std::iter::once(name).chain(twin) {
+                if !spellings.iter().any(|(known, _)| *known == spelling) {
+                    spellings.push((spelling, answer.clone()));
                 }
             }
         }
-        for spelling in spellings {
+        for (spelling, answer) in spellings {
             let path = escaped(&spelling)?;
             cells.entry(DENY_REFUSED).or_default().push_str(&format!(
                 "(deny file-read* ({filter} \"{path}\"))\n\
                  (deny file-write* ({filter} \"{path}\"))\n\
                  {}(deny file-read-data ({filter} \"{path}\"))\n\
                  (deny file-read-metadata ({filter} \"{path}\"))\n\
-                 (deny file-test-existence ({filter} \"{path}\") {NOT_THERE})\n\
+                 (deny file-test-existence ({filter} \"{path}\"){answer})\n\
                  (deny process-exec ({filter} \"{path}\"))\n\
                  (deny file-map-executable ({filter} \"{path}\"))\n\
                  (deny network-bind ({filter} \"{path}\"))\n\
@@ -3105,14 +3119,9 @@ mod tests {
                 "process-exec",
                 "file-map-executable",
             ] {
-                let errno = if operation == "file-test-existence" {
-                    " (with errno 2)"
-                } else {
-                    ""
-                };
                 assert!(
                     profile.contains(&format!(
-                        "(deny {operation} (subpath \"{}\"){errno})",
+                        "(deny {operation} (subpath \"{}\"))",
                         refused.display()
                     )),
                     "the {operation} refusal must remain: {profile}"

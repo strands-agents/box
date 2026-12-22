@@ -3855,13 +3855,9 @@ fn a_file_refusal_renders_a_deny_on_the_literal_whether_or_not_it_exists() {
             "process-exec",
             "file-map-executable",
         ] {
-            let errno = if operation == "file-test-existence" {
-                " (with errno 2)"
-            } else {
-                ""
-            };
+            // The home is a tree that the workload lists, so a lookup answers `EPERM`.
             assert!(
-                rules.contains(&format!("(deny {operation} (literal \"{path}\"){errno})")),
+                rules.contains(&format!("(deny {operation} (literal \"{path}\"))")),
                 "a file refusal denies {operation} on the literal: {rules}"
             );
         }
