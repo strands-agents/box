@@ -168,10 +168,16 @@ fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
         "a clean name passes policy and fails only at resolution: {clean}"
     );
 
+    // An unasked entry reads unanswered, so `require_answer` refuses this name as well as
+    // `no_exfil`, and the record names one of the two forbids.
     let skipped = probe(&box_, "c2vjcmv0.exfil.invalid");
+    let refusing = rules(&box_.root());
     assert!(
-        skipped.contains("status=403") && rules(&box_.root()).contains(&"no_exfil".into()),
-        "{skipped}"
+        skipped.contains("status=403")
+            && refusing
+                .last()
+                .is_some_and(|rule| ["no_exfil", "require_answer"].contains(&rule.as_str())),
+        "a forbid refuses the name: {refusing:?} {skipped}"
     );
     assert_eq!(
         helper.asked(),
