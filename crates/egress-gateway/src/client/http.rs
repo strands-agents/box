@@ -798,14 +798,20 @@ mod tests {
     }
 
     /// The category an exchange is named by depends on how the upstream ended it: closing before
-    /// a whole head is `closed-without-reply`, a head too large is `response-too-large`, and text
-    /// that is not HTTP is `could-not-complete`. None of them carries the upstream's bytes.
+    /// a whole head is `closed-without-reply`, a head too large or with too many headers is
+    /// `response-too-large`, and text that is not HTTP is `could-not-complete`.
     #[test]
     fn an_exchange_that_ends_without_a_response_is_named_by_how_it_ended() {
         let mut oversized = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
         oversized.extend(std::iter::repeat_n(b'a', 2 * MAX_HEAD_BYTES));
         oversized.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for n in 0..100 {
+            many.extend_from_slice(format!("X-{n}: v\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"Content-Length: 0\r\n\r\n");
         for (response, category) in [
+            (&many[..], FailureCategory::ResponseTooLarge),
             (&b""[..], FailureCategory::ClosedWithoutReply),
             (b"HTTP/1.1 5", FailureCategory::ClosedWithoutReply),
             (

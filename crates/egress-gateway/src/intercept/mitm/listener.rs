@@ -1217,7 +1217,8 @@ mod tests {
             listener.local_addr().unwrap().port()
         };
         let refusing = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        // A broadcast address fails at once without a reply, as an unroutable one does.
+        // A broadcast address fails at once without a reply, as an unroutable one does: Linux
+        // names it unreachable, and another platform may name it differently, but never refused.
         let unroutable = IpAddr::V4(Ipv4Addr::BROADCAST);
         let shared = state(AddressPolicy::permit_all());
         let named = |ips: Vec<IpAddr>| match open_upstream(
@@ -1242,7 +1243,8 @@ mod tests {
         );
     }
 
-    /// A host whose every address is unroutable is named `unreachable`, and a pinned list with no
+    /// A host whose every address is unroutable is never named as refusing (on Linux it is
+    /// `unreachable`), and a pinned list with no
     /// address, which the resolver never returns, still fails closed as `could-not-complete`.
     #[test]
     fn an_unroutable_host_and_an_empty_address_list_fail_closed() {
@@ -1258,10 +1260,12 @@ mod tests {
             Err(OpenUpstreamError::Denied(error)) => panic!("denied: {error}"),
         };
         let unroutable = IpAddr::V4(Ipv4Addr::BROADCAST);
-        assert_eq!(
-            named(vec![unroutable, unroutable]),
-            FailureCategory::Unreachable
-        );
+        let all_unroutable = named(vec![unroutable, unroutable]);
+        // Linux rejects a TCP connect to a broadcast route with ENETUNREACH; BSD-derived stacks
+        // may answer EACCES instead, which is `could-not-complete`.
+        #[cfg(target_os = "linux")]
+        assert_eq!(all_unroutable, FailureCategory::Unreachable);
+        assert_ne!(all_unroutable, FailureCategory::Refused);
         assert_eq!(named(Vec::new()), FailureCategory::CouldNotComplete);
     }
 

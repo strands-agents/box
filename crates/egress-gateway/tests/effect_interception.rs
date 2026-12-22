@@ -2226,6 +2226,35 @@ fn an_upstream_body_that_stops_before_its_length_is_named_as_dropped() {
     );
 }
 
+/// The same checked body, when the upstream sends its head and then nothing, is `timed-out` once
+/// the read deadline passes, not a drop: the reply did not stop, it never came.
+#[test]
+fn an_upstream_body_that_never_arrives_is_named_as_timed_out() {
+    let host = "stalled-body.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), "stalled-secret");
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        upstream_read_deadline: Duration::from_millis(500),
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        controls,
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(5));
+    client.send_request("GET", "/data", &[("Authorization", &authorization)], b"");
+    sender
+        .send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Encoding: gzip\r\n\r\n".to_vec())
+        .unwrap();
+    let response = client.read_response();
+    assert_gateway_failure(&response, FailureCategory::TimedOut, "upstream body");
+    drop(sender);
+}
+
 /// An upstream that never replies: the read deadline ends the exchange, the request outcome
 /// records the delivered bytes with no status, and no release follows.
 #[test]

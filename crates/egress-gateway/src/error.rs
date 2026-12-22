@@ -360,7 +360,7 @@ mod tests {
     }
 
     /// A classified error takes its status from the error it wraps and its category from the
-    /// outermost classification, so classifying twice never loses the later, closer name.
+    /// outermost classification, so a later classification replaces an earlier one.
     #[test]
     fn a_classification_wraps_status_and_outermost_category() {
         let limit = ProxyError::ResponseLimit("x".into()).classified(FailureCategory::TimedOut);
@@ -385,6 +385,20 @@ mod tests {
                 FailureCategory::CouldNotComplete,
                 "{error}"
             );
+        }
+    }
+
+    /// A body that stops part way is a drop unless it ran out of time, whichever category the
+    /// error alone would name; the gateway and the Shell's kernel share this one rule.
+    #[test]
+    fn a_body_that_stops_is_a_drop_unless_it_timed_out() {
+        for &category in FailureCategory::ALL {
+            let expected = if category == FailureCategory::TimedOut {
+                FailureCategory::TimedOut
+            } else {
+                FailureCategory::DroppedMidResponse
+            };
+            assert_eq!(category.mid_body(), expected, "{category:?}");
         }
     }
 
