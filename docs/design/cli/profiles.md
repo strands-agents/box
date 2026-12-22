@@ -449,14 +449,16 @@ An agent pack lists the host files that hold its agent's MCP servers in `[[mcp-s
 [profile-language.md](profile-language.md#mcp-servers) states the row. `mcp::detect` does the
 work in this order:
 
-1. **Read.** Each row's `file` is JSON or TOML, as its `kind` says. `box` follows the `key` list to a
+1. **Read.** Each row's `file`, or each of its `files`, is JSON, JSON with comments, or TOML, as
+   its `kind` says. `box` follows the `key` list to a
    table of servers by name. A missing file or key gives no servers. A file that fails the source
    check, or that is, holds, or lies in a `reads` or `deny` path of a declared secret source, or
    that does not parse, is not read, and the report names it with the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
-   retains the original fields, except when a final stdio declaration matches its command's
+   retains the original fields, except in a row with `types` (step 2) and when a final stdio
+   declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
    the `variable-names` role, so the agent cannot read their keys. The entry also loses `env` and those fields when its
@@ -466,7 +468,12 @@ work in this order:
 2. **Check each server.** `box` reads `type`, `command`, `args`, `env`, `url`, `enabled`,
    `disabled`, and each field the row's `env-var-locations` gives a role. Every other field passes
    through: it stays in the agent's configuration, `box.toml` never holds it, and it keeps no
-   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)). An
+   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)). A row
+   with `types` differs: `mcp::Shape` reads the agent's own names, the agent's copy holds only what
+   `box` reads and what `keep` lists, and an entry is skipped for a `type` that `types` lacks, a
+   `cwd`, a variable form that `box` does not fill in, or the name of an inner table of `keys`, and
+   when it is a setting and no server
+   ([an agent with its own server shape](../../cli/packs-reference.md#an-agent-with-its-own-server-shape)). An
    explicit `type` of `stdio` or `http` wins, else `command` means stdio and `url` means http. A
    server with `enabled = false` or `disabled = true`, or with a field of the other transport
    (`url` on stdio, `command`, `args`, or `env` on http), is skipped. A field with a local role on a remote server also
@@ -554,7 +561,7 @@ work in this order:
    `mcp::keys` reads each variable that a field with a role names
    ([profile-language.md](profile-language.md#mcp-servers) lists the roles). A
    `header-references` value with no variable is left to the agent, which sends it as on the
-   host ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
+   host, except in a row with `types`, whose copy leaves it out ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
    is not checked because it never becomes `secret.header`. Header names that carry a variable
    must be RFC 7230 tokens, the rule Core checks `secret.header` by: letters, digits, and
    `` !#$%&'*+-.^_`|~ ``, and not empty. A

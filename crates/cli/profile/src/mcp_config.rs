@@ -1,5 +1,6 @@
 //! The MCP section imported into the agent's configuration when absent.
 
+use std::borrow::Cow;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -26,6 +27,10 @@ pub struct Target {
 pub struct Config {
     pub target: Target,
     pub(crate) servers: Map<String, Value>,
+    /// The keys in the section that hold the row's other tables, each a section of its own.
+    pub(crate) inner: Vec<String>,
+    /// The target can hold comments and trailing commas, as the row's `kind = "jsonc"` says.
+    pub(crate) jsonc: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +79,23 @@ impl Config {
         }
     }
 
+    /// `text`, the target's, without the comments and trailing commas that its format allows.
+    fn plain<'a>(&self, text: &'a str) -> Result<Cow<'a, str>, String> {
+        if self.jsonc {
+            crate::jsonc::to_json(text).map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(text))
+        }
+    }
+
     fn insert(&self, text: &str) -> Result<Option<String>, Error> {
         match self.target.kind {
             Format::Json => {
-                let mut document: Map<String, Value> =
-                    serde_json::from_str(text).map_err(|_| {
+                let mut document: Map<String, Value> = self
+                    .plain(text)
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .ok_or_else(|| {
                         self.invalid(
                             "the target is not a JSON object; repair it or disable MCP import",
                         )
@@ -149,9 +166,8 @@ impl Config {
 
     fn compare(&self, text: &str) -> Result<Import, Error> {
         let document = self
-            .target
-            .kind
-            .parse(text)
+            .plain(text)
+            .and_then(|text| self.target.kind.parse(&text))
             .map_err(|_| self.invalid("the saved MCP section cannot be compared"))?;
         let mut section = &document;
         for key in &self.target.key {
@@ -177,7 +193,7 @@ impl Config {
             }
         }
         for name in saved.keys() {
-            if !self.servers.contains_key(name) {
+            if !self.servers.contains_key(name) && !self.inner.contains(name) {
                 extra.push(name.clone());
             }
         }
@@ -407,6 +423,74 @@ mod tests {
                 "docs": {"url": "https://docs.example.com"}
             }))
             .unwrap(),
+            inner: Vec::new(),
+            jsonc: false,
+        }
+    }
+
+    /// **A comment in the agent's own copy stops no run** when the agent takes comments there: the
+    /// saved section still compares, and a missing one still comes in.
+    #[test]
+    fn a_comment_in_a_jsonc_target_stops_no_import() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("storage")).unwrap();
+        let mut config = config(root.path(), Format::Json);
+        config.jsonc = true;
+        let saved = r#"{
+            // mine
+            "servers": {"docs": {"url": "https://docs.example.com",},},
+        }"#;
+        std::fs::write(&config.target.path, saved).unwrap();
+        let import = || config.copy_if_absent(root.path(), root.path()).unwrap();
+        let written = || std::fs::read_to_string(&config.target.path).unwrap();
+        assert_eq!(import(), Import::Kept);
+        assert_eq!(written(), saved, "a kept section is not written again");
+        std::fs::write(&config.target.path, "{\"theme\": \"dark\", // mine\n}").unwrap();
+        assert_eq!(import(), Import::Imported);
+        assert_eq!(
+            serde_json::from_str::<Value>(&written()).unwrap(),
+            serde_json::json!({
+                "theme": "dark",
+                "servers": {"docs": {"url": "https://docs.example.com"}},
+            })
+        );
+    }
+
+    /// **A section that holds another import's section compares only its own servers**, so a table
+    /// of servers and the table inside it each stay kept on the next run.
+    #[test]
+    fn a_section_that_holds_another_imports_section_is_kept_on_the_next_run() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("storage")).unwrap();
+        let mut outer = config(root.path(), Format::Json);
+        outer.target.key = vec!["mcp".into()];
+        outer.inner = vec!["servers".into()];
+        let mut inner = config(root.path(), Format::Json);
+        inner.target.key = vec!["mcp".into(), "servers".into()];
+        inner.servers = serde_json::from_value(serde_json::json!({
+            "current": {"url": "https://current.example.com"}
+        }))
+        .unwrap();
+        for config in [&outer, &inner] {
+            assert_eq!(
+                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                Import::Imported
+            );
+        }
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&outer.target.path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"mcp": {
+                "docs": {"url": "https://docs.example.com"},
+                "servers": {"current": {"url": "https://current.example.com"}},
+            }})
+        );
+        for config in [&outer, &inner] {
+            assert_eq!(
+                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                Import::Kept
+            );
         }
     }
 

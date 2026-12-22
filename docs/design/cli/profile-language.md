@@ -1244,9 +1244,10 @@ value = "${{ box }}/bin/bash"
   not hold writes nothing, and the copy keeps whatever value it has there, so a value an earlier
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
 - **JSON** is written back with two-space indentation and its key order. A JSON file with comments
-  does not parse, so it stops the run. **TOML** keeps its comments and layout when `set` rewrites a
-  copy. A new table gets its own header, except inside an inline table, where it is an inline table
-  too.
+  does not parse, so it stops the run, unless `kind = "jsonc"`: `jsonc::to_json` blanks the comments
+  and trailing commas of the host file and of the copy first, and an error keeps its line and column. **TOML** keeps
+  its comments and layout when `set` rewrites a copy. A new table gets its own header, except inside
+  an inline table, where it is an inline table too.
 
 #### `fill`
 
@@ -1443,7 +1444,18 @@ them when it merges the file:
   `NAME:-default` reference uses its literal fallback only when `NAME` is unset. A
   `variable-names` entry with a `source` other than `null` or `"local"`, or an unknown field, is
   refused, and an unset name is omitted before the value checks.
-- Rows that share a `target` need the same `kind`, and keys where neither is inside the other. A
+- `mcp::Shape` holds what the row says of how the harness writes a server. `kind = "jsonc"` parses
+  with `jsonc::to_json`. A row with `types` reads an entry through `Shape::generic`, which renames
+  its `fields` and splits a `command` list, so the generic checks see box's own names. `Shape::copy`
+  writes the agent's copy from the same entry: the harness's names, the settings in `keep`, and only
+  references in `env` and headers. It starts from nothing, so a setting that the harness adds later
+  stays out of the copy until the pack lists it, and `Shape::left_out` names it. `Shape::unread`
+  skips a server whose values the harness reads in a way box does not.
+- A row with `files` and `keys` is one `mcp::Source` for each file and table, in the order that the
+  harness reads them. `Source::inner` names a table that lies inside another of the row's tables,
+  such as `mcp.servers` inside `mcp`: each table compares only its own servers in the agent's copy,
+  and a server that has the inner table's name is skipped, because one file cannot hold both.
+- Rows that share a `target` need the same `kind`, and no row's section may hold another row's. A
   section below the top level that is empty counts as absent, because an agent can write an empty
   one itself, such as Claude Code's default project entry.
 
@@ -1468,9 +1480,8 @@ so the error names the pack. A row reads no file that the `[[storage.files]]` so
 refuses. `box` removes `[[mcp-servers]]` before Box Core reads the config. [profiles.md](profiles.md#mcp-servers)
 states how a server becomes an `[mcp.<name>]` table, and each skip reason.
 
-The reader is generic: `box` knows the MCP fields and the roles, not a harness. The code has one reader seam
-(`mcp::Reader`) with one variant. A pack key that selects another reader comes with the first
-reader that needs code.
+The reader is generic: `box` knows the MCP fields, the roles, and the keys of a row's shape, not a
+harness.
 
 Each target receives entries from the same parsed source snapshot used for detection.
 Later source rows win by server name before output is built, including the target of the winning

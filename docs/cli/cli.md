@@ -282,7 +282,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `parts` | `what` (`keeps`, `drops`, `missing`, `sets`, or `fills`), `target`, and `names` (a list with each name as a list of keys, as in a `keep` entry, such as `[["env", "GITHUB_TOKEN"], ["model"]]`). |
 | `mcp.unstarted` | `server` and `reason` of each `no permit to start MCP server` line. |
 | `mcp.servers` | `server`, `file`, and `detail` (the end of the `mcp` line, such as `, with the key in GITHUB_TOKEN`, or empty). |
-| `mcp.dropped` | `variable`, `server`, `file`, and `reason` of each variable that an MCP server goes without. |
+| `mcp.dropped` | `variable`, `server`, `file`, and `reason` of each variable that an MCP server goes without, and of each setting that the agent's copy of a server leaves out. |
 | `mcp.unchecked` | `variable`, `server`, and `file` of each `did not check` line: a variable of a declared MCP server whose value opens as options do, which `box` doesn't read. |
 | `mcp.path_dropped` | The text after `dropped` for each folder on your `PATH` that isn't a full path. |
 | `mcp.skipped` | `server`, `file`, and `reason` of each `no automatic MCP declaration for` line. |

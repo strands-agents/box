@@ -9,6 +9,7 @@ pub mod files;
 pub mod fixtures;
 pub mod host;
 mod install_layout;
+mod jsonc;
 pub mod lang;
 pub mod locate;
 pub mod mcp;
