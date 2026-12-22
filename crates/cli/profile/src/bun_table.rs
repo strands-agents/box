@@ -505,9 +505,11 @@ pub mod fixture {
     }
 
     /// Append to the ELF file `bytes` a string table, a dynamic section that names each of
-    /// `needed`, and two program headers, a load segment of the whole file at address 0 and the
-    /// dynamic segment, and point the file's header at them.
+    /// `needed`, and two program headers, a load segment of the whole file at an address other than
+    /// 0 and the dynamic segment, and point the file's header at them.
     fn link(bytes: &mut Vec<u8>, needed: &[&str]) {
+        // so that `DT_STRTAB`, an address, differs from the string table's offset in the file
+        const LOAD_ADDRESS: usize = 0x40_0000;
         let strings = bytes.len();
         bytes.push(0);
         let mut names = Vec::new();
@@ -521,14 +523,15 @@ pub mod fixture {
         for name in names {
             bytes.extend(entry(1, name));
         }
-        bytes.extend(entry(5, strings));
+        bytes.extend(entry(5, LOAD_ADDRESS + strings));
         bytes.extend(entry(0, 0));
         let dynamic_size = bytes.len() - dynamic;
         let headers = bytes.len();
         let segment = |kind: u32, offset: usize, size: usize| {
             let mut header = [kind, 0].map(u32::to_le_bytes).concat();
+            let address = LOAD_ADDRESS + offset;
             header.extend(
-                [offset, offset, offset, size, size, 8]
+                [offset, address, address, size, size, 8]
                     .map(|value| (value as u64).to_le_bytes())
                     .concat(),
             );
