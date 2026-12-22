@@ -276,6 +276,15 @@ After a WebSocket opens, the same value is also its idle limit. The gateway ends
 when no byte moves in either direction for that long, and each byte starts the wait again.
 `box.toml` exposes no key for it.
 
+`mcp_servers` pairs a route with a server name. A route is a host, optionally followed by a path
+prefix, such as `mcp.example.com/foo`. A request whose host and canonical path match a route is an
+MCP request for that server, on any port; the path prefix matches on a segment boundary, by the
+rule of a `DestinationPattern` path. The caller keeps the routes of different servers from
+overlapping. On a host that a route names, a request whose path no route claims has its body read
+whole; the gateway refuses it when the body could be JSON-RPC (it is not plain UTF-8 text, carries a
+`Content-Encoding`, starts like JSON and is not an object, or is an object with a JSON-RPC member)
+or the request is a WebSocket handshake, and otherwise treats it as a plain HTTP request.
+
 Responses stream through bounded buffers, including credentialed responses and ordinary HTTP MCP
 results. Credential controls scrub headers before release and body chunks before delivery, including
 matches across chunk boundaries. A nonempty encoded response to a credentialed request is refused.

@@ -20,7 +20,7 @@ Four parts of the box ask policy, each about its own boundary:
 - **Monty**, the Python interpreter the box runs for the agent's scripts. It asks once per file
   operation, as `fs:*`.
 - **The egress gateway.** It asks once per connection, as `net:connect`, and once per HTTP request,
-  as `http:request`. It asks `mcp:call` for MCP requests whose host matches a declared server,
+  as `http:request`. It asks `mcp:call` for MCP requests whose host and path match a declared server,
   except the protocol methods listed in the [action reference](policy/actions.md#mcp).
 - **The MCP broker.** It asks once per request to a local MCP server, as `mcp:call`. On a
   `tools/call` it asks a second time, as the tool's own generated action. At startup it asks once

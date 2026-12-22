@@ -352,7 +352,7 @@ to the server in both modes.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `type` | string | required | `"http"`. |
-| `destinations` | string array | required | Destinations for MCP identification and optional credential routing. Entries accept a host, `host:port`, or a host with a path prefix. A `*.` wildcard entry is refused, because MCP identification uses the explicit host; see [remote destination matching](#remote-destination-matching). |
+| `destinations` | string array | required | Destinations for MCP identification and optional credential routing. Entries accept a host, `host:port`, or either one followed by a path prefix, such as `mcp.example.com/foo`. A request belongs to this server when its host matches an entry and its path falls under the entry's path prefix. A `*.` wildcard entry and a path that contains `*` are refused. Two servers on one host need path prefixes where neither covers the other; see [remote destination matching](#remote-destination-matching). |
 | `secret.ref` | string | none | The credential the gateway attaches to each request to the server: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the AWS default credential chain, `credsd://NAME` for a credential in the credentials daemon ([credential sources](egress.md#credential-sources)), or a reference in a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares. |
 | `secret.type` | string | `aws`, with a warning | For a `credsd://` reference only: `aws` signs each request with SigV4, and `token` attaches the credential's access token. See [Credential sources](egress.md#credential-sources). |
 | `secret.env` | string or string array | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload, or a list of variables that each hold it. Required for a reference in a declared scheme. |
@@ -371,33 +371,64 @@ a placeholder in `NAME`, and the gateway swaps in the real value on each request
 
 ### Catalog discovery
 
-Box keeps separate tool descriptions for each HTTP address and MCP session. The harness must
-list tools at the same address and session it uses to call them. A list from `/status` cannot
-change how Box checks calls to `/mcp`, even when both paths share a configured host. Existing
-`destinations` entries need no changes.
+Box keeps a separate tool list for each HTTP address and MCP session. The harness must list tools
+at the same address and session it uses to call them. The address includes the HTTP method,
+scheme, host, port, path, and query. If the harness changes that address or its `Mcp-Session-Id`,
+it must list tools there before calling them.
 
-The address includes the HTTP method, scheme, host, port, path, and query. If the harness changes
-that address or its `Mcp-Session-Id`, it must list tools there before calling them.
+Every address and session of one server must describe each tool the same way, because policy
+types a tool's arguments and output with one schema. Two addresses can list different tools. When
+a new list describes a tool another way, with a different `inputSchema` or `outputSchema`, Box uses
+the new list. Box drops each other list of that server that describes a tool another way, and
+refuses calls from those addresses and sessions until they list tools again. A list that
+describes a tool in a new way always becomes current, so a server can keep changing its tools.
+Box takes back a way it dropped at most 16 times for each server in one run, as when two versions
+of a server take turns. After that, Box refuses each list that would bring one back and drop
+another list, and keeps the lists it has. Box remembers the last 4,096 ways one server described
+a single tool when its lists disagreed, and forgets the oldest first. A 100-tool server that
+changes every tool in each version is remembered for about its last 40 versions; going back to
+an older version counts as a new way.
+
+To run two servers that describe one tool in different ways on one host, declare each as its own
+`[mcp.<name>]` table with its own path prefix. Each table is its own server, so its tools get their
+own policy namespace, such as `foo::Action::"echo"` and `bar::Action::"echo"`.
 
 ### Remote destination matching
 
-For MCP policy, Box compares the request's host with the explicit host in each `destinations`
-entry. Hostname comparison ignores letter case and trailing dots. IP literals match by their
-parsed address. Box does not use DNS results to treat different hostnames, or a hostname and an
-IP address, as the same MCP server.
+For MCP policy, Box compares the request's host and path with each `destinations` entry. The host
+must match the entry's explicit host. Hostname comparison ignores letter case and trailing dots. IP
+literals match by their parsed address. Box does not use DNS results to treat different hostnames,
+or a hostname and an IP address, as the same MCP server.
+
+An entry with a path prefix claims only requests under that prefix, on a segment boundary: `/foo`
+claims `/foo` and `/foo/mcp`, but not `/foobar`, and `/foo/` claims `/foo/mcp` but not `/foo`. An
+entry with no path claims every path on its host. Box compares the path the gateway forwards, after
+it decodes unreserved percent-escapes and removes `.` and `..` segments, so `/x/../foo/mcp` belongs
+to the server that claims `/foo`. Path comparison is case-sensitive. A request to the host whose
+path no entry claims belongs to no server, so no server's rules can decide an MCP request there.
+Box refuses such a request when its body could be JSON-RPC: an MCP request such as `tools/call`, a
+JSON array, a JSON object with a JSON-RPC member such as `id` or `method`, JSON Box cannot parse, a
+body that is not UTF-8 text, or a body with a `Content-Encoding`. It also refuses a WebSocket
+handshake there, and a body over the read limit, because Box reads the whole body to decide.
+Network and HTTP policy alone decide any other request, such as a `GET` with no body, a form, or an
+OAuth client registration.
 
 Write each host as a connection names it: ASCII letters, digits, `.`, `-`, and `_`, with no empty
 label. Write an internationalized name in its punycode form, such as `xn--bcher-kva.example`. A
 remote MCP server's destination may not be a `*.` wildcard, because MCP identification uses the
 exact host. The loader refuses each of these, because no request could enter MCP checks for it.
-The loader removes a trailing dot, so `mcp.example.com.` loads as `mcp.example.com`. Two server
-tables that name `mcp.example.com` and `mcp.example.com.` name one host, and the loader refuses
-the pair. The loader also refuses an egress backend whose `url` host is a remote MCP
+The loader removes a trailing dot, so `mcp.example.com.` loads as `mcp.example.com`.
+
+Two server tables may name one host only with path prefixes where neither covers the other, such
+as `mcp.example.com/foo` and `mcp.example.com/bar`. The loader refuses two tables on one host when
+one names no path, or when one path prefix covers the other, such as `/foo` and `/foo/bar`, because
+a request would belong to both. Two tables that name `mcp.example.com` and `mcp.example.com.`
+name one host. The loader also refuses an egress backend whose `url` host is a remote MCP
 server's host, because the gateway dials a backend directly and would skip the server's
 `mcp:call` decisions.
 
-MCP matching ignores an entry's port and path. A request to the matching host enters MCP checks
-on any port and path that network and HTTP policy permit.
+MCP matching ignores an entry's port. A request to the matching host and path enters MCP checks on
+any port that network and HTTP policy permit.
 
 Credential routing uses the [destination patterns](egress.md#destinations), including their port
 and path rules. Attaching a credential does not establish an MCP server identity.
@@ -465,6 +496,10 @@ stops the whole run, and the error names the server.
 | `` `[mcp.<name>]` filesystem entry "<entry>" is refused: this grant reaches <path>, which the secret source `<scheme>` keeps from each workload `` | A stdio server's `filesystem` entry reaches a `reads` or `deny` path of a declared secret source. Remove the entry. See [what Box protects](config.md#what-box-protects). |
 | `` destination host "<host>" is not the spelling the gateway matches a connection against `` | A `type = "http"` destination has an empty label, a character other than an ASCII letter, a digit, `.`, `-`, or `_`, a label over 63 bytes, or a name over 253 bytes, or it ends in a number, such as `10.5`. Write an internationalized name in its punycode (`xn--`) form, and an IPv4 address as four decimal numbers, such as `10.0.0.5`. See [remote destination matching](#remote-destination-matching). |
 | `a remote MCP server destination may not be a wildcard` | A `type = "http"` destination is a `*.` pattern. Name each host of the server. |
+| `` a remote MCP server destination path may not contain `*` `` | A `type = "http"` destination's path contains `*`, such as `/*/mcp` or `/foo/*`. Write the path prefix the server answers under. |
+| `` a remote MCP server destination path "<path>" is not in the canonical form the gateway matches a request against `` | A `type = "http"` destination's path holds a `?`, a `#`, a `%` escape, or a `.` or `..` segment. Write the path as the gateway forwards it, such as `/mcp`. |
+| `` `<a>` and `<b>` both name host "<host>" on overlapping paths `` | Two `type = "http"` tables name one host, and one names no path or a path prefix that covers the other's. Give each server a path prefix that the other's doesn't cover, or put them on different hosts. See [remote destination matching](#remote-destination-matching). |
+| `` `<a>` and `<b>` both name host "<host>"; a host that names a remote MCP server may name nothing else `` | An `[egress.<name>]` route names a remote MCP server's host. Put the credential on the `[mcp.<name>]` table. |
 | `` `<entry>` re-routes to backend host "<host>", which `<name>` declares as a remote MCP server `` | An egress or MCP backend `url` names this server's host. Point the backend at another host. |
 | A backend error (more than one backend, a bad backend `url`, a signed `secret` beside a backend, or a refused backend `auth`) | A remote MCP backend follows the egress backend rules. See [Errors in the egress guide](./egress.md#errors-and-exit-codes). |
 | `MCP server "<name>" failed during <step>` | The server failed while the box read its tool list. stderr names the step. |
@@ -536,8 +571,16 @@ If the tool catalog is not accepted, list tools again at the call's address and 
 accepts a list only when its response identifier matches the request. A malformed refresh removes
 the accepted list for that source; other addresses and sessions keep their lists. Box caches up
 to 64 address/session combinations per configured server at a time. A new list can replace an
-older cached source. If your source was evicted, list its tools again before calling them.
-Eviction preserves shared policy history and any reply already pending for that source.
+older cached source. A list at another address or session that describes a tool another way also
+drops your list; see [catalog discovery](#catalog-discovery). If your source was evicted or
+dropped, list its tools again before calling them. Eviction preserves shared policy history and
+any reply already pending for that source.
+
+If stderr says that the server `went back to a tool declaration it had dropped more than 16
+times`, two or more versions of the server keep replacing each other's lists, as when old and new
+deployments run behind one address. Box keeps the lists it has and refuses the new one. Calls from
+that address and session are refused until a list there describes each tool as the server's other
+lists do.
 
 For a request the policy refuses, see [troubleshooting](./mcp-policy.md#troubleshooting).
 

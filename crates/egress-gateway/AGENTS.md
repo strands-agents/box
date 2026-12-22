@@ -47,7 +47,9 @@ The root freeze covers this facade.
 - Shutdown must self-connect over `BoundTransport`. Reducing it to a TCP port deadlocks `Drop`
   when the listener is an AF_UNIX socket.
 
-Keep remote MCP catalogs scoped to the forwarded endpoint and protocol session. Match each catalog reply to its request identifier.
+Keep each remote MCP list scoped to the forwarded endpoint and protocol session that listed it, and
+require a server's retained lists to agree, because policy types its calls with one server-wide
+schema. Match each catalog reply to its request identifier.
 
 ## TCP latency
 

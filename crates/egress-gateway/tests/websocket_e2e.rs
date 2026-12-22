@@ -133,6 +133,8 @@ enum Route {
     Direct,
     Backend,
     Mcp,
+    /// The host names a remote MCP server at `/mcp`, so other paths belong to no server.
+    McpPath,
 }
 
 struct Session {
@@ -168,7 +170,7 @@ impl Session {
     ) -> Self {
         let backend = match route {
             Route::Backend => Some(BACKEND),
-            Route::Direct | Route::Mcp => None,
+            Route::Direct | Route::Mcp | Route::McpPath => None,
         };
         let upstream = TlsUpstream::start_custom(backend.unwrap_or(HOST), handler);
         let port = upstream.port();
@@ -195,6 +197,7 @@ impl Session {
             backends: backends.into_iter().collect(),
             mcp_servers: match route {
                 Route::Mcp => vec![(HOST.to_string(), "realtime-mcp".to_string())],
+                Route::McpPath => vec![(format!("{HOST}/mcp"), "realtime-mcp".to_string())],
                 Route::Direct | Route::Backend => Vec::new(),
             },
             response_limits: ResponseLimits {
@@ -348,6 +351,25 @@ fn a_handshake_to_an_mcp_server_host_is_refused_with_403() {
     assert_eq!(
         session.denials(),
         ["websocket: handshake to a remote MCP server"]
+    );
+    assert!(session.decided().is_empty());
+    assert_eq!(session.upstream.request_count(), 0);
+}
+
+#[test]
+fn a_handshake_to_an_unclaimed_path_on_an_mcp_server_host_is_refused_with_403() {
+    let mut session = Session::open(
+        false,
+        LIMIT,
+        Route::McpPath,
+        MitmConfig::default().upstream_read_deadline,
+        echo(Arc::default()),
+    );
+    let head = session.handshake("");
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert_eq!(
+        session.denials(),
+        ["websocket: handshake to a host that names a remote MCP server"]
     );
     assert!(session.decided().is_empty());
     assert_eq!(session.upstream.request_count(), 0);
@@ -546,6 +568,20 @@ fn send_over_limit(session: &mut Session, request_line: &str, extra: &str) -> St
         .as_bytes(),
     );
     session.client.read_response()
+}
+
+/// A body over the read limit to a path no MCP server claims, on a host that names one, keeps the
+/// limit too: the frame could be an MCP act that no server's policy decides.
+#[test]
+fn an_upload_over_the_read_limit_to_an_unclaimed_path_on_an_mcp_server_host_is_refused() {
+    let deadline = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(false, 16, Route::McpPath, deadline, echo(Arc::default()));
+    let reply = send_over_limit(&mut session, "POST /upload HTTP/1.1", "");
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(
+        reply.contains("for a host that names a remote MCP server"),
+        "{reply}"
+    );
 }
 
 /// A body over the read limit to an MCP server keeps the limit, because the gateway classifies the

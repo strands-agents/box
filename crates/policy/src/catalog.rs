@@ -29,8 +29,21 @@ const MAXIMUM_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 /// The most unfinished lists one server can have at once.
 const MAXIMUM_CONCURRENT_LISTS: usize = 4;
 
-/// The most times an accepted catalog can change while its source remains retained.
+/// The most times an accepted catalog can change while its source remains retained, and the most
+/// times one remote server can drop catalogs for a declaration it has dropped before.
 const MAXIMUM_RESTAGES: usize = 16;
+
+/// The most tool or definition declarations one remote server remembers from its disagreements.
+///
+/// The memory is a window: once full, each new digest evicts the oldest. A list that brings back a
+/// remembered declaration counts against [`MAXIMUM_RESTAGES`], so switching among versions the
+/// window holds drops catalogs at most that many times per server in one run. A list that only
+/// declares tools anew never counts, so a server that moves forward is never refused, and the
+/// count of such drops has no bound: each costs the server one complete list within the list
+/// limits, and writes one schema change to history. A server that cycles through more versions
+/// than the window holds is counted as moving forward.
+#[cfg(feature = "egress-adapter")]
+const MAXIMUM_REMEMBERED_DECLARATIONS: usize = 4096;
 
 /// The kind of MCP server a catalog belongs to.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -208,6 +221,15 @@ struct Catalogs {
     next_generation: u64,
     #[cfg(feature = "egress-adapter")]
     next_use: u64,
+    /// The schema last staged for each remote server, which types a call from any of its sources.
+    #[cfg(feature = "egress-adapter")]
+    staged_remote: BTreeMap<String, Arc<str>>,
+    /// The digests of each remote server's declarations on either side of a disagreement.
+    #[cfg(feature = "egress-adapter")]
+    conflicted: BTreeMap<String, RememberedDeclarations>,
+    /// The per-run key of those digests, so a workload cannot choose a colliding declaration.
+    #[cfg(feature = "egress-adapter")]
+    declaration_digests: std::collections::hash_map::RandomState,
 }
 
 struct ServerEntry {
@@ -224,8 +246,48 @@ struct AcceptedCatalog {
     tools: BTreeSet<String>,
     identity: Value,
     bytes: usize,
-    #[cfg(feature = "egress-adapter")]
-    fragment: Arc<str>,
+}
+
+/// The declaration digests one remote server remembers, oldest first, at most
+/// [`MAXIMUM_REMEMBERED_DECLARATIONS`].
+#[cfg(feature = "egress-adapter")]
+#[derive(Default)]
+struct RememberedDeclarations {
+    order: std::collections::VecDeque<u64>,
+    digests: BTreeSet<u64>,
+}
+
+#[cfg(feature = "egress-adapter")]
+impl RememberedDeclarations {
+    /// Remember `digest` as the newest, evicting the oldest past the window.
+    fn remember(&mut self, digest: u64) {
+        if self.digests.insert(digest) {
+            self.order.push_back(digest);
+        } else if let Some(at) = self.order.iter().position(|held| *held == digest) {
+            self.order.remove(at);
+            self.order.push_back(digest);
+        }
+        while self.order.len() > MAXIMUM_REMEMBERED_DECLARATIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.digests.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// How one remote list stands against the other retained catalogs of its server.
+#[cfg(feature = "egress-adapter")]
+#[derive(Default)]
+struct RemoteUnion {
+    /// The retained catalogs that declare a tool or a definition differently.
+    disagreeing: Vec<CatalogKey>,
+    /// The digests of the declarations on both sides of each disagreement.
+    conflicts: BTreeSet<u64>,
+    /// Whether this list declares a tool or a definition as a catalog the server dropped did.
+    restores: bool,
+    /// The list and every agreeing catalog together, when they name a tool or a definition the
+    /// list does not; `None` stages the list alone.
+    merged: Option<Value>,
 }
 
 struct PartialList {
@@ -327,14 +389,14 @@ impl PartialList {
         let identity_tools: Vec<Value> = by_name
             .into_iter()
             .map(|tool| {
-                let mut identity = serde_json::json!({
-                    "name": tool.get("name"),
-                    "inputSchema": tool.get("inputSchema"),
-                });
-                // A server that changes only a tool's outputs restages. Added only when present,
-                // so a catalog with no output schemas keeps the identity it had before.
-                if let Some(output) = tool.get("outputSchema") {
-                    identity["outputSchema"] = output.clone();
+                // The fields schema generation reads, each only when present, so the identity is
+                // also a catalog the generator accepts. A tool's own `$defs` types its `$ref`s. A
+                // server that changes only a tool's outputs restages.
+                let mut identity = serde_json::json!({ "name": tool.get("name") });
+                for field in ["inputSchema", "parameters", "outputSchema", "$defs"] {
+                    if let Some(value) = tool.get(field) {
+                        identity[field] = value.clone();
+                    }
                 }
                 identity
             })
@@ -392,6 +454,12 @@ impl ToolCatalogs {
                 next_generation: 0,
                 #[cfg(feature = "egress-adapter")]
                 next_use: 0,
+                #[cfg(feature = "egress-adapter")]
+                staged_remote: BTreeMap::new(),
+                #[cfg(feature = "egress-adapter")]
+                conflicted: BTreeMap::new(),
+                #[cfg(feature = "egress-adapter")]
+                declaration_digests: std::collections::hash_map::RandomState::new(),
             }),
             staging: Mutex::new(()),
             omitted: Mutex::new(BTreeMap::new()),
@@ -659,6 +727,101 @@ impl ToolCatalogs {
         }
     }
 
+    /// Compare a remote list's `identity` with every other retained catalog of its server.
+    ///
+    /// Two catalogs agree when each tool both name has one declaration, and each definition both
+    /// hold is the same. Naming different tools is no disagreement.
+    #[cfg(feature = "egress-adapter")]
+    fn remote_union_locked(inner: &Catalogs, key: &CatalogKey, identity: &Value) -> RemoteUnion {
+        fn tools(identity: &Value) -> BTreeMap<&str, &Value> {
+            identity["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["name"].as_str().map(|name| (name, tool)))
+                .collect()
+        }
+        fn definitions(identity: &Value) -> serde_json::Map<String, Value> {
+            identity["$defs"].as_object().cloned().unwrap_or_default()
+        }
+        let digest = |kind: &str, name: &str, declaration: &Value| {
+            use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
+            let mut hasher = inner.declaration_digests.build_hasher();
+            kind.hash(&mut hasher);
+            name.hash(&mut hasher);
+            hash_value(declaration, &mut hasher);
+            hasher.finish()
+        };
+        let own_tools = tools(identity);
+        let own_definitions = definitions(identity);
+        let mut union_tools = own_tools.clone();
+        let mut union_definitions = own_definitions.clone();
+        let mut disagreeing = Vec::new();
+        let mut conflicts = BTreeSet::new();
+        let mut own_conflicts = BTreeSet::new();
+        for (other, entry) in &inner.servers {
+            if other.source.is_none() || other.server != key.server || other == key {
+                continue;
+            }
+            let Some(accepted) = &entry.accepted else {
+                continue;
+            };
+            let other_tools = tools(&accepted.identity);
+            let other_definitions = definitions(&accepted.identity);
+            let mut agrees = true;
+            for (name, tool) in &other_tools {
+                if let Some(own) = own_tools.get(name)
+                    && own != tool
+                {
+                    agrees = false;
+                    own_conflicts.insert(digest("tool", name, own));
+                    conflicts.insert(digest("tool", name, tool));
+                }
+            }
+            for (name, definition) in &other_definitions {
+                if let Some(own) = own_definitions.get(name)
+                    && own != definition
+                {
+                    agrees = false;
+                    own_conflicts.insert(digest("$defs", name, own));
+                    conflicts.insert(digest("$defs", name, definition));
+                }
+            }
+            if !agrees {
+                disagreeing.push(other.clone());
+                continue;
+            }
+            union_tools.extend(other_tools);
+            for (name, definition) in other_definitions {
+                union_definitions.entry(name).or_insert(definition);
+            }
+        }
+        let merged = (union_tools.len() > own_tools.len()
+            || union_definitions.len() > own_definitions.len())
+        .then(|| {
+            let mut result = serde_json::Map::new();
+            result.insert(
+                "tools".to_string(),
+                Value::Array(union_tools.into_values().cloned().collect()),
+            );
+            if !union_definitions.is_empty() {
+                result.insert("$defs".to_string(), Value::Object(union_definitions));
+            }
+            serde_json::json!({ "result": result })
+        });
+        let restores = inner
+            .conflicted
+            .get(&key.server)
+            .is_some_and(|conflicted| !conflicted.digests.is_disjoint(&own_conflicts));
+        conflicts.extend(own_conflicts);
+        RemoteUnion {
+            disagreeing,
+            conflicts,
+            restores,
+            merged,
+        }
+    }
+
     #[cfg(feature = "egress-adapter")]
     fn remote_source_bytes(key: &CatalogKey) -> usize {
         std::mem::size_of::<CatalogKey>()
@@ -779,7 +942,11 @@ impl ToolCatalogs {
             if !accepted.tools.contains(tool) {
                 return Err(CatalogRefusal::NotListed);
             }
-            let fragment = Arc::clone(&accepted.fragment);
+            let fragment = inner
+                .staged_remote
+                .get(server)
+                .cloned()
+                .ok_or(CatalogRefusal::NotAccepted)?;
             Self::touch_remote_source_locked(&mut inner, &CatalogKey::remote(server, source));
             fragment
         };
@@ -839,8 +1006,53 @@ impl ToolCatalogs {
                 }
             }
         }
-        let (fragment, omitted) =
-            match crate::generate_mcp_schema_with_omissions(server, &catalog.merged.to_string()) {
+        // A remote server's catalogs all declare each tool alike, because the policy holds one
+        // signature per tool action. So the staged schema is the union of this list and every
+        // retained catalog that agrees with it, and a catalog that disagrees is dropped once this
+        // one commits.
+        #[cfg(feature = "egress-adapter")]
+        let union = if key.source.is_some() {
+            let mut inner = self.lock();
+            let union = Self::remote_union_locked(&inner, &key, &catalog.identity);
+            // A new declaration always stages. Only a list that brings back a remembered
+            // declaration the server dropped counts.
+            if !union.disagreeing.is_empty()
+                && union.restores
+                && inner
+                    .servers
+                    .get(&CatalogKey::declared(server))
+                    .is_some_and(|declared| declared.restages >= MAXIMUM_RESTAGES)
+            {
+                let reason = format!(
+                    "MCP server {server:?} went back to a tool declaration it had dropped more \
+                     than {MAXIMUM_RESTAGES} times, so its accepted catalogs stay"
+                );
+                if let Some(entry) = inner.servers.get_mut(&key)
+                    && entry.accepted.is_some()
+                {
+                    entry.state = ServerDiscovery::Ready;
+                    return Ok(CatalogStage::Rejected {
+                        failure: DiscoveryFailure::PolicyStaging,
+                        reason,
+                    });
+                }
+                return Ok(Self::reject_locked(
+                    &mut inner,
+                    &key,
+                    DiscoveryFailure::PolicyStaging,
+                    reason,
+                ));
+            }
+            union
+        } else {
+            RemoteUnion::default()
+        };
+        #[cfg(feature = "egress-adapter")]
+        let staged_list = union.merged.as_ref().unwrap_or(&catalog.merged).to_string();
+        #[cfg(not(feature = "egress-adapter"))]
+        let staged_list = catalog.merged.to_string();
+        let (fragment, mut omitted) =
+            match crate::generate_mcp_schema_with_omissions(server, &staged_list) {
                 Ok(generated) => generated,
                 Err(error) => {
                     return Ok(self.reject(
@@ -850,6 +1062,8 @@ impl ToolCatalogs {
                     ));
                 }
             };
+        // A retained catalog's omissions were reported when it staged.
+        omitted.retain(|omitted| catalog.tools.contains(&omitted.tool));
         // A tool whose schema does not generate is left out, so its calls are refused as unlisted.
         let tools: BTreeSet<String> = catalog
             .tools
@@ -936,12 +1150,30 @@ impl ToolCatalogs {
                     tools,
                     identity: catalog.identity,
                     bytes: retained,
-                    #[cfg(feature = "egress-adapter")]
-                    fragment: Arc::from(fragment),
                 });
                 entry.state = ServerDiscovery::Ready;
                 #[cfg(feature = "egress-adapter")]
-                Self::touch_remote_source_locked(&mut inner, &key);
+                if key.source.is_some() {
+                    inner
+                        .staged_remote
+                        .insert(server.clone(), Arc::from(fragment));
+                    Self::touch_remote_source_locked(&mut inner, &key);
+                    if !union.disagreeing.is_empty() {
+                        for disagreeing in &union.disagreeing {
+                            Self::remove_remote_source_locked(&mut inner, disagreeing);
+                        }
+                        let conflicted = inner.conflicted.entry(server.clone()).or_default();
+                        for conflict in union.conflicts {
+                            conflicted.remember(conflict);
+                        }
+                        if union.restores
+                            && let Some(declared) =
+                                inner.servers.get_mut(&CatalogKey::declared(server))
+                        {
+                            declared.restages += 1;
+                        }
+                    }
+                }
                 drop(inner);
                 if !omitted.is_empty() {
                     self.omitted
@@ -1124,6 +1356,21 @@ impl ToolCatalogs {
         }
     }
 
+    /// How many declaration digests the remote `server` remembers.
+    #[cfg(all(test, feature = "egress-adapter"))]
+    pub(crate) fn conflicted_declarations(&self, server: &str) -> usize {
+        self.lock()
+            .conflicted
+            .get(server)
+            .map_or(0, |conflicted| conflicted.order.len())
+    }
+
+    /// The schema last staged for the remote `server`.
+    #[cfg(all(test, feature = "egress-adapter"))]
+    pub(crate) fn staged_remote_schema(&self, server: &str) -> Option<Arc<str>> {
+        self.lock().staged_remote.get(server).cloned()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Catalogs> {
         self.inner
             .lock()
@@ -1136,6 +1383,33 @@ impl fmt::Debug for ToolCatalogs {
         formatter
             .debug_struct("ToolCatalogs")
             .finish_non_exhaustive()
+    }
+}
+
+/// Feed `value` to `hasher` with object keys in order, so equal JSON digests alike.
+#[cfg(feature = "egress-adapter")]
+fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(value) => (1u8, value).hash(hasher),
+        Value::Number(value) => (2u8, value.to_string()).hash(hasher),
+        Value::String(value) => (3u8, value).hash(hasher),
+        Value::Array(values) => {
+            (4u8, values.len()).hash(hasher);
+            for value in values {
+                hash_value(value, hasher);
+            }
+        }
+        Value::Object(map) => {
+            (5u8, map.len()).hash(hasher);
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            for (key, value) in entries {
+                key.hash(hasher);
+                hash_value(value, hasher);
+            }
+        }
     }
 }
 

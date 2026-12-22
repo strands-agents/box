@@ -2983,3 +2983,158 @@ fn a_reply_the_server_holds_open_finishes_once_its_answer_arrives() {
     );
     drop(sender);
 }
+
+/// Two remote MCP servers on one host are told apart by the canonical request path.
+#[test]
+fn remote_mcp_servers_on_one_host_are_identified_by_canonical_path() {
+    struct Servers {
+        effects: RecordingInterceptor,
+        seen: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl EffectInterceptor for Servers {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            if let EffectAttempt::HttpRequest { path, mcp, .. } = attempt {
+                self.seen.lock().unwrap().push((
+                    (*path).to_string(),
+                    mcp.as_ref().map(|frame| frame.server().to_string()),
+                ));
+            }
+            self.effects.intercept(attempt)
+        }
+    }
+
+    let host = "split-mcp.test";
+    let upstream = TlsUpstream::start(host);
+    let servers = Arc::new(Servers {
+        effects: RecordingInterceptor::allowing(Arc::new(Mutex::new(Vec::new()))),
+        seen: Mutex::new(Vec::new()),
+    });
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![
+                (format!("{host}/foo"), "foo".to_string()),
+                (format!("{host}/bar"), "bar".to_string()),
+            ],
+            ..config_for(host, &upstream)
+        },
+        no_injection(),
+        Arc::clone(&servers) as Arc<dyn EffectInterceptor>,
+    )
+    .unwrap();
+    let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let cases = [
+        ("/foo", "/foo", Some("foo")),
+        ("/foo/mcp", "/foo/mcp", Some("foo")),
+        ("/bar/mcp", "/bar/mcp", Some("bar")),
+        // The gateway matches the path it judges and forwards, after canonicalization.
+        ("/x/../foo/mcp", "/foo/mcp", Some("foo")),
+        ("/%62ar/mcp", "/bar/mcp", Some("bar")),
+    ];
+    for (sent, _, _) in cases {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.set_read_timeout(Duration::from_secs(3));
+        client.send_request("POST", sent, &[], call);
+        assert_eq!(client.read_status(), 200, "{sent}");
+    }
+    let seen = servers.seen.lock().unwrap().clone();
+    let expected: Vec<(String, Option<String>)> = cases
+        .iter()
+        .map(|(_, path, server)| (path.to_string(), server.map(str::to_string)))
+        .collect();
+    assert_eq!(seen, expected);
+}
+
+/// On a host that names a remote MCP server, a path no server claims refuses an MCP act frame,
+/// because no server's policy would decide it, and still passes a request that is not MCP.
+#[test]
+fn an_mcp_act_on_a_path_no_server_claims_is_refused() {
+    let host = "claimed-mcp.test";
+    let upstream = TlsUpstream::start(host);
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let interceptor = Arc::new(RecordingInterceptor::allowing(Arc::clone(&records)));
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![(format!("{host}/mcp/"), "slash".to_string())],
+            ..config_for(host, &upstream)
+        },
+        no_injection(),
+        Arc::clone(&interceptor) as Arc<dyn EffectInterceptor>,
+    )
+    .unwrap();
+    let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let list = br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let send_with = |method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]| {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.set_read_timeout(Duration::from_secs(3));
+        client.send_request(method, path, headers, body);
+        client.read_status()
+    };
+    let send = |method: &str, path: &str, body: &[u8]| send_with(method, path, &[], body);
+    // `/mcp/` claims `/mcp/x`, but not `/mcp` itself.
+    let batch = format!("[{}]", std::str::from_utf8(call).unwrap());
+    let duplicate = br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let escaped = br#"{"jsonrpc":"2.0","id":1,"\u006dethod":"tools/call","params":{"name":"echo","arguments":{}},"result":1}"#;
+    let trailing = format!("{} x", std::str::from_utf8(call).unwrap());
+    let utf16 = |bom: bool| {
+        let mut bytes = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+        for unit in std::str::from_utf8(call).unwrap().encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        bytes
+    };
+    let (utf16_bom, utf16_bare) = (utf16(true), utf16(false));
+    // A frame the classifier refuses on a claimed path is refused here too, whatever a lenient
+    // server would make of it.
+    for (path, body) in [
+        ("/mcp", &call[..]),
+        ("/other", &call[..]),
+        ("/other", &list[..]),
+        ("/other", batch.as_bytes()),
+        ("/other", &duplicate[..]),
+        ("/other", &escaped[..]),
+        ("/other", trailing.as_bytes()),
+        ("/other", &utf16_bom[..]),
+        ("/other", &utf16_bare[..]),
+        ("/other", br#"{"id":5}"#),
+    ] {
+        assert_eq!(send("POST", path, body), 403, "{path}");
+    }
+    // A compressed body may decode to a frame on a server that decompresses requests.
+    assert_eq!(
+        send_with(
+            "POST",
+            "/other",
+            &[("Content-Encoding", "gzip")],
+            b"\x1f\x8b\x08\x00"
+        ),
+        403
+    );
+    assert_eq!(send("POST", "/mcp/x", call), 200);
+    // OAuth discovery and a token exchange carry no MCP frame, so they stay plain requests.
+    assert_eq!(
+        send("GET", "/.well-known/oauth-protected-resource", b""),
+        200
+    );
+    assert_eq!(
+        send("POST", "/token", b"grant_type=client_credentials"),
+        200
+    );
+    // OAuth dynamic client registration posts JSON that names no JSON-RPC member.
+    assert_eq!(
+        send(
+            "POST",
+            "/register",
+            br#"{"client_name":"agent","redirect_uris":["http://localhost/cb"]}"#
+        ),
+        200
+    );
+    assert_eq!(
+        send(
+            "POST",
+            "/other",
+            br#"{"jsonrpc":"2.0","method":"ping","id":3}"#
+        ),
+        200
+    );
+}

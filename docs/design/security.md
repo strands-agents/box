@@ -53,9 +53,14 @@ The [egress guide](egress.md#cloud-instance-metadata) describes the required res
 ### Remote MCP tool restrictions
 
 For a remote Model Context Protocol (MCP) server, Box applies MCP policy to requests whose
-host matches a declared hostname or IP address in `box.toml`. The server's `[mcp.<name>]` table supplies its
+host matches a declared hostname or IP address in `box.toml`, and whose path falls under the
+declared path prefix when the destination has one. The server's `[mcp.<name>]` table supplies its
 policy name. This [destination matching](../user/mcp.md#remote-destination-matching) does not
-identify every address that can reach the same application.
+identify every address that can reach the same application. On a host that names a server, a path
+no server claims gets no server's MCP policy. The gateway refuses a request there whose body could
+be JSON-RPC, a WebSocket handshake, and a body over the read limit, and passes any other request to
+network and HTTP policy; [remote destination matching](../user/mcp.md#remote-destination-matching)
+lists the bodies it refuses.
 
 A request to an unmatched hostname or IP address still needs network and HTTP permission.
 If those permissions allow another address for the same application, a workload can call it

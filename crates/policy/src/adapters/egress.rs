@@ -56,7 +56,8 @@ impl EgressPolicyInterceptor {
     }
 
     /// Construct the handle and track lazy remote MCP discovery in `catalogs`, calling
-    /// `on_remote_finished` once every HTTP server there is terminal.
+    /// `on_remote_finished` once every HTTP server there is terminal. `remote_servers` holds the
+    /// gateway's `(route, name)` pairs, where a route is a host optionally followed by a path.
     pub fn into_handle_with_discovery(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -67,7 +68,7 @@ impl EgressPolicyInterceptor {
     ) -> Arc<dyn EgressEffectInterceptor> {
         let mcp_hosts: BTreeSet<String> = remote_servers
             .iter()
-            .map(|(host, _)| host.clone())
+            .map(|(route, _)| route_host(route).to_string())
             .collect();
         Arc::new(Self {
             policy,
@@ -1043,6 +1044,11 @@ fn diagnostic_context(value: &str) -> String {
 
 fn permission_denied(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
+}
+
+/// The host of a remote MCP route, `host[/path-prefix]`, as the gateway splits it at its first `/`.
+fn route_host(route: &str) -> &str {
+    route.split_once('/').map_or(route, |(host, _)| host)
 }
 
 #[cfg(test)]
@@ -3054,6 +3060,96 @@ mod tests {
         )
     }
 
+    fn source_call_on(
+        server: &'static str,
+        source: McpSource<'static>,
+        arguments: &'static str,
+    ) -> EgressEffectAttempt<'static> {
+        let mut call = mcp_call_attempt(server, "echo", arguments);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+            *mcp_source = Some(source);
+        }
+        call
+    }
+
+    fn stage_source_on(
+        fixture: &InterceptorFixture,
+        server: &str,
+        source: McpSource<'_>,
+        body: &[u8],
+    ) -> io::Result<()> {
+        fixture.stage_mcp_catalog(
+            server,
+            McpListReply {
+                endpoint: source.endpoint,
+                session: source.session,
+                request_id: "1",
+                cursor: None,
+                body,
+            },
+        )
+    }
+
+    /// `source_catalog(kind)` with a second tool, `add`, so two sources can agree on `echo` and
+    /// still list different catalogs.
+    fn source_catalog_with_add(kind: &str) -> Vec<u8> {
+        let mut response: serde_json::Value =
+            serde_json::from_slice(&source_catalog(kind)).unwrap();
+        let add: serde_json::Value = serde_json::from_str::<serde_json::Value>(DEMO_TOOLS).unwrap()
+            ["result"]["tools"][0]
+            .clone();
+        response["result"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(add);
+        serde_json::to_vec(&response).unwrap()
+    }
+
+    const TWO_SERVER_PERMITS: &str = r#"
+        permit(principal, action == Box::Action::"http:request", resource)
+        when { context.input.host == "mcp-fixture.demo" };
+        permit(principal, action == Box::Action::"mcp:call", resource)
+        when { context.input.server == "demo" || context.input.server == "other" };
+    "#;
+
+    /// Two remote servers that share a host and differ by path, as `demo` and `other`.
+    fn two_server_interceptor(source: &str) -> InterceptorFixture {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = Arc::new(
+            PolicyEngine::open_staged(
+                &crate::Operator::unanchored(),
+                vec![Policy {
+                    origin: PathBuf::from("adapter-test.cedar"),
+                    text: source.to_string(),
+                }],
+                &history.path().join("dogwood.redb"),
+            )
+            .expect("the staged policy opens"),
+        );
+        let catalogs = Arc::new(ToolCatalogs::new(
+            Arc::clone(&policy),
+            [
+                ("demo".to_string(), McpServerKind::Http),
+                ("other".to_string(), McpServerKind::Http),
+            ],
+        ));
+        let interceptor = EgressPolicyInterceptor::into_handle_with_discovery(
+            policy,
+            Principal::agent(),
+            GovernedBox::assigned("test-box"),
+            vec![
+                ("mcp-fixture.demo/demo".to_string(), "demo".to_string()),
+                ("mcp-fixture.demo/other".to_string(), "other".to_string()),
+            ],
+            catalogs,
+            Arc::new(|| {}),
+        );
+        InterceptorFixture {
+            interceptor,
+            _history: history,
+        }
+    }
+
     #[test]
     fn remote_list_hint_applies_only_when_the_current_session_needs_discovery() {
         let policy = format!(
@@ -3178,8 +3274,10 @@ mod tests {
 
     #[test]
     fn remote_catalog_switching_does_not_write_schema_changes() {
+        // Two servers on one host, each with its own shape for `echo`, and two agreeing sources of
+        // one server: choosing between already accepted catalogs writes no schema.
         let run = |alternate: bool| {
-            let fixture = tracked_interceptor(DEMO_PERMITS);
+            let fixture = two_server_interceptor(TWO_SERVER_PERMITS);
             let first = McpSource {
                 endpoint: [1; 32],
                 session: None,
@@ -3188,13 +3286,14 @@ mod tests {
                 endpoint: [2; 32],
                 session: None,
             };
-            stage_source(&fixture, first, &source_catalog("string")).unwrap();
-            stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+            stage_source_on(&fixture, "demo", first, &source_catalog("string")).unwrap();
+            stage_source_on(&fixture, "demo", second, &source_catalog_with_add("string")).unwrap();
+            stage_source_on(&fixture, "other", first, &source_catalog("integer")).unwrap();
             for index in 0..8 {
-                let call = if alternate && index % 2 == 0 {
-                    source_call(first, r#"{"value":"hello"}"#)
-                } else {
-                    source_call(second, r#"{"value":7}"#)
+                let call = match (alternate, index % 3) {
+                    (true, 0) => source_call_on("demo", first, r#"{"value":"hello"}"#),
+                    (true, 1) => source_call_on("demo", second, r#"{"value":"hello"}"#),
+                    _ => source_call_on("other", first, r#"{"value":7}"#),
                 };
                 fixture
                     .intercept(&call)
@@ -3387,7 +3486,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_catalogs_keep_argument_types_separate_by_address_and_session() {
+    fn a_source_that_declares_a_tool_differently_replaces_the_disagreeing_sources() {
         let first = McpSource {
             endpoint: [1; 32],
             session: Some("one"),
@@ -3406,27 +3505,600 @@ mod tests {
             stage_source(&fixture, first, &source_catalog("string")).unwrap();
             stage_source(&fixture, second, &source_catalog("integer")).unwrap();
             for _ in 0..3 {
+                let refused = fixture
+                    .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                    .err()
+                    .expect("the replaced source must list its tools again")
+                    .to_string();
                 assert!(
-                    fixture
-                        .intercept(&source_call(first, r#"{"value":"hello"}"#))
-                        .is_ok()
+                    refused.contains("not accepted") && refused.contains("Refresh the tool list"),
+                    "{refused}"
                 );
-                assert!(
-                    fixture
-                        .intercept(&source_call(first, r#"{"value":7}"#))
-                        .is_err()
-                );
-                assert!(
-                    fixture
-                        .intercept(&source_call(second, r#"{"value":7}"#))
-                        .is_ok()
-                );
+                fixture
+                    .intercept(&source_call(second, r#"{"value":7}"#))
+                    .expect("the current source keeps its own argument types")
+                    .mark_indeterminate();
                 assert!(
                     fixture
                         .intercept(&source_call(second, r#"{"value":"hello"}"#))
                         .is_err()
                 );
             }
+            stage_source(&fixture, first, &source_catalog("integer")).unwrap();
+            fixture
+                .intercept(&source_call(first, r#"{"value":7}"#))
+                .expect("a replaced source that lists again agrees and is usable")
+                .mark_indeterminate();
+            fixture
+                .intercept(&source_call(second, r#"{"value":7}"#))
+                .expect("an agreeing relist keeps the other source")
+                .mark_indeterminate();
+        }
+    }
+
+    /// The routes Box writes for a scheme-prefixed or IPv6 destination name the host the gateway
+    /// splits from them; Box's `mcp_route_of` and the gateway's `split_mcp_route` tests hold this
+    /// table.
+    #[test]
+    fn a_remote_mcp_route_names_its_host_before_its_first_slash() {
+        for (route, host) in [
+            ("mcp.example.com/mcp", "mcp.example.com"),
+            ("mcp.example.com/a/mcp", "mcp.example.com"),
+            ("2001:db8::2", "2001:db8::2"),
+            ("2001:db8::3/mcp", "2001:db8::3"),
+            ("2001:db8::4/mcp", "2001:db8::4"),
+        ] {
+            assert_eq!(route_host(route), host, "{route}");
+        }
+    }
+
+    /// A list of the given tools from [`DESCRIBED_TOOLS`], in the given order.
+    fn described_catalog(names: &[&str]) -> Vec<u8> {
+        let all: serde_json::Value = serde_json::from_str(DESCRIBED_TOOLS).unwrap();
+        let tools: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                all.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["name"] == *name)
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "result":{"tools":tools}}))
+            .unwrap()
+    }
+
+    /// Two tools with the fields a declaration ignores: a description, a title, and annotations.
+    const DESCRIBED_TOOLS: &str = r#"[
+      {"name":"echo","title":"Echo","description":"echo a value",
+       "annotations":{"readOnlyHint":true},
+       "inputSchema":{"type":"object","properties":{"value":{"type":"string",
+         "description":"the value"}},"required":["value"]},
+       "outputSchema":{"type":"object","properties":{"echoed":{"type":"string"}}}},
+      {"name":"add","description":"add two numbers",
+       "inputSchema":{"type":"object","properties":{"a":{"type":"integer"},
+         "b":{"type":"integer"}},"required":["a","b"]}}
+    ]"#;
+
+    #[test]
+    fn a_union_of_agreeing_sources_stages_the_schema_one_source_listing_every_tool_would() {
+        let source = |number| McpSource {
+            endpoint: [number; 32],
+            session: None,
+        };
+        let stage = |fixture: &InterceptorFixture, number, names: &[&str]| {
+            stage_source(fixture, source(number), &described_catalog(names))
+                .expect("the list stages");
+        };
+        let (_, lone_catalogs, lone, lone_history) = tracked_demo(DEMO_PERMITS);
+        let lone = InterceptorFixture {
+            interceptor: lone,
+            _history: lone_history,
+        };
+        stage(&lone, 1, &["echo", "add"]);
+        let (_, union_catalogs, union, union_history) = tracked_demo(DEMO_PERMITS);
+        let union = InterceptorFixture {
+            interceptor: union,
+            _history: union_history,
+        };
+        stage(&union, 1, &["echo"]);
+        stage(&union, 2, &["add"]);
+        assert_eq!(
+            union_catalogs.staged_remote_schema("demo"),
+            lone_catalogs.staged_remote_schema("demo"),
+        );
+        let decide = |fixture: &InterceptorFixture, number, tool, arguments| {
+            let mut call = mcp_call_attempt("demo", tool, arguments);
+            if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+                *mcp_source = Some(source(number));
+            }
+            fixture
+                .intercept(&call)
+                .map(|permit| permit.mark_indeterminate())
+                .is_ok()
+        };
+        for (tool, arguments) in [
+            ("echo", r#"{"value":"hello"}"#),
+            ("echo", r#"{"value":7}"#),
+            ("add", r#"{"a":1,"b":2}"#),
+            ("add", r#"{"a":"one","b":2}"#),
+        ] {
+            let owner = if tool == "echo" { 1 } else { 2 };
+            assert_eq!(
+                decide(&union, owner, tool, arguments),
+                decide(&lone, 1, tool, arguments),
+                "{tool} {arguments}"
+            );
+        }
+    }
+
+    /// The catalog's cap on restoring a dropped declaration.
+    const MAXIMUM_RESTAGES_FOR_TESTS: usize = 16;
+
+    /// A catalog of `echo` whose input also names the optional property `v{version}`, so each
+    /// version declares `echo` differently.
+    fn versioned_catalog(version: usize) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "result":{"tools":[{
+                "name":"echo", "inputSchema":{"type":"object",
+                "properties":{"value":{"type":"string"}, format!("v{version}"):{"type":"string"}},
+                "required":["value"]}
+            }]}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_seventeenth_forward_declaration_change_still_stages() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let source = |number: usize| McpSource {
+            endpoint: [u8::try_from(number).unwrap(); 32],
+            session: None,
+        };
+        let changes = 3 * MAXIMUM_RESTAGES_FOR_TESTS;
+        for version in 0..=changes {
+            stage_source(&fixture, source(version), &versioned_catalog(version))
+                .expect("a declaration the server has not dropped always stages");
+        }
+        fixture
+            .intercept(&source_call(source(changes), r#"{"value":"hello"}"#))
+            .expect("the current source stays usable")
+            .mark_indeterminate();
+        let refused = fixture
+            .intercept(&source_call(source(changes - 1), r#"{"value":"hello"}"#))
+            .err()
+            .expect("the replaced source was dropped")
+            .to_string();
+        assert!(refused.contains("Refresh the tool list"), "{refused}");
+    }
+
+    /// A catalog of `echo`, whose `value` takes the list-level definition `Value` of type `kind`.
+    fn defined_catalog(kind: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "result":{"tools":[{
+                "name":"echo", "inputSchema":{"type":"object",
+                "properties":{"value":{"$ref":"#/$defs/Value"}}, "required":["value"]}
+            }], "$defs":{"Value":{"type":kind}}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn flip_flopping_between_two_list_definitions_stops_at_the_restage_cap() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let source = |number| McpSource {
+            endpoint: [number; 32],
+            session: None,
+        };
+        let kinds = ["string", "integer"];
+        let allowed = u8::try_from(MAXIMUM_RESTAGES_FOR_TESTS + 1).unwrap();
+        for number in 0..=allowed {
+            stage_source(
+                &fixture,
+                source(number),
+                &defined_catalog(kinds[number as usize % 2]),
+            )
+            .unwrap_or_else(|error| panic!("list {number} stages: {error}"));
+        }
+        let next = allowed + 1;
+        let refused = stage_source(
+            &fixture,
+            source(next),
+            &defined_catalog(kinds[next as usize % 2]),
+        )
+        .expect_err("one more restore of a definition is refused")
+        .to_string();
+        assert!(
+            refused.contains("went back to a tool declaration"),
+            "{refused}"
+        );
+    }
+
+    /// The catalog's window of remembered declaration digests.
+    const REMEMBERED_DECLARATIONS_FOR_TESTS: usize = 4096;
+
+    /// A catalog of 100 tools, `t0` to `t99`, each of whose inputs also names the optional
+    /// property `v{version}`, so each version declares every tool differently.
+    fn many_tool_catalog(version: usize) -> Vec<u8> {
+        let tools: Vec<serde_json::Value> = (0..100)
+            .map(|tool| {
+                serde_json::json!({
+                    "name": format!("t{tool}"), "inputSchema":{"type":"object",
+                    "properties":{"value":{"type":"string"}, format!("v{version}"):{"type":"string"}},
+                    "required":["value"]}
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "result":{"tools":tools}}))
+            .unwrap()
+    }
+
+    /// The source numbered `number`, for tests with more sources than a byte can name.
+    fn numbered_source(number: usize) -> McpSource<'static> {
+        let mut endpoint = [0; 32];
+        endpoint[..8].copy_from_slice(&(number as u64).to_le_bytes());
+        McpSource {
+            endpoint,
+            session: None,
+        }
+    }
+
+    #[test]
+    fn a_large_server_that_only_moves_forward_always_stages() {
+        let (_, catalogs, interceptor, history) = tracked_demo(DEMO_PERMITS);
+        let fixture = InterceptorFixture {
+            interceptor,
+            _history: history,
+        };
+        // Each version changes all 100 tools, so the window of remembered digests fills and
+        // evicts its oldest well before the last version.
+        let versions = 60;
+        for version in 0..versions {
+            stage_source(
+                &fixture,
+                numbered_source(version),
+                &many_tool_catalog(version),
+            )
+            .unwrap_or_else(|error| panic!("forward change {version} stages: {error}"));
+        }
+        assert_eq!(
+            catalogs.conflicted_declarations("demo"),
+            REMEMBERED_DECLARATIONS_FOR_TESTS
+        );
+        let mut call = mcp_call_attempt("demo", "t0", r#"{"value":"hello"}"#);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+            *mcp_source = Some(numbered_source(versions - 1));
+        }
+        fixture
+            .intercept(&call)
+            .expect("the current source stays usable")
+            .mark_indeterminate();
+    }
+
+    #[test]
+    fn a_large_server_flip_flopping_between_two_recent_versions_stops_at_the_restage_cap() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let forward = 30;
+        for version in 0..forward {
+            stage_source(
+                &fixture,
+                numbered_source(version),
+                &many_tool_catalog(version),
+            )
+            .unwrap_or_else(|error| panic!("forward change {version} stages: {error}"));
+        }
+        // Each list now brings back the declarations of the version before the current one.
+        let recent = [forward - 2, forward - 1];
+        for restore in 0..MAXIMUM_RESTAGES_FOR_TESTS {
+            let source = numbered_source(forward + restore);
+            stage_source(&fixture, source, &many_tool_catalog(recent[restore % 2]))
+                .unwrap_or_else(|error| panic!("restore {restore} stages: {error}"));
+        }
+        let last = MAXIMUM_RESTAGES_FOR_TESTS;
+        let refused = stage_source(
+            &fixture,
+            numbered_source(forward + last),
+            &many_tool_catalog(recent[last % 2]),
+        )
+        .expect_err("one more restore is refused")
+        .to_string();
+        assert!(
+            refused.contains("went back to a tool declaration it had dropped more than 16 times"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn flip_flopping_between_two_declarations_stops_at_the_restage_cap() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let source = |number| McpSource {
+            endpoint: [number; 32],
+            session: None,
+        };
+        let kinds = ["string", "integer"];
+        // The first list drops nothing and the second declares `echo` anew; each later list
+        // restores the declaration the one before it dropped.
+        let allowed = u8::try_from(MAXIMUM_RESTAGES_FOR_TESTS + 1).unwrap();
+        for number in 0..=allowed {
+            stage_source(
+                &fixture,
+                source(number),
+                &source_catalog(kinds[number as usize % 2]),
+            )
+            .expect("each restore under the cap stages");
+        }
+        let next = allowed + 1;
+        let refused = stage_source(
+            &fixture,
+            source(next),
+            &source_catalog(kinds[next as usize % 2]),
+        )
+        .expect_err("one more restore is refused")
+        .to_string();
+        assert!(
+            refused.contains("went back to a tool declaration it had dropped more than 16 times"),
+            "{refused}"
+        );
+        fixture
+            .intercept(&source_call(source(allowed), r#"{"value":7}"#))
+            .expect("the current source stays usable")
+            .mark_indeterminate();
+        assert!(
+            fixture
+                .intercept(&source_call(source(next), r#"{"value":"hello"}"#))
+                .is_err()
+        );
+        stage_source(&fixture, source(next + 1), &source_catalog("integer"))
+            .expect("a source that agrees still stages after the cap");
+        stage_source(&fixture, source(next + 2), &versioned_catalog(0))
+            .expect("a new declaration still stages after the cap");
+    }
+
+    /// A catalog of `lookup`, whose `$ref` resolves through its own `$defs` with `g` of the given
+    /// type, or with `only_other` a catalog of the tool `other` alone.
+    fn tool_local_catalog(kind: &str, only_other: bool) -> Vec<u8> {
+        let lookup = serde_json::json!({
+            "name":"lookup",
+            "inputSchema":{"type":"object",
+                "properties":{"query":{"$ref":"#/$defs/ToolLocal"}}, "required":["query"]},
+            "$defs":{"ToolLocal":{"type":"object",
+                "properties":{"g":{"type":kind}}, "required":["g"]}}
+        });
+        let other = serde_json::json!({
+            "name":"other", "inputSchema":{"type":"object",
+            "properties":{"value":{"type":"string"}}, "required":["value"]}
+        });
+        let tools = if only_other { [other] } else { [lookup] };
+        serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "result":{"tools":tools}}))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_tools_own_definitions_decide_whether_two_sources_agree() {
+        let policy = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"lookup", resource)
+            when {{ context.input.query.g == "blocked" }};"#
+        );
+        let lookup = |source, arguments| {
+            let mut call = mcp_call_attempt("demo", "lookup", arguments);
+            if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+                *mcp_source = Some(source);
+            }
+            call
+        };
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+
+        // A source that lists only another tool keeps `lookup` and its own definitions staged.
+        let fixture = tracked_interceptor(&policy);
+        stage_source(&fixture, first, &tool_local_catalog("string", false)).unwrap();
+        stage_source(&fixture, second, &tool_local_catalog("string", true))
+            .expect("a source with a disjoint tool set stages beside the first");
+        fixture
+            .intercept(&lookup(first, r#"{"query":{"g":"hello"}}"#))
+            .expect("the first source still calls lookup")
+            .mark_indeterminate();
+        assert!(
+            fixture
+                .intercept(&lookup(first, r#"{"query":{"g":"blocked"}}"#))
+                .is_err(),
+            "the typed forbid still reads the tool's own definition"
+        );
+
+        // A source whose tool-level definition differs is a different declaration.
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        stage_source(&fixture, first, &tool_local_catalog("string", false)).unwrap();
+        stage_source(&fixture, second, &tool_local_catalog("integer", false)).unwrap();
+        let refused = fixture
+            .intercept(&lookup(first, r#"{"query":{"g":"hello"}}"#))
+            .err()
+            .expect("the source with the other definition is replaced")
+            .to_string();
+        assert!(refused.contains("Refresh the tool list"), "{refused}");
+        fixture
+            .intercept(&lookup(second, r#"{"query":{"g":7}}"#))
+            .expect("the current source calls lookup with its own definition")
+            .mark_indeterminate();
+    }
+
+    #[test]
+    fn a_call_from_an_earlier_source_is_typed_by_the_servers_latest_schema() {
+        let policy = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"add", resource)
+            when {{ context.input.a > 5 }};"#
+        );
+        let fixture = tracked_interceptor(&policy);
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        stage_source(&fixture, first, &source_catalog("string")).unwrap();
+        stage_source(&fixture, second, &source_catalog_with_add("string")).unwrap();
+        // The rule on `add` is ready now, and the first source's own list names no `add`. Its
+        // call is typed by the server's latest schema, which does.
+        fixture
+            .intercept(&source_call(first, r#"{"value":"hello"}"#))
+            .expect("the earlier source's call is typed by the server's schema")
+            .mark_indeterminate();
+        let add = |a| {
+            let mut call = mcp_call_attempt("demo", "add", a);
+            if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+                *mcp_source = Some(second);
+            }
+            call
+        };
+        fixture
+            .intercept(&add(r#"{"a":1,"b":2}"#))
+            .expect("a small add is allowed")
+            .mark_indeterminate();
+        assert!(fixture.intercept(&add(r#"{"a":7,"b":2}"#)).is_err());
+    }
+
+    #[test]
+    fn a_union_keeps_each_tools_declaration_and_reports_omissions_once() {
+        let policy = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"pick", resource)
+            when {{ context.input.value == "blocked" }};"#
+        );
+        let (_, catalogs, interceptor, history) = tracked_demo(&policy);
+        let fixture = InterceptorFixture {
+            interceptor,
+            _history: history,
+        };
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        // `pick` declares its arguments as `parameters`, and `create_account` cannot generate.
+        let listed = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "result":{"tools":[
+                {"name":"pick", "parameters":{"type":"object",
+                    "properties":{"value":{"type":"string"}}, "required":["value"]}},
+                {"name":"create_account", "inputSchema":{"type":"object",
+                    "properties":{"account":{"$ref":"#/$defs/create-account"}},
+                    "$defs":{"create-account":{"type":"object"}}}}
+            ]}
+        }))
+        .unwrap();
+        stage_source(&fixture, first, &listed).unwrap();
+        assert_eq!(catalogs.take_omitted("demo").len(), 1);
+        stage_source(&fixture, second, &source_catalog("string"))
+            .expect("a source with other tools stages beside the first");
+        assert!(
+            catalogs.take_omitted("demo").is_empty(),
+            "an omission from a retained catalog is reported once"
+        );
+        let pick = |value| {
+            let mut call = mcp_call_attempt("demo", "pick", value);
+            if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+                *mcp_source = Some(first);
+            }
+            call
+        };
+        fixture
+            .intercept(&pick(r#"{"value":"hello"}"#))
+            .expect("pick keeps its declared arguments")
+            .mark_indeterminate();
+        assert!(fixture.intercept(&pick(r#"{"value":"blocked"}"#)).is_err());
+    }
+
+    #[test]
+    fn path_split_servers_keep_argument_types_separate() {
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: Some("one"),
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: Some("one"),
+        };
+        let fixture = two_server_interceptor(TWO_SERVER_PERMITS);
+        stage_source_on(&fixture, "demo", first, &source_catalog("string")).unwrap();
+        stage_source_on(&fixture, "other", second, &source_catalog("integer")).unwrap();
+        for _ in 0..3 {
+            assert!(
+                fixture
+                    .intercept(&source_call_on("demo", first, r#"{"value":"hello"}"#))
+                    .is_ok()
+            );
+            assert!(
+                fixture
+                    .intercept(&source_call_on("demo", first, r#"{"value":7}"#))
+                    .is_err()
+            );
+            assert!(
+                fixture
+                    .intercept(&source_call_on("other", second, r#"{"value":7}"#))
+                    .is_ok()
+            );
+            assert!(
+                fixture
+                    .intercept(&source_call_on("other", second, r#"{"value":"hello"}"#))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sources_that_list_different_tools_both_stay_usable() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        stage_source(&fixture, first, &source_catalog_with_add("string")).unwrap();
+        stage_source(&fixture, second, &source_catalog("string")).unwrap();
+        let add = |source| {
+            let mut call = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+            if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+                *mcp_source = Some(source);
+            }
+            call
+        };
+        for _ in 0..2 {
+            for call in [
+                source_call(first, r#"{"value":"hello"}"#),
+                source_call(second, r#"{"value":"hello"}"#),
+                add(first),
+            ] {
+                fixture
+                    .intercept(&call)
+                    .expect("each source calls each tool it lists")
+                    .record_outcome(EgressEffectOutcome::Completed(4))
+                    .unwrap();
+            }
+            let unlisted = fixture
+                .intercept(&add(second))
+                .err()
+                .expect("a source cannot call a tool only another source lists")
+                .to_string();
+            assert!(
+                unlisted.contains("not in the accepted MCP catalog"),
+                "{unlisted}"
+            );
         }
     }
 
@@ -3463,14 +4135,15 @@ mod tests {
         ] {
             let fixture = tracked_interceptor(&source);
             stage_source(&fixture, first, &catalog("string")).unwrap();
-            stage_source(&fixture, second, &catalog("integer")).unwrap();
-
             let mut first_permit = fixture
                 .intercept(&source_call(first, r#"{"value":"hello"}"#))
                 .expect("the first source call is admitted");
             let first_reply = first_permit.reply_observer(Some("1")).unwrap();
             first_permit.record_outcome(REPLIED).unwrap();
 
+            // The second source declares `echo` differently, so it replaces the first while the
+            // first call's reply is still on its way.
+            stage_source(&fixture, second, &catalog("integer")).unwrap();
             let mut second_permit = fixture
                 .intercept(&source_call(second, r#"{"value":7}"#))
                 .expect("the second source selects its incompatible input and output schema");
@@ -3489,22 +4162,28 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            for (source, arguments) in [(second, r#"{"value":7}"#), (first, r#"{"value":"hello"}"#)]
-            {
-                match fixture.intercept(&source_call(source, arguments)) {
-                    Ok(permit) => {
-                        assert!(
-                            !should_block,
-                            "the delayed first-source output must arm the shared temporal forbid"
-                        );
-                        permit.mark_indeterminate();
-                    }
-                    Err(error) => assert!(
-                        should_block,
-                        "a value valid only for the other source must not arm the forbid: {error}"
-                    ),
+            match fixture.intercept(&source_call(second, r#"{"value":7}"#)) {
+                Ok(permit) => {
+                    assert!(
+                        !should_block,
+                        "the delayed first-source output must arm the shared temporal forbid"
+                    );
+                    permit.mark_indeterminate();
                 }
+                Err(error) => assert!(
+                    should_block,
+                    "a value valid only for the other source must not arm the forbid: {error}"
+                ),
             }
+            let refused = fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .err()
+                .expect("the replaced source must list its tools again")
+                .to_string();
+            assert!(
+                refused.contains("not accepted") && refused.contains("Refresh the tool list"),
+                "{refused}"
+            );
 
             let InterceptorFixture {
                 interceptor,
@@ -3576,6 +4255,11 @@ mod tests {
             ])),
         )
         .unwrap();
+        let first_permit = fixture
+            .intercept(&source_call(first, r#"{"value":7}"#))
+            .unwrap();
+        // The members in another order are another declaration, so the second source replaces
+        // the first while the first call is still open.
         stage_source(
             &fixture,
             second,
@@ -3584,9 +4268,6 @@ mod tests {
             ])),
         )
         .unwrap();
-        let first_permit = fixture
-            .intercept(&source_call(first, r#"{"value":7}"#))
-            .unwrap();
         let second_permit = fixture
             .intercept(&source_call(second, r#"{"value":7}"#))
             .unwrap();
@@ -3594,8 +4275,14 @@ mod tests {
         second_permit.record_outcome(REPLIED).unwrap();
         assert!(
             fixture
-                .intercept(&source_call(first, r#"{"value":{"typeChoice0":7}}"#))
+                .intercept(&source_call(second, r#"{"value":{"typeChoice1":7}}"#))
                 .is_err()
+        );
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":7}"#))
+                .is_err(),
+            "the replaced source must list its tools again"
         );
         let InterceptorFixture {
             interceptor,
@@ -3650,7 +4337,7 @@ mod tests {
                 .intercept(&source_call(second, r#"{"value":"hello"}"#))
                 .is_err()
         );
-        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        stage_source(&fixture, second, &source_catalog_with_add("string")).unwrap();
         assert!(stage_source(&fixture, second, b"invalid response").is_err());
         assert!(
             fixture
@@ -3659,7 +4346,7 @@ mod tests {
         );
         assert!(
             fixture
-                .intercept(&source_call(second, r#"{"value":7}"#))
+                .intercept(&source_call(second, r#"{"value":"hello"}"#))
                 .is_err()
         );
         stage_source(&fixture, second, &source_catalog("string")).unwrap();
@@ -3782,10 +4469,10 @@ mod tests {
             session: None,
         };
         stage_source(&fixture, first, &source_catalog("string")).unwrap();
-        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        stage_source(&fixture, second, &source_catalog_with_add("string")).unwrap();
         for call in [
             source_call(first, r#"{"value":"hello"}"#),
-            source_call(second, r#"{"value":7}"#),
+            source_call(second, r#"{"value":"hello"}"#),
         ] {
             fixture
                 .intercept(&call)
@@ -3800,7 +4487,7 @@ mod tests {
         );
         assert!(
             fixture
-                .intercept(&source_call(second, r#"{"value":7}"#))
+                .intercept(&source_call(second, r#"{"value":"hello"}"#))
                 .is_err()
         );
         let InterceptorFixture {
@@ -3833,7 +4520,7 @@ mod tests {
             _history,
         };
         stage_source(&fixture, first, &source_catalog("string")).unwrap();
-        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        stage_source(&fixture, second, &source_catalog_with_add("string")).unwrap();
         assert!(
             fixture
                 .intercept(&source_call(first, r#"{"value":"hello"}"#))
@@ -3841,14 +4528,14 @@ mod tests {
         );
         assert!(
             fixture
-                .intercept(&source_call(second, r#"{"value":7}"#))
+                .intercept(&source_call(second, r#"{"value":"hello"}"#))
                 .is_err()
         );
     }
 
     #[test]
     fn concurrent_remote_calls_keep_their_own_argument_types() {
-        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let fixture = two_server_interceptor(TWO_SERVER_PERMITS);
         let first = McpSource {
             endpoint: [1; 32],
             session: None,
@@ -3857,16 +4544,18 @@ mod tests {
             endpoint: [2; 32],
             session: None,
         };
-        stage_source(&fixture, first, &source_catalog("string")).unwrap();
-        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        stage_source_on(&fixture, "demo", first, &source_catalog("string")).unwrap();
+        stage_source_on(&fixture, "other", second, &source_catalog("integer")).unwrap();
         std::thread::scope(|threads| {
-            for (source, arguments) in [(first, r#"{"value":"hello"}"#), (second, r#"{"value":7}"#)]
-            {
+            for (server, source, arguments) in [
+                ("demo", first, r#"{"value":"hello"}"#),
+                ("other", second, r#"{"value":7}"#),
+            ] {
                 let fixture = &fixture;
                 threads.spawn(move || {
                     for _ in 0..8 {
                         fixture
-                            .intercept(&source_call(source, arguments))
+                            .intercept(&source_call_on(server, source, arguments))
                             .unwrap()
                             .record_outcome(EgressEffectOutcome::Completed(4))
                             .unwrap();

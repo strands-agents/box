@@ -85,12 +85,14 @@ pub struct MitmConfig {
     /// (it is the very thing this crate exists to contain), so the cap is a hard backpressure limit,
     /// not an optimization. Defaults to 256.
     pub max_connections: usize,
-    /// Remote MCP servers, as `(host, name)` pairs. A request whose destination host matches an entry
-    /// is treated as an MCP stream for the server `name`: the L7 leg parses the JSON-RPC frame and
-    /// raises an `mcp:call` decision alongside `http:request`. The name is **config-assigned** — it is
-    /// keyed by the host the connection reached and is never read from the frame, so an agent cannot
-    /// borrow another server's identity. Host-only match (a host registers all its ports). Empty means
-    /// no remote MCP servers, and every existing caller keeps today's behavior unchanged.
+    /// Remote MCP servers, as `(route, name)` pairs, where a route is a host optionally followed by a
+    /// path prefix, such as `mcp.example.com` or `mcp.example.com/foo`. A request whose host and
+    /// canonical path match a route is treated as an MCP stream for the server `name`: the L7 leg
+    /// parses the JSON-RPC frame and raises an `mcp:call` decision alongside `http:request`. The name
+    /// is **config-assigned** — it is keyed by where the request goes and is never read from the
+    /// frame, so an agent cannot borrow another server's identity. A route matches on every port of
+    /// its host, and its path prefix matches on a segment boundary; a route with no path claims every
+    /// path. Routes of different servers must not overlap. Empty means no remote MCP servers.
     pub mcp_servers: Vec<(String, String)>,
     /// Per-destination backend re-routes. A request whose destination matches the pattern is dialed to
     /// the [`BackendDial`] instead of the original destination, and the backend is presented on the
@@ -238,19 +240,76 @@ impl SharedState {
         })
     }
 
-    /// The remote MCP server name configured for `host`, if any (host-only match).
+    /// Where a request to `host` at the canonical `path` stands among the remote MCP servers.
     ///
-    /// The name is config-assigned, keyed by the host the connection reached — never read from the
-    /// frame — so an agent cannot claim a different server by putting a name in the JSON-RPC body. A
-    /// match tells the L7 leg to parse the frame and raise `mcp:call`; `None` leaves the request a
-    /// plain `http:request`.
-    fn mcp_server_for(&self, host: &str) -> Option<&str> {
-        self.config
-            .mcp_servers
-            .iter()
-            .find(|(configured, _)| connect::same_host(configured, host))
-            .map(|(_, name)| name.as_str())
+    /// An entry names a host, optionally followed by a path prefix; it matches on any port. The path
+    /// matches by the segment-boundary rule of [`DestinationPattern`](credentials::DestinationPattern),
+    /// so `/foo` claims `/foo` and `/foo/x` but not `/foobar`, and an entry with no path claims every
+    /// path. The name is config-assigned, keyed by where the request goes — never read from the
+    /// frame — so an agent cannot claim a different server by putting a name in the JSON-RPC body.
+    /// Box's loader refuses two servers whose entries overlap, so every entry a request matches
+    /// names one server.
+    fn mcp_route_for(&self, host: &str, path: &str) -> McpRoute<'_> {
+        let mut host_claimed = false;
+        for (configured, name) in &self.config.mcp_servers {
+            let (configured_host, prefix) = split_mcp_route(configured);
+            if !connect::same_host(configured_host, host) {
+                continue;
+            }
+            if mcp_path_matches(prefix, path) {
+                return McpRoute::Server(name);
+            }
+            host_claimed = true;
+        }
+        if host_claimed {
+            McpRoute::Unclaimed
+        } else {
+            McpRoute::NotMcp
+        }
     }
+
+    /// The remote MCP server configured for a request to `host` at the canonical `path`, if any.
+    #[cfg(test)]
+    fn mcp_server_for(&self, host: &str, path: &str) -> Option<&str> {
+        match self.mcp_route_for(host, path) {
+            McpRoute::Server(name) => Some(name),
+            McpRoute::Unclaimed | McpRoute::NotMcp => None,
+        }
+    }
+}
+
+/// Where one request stands among the configured remote MCP servers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum McpRoute<'a> {
+    /// The named server claims the request's host and path; its frames raise `mcp:call`.
+    Server(&'a str),
+    /// A server names the host but no server claims the path, so an MCP act there is refused.
+    Unclaimed,
+    /// No server names the host; the request is a plain `http:request`.
+    NotMcp,
+}
+
+/// A remote MCP server entry split into its host and its path prefix, which is empty or starts
+/// with `/`.
+fn split_mcp_route(route: &str) -> (&str, &str) {
+    route.find('/').map_or((route, ""), |at| route.split_at(at))
+}
+
+/// Whether the request `path` falls under the MCP path `prefix`, by the path rule of a
+/// [`DestinationPattern`](credentials::DestinationPattern); an empty prefix claims every path.
+fn mcp_path_matches(prefix: &str, path: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    // A `*` host and the default web port make the pattern's host and port halves match any
+    // request, so only its path half decides; the host is compared above with `same_host`.
+    credentials::DestinationPattern::parse(&format!("*{prefix}")).is_ok_and(|pattern| {
+        pattern.matches(&credentials::Destination {
+            host: "mcp.invalid",
+            port: 443,
+            path,
+        })
+    })
 }
 
 /// The one listener the adapter bound, before its accept loop starts.
