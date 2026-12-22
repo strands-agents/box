@@ -9,14 +9,18 @@
 //! | `bind <address> <outcome>` | bind each address, then the port on each IPv6 form, with no option |
 //! | `listen 127.0.0.1 <outcome>` | bind `127.0.0.1:<port>` with no option and listen, as the agent's server does |
 //! | `connect <host> <outcome>` | call the port at `[::1]`, then at `127.0.0.1`, as the server's client does |
+//!
+//! `box-port-probe ingress <port>` prints the `reuse` and `listen` lines, then answers one caller of
+//! the port with `served`.
 
 // A test probe's stderr is the probe's own output to its test, not a Box Core message.
 #![allow(clippy::print_stderr)]
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-    use std::os::fd::AsRawFd as _;
+    use std::io::{Read as _, Write as _};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
     use std::time::Duration;
 
     use tokio::net::TcpSocket;
@@ -30,7 +34,19 @@ fn main() {
         socket.bind(address)?;
         Ok(socket)
     };
-    let mut arguments = std::env::args().skip(1);
+    let listen = |port: u16| {
+        let server = bind((Ipv4Addr::LOCALHOST, port).into()).and_then(|socket| {
+            // SAFETY: `socket` is open for the call.
+            match unsafe { libc::listen(socket.as_raw_fd(), 8) } {
+                0 => Ok(socket),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+        println!("listen 127.0.0.1 {}", outcome(&server));
+        server
+    };
+    let mut arguments = std::env::args().skip(1).peekable();
+    let ingress = arguments.next_if(|first| first == "ingress").is_some();
     let port: u16 = arguments
         .next()
         .and_then(|port| port.parse().ok())
@@ -44,6 +60,19 @@ fn main() {
         "reuse SO_REUSEPORT {}",
         outcome(&socket.set_reuseport(true))
     );
+    if ingress {
+        // SAFETY: `alarm` takes no pointer; it ends a probe that no caller reaches.
+        unsafe { libc::alarm(30) };
+        let server = listen(port).expect("a server that sets no option listens");
+        // SAFETY: the descriptor is open, and nothing else owns it.
+        let server = unsafe { TcpListener::from_raw_fd(server.into_raw_fd()) };
+        server.set_nonblocking(false).expect("a blocking server");
+        let (mut caller, _) = server.accept().expect("a caller");
+        caller.write_all(b"served").expect("an answer");
+        // Until the caller has the answer and closes: the relay ends with this program.
+        let _ = caller.read(&mut [0]);
+        return;
+    }
     for address in arguments {
         let address: SocketAddr = address.parse().expect("an address");
         println!("bind {address} {}", outcome(&bind(address)));
@@ -55,14 +84,7 @@ fn main() {
             outcome(&bind((address, port).into()))
         );
     }
-    let server = bind((Ipv4Addr::LOCALHOST, port).into()).and_then(|socket| {
-        // SAFETY: `socket` is open for the call.
-        match unsafe { libc::listen(socket.as_raw_fd(), 8) } {
-            0 => Ok(socket),
-            _ => Err(std::io::Error::last_os_error()),
-        }
-    });
-    println!("listen 127.0.0.1 {}", outcome(&server));
+    let _server = listen(port);
     // Long enough for the box to see the server and hold the port's wildcard.
     std::thread::sleep(Duration::from_secs(1));
     for (host, address) in [

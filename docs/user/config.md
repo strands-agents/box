@@ -811,9 +811,12 @@ accepts on its port. On Linux the agent's sandbox creates no IPv6 socket, so an 
 - Each entry needs its own `listen` port and its own `workload_port`.
 - On macOS, no `listen` port may equal any entry's `workload_port`, and the box refuses to start
   when another process already listens on a `workload_port`.
-- On macOS, the agent may listen only on its `workload_port`s, on any address of the Mac. A local
-  process can also connect to those ports directly, and the network can when the agent listens on
-  `0.0.0.0`.
+- On macOS, the agent may listen only on its `workload_port`s, on any address of the Mac, and on its
+  [`loopback_ports`](#loopback_ports). A local process can also connect to a `workload_port`
+  directly, and the network can when the agent listens on `0.0.0.0`.
+- On macOS, an agent that names `loopback_ports` may set `SO_REUSEADDR` and `SO_REUSEPORT` on no
+  socket. A server on a `workload_port` that sets one, as Node, Python and Go
+  servers do, then fails with `Operation not permitted` (`EPERM`).
 - No policy decision covers a caller. `listen` decides who can reach the agent.
 - `ingress` is refused on a `[tool.<name>]` and on an `[mcp.<name>]`.
 - Without `ingress = true`, `[[agent.ingress]]` is refused: ``invalid `[agent]` table: `ingress` is
@@ -861,6 +864,10 @@ loopback_ports = [30123]
   `[::1]`, or another address, fails, and so does a server that sets either option. Node, Python and
   Java servers set `SO_REUSEADDR`, and so do Go's `net.Listen` and the `TcpListener::bind` of Rust's
   standard library and of tokio (the Go and Rust behavior is read from their source, not run).
+- On macOS that refusal covers every socket of the agent, not only the ones at these ports. A server
+  on an [`[[agent.ingress]]`](#agentingress) `workload_port` that sets either option worked without
+  `loopback_ports`, and with it fails with `Operation not permitted` (`EPERM`). One that sets
+  neither works.
 - The box refuses to start with `B0705` when the port is in use on any IPv4 address: another program
   listens on it or opened a connection from it. Name a port from 1024 to 49151: macOS opens
   connections from the ports above, and only root can bind `127.0.0.1` at the ports below. The port
@@ -883,7 +890,7 @@ loopback_ports = [30123]
 At startup on macOS the box prints each port:
 
 ```text
-strands-box: note[B0706]: [agent] the agent's own port 30123 is on 127.0.0.1; box holds it on every other IPv4 address of this Mac until the run ends, and no relay reaches it
+strands-box: note[B0706]: [agent] the agent's own port 30123 is on 127.0.0.1; until the run ends, box holds it on every other IPv4 address of this Mac, and no socket of the agent may set SO_REUSEADDR or SO_REUSEPORT
 ```
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`

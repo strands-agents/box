@@ -48,8 +48,9 @@ impl OwnPorts {
         for port in ports {
             ::diagnostics::diag!(
                 B0706,
-                "[agent] the agent's own port {port} is on 127.0.0.1; box holds it on every other \
-                 IPv4 address of this Mac until the run ends, and no relay reaches it"
+                "[agent] the agent's own port {port} is on 127.0.0.1; until the run ends, box holds \
+                 it on every other IPv4 address of this Mac, and no socket of the agent may set \
+                 SO_REUSEADDR or SO_REUSEPORT"
             );
         }
         Ok(Some(held))

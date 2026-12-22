@@ -123,7 +123,9 @@ A client of `localhost:<port>` that tries `[::1]` first is refused at once and g
 
 The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `SOL_SOCKET`, so no
 bind of the agent's shares a port that Box holds, and a server that sets either option fails to
-listen. When Box cannot hold the port, it refuses the start with `B0705`, or stops the box with
+listen. A server sets the option before it binds, when its socket has no port, so the refusal covers
+every socket of the agent: a server on an ingress `workload_port` that sets either option fails too.
+When Box cannot hold the port, it refuses the start with `B0705`, or stops the box with
 `B0707` and kills its processes at once. On a Mac with no address beyond the loopback, the agent can
 bind `0.0.0.0:<port>` first; Box then cannot hold the wildcard, and stops the box. Three gaps remain.
 An address that appears before the server listens is open between a bind of the agent's there and

@@ -61,8 +61,9 @@ fn probe(port: u16, addresses: &[SocketAddr]) -> Vec<String> {
     command
 }
 
-/// Run a box whose agent has the own port `port` and runs `command`.
-fn run(port: u16, command: &[String]) -> Output {
+/// Run a box whose agent has the own port `port` and runs `command`, with the tables `more` in its
+/// configuration.
+fn run(port: u16, command: &[String], more: &str) -> Output {
     let home = fixture::short_temporary_home();
     let root = home.path().canonicalize().unwrap();
     let workspace = root.join("workspace");
@@ -72,7 +73,7 @@ fn run(port: u16, command: &[String]) -> Output {
         &config,
         format!(
             "name = 'own-ports'\nbox_dir = {:?}\n[agent]\ncommand = {command:?}\n\
-             workspace = {:?}\nloopback_ports = [{port}]\n",
+             workspace = {:?}\nloopback_ports = [{port}]\n{more}",
             root.join("state").display().to_string(),
             workspace.display().to_string(),
         ),
@@ -100,7 +101,7 @@ fn the_agent_serves_its_own_port_on_the_loopback_alone() {
         // box holds it.
         held.push(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
     }
-    let output = run(port, &probe(port, &held));
+    let output = run(port, &probe(port, &held), "");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
@@ -146,7 +147,7 @@ fn a_port_another_program_uses_refuses_the_start() {
         .chain(elsewhere.first())
     {
         let _other = taken(*address).expect("another program binds the port");
-        let output = run(port, &["/bin/echo".into(), "the agent ran".into()]);
+        let output = run(port, &["/bin/echo".into(), "the agent ran".into()], "");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{address}: {stdout}\n{stderr}");
@@ -159,4 +160,51 @@ fn a_port_another_program_uses_refuses_the_start() {
             "the agent never starts: {stdout}\n{stderr}"
         );
     }
+}
+
+/// **The ban on the reuse options covers an ingress server too**: beside an own port, a server on a
+/// `workload_port` that sets one gets `EPERM`, and one that sets no option answers a
+/// caller through the relay.
+#[test]
+fn an_ingress_server_beside_an_own_port_works_only_without_a_reuse_option() {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+
+    let mut ports = std::collections::BTreeSet::new();
+    while ports.len() < 3 {
+        ports.insert(a_free_port());
+    }
+    let [own, workload, relay]: [u16; 3] = Vec::from_iter(ports).try_into().unwrap();
+    // The relay closes a caller that comes before the agent's server listens.
+    let caller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(50);
+        let mut answer = String::new();
+        while answer.is_empty() && Instant::now() < deadline {
+            if let Ok(call) = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, relay)) {
+                let _ = call.take(6).read_to_string(&mut answer);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        answer
+    });
+    let command = [
+        env!("CARGO_BIN_EXE_box-port-probe").to_string(),
+        "ingress".into(),
+        workload.to_string(),
+    ];
+    let more = format!(
+        "[experimental-features]\ningress = true\n\
+         [[agent.ingress]]\nlisten = '127.0.0.1:{relay}'\nworkload_port = {workload}\n"
+    );
+    let output = run(own, &command, &more);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    for option in ["SO_REUSEADDR", "SO_REUSEPORT"] {
+        assert!(
+            stdout.contains(&format!("reuse {option} EPERM\n")),
+            "containment refuses {option} in a box with an ingress port: {stdout}"
+        );
+    }
+    assert_eq!(caller.join().unwrap(), "served", "{stdout}\n{stderr}");
 }
