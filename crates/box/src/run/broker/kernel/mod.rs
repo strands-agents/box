@@ -224,3 +224,69 @@ fn gateway_error(kind: io::ErrorKind, body: &str, authority: &str) -> io::Error 
         .unwrap_or(fallback);
     io::Error::new(kind, reason)
 }
+
+#[cfg(test)]
+mod failure_text_tests {
+    use super::*;
+
+    /// A failure names the URL's host and port only: credentials in the URL, its path, and its
+    /// query never appear, an IPv6 host is bracketed, and a URL that does not parse is named as
+    /// such rather than echoed.
+    #[test]
+    fn a_failure_names_only_the_urls_host_and_port() {
+        for (url, authority) in [
+            ("http://a.example/x?token=secret", "a.example:80"),
+            ("https://a.example/", "a.example:443"),
+            ("http://user:pass@a.example:8080/", "a.example:8080"),
+            ("http://[2001:db8::1]:81/", "[2001:db8::1]:81"),
+            ("http://10.0.0.1/", "10.0.0.1:80"),
+            ("http://B\u{fc}cher.Example/", "xn--bcher-kva.example:80"),
+            ("not a url \u{1b}[2J", "the requested URL"),
+            ("ftp-ish://a.example/", "the requested URL"),
+        ] {
+            assert_eq!(authority_of(url), authority, "{url:?}");
+        }
+    }
+
+    /// Only the gateway's marker decides a response is its own: `refused` is a refusal, any
+    /// other value a failure, and no marker leaves the response to the workload.
+    #[test]
+    fn the_marker_alone_decides_a_refusal_from_a_failure() {
+        let kind = |value: Option<&str>| {
+            let mut headers = hyper::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(egress_gateway::PROXY_ORIGIN_HEADER, value.parse().unwrap());
+            }
+            gateway_error_kind(&headers)
+        };
+        assert_eq!(kind(Some("refused")), Some(io::ErrorKind::PermissionDenied));
+        assert_eq!(kind(Some("failed")), Some(io::ErrorKind::Other));
+        assert_eq!(kind(Some("anything")), Some(io::ErrorKind::Other));
+        assert_eq!(kind(None), None);
+    }
+
+    /// A refusal keeps the policy's first line and exits 1; a failure whose body is a refusal's
+    /// text, or the word `refused`, is still a failure and never reads as a refusal.
+    #[test]
+    fn a_failure_body_never_becomes_a_refusal() {
+        let refusal = gateway_error(
+            io::ErrorKind::PermissionDenied,
+            "\nblocked by policy rule 3\nmore",
+            "a.example:80",
+        );
+        assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(refusal.to_string(), "blocked by policy rule 3");
+        let empty = gateway_error(io::ErrorKind::PermissionDenied, "", "a.example:80");
+        assert_eq!(empty.to_string(), "the egress gateway refused this request");
+        for body in ["refused", "blocked by policy rule 3", "connection-refused"] {
+            let failure = gateway_error(io::ErrorKind::Other, body, "a.example:80");
+            assert_ne!(failure.kind(), io::ErrorKind::PermissionDenied, "{body}");
+            assert!(
+                failure.to_string().starts_with(
+                    "the egress gateway could not complete the request to a.example:80: "
+                ),
+                "{failure}"
+            );
+        }
+    }
+}

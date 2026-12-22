@@ -665,6 +665,65 @@ mod tests {
         );
     }
 
+    /// The context forms rustls uses for an expired or misnamed certificate name the same fault
+    /// as the bare forms, and a handshake that fails with no rustls error is named by its I/O
+    /// kind, or as a failed handshake when the kind names nothing.
+    #[test]
+    fn every_form_of_a_handshake_failure_is_named() {
+        use rustls::pki_types::{ServerName, UnixTime};
+        use rustls::{AlertDescription, CertificateError, Error};
+        let failed = |error: Error| io::Error::new(io::ErrorKind::InvalidData, error);
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(2_000_000_000));
+        let then = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_000_000_000));
+        for (error, category) in [
+            (
+                Error::InvalidCertificate(CertificateError::ExpiredContext {
+                    time: now,
+                    not_after: then,
+                }),
+                FailureCategory::CertificateExpired,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                    expected: ServerName::try_from("a.example").unwrap(),
+                    presented: vec!["evil.example".to_string()],
+                }),
+                FailureCategory::CertificateWrongName,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::Revoked),
+                FailureCategory::CertificateRefused,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidYet),
+                FailureCategory::CertificateRefused,
+            ),
+            (
+                Error::AlertReceived(AlertDescription::HandshakeFailure),
+                FailureCategory::TlsHandshake,
+            ),
+            (Error::DecryptError, FailureCategory::TlsHandshake),
+        ] {
+            assert_eq!(tls_category(&failed(error)), category);
+        }
+        for (kind, category) in [
+            (
+                io::ErrorKind::UnexpectedEof,
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (io::ErrorKind::TimedOut, FailureCategory::TimedOut),
+            (io::ErrorKind::InvalidData, FailureCategory::TlsHandshake),
+            (io::ErrorKind::Other, FailureCategory::TlsHandshake),
+        ] {
+            assert_eq!(tls_category(&io::Error::from(kind)), category, "{kind:?}");
+        }
+        // A non-rustls error inside the I/O error is not a certificate fault.
+        assert_eq!(
+            tls_category(&io::Error::other("certificate expired")),
+            FailureCategory::TlsHandshake
+        );
+    }
+
     const HEAD: &[u8] =
         b"POST /v1 HTTP/1.1\r\nAuthorization: Bearer real\r\nConnection: close\r\nContent-Length: 2\r\n\r\n";
 
@@ -736,6 +795,35 @@ mod tests {
         let (_, result, status, _) = answered_with(b"HTTP/1.1 5");
         assert!(result.is_err());
         assert_eq!(status, None);
+    }
+
+    /// The category an exchange is named by depends on how the upstream ended it: closing before
+    /// a whole head is `closed-without-reply`, a head too large is `response-too-large`, and text
+    /// that is not HTTP is `could-not-complete`. None of them carries the upstream's bytes.
+    #[test]
+    fn an_exchange_that_ends_without_a_response_is_named_by_how_it_ended() {
+        let mut oversized = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', 2 * MAX_HEAD_BYTES));
+        oversized.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        for (response, category) in [
+            (&b""[..], FailureCategory::ClosedWithoutReply),
+            (b"HTTP/1.1 5", FailureCategory::ClosedWithoutReply),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Le",
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (&oversized[..], FailureCategory::ResponseTooLarge),
+            (
+                b"SSH-2.0-evil\x1b[2J\r\n\r\n",
+                FailureCategory::CouldNotComplete,
+            ),
+        ] {
+            let (_, result, _, _) = answered_with(response);
+            let Err((_, error)) = result else {
+                panic!("{response:?} answered");
+            };
+            assert_eq!(error.category(), category, "{error}");
+        }
     }
 
     #[test]

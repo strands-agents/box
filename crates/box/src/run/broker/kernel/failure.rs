@@ -128,3 +128,158 @@ impl fmt::Display for Causes<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEPS: [Step; 6] = [
+        Step::Connect,
+        Step::Tunnel,
+        Step::Tls,
+        Step::Request,
+        Step::Body,
+        Step::Gateway,
+    ];
+
+    /// Every step and category builds a message of fixed text and the authority alone, so no
+    /// placeholder, line break, or other input reaches the workload.
+    #[test]
+    fn every_step_and_category_builds_a_fixed_message() {
+        let mut seen = std::collections::HashSet::new();
+        for step in STEPS {
+            for &category in FailureCategory::ALL {
+                let message = message(step, category, "a.example:443");
+                assert!(message.contains("a.example:443"), "{message}");
+                assert!(message.ends_with(category.phrase()), "{message}");
+                assert!(!message.contains(['{', '}', '\n', '\r']), "{message}");
+                assert!(seen.insert(message.clone()), "{message} repeats");
+            }
+        }
+    }
+
+    /// The gateway's word is read from its body's first non-empty line, trimmed; anything else,
+    /// including a word on a later line or in another case, is `could-not-complete`.
+    #[test]
+    fn a_reported_body_names_its_category_only_by_its_first_line() {
+        let read = |body: &str| reported(Step::Gateway, body, "a.example:80").to_string();
+        for &category in FailureCategory::ALL {
+            let expected = message(Step::Gateway, category, "a.example:80");
+            for body in [
+                category.word().to_string(),
+                format!("{}\r\n", category.word()),
+                format!("\n\n  {}  \n", category.word()),
+            ] {
+                assert_eq!(read(&body), expected, "{body:?}");
+            }
+        }
+        let unknown = message(
+            Step::Gateway,
+            FailureCategory::CouldNotComplete,
+            "a.example:80",
+        );
+        for body in [
+            "",
+            "\n\n",
+            "TIMED-OUT",
+            "refused",
+            "the upstream said: timed-out",
+            "something else\ntimed-out",
+        ] {
+            assert_eq!(read(body), unknown, "{body:?}");
+        }
+    }
+
+    /// A reported failure is not a refusal or a timeout to the Shell, so `curl` exits 6 for it.
+    #[test]
+    fn a_reported_failure_is_neither_a_refusal_nor_a_timeout() {
+        let kind = reported(Step::Gateway, "timed-out", "a.example:80").kind();
+        assert_ne!(kind, io::ErrorKind::PermissionDenied);
+        assert_ne!(kind, io::ErrorKind::TimedOut);
+    }
+
+    /// A transport failure keeps its category in the message, leaves its cause's text out, and
+    /// is never a refusal or a timeout to the Shell.
+    #[test]
+    fn a_transport_failure_names_its_category_and_drops_its_cause() {
+        let cause = io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "127.0.0.1:41234 token=secret \u{1b}[2J",
+        );
+        let error = transport(
+            Step::Connect,
+            "a.example:80",
+            FailureCategory::Refused,
+            cause,
+        );
+        assert_eq!(
+            error.to_string(),
+            "could not connect to the egress gateway for a.example:80: the connection was refused"
+        );
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// The category of an error is the first I/O kind in its source chain, however deep, and
+    /// `could-not-complete` when the chain has none.
+    #[test]
+    fn a_category_comes_from_the_first_io_error_in_the_chain() {
+        #[derive(Debug)]
+        struct Wrap(Box<dyn std::error::Error + 'static>);
+        impl fmt::Display for Wrap {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("wrapped")
+            }
+        }
+        impl std::error::Error for Wrap {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        let deep = Wrap(Box::new(Wrap(Box::new(io::Error::from(
+            io::ErrorKind::ConnectionReset,
+        )))));
+        assert_eq!(category_of(&deep), FailureCategory::ClosedWithoutReply);
+        let none = Wrap(Box::new(fmt::Error));
+        assert_eq!(category_of(&none), FailureCategory::CouldNotComplete);
+        assert_eq!(
+            category_of(&io::Error::from(io::ErrorKind::TimedOut)),
+            FailureCategory::TimedOut
+        );
+    }
+
+    /// A body that stops part way is `dropped-mid-response` unless it ran out of time, whatever
+    /// the I/O kind; a closed connection mid-body is a drop, not a missing reply.
+    #[test]
+    fn a_body_failure_is_a_drop_unless_it_timed_out() {
+        for (kind, category) in [
+            (io::ErrorKind::TimedOut, FailureCategory::TimedOut),
+            (
+                io::ErrorKind::ConnectionReset,
+                FailureCategory::DroppedMidResponse,
+            ),
+            (
+                io::ErrorKind::UnexpectedEof,
+                FailureCategory::DroppedMidResponse,
+            ),
+            (
+                io::ErrorKind::ConnectionRefused,
+                FailureCategory::DroppedMidResponse,
+            ),
+            (io::ErrorKind::Other, FailureCategory::DroppedMidResponse),
+        ] {
+            assert_eq!(body_category(&io::Error::from(kind)), category, "{kind:?}");
+        }
+    }
+
+    /// The operator's line joins an error and every source, so the cause the workload is not
+    /// told is still on stderr.
+    #[test]
+    fn the_operators_causes_join_every_source() {
+        let error = io::Error::other(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset by peer",
+        ));
+        let joined = Causes(&error).to_string();
+        assert!(joined.contains("reset by peer"), "{joined}");
+    }
+}

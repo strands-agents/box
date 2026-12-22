@@ -2196,6 +2196,36 @@ fn bodyless_responses_keep_http_framing_without_waiting_for_body_bytes() {
     }
 }
 
+/// A response the gateway must see empty, because a credential route cannot redact an encoded
+/// body, whose upstream closes before its stated length is `dropped-mid-response`, not a generic
+/// failure, and the upstream's reason stays on the operator's side.
+#[test]
+fn an_upstream_body_that_stops_before_its_length_is_named_as_dropped() {
+    let host = "dropped-body.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), "dropped-secret");
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(5));
+    client.send_request("GET", "/data", &[("Authorization", &authorization)], b"");
+    sender
+        .send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Encoding: gzip\r\n\r\n".to_vec())
+        .unwrap();
+    drop(sender);
+    let response = client.read_response();
+    assert_gateway_failure(
+        &response,
+        FailureCategory::DroppedMidResponse,
+        "upstream body",
+    );
+}
+
 /// An upstream that never replies: the read deadline ends the exchange, the request outcome
 /// records the delivered bytes with no status, and no release follows.
 #[test]

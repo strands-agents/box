@@ -1242,6 +1242,29 @@ mod tests {
         );
     }
 
+    /// A host whose every address is unroutable is named `unreachable`, and a pinned list with no
+    /// address, which the resolver never returns, still fails closed as `could-not-complete`.
+    #[test]
+    fn an_unroutable_host_and_an_empty_address_list_fail_closed() {
+        let shared = state(AddressPolicy::permit_all());
+        let named = |ips: Vec<IpAddr>| match open_upstream(
+            &shared,
+            &connect_to("nowhere.test", 9),
+            &PinnedDestination::from_ips(9, ips),
+            &RequestId::new("test"),
+        ) {
+            Err(OpenUpstreamError::Failed(category)) => category,
+            Ok(_) => panic!("connected"),
+            Err(OpenUpstreamError::Denied(error)) => panic!("denied: {error}"),
+        };
+        let unroutable = IpAddr::V4(Ipv4Addr::BROADCAST);
+        assert_eq!(
+            named(vec![unroutable, unroutable]),
+            FailureCategory::Unreachable
+        );
+        assert_eq!(named(Vec::new()), FailureCategory::CouldNotComplete);
+    }
+
     /// Every failure before the upstream connects is marked as the gateway's own and its body is
     /// the category's word alone, so a client never reads it as the origin's reply or a success.
     #[test]

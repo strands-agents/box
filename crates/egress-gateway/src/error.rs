@@ -265,6 +265,120 @@ mod tests {
         );
     }
 
+    /// A word reads back only as written: no case, padding, or marker value names a category, so
+    /// a body the gateway did not write as a word is `could-not-complete` at the reader.
+    #[test]
+    fn only_an_exact_word_names_a_category() {
+        for text in [
+            "",
+            " connection-refused",
+            "Connection-Refused",
+            "TIMED-OUT",
+            "timed_out",
+            "refused",
+            "failed",
+            "did-not-resolve\n",
+            "connection-refused extra",
+        ] {
+            assert_eq!(FailureCategory::from_word(text), None, "{text:?}");
+        }
+    }
+
+    /// Words are lowercase ASCII and hyphens, so they are safe as a header or body value and
+    /// render alike everywhere; phrases are distinct fixed text with no placeholder left in.
+    #[test]
+    fn words_and_phrases_are_fixed_plain_text() {
+        let mut phrases = std::collections::HashSet::new();
+        for &category in FailureCategory::ALL {
+            let word = category.word();
+            assert!(
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'-'),
+                "{word:?}"
+            );
+            let phrase = category.phrase();
+            assert!(
+                phrase.is_ascii() && !phrase.contains(['{', '}', '\n', '\r']),
+                "{phrase:?}"
+            );
+            assert!(phrases.insert(phrase), "{category:?} shares its phrase");
+        }
+        assert_ne!(
+            FailureCategory::Refused.word(),
+            PROXY_ORIGIN_VALUE,
+            "a failure's word never reads as the refusal marker"
+        );
+    }
+
+    /// Each I/O error kind a dial or exchange reports names the category a person reads it as,
+    /// and every other kind names none in particular.
+    #[test]
+    fn each_io_error_kind_names_its_category() {
+        use std::io::ErrorKind;
+        for (kind, category) in [
+            (ErrorKind::TimedOut, FailureCategory::TimedOut),
+            (ErrorKind::WouldBlock, FailureCategory::TimedOut),
+            (ErrorKind::ConnectionRefused, FailureCategory::Refused),
+            (ErrorKind::HostUnreachable, FailureCategory::Unreachable),
+            (ErrorKind::NetworkUnreachable, FailureCategory::Unreachable),
+            (ErrorKind::AddrNotAvailable, FailureCategory::Unreachable),
+            (
+                ErrorKind::UnexpectedEof,
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (
+                ErrorKind::ConnectionReset,
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (
+                ErrorKind::ConnectionAborted,
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (ErrorKind::BrokenPipe, FailureCategory::ClosedWithoutReply),
+            (
+                ErrorKind::PermissionDenied,
+                FailureCategory::CouldNotComplete,
+            ),
+            (ErrorKind::NotFound, FailureCategory::CouldNotComplete),
+            (ErrorKind::InvalidData, FailureCategory::CouldNotComplete),
+            (ErrorKind::OutOfMemory, FailureCategory::CouldNotComplete),
+            (ErrorKind::Other, FailureCategory::CouldNotComplete),
+        ] {
+            assert_eq!(FailureCategory::of_kind(kind), category, "{kind:?}");
+        }
+    }
+
+    /// A classified error takes its status from the error it wraps and its category from the
+    /// outermost classification, so classifying twice never loses the later, closer name.
+    #[test]
+    fn a_classification_wraps_status_and_outermost_category() {
+        let limit = ProxyError::ResponseLimit("x".into()).classified(FailureCategory::TimedOut);
+        assert_eq!(limit.http_status(), 502);
+        assert_eq!(limit.category(), FailureCategory::TimedOut);
+        let config = ProxyError::Config("x".into()).classified(FailureCategory::CouldNotComplete);
+        assert_eq!(config.http_status(), 503);
+        let twice = ProxyError::Io("x".into())
+            .classified(FailureCategory::Refused)
+            .classified(FailureCategory::Unreachable);
+        assert_eq!(twice.category(), FailureCategory::Unreachable);
+        assert_eq!(twice.to_string(), "io error: x");
+        for error in [
+            ProxyError::ControlDenied("x".into()),
+            ProxyError::UpstreamConnect("x".into()),
+            ProxyError::Intercept("x".into()),
+            ProxyError::Config("x".into()),
+            ProxyError::Bind("x".into()),
+        ] {
+            assert_eq!(
+                error.category(),
+                FailureCategory::CouldNotComplete,
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn credential_error_maps_to_config_fail_closed() {
         let err = credentials::CredentialError::Credential("bad".into());
