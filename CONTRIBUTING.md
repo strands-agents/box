@@ -224,8 +224,9 @@ A toolchain's first pack is a corpus pack in `test-corpus/packs/` until `box` sh
 ([decision](docs/design/cli/decisions.md#the-scripted-layer-gates-pack-coverage)). The script
 refuses a name that has a corpus pack. It says how to move that pack to `resources/packs/`, and
 names each corpus profile that lists the pack, because that profile must name it as
-`@box/<name>` after the move. For a tool pack, the printed steps also say what the corpus bench
-needs to test it, because the bench runs only the packs that a corpus profile lists.
+`@box/<name>` after the move. Run the script again after the move: it keeps the moved
+`pack.toml` and writes the rest. For a tool pack, the printed steps also link to what the corpus
+bench needs to test it, because the bench runs only the packs that a corpus profile lists.
 
 Title the pull request as a conventional commit with a lowercase subject, such as
 `fix(cli): refuse a profile with no agent`. The title becomes the commit on `main`.

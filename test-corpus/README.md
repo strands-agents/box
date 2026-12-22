@@ -429,8 +429,10 @@ each cell on its schedule or when you dispatch it.
   SHA-256, beside Claude Code and Codex.
 - **A tool the cells need.** A cell whose tool has no pack stays SKIP, because the box starts no
   program a pack does not name. Write the pack in `packs/<tool>/pack.toml`, name it in `packs` in
-  `profiles/corpus/profile.toml`, install the tool in `bench-toolchains.sh` if the runner lacks it, and
-  give the cell a script. The `pixi` pack is an example: it keeps pixi's package cache in the project. Keep the pack here rather than in `resources/packs/` when only the corpus
+  `profiles/corpus/profile.toml`, add the tool to `PROBE_TOOLS` in `run_corpus.py`, install the
+  tool in `bench-toolchains.sh` if the runner lacks it, and give the cell a script with the tool in
+  its `needs`. The runner looks on the `PATH` only for the tools in `PROBE_TOOLS`, so a cell that
+  needs a program on the `PATH` outside it is SKIP `no-toolchain`. The `pixi` pack is an example: it keeps pixi's package cache in the project. Keep the pack here rather than in `resources/packs/` when only the corpus
   needs the tool: a pack there joins `box profile create`'s `--tools` list and the tools its
   `unknown tool` error names, so it is part of what box offers every operator.
 

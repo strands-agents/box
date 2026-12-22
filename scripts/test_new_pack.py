@@ -40,22 +40,17 @@ STEPS = [
      "cargo test --all-features -p strands-box-cli -p strands-box-cli-profile --lib every_shipped",
      "python3 scripts/test_new_pack.py"],
 ]
+# The bench step links to the corpus page, which owns what the bench needs for a new tool.
 BENCH_STEP = [
-    "list @box/{name} in `packs` in test-corpus/profiles/corpus/profile.toml",
-    "give a cell in test-corpus/corpus.toml a script that runs {name}, as "
-    "test-corpus/README.md#write-a-script says, with {name} in its `needs`",
-    "add {name} to PROBE_TOOLS in test-corpus/run_corpus.py",
-    "install {name} in test-corpus/bench-toolchains.sh",
+    "test-corpus/README.md#add-a-test says for a tool the cells need",
+    "but write no pack in test-corpus/packs/: name @box/{name} in `packs`",
     "dispatch the bench on your branch with that cell's id "
     "(test-corpus/README.md#run-the-cells-on-the-bench)",
-    "a corpus pack in test-corpus/packs/",
-    CORPUS_DECISION,
 ]
 # What a step names: a path, which holds a slash as @box/NAME does not, and its anchor; a Rust file
-# beside the test module; a constant in a file; and a package.
+# beside the test module; and a package.
 STEP_PATH = re.compile(r"(?<![\w/.@-])((?:[\w.-]+/)+[\w.-]*[\w/-])(?:#([\w-]+))?")
 STEP_FILE = re.compile(r"(?<![\w/.-])(\w+\.rs)\b")
-STEP_CONSTANT = re.compile(r"\b([A-Z][A-Z_]*[A-Z]) in ((?:[\w.-]+/)+[\w.-]*\w)")
 STEP_PACKAGE = re.compile(r"-p (\S+)")
 
 # Each refusal: the arguments, and the words of its error.
@@ -68,7 +63,6 @@ REFUSALS = [
     (["main", "--kind", "tool"], "'main' gives `mod main;`"),
     (["fake--tool", "--kind", "tool"], "'fake--tool' has two dashes in a row or a dash at its end"),
     (["fake-", "--kind", "tool"], "'fake-' has two dashes in a row or a dash at its end"),
-    (["base", "--kind", "tool"], "resources/packs/base exists"),
     (["support", "--kind", "tool"], "crates/cli/pack-tests/src/support.rs exists"),
     (["lib", "--kind", "tool"], "crates/cli/pack-tests/src/lib.rs exists"),
     (["fake-tool", "--kind", "tool", "--summary", "two\nlines"], "--summary holds a line break"),
@@ -118,7 +112,8 @@ class NewPackTests(unittest.TestCase):
         (self.root / LIST).parent.mkdir(parents=True)
         shutil.copy(ROOT / LIST, self.root / LIST)
         (self.root / CORPUS_PACK).mkdir(parents=True)
-        (self.root / CORPUS_PACK / "pack.toml").write_text('[pack]\nname = "fake-corpus-tool"\n')
+        (self.root / CORPUS_PACK / "pack.toml").write_text(
+            '[pack]\nname = "fake-corpus-tool"\nkind = "tool"\n')
 
     def run_script(self, *arguments):
         return subprocess.run(
@@ -175,6 +170,10 @@ class NewPackTests(unittest.TestCase):
 
     def test_a_tool_pack_gets_its_files_and_a_sorted_line_in_each_list(self):
         lib, npm, page = self.read(LIB), self.read(NPM), self.read(LIST)
+        # A corpus profile is read only for a corpus pack, so one that is not TOML stops no other.
+        broken = self.root / "test-corpus/profiles/broken/profile.toml"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("packs = [\n")
         before = self.tree()
         self.scaffold("fake-tool", "--kind", "tool", "--summary", "a tool for this test")
         self.assertEqual(
@@ -269,7 +268,94 @@ class NewPackTests(unittest.TestCase):
             '"@box/fake-corpus-tool"',
             rename.format("a"),
             rename.format("b"),
+            "  then run this command again",
         ])
+
+    def test_a_corpus_pack_moved_as_its_refusal_says_gets_the_rest_of_its_files(self):
+        # The second run writes a README only when the moved pack has none.
+        for readme in [None, "# The corpus pack's own README\n"]:
+            with self.subTest(readme=readme):
+                self.copy_tree()
+                profile = self.root / "test-corpus/profiles/corpus/profile.toml"
+                profile.parent.mkdir(parents=True)
+                profile.write_text('packs = ["@box/git", "fake-corpus-tool"]\n')
+                self.assert_refused(["fake-corpus-tool", "--kind", "tool"],
+                                    "then run this command again")
+                # Each step that the refusal gives, done by hand.
+                folder = self.root / "resources/packs/fake-corpus-tool"
+                (self.root / CORPUS_PACK).rename(folder)
+                pack = folder / "pack.toml"
+                pack.write_text(pack.read_text().replace('"fake-corpus-tool"',
+                                                         '"@box/fake-corpus-tool"'))
+                profile.write_text('packs = ["@box/git", "@box/fake-corpus-tool"]\n')
+                if readme:
+                    (folder / "README.md").write_text(readme)
+                # Refused on the second run, with nothing written: another kind, and a corpus
+                # profile that still names the pack before its move.
+                self.assert_refused(["fake-corpus-tool", "--kind", "agent", "--summary", "a pack"],
+                                    'resources/packs/fake-corpus-tool/pack.toml has kind "tool", '
+                                    'not "agent"')
+                profile.write_text('packs = ["@box/git", "fake-corpus-tool"]\n')
+                self.assert_refused(["fake-corpus-tool", "--kind", "tool"],
+                                    "the corpus still names the pack before its move:\n"
+                                    f"  in {profile.relative_to(self.root)}, change")
+                profile.write_text('packs = ["@box/git", "@box/fake-corpus-tool"]\n')
+                # A pack.toml with no kind, and a corpus pack copied rather than moved.
+                moved_toml = pack.read_text()
+                pack.write_text(moved_toml.replace('kind = "tool"\n', ""))
+                self.assert_refused(["fake-corpus-tool", "--kind", "tool"],
+                                    'resources/packs/fake-corpus-tool/pack.toml has no kind, '
+                                    'not "tool"')
+                pack.write_text(moved_toml)
+                shutil.copytree(folder, self.root / CORPUS_PACK)
+                self.assert_refused(["fake-corpus-tool", "--kind", "tool"],
+                                    "resources/packs/fake-corpus-tool is the moved pack, so remove "
+                                    "fake-corpus-tool from test-corpus/packs/")
+                shutil.rmtree(self.root / CORPUS_PACK)
+                # The one overwrite guard left on this path: an existing test module.
+                module = self.root / "crates/cli/pack-tests/src/fake_corpus_tool.rs"
+                module.write_text("// a pack test someone already wrote\n")
+                self.assert_refused(["fake-corpus-tool", "--kind", "tool"],
+                                    "crates/cli/pack-tests/src/fake_corpus_tool.rs exists")
+                module.unlink()
+                before = self.tree()
+                printed = self.scaffold("fake-corpus-tool", "--kind", "tool").stdout
+                written = [LIB, NPM, LIST, "crates/cli/pack-tests/src/fake_corpus_tool.rs"]
+                if not readme:
+                    written.append("resources/packs/fake-corpus-tool/README.md")
+                self.assertEqual(self.changed(before), sorted(written))
+                self.assertIn("mod fake_corpus_tool;\n", self.read(LIB))
+                self.assertIn("fake-corpus-tool", KNOWN.search(self.read(NPM)).group(1).split(", "))
+                self.assertIn("- [`@box/fake-corpus-tool`](../../resources/packs/fake-corpus-tool/"
+                              "README.md)\n", self.read(LIST))
+                self.assertIn("4. For the corpus bench to test @box/fake-corpus-tool", printed)
+                # Its line in the list makes it a shipped pack, which a third run refuses.
+                self.assert_refused(["fake-corpus-tool", "--kind", "tool"],
+                                    "resources/packs/fake-corpus-tool exists")
+
+    def test_a_pack_folder_that_is_not_a_moved_corpus_pack_is_refused(self):
+        # Each shipped pack names itself @box/NAME, as a moved one does, and has its list line.
+        kind_arguments = {"tool": [], "agent": ["--summary", "a pack"],
+                          "support": ["--group", "Model providers", "--summary", "a pack"]}
+        before = self.tree()
+        for folder in sorted((self.root / "resources/packs").iterdir()):
+            kind = tomllib.loads((folder / "pack.toml").read_text())["pack"]["kind"]
+            with self.subTest(pack=folder.name):
+                result = self.run_script(folder.name, "--kind", kind, *kind_arguments[kind])
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"resources/packs/{folder.name} exists", result.stderr)
+        self.assertEqual(self.changed(before), [])
+        # A folder with no pack.toml, one that is not TOML, one whose `pack` is no table, and
+        # ones that name another pack.
+        folder = self.root / "resources/packs/fake-tool"
+        folder.mkdir()
+        for text in [None, "[pack\n", 'pack = "@box/fake-tool"\n', '[pack]\nname = "fake-tool"\n',
+                     '[pack]\nname = "@box/fake-other"\n']:
+            with self.subTest(text=text):
+                if text is not None:
+                    (folder / "pack.toml").write_text(text)
+                self.assert_refused(["fake-tool", "--kind", "tool"],
+                                    "resources/packs/fake-tool exists")
 
     def test_each_kind_prints_each_of_its_steps_in_order(self):
         for name, arguments in KINDS:
@@ -286,7 +372,7 @@ class NewPackTests(unittest.TestCase):
                         words = words.format(name=name, module=name.replace("-", "_"))
                         self.assertIn(words, " ".join(step.split()), f"step {number}")
 
-    def test_each_file_anchor_constant_and_package_the_steps_name_exists(self):
+    def test_each_file_anchor_and_package_the_steps_name_exists(self):
         packages = {tomllib.loads(path.read_text()).get("package", {}).get("name")
                     for path in ROOT.glob("crates/**/Cargo.toml")}
         for name, arguments in KINDS:
@@ -299,8 +385,6 @@ class NewPackTests(unittest.TestCase):
                         self.assertIn(anchor, anchors(found[0].read_text()), path)
                 for file in STEP_FILE.findall(printed):
                     self.assertTrue((self.root / LIB).with_name(file).is_file(), file)
-                for constant, path in STEP_CONSTANT.findall(printed):
-                    self.assertIn(f"{constant} = ", (ROOT / path).read_text(), path)
                 for package in STEP_PACKAGE.findall(printed):
                     self.assertIn(package, packages)
 

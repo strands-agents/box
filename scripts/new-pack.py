@@ -7,7 +7,8 @@
 
 What only a person can write carries TODO(new-pack). The pack's test module fails with todo!()
 until a person writes its test, and scripts/test_new_pack.py fails while a marker is left.
-It reads the corpus profiles with tomllib, so it needs Python 3.11 or later, as its test does.
+For a name that has a corpus pack, it prints the move; run it again after the move for the rest.
+It reads TOML with tomllib, so it needs Python 3.11 or later, as its test does.
 """
 
 import argparse
@@ -32,6 +33,8 @@ KIND_GROUPS = {"agent": "Agents", "tool": "Tools"}
 CORPUS_DECISION = "docs/design/cli/decisions.md#the-scripted-layer-gates-pack-coverage"
 # A pack module's line in crates/cli/pack-tests/src/lib.rs.
 MOD_LINE = re.compile(r"mod ([a-z0-9_]+);\n")
+# A pack's line in the `## Packs` list of docs/cli/README.md, and the name it lists.
+LIST_LINE = re.compile(r"^- \[?`@box/([^`]+)`", re.M)
 
 PROGRAM_INPUT = """\
 [inputs.{name}.path]
@@ -124,16 +127,10 @@ Wrote @box/{name}. Before it ships:
 # The scripted layer runs bash as the agent under profiles that list their packs by hand, so of
 # the three kinds only a tool pack runs there, and only once a profile lists it.
 BENCH_STEP = """\
-4. The corpus bench runs a pack only in a cell whose profile lists it. For it to test @box/{name}:
-   - list @box/{name} in `packs` in test-corpus/profiles/corpus/profile.toml;
-   - give a cell in test-corpus/corpus.toml a script that runs {name}, as
-     test-corpus/README.md#write-a-script says, with {name} in its `needs`;
-   - add {name} to PROBE_TOOLS in test-corpus/run_corpus.py, or that cell is SKIP;
-   - install {name} in test-corpus/bench-toolchains.sh if the bench's runner lacks it;
-   - dispatch the bench on your branch with that cell's id
-     (test-corpus/README.md#run-the-cells-on-the-bench).
-   A toolchain's first pack is a corpus pack in test-corpus/packs/ until box ships it:
-   {decision}
+4. For the corpus bench to test @box/{name}, do what test-corpus/README.md#add-a-test says for a
+   tool the cells need, but write no pack in test-corpus/packs/: name @box/{name} in `packs`. Then
+   dispatch the bench on your branch with that cell's id
+   (test-corpus/README.md#run-the-cells-on-the-bench).
 """
 
 
@@ -178,19 +175,35 @@ def scaffold(arguments: argparse.Namespace) -> None:
     folder = root / "resources/packs" / name
     tests = root / "crates/cli/pack-tests/src"
     test_module = tests / f"{module}.rs"
-    for path in [folder, test_module]:
+    # A corpus pack moved as the refusal below says keeps its pack.toml and gets the rest.
+    moved_pack = moved_corpus_pack(root, name)
+    moved = moved_pack is not None
+    for path in [test_module] if moved else [folder, test_module]:
         if path.exists():
             raise ValueError(f"{path.relative_to(root)} exists")
-    if (root / "test-corpus/packs" / name).exists():
-        renames = "".join(
-            f"\n  in {profile}, change \"{name}\" in `packs` to \"@box/{name}\""
-            for profile in corpus_profiles_listing(root, name)
-        )
+    corpus_pack = root / "test-corpus/packs" / name
+    renames = "".join(
+        f"\n  in {profile}, change \"{name}\" in `packs` to \"@box/{name}\""
+        for profile in corpus_profiles_listing(root, name)
+    ) if moved or corpus_pack.exists() else ""
+    if moved:
+        if corpus_pack.exists():
+            raise ValueError(f"resources/packs/{name} is the moved pack, so remove {name} from "
+                             f"test-corpus/packs/")
+        found = moved_pack.get("kind")
+        if found != kind:
+            has = "no kind" if found is None else f"kind \"{found}\""
+            raise ValueError(f"resources/packs/{name}/pack.toml has {has}, not \"{kind}\"")
+        # the move took test-corpus/packs/NAME, so the plain name no longer loads
+        if renames:
+            raise ValueError(f"the corpus still names the pack before its move:{renames}")
+    elif corpus_pack.exists():
         raise ValueError(
             f"test-corpus/packs/{name} is the pack the corpus tested, and a shipped pack starts as "
             f"that one ({CORPUS_DECISION}). Move it:\n"
             f"  git mv test-corpus/packs/{name} resources/packs/{name}\n"
-            f"  in resources/packs/{name}/pack.toml, set its name to \"@box/{name}\"{renames}"
+            f"  in resources/packs/{name}/pack.toml, set its name to \"@box/{name}\"{renames}\n"
+            f"  then run this command again"
         )
     group = KIND_GROUPS.get(kind, arguments.group)
     if not group:
@@ -217,18 +230,34 @@ def scaffold(arguments: argparse.Namespace) -> None:
     }
     if kind == "tool":
         edits[tests / "npm.rs"] = name_tool(read(tests / "npm.rs"), name)
-    fill = {"name": name, "module": module, "marker": MARKER, "decision": CORPUS_DECISION}
-    program = PROGRAM_INPUT.format(**fill)
-    edits[folder / "pack.toml"] = PACK_TOML[kind].format(program=program, **fill)
-    if readme:
+    fill = {"name": name, "module": module, "marker": MARKER}
+    if not moved:
+        program = PROGRAM_INPUT.format(**fill)
+        edits[folder / "pack.toml"] = PACK_TOML[kind].format(program=program, **fill)
+    if readme and not (folder / "README.md").exists():
         agent = AGENT_README.format(**fill) if kind == "agent" else ""
         edits[folder / "README.md"] = README.format(agent=agent, **fill)
     edits[test_module] = TEST_MODULE.format(**fill)
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=moved)
     for path, text in edits.items():
         path.write_text(text)
     steps = STEPS + (BENCH_STEP if kind == "tool" else "")
     print(steps.format(**fill), end="")
+
+
+def moved_corpus_pack(root: Path, name: str) -> dict | None:
+    """The [pack] table of resources/packs/NAME, if it names itself @box/NAME and has no list line.
+
+    Each shipped pack has that line, so it is refused as a pack folder that exists.
+    """
+    try:
+        pack_toml = (root / "resources/packs" / name / "pack.toml").read_text()
+        pack = tomllib.loads(pack_toml).get("pack")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(pack, dict) or pack.get("name") != f"@box/{name}":
+        return None
+    return None if name in LIST_LINE.findall(read(root / "docs/cli/README.md")) else pack
 
 
 def corpus_profiles_listing(root: Path, pack: str) -> list[str]:
@@ -291,7 +320,7 @@ def list_pack(page: str, name: str, group: str, summary: str, readme: bool, new_
     at = section.find(label)
     position = at + len(label)
     while section.startswith("- ", position):
-        current = re.match(r"- \[?`@box/([^`]+)`", section[position:])
+        current = LIST_LINE.match(section, position)
         if current and current.group(1) > name:
             break
         position = section.index("\n", position) + 1

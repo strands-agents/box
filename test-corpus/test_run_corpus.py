@@ -111,6 +111,14 @@ class SkipReason(unittest.TestCase):
     def cell(self, **fields):
         return {"id": "X", "machine": "clean", "needs": [], "fixture": "empty", "script": "true", **fields}
 
+    def test_the_add_a_test_steps_name_the_list_the_runner_probes(self):
+        # A tool outside rc.PROBE_TOOLS is SKIP no-toolchain, so "A tool the cells need" names it.
+        readme = (Path(rc.__file__).parent / "README.md").read_text()
+        add_a_test = readme.split("\n## Add a test\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("add the tool to `PROBE_TOOLS` in `run_corpus.py`", add_a_test)
+        self.assertEqual(rc.skip_reason(self.cell(needs=["no-such-tool"]), self.tools, False, "scripted"),
+                         "no-toolchain:no-such-tool")
+
     def test_committed_fixtures_and_pinned_clones_run(self):
         self.assertIsNone(rc.skip_reason(self.cell(fixture="cargo-new"), self.tools, False, "scripted"))
         self.assertIsNone(rc.skip_reason(self.cell(fixture=rc.PYTHON_VENV), self.tools, False, "scripted"))
