@@ -69,8 +69,8 @@ pub(super) struct Banner {
     pub(super) box_file: String,
     pub(super) policy_file: String,
     pub(super) copied: Option<(String, Instant)>,
-    /// When the agent last wrote the clipboard.
-    pub(super) clipboard_at: Option<Instant>,
+    /// The agent's last clipboard write.
+    pub(super) clipboard: Option<ClipboardWrite>,
     /// The `box runs history` commands for this run, which the full view offers to copy.
     pub(super) history: Option<HistoryCommands>,
     blocked: u64,
@@ -112,7 +112,7 @@ impl Banner {
             box_file: box_file.into(),
             policy_file: policy_file.into(),
             copied: None,
-            clipboard_at: None,
+            clipboard: None,
             history: None,
             blocked: 0,
             total: 0,
@@ -259,7 +259,7 @@ impl Banner {
         }
         .to_owned();
         // Beside a denial, not in its place: the agent can cause both at once.
-        let clipboard = if self.clipboard_at.is_some_and(is_fresh) {
+        let clipboard = if self.clipboard.is_some_and(ClipboardWrite::shows) {
             let start = display_width(&identity) + 3;
             identity.push_str(" • CLIPBOARD CHANGED");
             start..display_width(&identity).min(columns)
@@ -267,7 +267,7 @@ impl Banner {
             0..0
         };
         let identity = identity.as_str();
-        // Its room goes to the notices for those seconds.
+        // Its room goes to the notices while this one shows.
         let profile = if clipboard.is_empty() {
             format!(" • {}", self.profile)
         } else {
@@ -484,6 +484,24 @@ impl Banner {
                 minimize_start..minimize_start + display_width(minimize)
             },
             activity,
+        }
+    }
+}
+
+/// Whether the user can have seen the notice of a clipboard write by the agent.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ClipboardWrite {
+    /// The user did nothing since the write, so nobody may be there.
+    Unseen,
+    /// The user's first key or mouse move after the write.
+    SeenAt(Instant),
+}
+
+impl ClipboardWrite {
+    pub(super) fn shows(self) -> bool {
+        match self {
+            Self::Unseen => true,
+            Self::SeenAt(at) => is_fresh(at),
         }
     }
 }

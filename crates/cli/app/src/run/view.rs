@@ -479,6 +479,7 @@ fn tail(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::banner::ClipboardWrite;
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -689,7 +690,7 @@ mod tests {
     }
 
     /// **The status line says that the agent wrote the clipboard**, whole, on an 80-column terminal,
-    /// for five seconds. A denial or a policy that is off shows beside it, so neither hides it.
+    /// until five seconds after the user's next key. A denial or a policy that is off shows beside it, so neither hides it.
     #[test]
     fn a_clipboard_write_by_the_agent_shows_beside_a_denial_and_with_policy_off() {
         let said = "CLIPBOARD CHANGED";
@@ -713,14 +714,16 @@ mod tests {
                     minimized || !banner.policy.enabled || row_text.contains("Top Denials");
                 assert!(titled, "{width}: {row_text}");
             };
-            banner.clipboard_at = ago(4);
+            banner.clipboard = Some(ClipboardWrite::Unseen);
             shows(&banner, "● box");
             banner.record(false, "fs:read", "/p/secret", Some("refused"), "secret");
             shows(&banner, if minimized { "BLOCKED fs:" } else { "" });
             banner.policy.enabled = false;
             banner.policy.changed_at = ago(600);
             shows(&banner, "POLICY OFF");
-            banner.clipboard_at = ago(6);
+            banner.clipboard = ago(4).map(ClipboardWrite::SeenAt);
+            shows(&banner, "POLICY OFF");
+            banner.clipboard = ago(6).map(ClipboardWrite::SeenAt);
             assert!(!text(&banner.view(width, minimized)).contains(said));
         }
     }
