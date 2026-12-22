@@ -192,12 +192,14 @@ link to a file with another name, compare that file's path as well. In a rule th
 `(context.input has program_path && context.input.program_path like "*/git")`. A `forbid` on
 `shell:spawn` that compares `program` and not `program_path` loads with a warning.
 
-`credential_reads` covers twelve credential stores under the operator's home: `~/.aws`, `~/.ssh`,
+`credential_reads` covers these credential stores under the operator's home: `~/.aws`, `~/.ssh`,
 `~/.gnupg`, `~/.netrc`, `~/.docker`, `~/.kube`, `~/.config/gcloud`, `~/.config/google-chrome`,
 `~/.mozilla`, `~/Library/Keychains`, `~/Library/Application Support/Google/Chrome`, and
 `~/Library/Application Support/Firefox`. A `[tool.<name>]` filesystem entry that grants one of
 these stores, or a path inside one, sets the attribute. A `deny` or `deny_write` entry does not set
-it, and neither does an entry for a path outside this list, such as `~/.npmrc`.
+it, and neither does an entry for a path outside this list, such as `~/.npmrc`. The set holds each
+entry as `box.toml` spells it, so the entry `~/.aws/sso/cache` adds `~/.aws/sso/cache` and not
+`~/.aws`.
 
 On `shell:spawn`, `cwd` names the program's launch directory. For programs launched through
 Strands Shell, the selected `[tool.<name>]` or `[agent]` table's `workspace` takes precedence.
