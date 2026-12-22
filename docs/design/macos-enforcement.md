@@ -154,15 +154,20 @@ looks again until eight looks in a row find nothing. When Box had to end a progr
 names the program in `B1008`. When processes remain after about two seconds, the run ends with
 `B1009`, which names them and their PIDs.
 
-Four limits apply:
+Five limits apply:
 
 - Box asks through `sandbox_check`, which macOS's sandbox library exports and Apple doesn't
   document. Each launch asks it about itself before its program starts, and Box asks about the agent
   from outside when the agent starts. A macOS where the mark doesn't work stops the run there. An
   answer that isn't yes or no ends the run with `B1009`.
-- When a signal kills `strands-box run` itself, nothing ends a program that left its process group. It
-  keeps its sandbox until it exits. `SIGKILL` does that at any time. `SIGINT`, `SIGTERM`, and `SIGHUP`
-  do it only after the agent ended, while the run shuts down.
+- When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends `strands-box run` itself,
+  nothing ends a program that left its process group. It keeps its sandbox until it exits. `SIGINT`,
+  `SIGTERM`, and `SIGHUP` don't cut the end of the programs short: Box holds them back until the
+  programs are gone, for about four seconds at most.
+- Box waits two seconds of those four for the Shell calls and MCP servers to stop, and then kills what
+  is left. A Shell call inside a long Python or Lua script, or a server start still under way, stops
+  only when it gives control back. A program that it starts after that ends with the rest of the
+  shutdown, unless a signal ends Box first.
 - A tool's program that left its process group ends with the run, not with the tool. On Linux it
   ends with the tool.
 - Box reads the processes of the whole Mac to find its own. It reads no name, argument, or
@@ -170,7 +175,8 @@ Four limits apply:
 
 `each_program_that_left_the_group_ends_with_its_own_run` and
 `a_program_that_forks_forever_ends_with_its_run` hold the rule on the real kernel, and the
-`box_process_cleanup` suite holds it for a box's agent, tool, and local MCP server.
+`box_process_cleanup` suite holds it for a box's agent, tool, and local MCP server, and when the
+operator sends the signal again and again.
 
 ## Limits and necessary exceptions
 

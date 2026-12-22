@@ -10,7 +10,13 @@ mod fixture;
 
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
+#[cfg(target_os = "macos")]
+use std::io::Write as _;
 use std::io::{Read as _, Seek as _};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd as _;
+#[cfg(target_os = "macos")]
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -70,6 +76,21 @@ impl RunningBox {
         );
         self.assert_stopped();
         status.unwrap()
+    }
+
+    /// [`finish`](Self::finish) a box that gets `signal` again and again, as from an operator who
+    /// presses Ctrl-C more than once.
+    #[cfg(target_os = "macos")]
+    fn finish_under(&mut self, signal: libc::c_int) -> ExitStatus {
+        assert!(
+            eventually(|| {
+                // SAFETY: the box is not reaped yet, so its PID is still its own.
+                assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+                self.child.try_wait().expect("poll Box").is_some()
+            }),
+            "a repeated signal must end Box within the cleanup deadline"
+        );
+        self.finish()
     }
 
     fn assert_stopped(&self) {
@@ -327,6 +348,108 @@ fn failed_agent_stops_detached_descendants() {
 #[test]
 fn cancellation_stops_children_that_ignore_termination() {
     cleanup_case("agent", "cancel");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_interrupt_does_not_cut_the_cleanup_short() {
+    UnreadBox::start("hold-tree")
+        .running
+        .finish_under(libc::SIGINT);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_hangup_does_not_cut_the_cleanup_short() {
+    UnreadBox::start("hold-tree")
+        .running
+        .finish_under(libc::SIGHUP);
+}
+
+/// The script keeps the broker for two minutes on the thread that must see the stop.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_cancellation_ends_a_box_whose_broker_does_not_stop() {
+    let mut started = UnreadBox::start("call-python");
+    let begun = Instant::now();
+    let status = started.running.finish_under(libc::SIGTERM);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+    assert!(
+        begun.elapsed() >= Duration::from_secs(2),
+        "the box waits two seconds for its broker, and the script outlasts them"
+    );
+}
+
+/// The box has a note to write at its end, and the write never returns.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_cancellation_ends_a_box_whose_messages_nobody_reads() {
+    let mut started = UnreadBox::start("hold-tree");
+    let mut messages = started.messages.try_clone().unwrap();
+    let mut writable = libc::pollfd {
+        fd: started.messages.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // More than a pipe holds, so this ends only with the test.
+    std::thread::spawn(move || messages.write_all(&[b'.'; 1 << 20]));
+    assert!(
+        // SAFETY: `writable` is one initialized entry, and the call does not wait.
+        eventually(|| unsafe { libc::poll(&mut writable, 1, 0) } == 0),
+        "the pipe must be full"
+    );
+    let status = started.running.finish_under(libc::SIGTERM);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+/// A box whose standard error is a pipe that nobody reads.
+#[cfg(target_os = "macos")]
+struct UnreadBox {
+    running: RunningBox,
+    messages: std::io::PipeWriter,
+    _unread: std::io::PipeReader,
+    _configured: fixture::Configured,
+}
+
+#[cfg(target_os = "macos")]
+impl UnreadBox {
+    /// Start the probe in `mode`, with `SIGHUP` at its default action, which `nohup` takes away.
+    fn start(mode: &str) -> Self {
+        let configured = configured("agent");
+        let directory = configured.box_home();
+        let (unread, messages) = std::io::pipe().unwrap();
+        let mut command = configured.command_for(env!("CARGO_BIN_EXE_box-exit-probe"));
+        command
+            .arg(mode)
+            .arg(&directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(messages.try_clone().unwrap());
+        // SAFETY: `signal` is safe between fork and exec, and touches no memory of this process.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut running = RunningBox {
+            child: command.spawn().expect("start actual Box"),
+            directory: directory.clone(),
+            descendants: Vec::new(),
+        };
+        assert!(
+            eventually(|| tree_ready(&directory)
+                && (mode != "call-python" || directory.join("called").exists())),
+            "all processes must be ready"
+        );
+        running.observe();
+        Self {
+            running,
+            messages,
+            _unread: unread,
+            _configured: configured,
+        }
+    }
 }
 
 #[test]

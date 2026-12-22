@@ -1223,6 +1223,25 @@ impl HostedBox {
         &self.approved
     }
 
+    /// End every program of this run within a bound, so that the caller can hold back a signal that
+    /// would end the box first; [`shutdown`](Self::shutdown) does the rest.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn end_programs(&mut self) -> Result<Outlived, BoxError> {
+        if let Some(discovery) = &self.discovery {
+            discovery.close();
+        }
+        // The broker starts every tool and MCP server, and ends each with a grace of its own. One that
+        // still runs a script at the limit stays, and `shutdown` waits for it and looks again.
+        if self
+            .broker
+            .as_mut()
+            .is_some_and(|broker| broker.stop_within(BROKER_STOP))
+        {
+            self.broker = None;
+        }
+        self.end_outlived_programs()
+    }
+
     /// Stop every event producer before the final history flush.
     pub(crate) fn shutdown(&mut self) -> Result<(), BoxError> {
         *RUNNING_POLICY
@@ -1239,7 +1258,7 @@ impl HostedBox {
         // registry; before the gateway stops, because that waits for the requests still open.
         #[cfg(target_os = "macos")]
         let outlived = if served {
-            self.end_outlived_programs()
+            self.end_outlived_programs().map(Outlived::report)
         } else {
             Ok(())
         };
@@ -1286,20 +1305,17 @@ impl HostedBox {
         }
     }
 
-    /// End each program of this run that left its process group, wherever it moved, and name it.
+    /// End each program of this run that left its process group, wherever it moved.
     #[cfg(target_os = "macos")]
-    fn end_outlived_programs(&self) -> Result<(), BoxError> {
-        let ended = self
-            .attachment
+    fn end_outlived_programs(&self) -> Result<Outlived, BoxError> {
+        self.attachment
             .run_mark
             .end_processes(self.outlived_limit)
-            .map_err(|error| crate::error::SuperviseError::Outlived {
-                reason: error.to_string(),
-            })?;
-        if !ended.is_empty() {
-            ::diagnostics::diag!(B1008, "{}", outlived_note(&ended));
-        }
-        Ok(())
+            .map(Outlived)
+            .map_err(|error| {
+                let reason = error.to_string();
+                crate::error::SuperviseError::Outlived { reason }.into()
+            })
     }
 
     fn stop_native(&mut self) -> Result<(), BoxError> {
@@ -1348,9 +1364,28 @@ impl HostedBox {
     }
 }
 
+/// How long [`HostedBox::end_programs`] waits for the broker, whose MCP servers get one second.
+#[cfg(target_os = "macos")]
+const BROKER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A run's [`HostedBox::outlived_limit`].
 #[cfg(target_os = "macos")]
 const OUTLIVED_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often each program name was among the programs that the end of a run had to end.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub(crate) struct Outlived(std::collections::BTreeMap<String, usize>);
+
+#[cfg(target_os = "macos")]
+impl Outlived {
+    /// Name the programs to the operator, which can wait for as long as nobody reads stderr.
+    pub(crate) fn report(self) {
+        if !self.0.is_empty() {
+            ::diagnostics::diag!(B1008, "{}", outlived_note(&self.0));
+        }
+    }
+}
 
 /// How many program names one note states.
 #[cfg(target_os = "macos")]
@@ -2698,34 +2733,61 @@ when temporal {
         );
     }
 
+    /// A program outside every process group of the run, in a sandbox that carries the run's mark.
+    #[cfg(target_os = "macos")]
+    fn program_of_the_run(hosted: &HostedBox) -> std::process::Child {
+        use std::io::BufRead as _;
+
+        let mark = serde_json::to_string(&hosted.attachment.run_mark).expect("the mark");
+        let profile = format!(
+            "(version 1)(allow default)(deny mach-lookup)(allow mach-lookup (global-name {mark}))"
+        );
+        let mut program = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", "echo ready; exec sleep 20"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("a program in the run's sandbox");
+        let mut said = String::new();
+        std::io::BufReader::new(program.stdout.take().expect("its output"))
+            .read_line(&mut said)
+            .expect("the program is in its sandbox");
+        assert_eq!(said, "ready\n");
+        program
+    }
+
+    /// **`shutdown` ends the programs itself while the broker still serves**, as after a start that
+    /// failed, or a broker that did not stop in time for `end_programs`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_with_a_live_broker_ends_the_programs_of_the_run() {
+        let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
+        let mut program = program_of_the_run(&hosted);
+        let shutdown = hosted.shutdown();
+        // A killed child can be collected only a moment after it is gone, and this one sleeps for 20 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut ended = None;
+        while ended.is_none() && std::time::Instant::now() < deadline {
+            ended = program.try_wait().expect("poll the program");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = program.kill();
+        program.wait().expect("the program is collected");
+        shutdown.expect("the box shuts down");
+        assert!(ended.is_some(), "the program outlived the shutdown");
+    }
+
     /// **A run that cannot end each program it started fails, although its agent succeeded**: with no
     /// time for a second look, one program in the run's sandbox is still there at the limit.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_program_left_at_the_end_overrides_a_successful_workload_exit() {
-        use std::io::BufRead as _;
-
         let mut left = None;
         let workload = supervised_workload_with(
             r#"printf '%s' "$$" > "$1"; while [ ! -e "$1.finished" ]; do sleep 0.01; done; exit 0"#,
             1,
             |hosted| {
                 hosted.outlived_limit = std::time::Duration::ZERO;
-                let mark = serde_json::to_string(&hosted.attachment.run_mark).expect("the mark");
-                let profile = format!(
-                    "(version 1)(allow default)(deny mach-lookup)(allow mach-lookup (global-name {mark}))"
-                );
-                let mut program = std::process::Command::new("/usr/bin/sandbox-exec")
-                    .args(["-p", &profile, "/bin/sh", "-c", "echo ready; exec sleep 20"])
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .expect("a program in the run's sandbox");
-                let mut said = String::new();
-                std::io::BufReader::new(program.stdout.take().expect("its output"))
-                    .read_line(&mut said)
-                    .expect("the program is in its sandbox");
-                assert_eq!(said, "ready\n");
-                left = Some(program);
+                left = Some(program_of_the_run(hosted));
             },
         )
         .await;

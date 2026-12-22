@@ -33,6 +33,8 @@ fn main() {
         [mode, directory] if mode == "call-tool" || mode == "timeout-tool" => {
             call_tool(std::path::Path::new(directory), mode == "timeout-tool")
         }
+        #[cfg(target_os = "macos")]
+        [mode, directory] if mode == "call-python" => call_python(std::path::Path::new(directory)),
         _ => usage(),
     }
 }
@@ -106,6 +108,8 @@ fn serve_tree(directory: &std::path::Path) -> ! {
     use serde_json::json;
     use std::io::{BufRead, Write};
     spawn_tree(directory);
+    // SAFETY: this single-threaded test process installs a fixed signal disposition.
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     ready(directory, "leader");
     for line in std::io::stdin().lock().lines() {
         let frame: serde_json::Value =
@@ -126,6 +130,10 @@ fn serve_tree(directory: &std::path::Path) -> ! {
         };
         println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
         std::io::stdout().flush().expect("flush response");
+    }
+    // Slow to stop when the run is cancelled, so that the box's grace for a server runs out.
+    if !directory.join("agent-release").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(120));
     }
     std::process::exit(0);
 }
@@ -236,4 +244,22 @@ fn call_tool(directory: &std::path::Path, timeout: bool) -> ! {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     std::process::exit(0);
+}
+
+/// Hold the tree, and keep the box's broker in a Python script that never returns to it.
+#[cfg(target_os = "macos")]
+fn call_python(directory: &std::path::Path) -> ! {
+    spawn_tree(directory);
+    ready(directory, "leader");
+    let path = std::env::var("PATH").expect("alias PATH");
+    let bin = path.split(':').next().expect("the aliases come first");
+    let script = format!(
+        "open('{}', 'w').write('ready')\nwhile True: pass",
+        directory.join("called").display()
+    );
+    let status = std::process::Command::new(std::path::Path::new(bin).join("zsh"))
+        .args(["-lc", &format!("python3 -c \"{script}\"")])
+        .status()
+        .expect("run the script through the shell alias");
+    panic!("the script ended first: {status}");
 }
