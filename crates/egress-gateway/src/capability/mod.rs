@@ -319,13 +319,19 @@ impl CapabilitySet {
         let edits = header_edits(&redactors, &res.headers);
         let outcomes = matching
             .into_iter()
-            .map(|credential| credential.on_response(res, target).map(|()| Vec::new()))
+            .map(|credential| credential.check_response(res, target).map(|()| Vec::new()))
             .chain(std::iter::once(Ok(edits)))
             .collect::<Vec<_>>();
         // Response edits only touch headers, so a throwaway target absorbs path and query edits.
         let mut scratch = Target::new("", 0);
         for mutation in fold(outcomes)? {
             mutation.apply(&mut res.headers, &mut scratch);
+        }
+        // One scrubber for every credential, so overlapping secrets of two leave no fragment.
+        if let Some(mut redactor) = ResponseRedactor::join(redactors) {
+            let mut body = redactor.push(&res.body);
+            body.extend(redactor.finish());
+            res.body = body;
         }
         Ok(())
     }
@@ -817,41 +823,114 @@ mod tests {
             response
         }
 
-        #[test]
-        fn redactors_preserve_the_whole_body_capability_order() {
-            for reverse in [false, true] {
-                let mut credentials = vec![
-                    advisory_header_capability("*.example.com", "red").0,
-                    advisory_header_capability("api.example.com", "[REDACTED]-blue").0,
-                ];
-                if reverse {
-                    credentials.reverse();
-                }
-                let set = CapabilitySet::new(credentials);
+        /// A body source that yields its chunks in order.
+        struct Chunks(std::collections::VecDeque<hyper::body::Bytes>);
+
+        impl hyper::body::Body for Chunks {
+            type Data = hyper::body::Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Self::Data>>>>
+            {
+                std::task::Poll::Ready(
+                    self.0
+                        .pop_front()
+                        .map(|chunk| Ok(hyper::body::Frame::data(chunk))),
+                )
+            }
+        }
+
+        /// What the workload receives of `chunks` streamed through the body checks of `set`'s
+        /// response to a request for `target`, as the intercepting gateway builds them.
+        fn streamed(
+            runtime: &tokio::runtime::Runtime,
+            set: &CapabilitySet,
+            target: &Target,
+            chunks: &[&[u8]],
+        ) -> Vec<u8> {
+            use http_body_util::BodyExt;
+            let controls = overlapping_response(set, target)
+                .controls(200, &mut HeaderMap::new())
+                .unwrap();
+            let source = Chunks(
+                chunks
+                    .iter()
+                    .map(|chunk| hyper::body::Bytes::copy_from_slice(chunk))
+                    .collect(),
+            );
+            let body =
+                crate::intercept::mitm::body::ResponseBody::streaming(source, controls.redactors);
+            runtime
+                .block_on(body.collect())
+                .unwrap()
+                .to_bytes()
+                .to_vec()
+        }
+
+        /// Two credentials of one route, in either order: a streamed body, split at `first` and
+        /// `second`, and a captured body are each scrubbed once against the original bytes.
+        fn scrub_both_ways(
+            runtime: &tokio::runtime::Runtime,
+            secrets: [&str; 2],
+            body: &[u8],
+            expected: &[u8],
+        ) {
+            for order in [secrets, [secrets[1], secrets[0]]] {
+                let set = CapabilitySet::new(
+                    order
+                        .iter()
+                        .map(|secret| advisory_header_capability("api.example.com", secret).0)
+                        .collect(),
+                );
                 set.validate().unwrap();
                 let target = Target::new("api.example.com", 443);
-                let mut baseline =
-                    InterceptedResponse::http(200, HeaderMap::new(), b"red-blue".to_vec());
-                set.apply_to_response(&mut baseline, &target).unwrap();
-
-                let controls = overlapping_response(&set, &target)
-                    .controls(200, &mut HeaderMap::new())
-                    .unwrap();
-                let mut body = b"red-blue".to_vec();
-                for mut redactor in controls.redactors {
-                    let mut scrubbed = redactor.push(&body);
-                    scrubbed.extend(redactor.finish());
-                    body = scrubbed;
-                }
-                assert_eq!(body, baseline.body);
-                assert_eq!(
-                    body.as_slice(),
-                    if reverse {
-                        b"[REDACTED]-blue".as_slice()
-                    } else {
-                        b"[REDACTED]".as_slice()
+                let mut captured = InterceptedResponse::http(200, HeaderMap::new(), body.to_vec());
+                set.apply_to_response(&mut captured, &target).unwrap();
+                assert_eq!(captured.body, expected, "captured, {order:?}");
+                for first in 0..=body.len() {
+                    for second in first..=body.len() {
+                        let chunks = [&body[..first], &body[first..second], &body[second..]];
+                        assert_eq!(
+                            streamed(runtime, &set, &target, &chunks),
+                            expected,
+                            "streamed, {order:?}, splits {first}/{second}"
+                        );
                     }
-                );
+                }
+            }
+        }
+
+        /// A secret that matches only where another credential's marker would sit is not found,
+        /// whatever the capability order.
+        #[test]
+        fn a_body_is_scrubbed_alike_in_either_capability_order() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            scrub_both_ways(
+                &runtime,
+                ["red", "[REDACTED]-blue"],
+                b"red-blue",
+                b"[REDACTED]-blue",
+            );
+        }
+
+        /// Two credentials of one route whose secrets overlap, staggered or nested, leave no
+        /// fragment of either in a streamed body for every chunk split, or in a captured body.
+        #[test]
+        fn overlapping_secrets_of_two_credentials_leave_no_fragment_in_a_body() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            for (secrets, body, expected) in [
+                (["abc123", "123xyz"], "x abc123xyz y", "x [REDACTED] y"),
+                (["red", "fred-blue"], "a fred-blue b", "a [REDACTED] b"),
+                (["tok", "ACTED]"], "tok ACTED]", "[REDACTED] [REDACTED]"),
+            ] {
+                scrub_both_ways(&runtime, secrets, body.as_bytes(), expected.as_bytes());
             }
         }
 

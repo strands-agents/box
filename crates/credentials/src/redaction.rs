@@ -109,6 +109,12 @@ impl ResponseRedactor {
         Self::with_forms(forms).expect("both scrubbers hold a form")
     }
 
+    /// Join `redactors`, none of which has scanned a byte, into one scrubber that matches all their
+    /// forms against the original body, or `None` when there are none.
+    pub fn join(redactors: Vec<Self>) -> Option<Self> {
+        redactors.into_iter().reduce(Self::followed_by)
+    }
+
     /// A fresh scrubber for `forms`, sized for the longest, or `None` when there are none.
     fn with_forms(forms: Vec<Form>) -> Option<Self> {
         let longest = forms.iter().map(|form| form.needle.len()).max()?;
@@ -573,6 +579,55 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `join` makes one scrubber of any number, masking their overlapping secrets as one stretch,
+    /// and makes none of none.
+    #[test]
+    fn join_masks_the_secrets_of_every_scrubber_against_the_original_body() {
+        assert!(ResponseRedactor::join(Vec::new()).is_none());
+        let body = b"<abc123xyz|fred-blue|solo>";
+        let expected = b"<[REDACTED]|[REDACTED]|[REDACTED]>";
+        for first in 0..=body.len() {
+            for second in first..=body.len() {
+                let redactors = ["abc123", "123xyz", "red", "fred-blue", "solo"]
+                    .map(|value| ResponseRedactor::new(&secret(value), &bearer()));
+                let joined = ResponseRedactor::join(redactors.into()).unwrap();
+                assert_eq!(
+                    split_scan(joined, body, first, second),
+                    expected,
+                    "splits {first}/{second}"
+                );
+            }
+        }
+        let one = ResponseRedactor::new(&secret("solo"), &bearer());
+        assert_eq!(
+            scanned(ResponseRedactor::join(vec![one]).unwrap(), b"a solo"),
+            b"a [REDACTED]"
+        );
+    }
+
+    /// Joining a scrubber that has scanned bytes would lose the bytes it holds, so it panics.
+    #[test]
+    fn a_started_scrubber_cannot_be_joined() {
+        for started_first in [true, false] {
+            let mut started = ResponseRedactor::new(&secret("private-value"), &bearer());
+            assert!(started.push(b"private").is_empty());
+            let fresh = ResponseRedactor::new(&secret("other-value"), &bearer());
+            let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                if started_first {
+                    ResponseRedactor::join(vec![started, fresh])
+                } else {
+                    ResponseRedactor::join(vec![fresh, started])
+                }
+            }));
+            let message = joined.expect_err("a started scrubber is refused");
+            assert_eq!(
+                message.downcast_ref::<&str>(),
+                Some(&"scrubbers are joined before the body"),
+                "started first: {started_first}"
+            );
         }
     }
 

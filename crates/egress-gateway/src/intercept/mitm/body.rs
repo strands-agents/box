@@ -10,7 +10,6 @@ use credentials::ResponseRedactor;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 
-use crate::client::http::UpstreamBody;
 use crate::effect::ReplyObserver;
 
 type Stream = UnsyncBoxBody<Bytes, io::Error>;
@@ -25,19 +24,26 @@ pub(crate) enum ResponseBody {
 }
 
 impl ResponseBody {
-    pub(crate) fn streaming(body: UpstreamBody, redactors: Vec<ResponseRedactor>) -> Self {
-        let mut body = body.boxed_unsync();
-        for redactor in redactors {
-            let finished = body.is_end_stream();
-            body = RedactedBody {
-                source: body,
+    /// Stream `body`, an upstream body, through one scrubber joined from `redactors`, so every
+    /// credential's secrets are matched against the original bytes.
+    pub(crate) fn streaming<B>(body: B, redactors: Vec<ResponseRedactor>) -> Self
+    where
+        B: Body<Data = Bytes, Error = io::Error> + Send + 'static,
+    {
+        let source = body.boxed_unsync();
+        let Some(redactor) = ResponseRedactor::join(redactors) else {
+            return Self::Streaming(source);
+        };
+        let finished = source.is_end_stream();
+        Self::Streaming(
+            RedactedBody {
+                source,
                 redactor: Some(redactor),
                 pending: Bytes::new(),
                 finished,
             }
-            .boxed_unsync();
-        }
-        Self::Streaming(body)
+            .boxed_unsync(),
+        )
     }
 
     /// Hand a copy of every byte that reaches the workload, up to `limit` and within `budget`, to

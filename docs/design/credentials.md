@@ -255,9 +255,12 @@ flowchart TD
    response with status 400 or above it also replaces their percent-encoded forms and S3's
    space-separated hex bytes, because S3 echoes the canonical request, token included, in a
    `SignatureDoesNotMatch` error. A success response is scanned for the text forms only, so that a
-   streamed reply waits for a tail of about 1 KB rather than about 10 KB.
-   It scans body chunks before delivery, retaining a trailing window bounded by the credential
-   length across chunks.
+   streamed reply waits for a tail about as long as the session token rather than the three times
+   as long its hex bytes take.
+   It finds every form of every credential of the route in the original bytes and writes one
+   `[REDACTED]` over each stretch they cover, so overlapping secrets leave no fragment. It scans
+   body chunks before delivery, retaining a trailing window one byte shorter than the longest form
+   across chunks.
 
 A refusal is an HTTP 403 with the header `x-strands-box-egress: refused`, and a body that says why.
 See [the error table](../user/egress.md#errors-and-exit-codes).
@@ -369,7 +372,7 @@ The gateway's own check refuses one vault registered twice on one pattern, and e
 overlapping patterns still collide and refuse the request. The forced
 `Accept-Encoding: identity` is written once per pattern, so two credentials of one route do not
 collide on it. Their response scrubs write one edit per header value, masked against its original
-text, so they do not collide there either.
+text, so they do not collide there either, and one scrubber masks the body for all of them.
 
 A record that holds a `credential` table, a `secret.env` list, or `required` stores its own record
 version, so an older build refuses it. A record without them keeps the version and content it had,
@@ -449,7 +452,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when the secrets of two credentials of one route overlap, part of one can pass, and one credential's secret is replaced where it matches text that overlaps a `[REDACTED]` marker written for the other, which reveals part or all of it. The forms of one credential, such as those of `basic_auth`, have neither gap in a body, and a header value has neither gap at all: the scrub finds every form in the original bytes and writes one marker over each stretch they cover. |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 

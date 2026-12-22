@@ -14,7 +14,8 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   one marker. A pass over another pass's output keeps part of an overlapping form and rewrites
   markers; `every_partition_of_several_forms_matches_whole_body_masking` pins the equivalence.
   Release the retained tail only on clean EOF; failure discards it. Keep memory bounded by the
-  longest form. Separate scrubbers chained over one body still scan the earlier ones' output.
+  longest form. Scrub one body with one scrubber: `ResponseRedactor::join` the scrubbers of several
+  credentials before the first chunk rather than chaining them.
 - SigV4 intermediate keys and canonical headers/request contain secret material, including session
   tokens. Header-name lists and the hashed string-to-sign do not. Preserve that distinction.
 - Keep destination matching inside `attach_for`; splitting resolution from phantom checking makes

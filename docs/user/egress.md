@@ -356,7 +356,8 @@ with `[REDACTED]`. That covers the session token, the access key ID, and the sec
 the headers and the body. In an error response, status 400 or above, it also replaces their
 percent-encoded forms and the space-separated hex bytes that S3 writes in a
 `SignatureDoesNotMatch` error. A streamed response from a signed route waits for a tail as long as
-those credentials, about 1 KB for a session credential, before each chunk reaches the workload. This
+the longest of those credentials, about 1 KB for a session token, before each chunk reaches the
+workload. This
 applies to a [backend](#backends) signed with `aws://` too.
 
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the

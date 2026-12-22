@@ -139,7 +139,9 @@ capability faults. Two set-like mutations on one header, path, or query
 parameter fail closed as a mutation collision; one capability's own
 strip-then-set swap is not a collision. A response header is scrubbed by every matching
 capability at once, with `ResponseRedactor::redact_header_all` over its original value, so one
-route's credentials write one edit per header value and do not collide.
+route's credentials write one edit per header value and do not collide. A response body, streamed
+or captured, passes through one scrubber that `ResponseRedactor::join` makes of every matching
+capability's, so their overlapping secrets leave no fragment.
 
 `CapabilitySet::validate` enforces one capability per destination pattern, and
 nothing else. A duplicate is a `ProxyError::Config` before the adapter starts.

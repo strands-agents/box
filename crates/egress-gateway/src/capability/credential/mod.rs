@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use credentials::{DestinationPattern, Inbound, Outbound, ResponseRedactor, Vault};
+use credentials::{DestinationPattern, Outbound, ResponseRedactor, Vault};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::RequestMode;
@@ -164,15 +164,15 @@ impl CredentialCapability {
         self.store.response_redactor(destination)
     }
 
-    /// The body scrub of `res`, the response to a request for `target`, rewritten in place, or why
-    /// it must not reach the workload. The set masks headers across all its credentials at once.
-    pub(super) fn on_response(
+    /// Why `res`, the response to a request for `target`, must not reach the workload, if it
+    /// arrived in an encoding the set's body scrub cannot read.
+    pub(super) fn check_response(
         &self,
-        res: &mut InterceptedResponse,
+        res: &InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        // Off-route → no scrub, so another destination's credential under a shared store cannot
-        // rewrite the governing one's response.
+        // Off-route → no check, so another destination's credential under a shared store cannot
+        // refuse the governing one's response.
         if !self.pattern.matches(&target.as_destination()) {
             return Ok(());
         }
@@ -183,21 +183,6 @@ impl CredentialCapability {
                 "the response to a credentialed request arrived with Content-Encoding {encoding}, \
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
-        }
-        // The request's destination resolves the same binding whose secret to scan for. Headers are
-        // the set's to mask, so none are copied here.
-        let inbound = Inbound {
-            destination: target.as_destination(),
-            headers: &[],
-            body: &res.body,
-        };
-
-        if let Some(scrubbed) = self
-            .store
-            .redact_leaks(inbound)
-            .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
-        {
-            res.body = scrubbed;
         }
         Ok(())
     }
@@ -550,7 +535,8 @@ pub(super) mod tests {
             b"{\"echo\":\"real-secret\"}".to_vec(),
         );
 
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+        let outcome = CapabilitySet::new(vec![capability])
+            .apply_to_response(&mut res, &Target::new("api.github.com", 443));
 
         assert!(!outcome.is_err());
         let body = String::from_utf8(res.body.clone()).unwrap();
@@ -599,9 +585,9 @@ pub(super) mod tests {
         for coding in ["gzip", "GZIP", "br", "deflate", "identity, gzip"] {
             let mut headers = HeaderMap::new();
             headers.append("Content-Encoding", coding);
-            let mut res = InterceptedResponse::http(200, headers, vec![0x1f, 0x8b, 0x08, 0x00]);
+            let res = InterceptedResponse::http(200, headers, vec![0x1f, 0x8b, 0x08, 0x00]);
 
-            let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+            let outcome = capability.check_response(&res, &Target::new("api.github.com", 443));
 
             assert!(
                 outcome.is_err(),
@@ -618,7 +604,12 @@ pub(super) mod tests {
         headers.append("Content-Encoding", "identity");
         let mut plain =
             InterceptedResponse::http(200, headers, b"{\"echo\":\"real-secret\"}".to_vec());
-        let outcome = capability.on_response(&mut plain, &Target::new("api.github.com", 443));
+        assert_eq!(
+            capability.check_response(&plain, &Target::new("api.github.com", 443)),
+            Ok(())
+        );
+        let set = CapabilitySet::new(vec![capability]);
+        let outcome = set.apply_to_response(&mut plain, &Target::new("api.github.com", 443));
         assert!(!outcome.is_err());
         let body = String::from_utf8(plain.body.clone()).unwrap();
         assert!(
@@ -630,8 +621,7 @@ pub(super) mod tests {
         headers.append("Content-Encoding", "gzip");
         let mut empty = InterceptedResponse::http(304, headers, Vec::new());
         assert!(
-            !capability
-                .on_response(&mut empty, &Target::new("api.github.com", 443))
+            !set.apply_to_response(&mut empty, &Target::new("api.github.com", 443))
                 .is_err()
         );
     }
@@ -667,7 +657,8 @@ pub(super) mod tests {
         let (capability, _) = header_capability("api.github.com", "real-secret");
         let mut res = InterceptedResponse::http(200, HeaderMap::new(), b"{\"ok\":true}".to_vec());
 
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+        let outcome = CapabilitySet::new(vec![capability])
+            .apply_to_response(&mut res, &Target::new("api.github.com", 443));
         assert_eq!(outcome, Ok(()));
         assert_eq!(res.body, b"{\"ok\":true}");
     }
