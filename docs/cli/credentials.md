@@ -38,6 +38,24 @@ Inside the box, `GH_TOKEN` holds a placeholder. The box swaps in the real token 
 `api.github.com` that carries the placeholder. [Hosts and credentials](profiles.md#hosts-and-credentials)
 shows more routes, such as one for `git push`.
 
+### A key saved in the agent
+
+An agent can save the keys that you give it, as OpenCode does with `opencode auth login`. With a
+pack that says how to read them, `box run` uses a saved key for each provider that the profile has
+an optional route for, and prints it as `(saved login)`:
+
+```text
+box: optional routes: groq (GROQ_API_KEY), openrouter (saved login); 327 more without a key here
+```
+
+`box` asks the agent's own program for the keys, on your machine, before the box starts. The agent
+in the box gets a placeholder, as for a variable. A saved key wins over a variable for the same
+provider, because the agent on your machine does the same. A login from a browser, such as a
+ChatGPT or GitHub Copilot account, isn't a key, so it stays out of the box. The run names each login
+that it leaves out and says why, once for each change of that list. If the program can't give a key
+that it holds, the run stops. With a profile file that you run by its path, the saved keys stay out,
+because the file could name another program to run on your machine.
+
 ## AWS credentials
 
 An `aws://` route signs each request to an AWS host with SigV4, outside the box. Every program in the

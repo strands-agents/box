@@ -810,7 +810,7 @@ fn when_in(value: &toml::Value, at: &mut Vec<String>) -> Option<String> {
 }
 
 /// The declaration of the input `name` in the `[inputs]` of `file`.
-fn declaration<'a>(file: &'a toml::Table, name: &str) -> Option<&'a toml::Value> {
+pub(crate) fn declaration<'a>(file: &'a toml::Table, name: &str) -> Option<&'a toml::Value> {
     let mut value = file.get("inputs");
     for part in name.split('.') {
         value = value.and_then(|table| table.get(part));
@@ -819,7 +819,7 @@ fn declaration<'a>(file: &'a toml::Table, name: &str) -> Option<&'a toml::Value>
 }
 
 /// Whether the `[inputs]` of `file` declare the input `name`.
-fn declares(file: &toml::Table, name: &str) -> bool {
+pub(crate) fn declares(file: &toml::Table, name: &str) -> bool {
     declaration(file, name).is_some_and(|declaration| {
         declaration.as_table().is_some_and(|table| {
             table
@@ -838,7 +838,7 @@ fn declares_program(file: &toml::Table, name: &str) -> bool {
 }
 
 /// Each placeholder name in the strings of `value`.
-fn placeholders(value: &toml::Value) -> Vec<String> {
+pub(crate) fn placeholders(value: &toml::Value) -> Vec<String> {
     match value {
         toml::Value::String(text) => lang::pieces(text)
             .unwrap_or_default()

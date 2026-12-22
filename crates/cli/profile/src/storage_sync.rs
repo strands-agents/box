@@ -35,6 +35,9 @@ pub struct Entry {
 pub struct Record {
     version: u32,
     rows: BTreeMap<String, BTreeMap<String, Entry>>,
+    /// What a run last said stays out of the box, by the pack table that it is about.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    left_out: BTreeMap<String, Vec<String>>,
 }
 
 impl Record {
@@ -45,6 +48,16 @@ impl Record {
     pub(crate) fn set(&mut self, relative: &str, files: BTreeMap<String, Entry>) {
         self.version = VERSION;
         self.rows.insert(relative.to_string(), files);
+    }
+
+    /// Record that `left` of `about` stays out of the box, and say whether a run last said another.
+    fn leaves_out(&mut self, about: &str, left: &[String]) -> bool {
+        if self.left_out.get(about).map_or(&[][..], Vec::as_slice) == left {
+            return false;
+        }
+        self.version = VERSION;
+        self.left_out.insert(about.to_string(), left.to_vec());
+        true
     }
 }
 
@@ -754,6 +767,18 @@ pub(crate) fn copy_files_waiting(
         save(&storage.root, &record)?;
     }
     Ok(copied)
+}
+
+/// `lines` about what stays out of the box of the pack table `about`, unless a run of the profile
+/// with the storage root `root` last said the same.
+pub fn newly_left_out(root: &Path, about: &str, lines: Vec<String>) -> Result<Vec<String>, Error> {
+    let _lock = lock(root, SYNC_LOCK_WAIT)?;
+    let mut record = load(root)?;
+    if !record.leaves_out(about, &lines) {
+        return Ok(Vec::new());
+    }
+    save(root, &record)?;
+    Ok(lines)
 }
 
 /// How many times a run tries the first copy of a row whose host files change while `box` copies

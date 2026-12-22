@@ -25,6 +25,8 @@ struct Scene {
     _outside: tempfile::TempDir,
     root: PathBuf,
     outside: PathBuf,
+    /// The `box` that the runs start.
+    program: PathBuf,
 }
 
 impl Scene {
@@ -48,6 +50,7 @@ impl Scene {
                 .expect("a canonical directory"),
             _root: directory,
             _outside: outside,
+            program: env!("CARGO_BIN_EXE_box").into(),
         };
         std::fs::create_dir_all(scene.workspace()).expect("a workspace");
         scene.profile("probe", PROBE, PROBE_POLICY);
@@ -116,7 +119,7 @@ impl Scene {
         flags: &[&str],
         args: &[&str],
     ) -> Command {
-        let mut command = self.process(Path::new(env!("CARGO_BIN_EXE_box")));
+        let mut command = self.process(&self.program);
         command
             .arg("run")
             .arg(profile)
@@ -608,7 +611,7 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
 
 /// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
 /// for each of `needles` in order on the screen, then send a line so the script can finish. Return
-/// the screen as it was when the last needle appeared.
+/// all that the terminal showed until the last needle appeared.
 fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> String {
     use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
@@ -627,6 +630,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 200, 0);
+        let mut shown = Vec::new();
         for needle in needles {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
@@ -638,16 +642,17 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
                 screen.process(&bytes);
+                shown.extend(bytes);
             }
         }
-        screen.screen().contents()
+        String::from_utf8_lossy(&shown).into_owned()
     }));
     let _ = input.write_all(b"done\n");
     let output = wait_for_output(child);
     match result {
-        Ok(screen) => {
+        Ok(shown) => {
             succeeded(&output);
-            screen
+            shown
         }
         Err(error) => std::panic::resume_unwind(error),
     }
@@ -1808,6 +1813,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "dropped",
         "limits_ignored",
         "open_routes",
+        "optional_routes",
         "copies",
         "links",
         "parts",
@@ -2226,6 +2232,324 @@ env.STATE = "${{ storage.state }}"
         "box creates nothing in the workspace but the Linux .box"
     );
     assert_only_the_linux_project_configuration(&configuration);
+}
+
+/// A scene with an installed release, whose folder lies in the box home, and in it the agent pack
+/// `@box/saved`: its agent is `program` and prints its saved logins with `arguments`, and its one
+/// route takes the key of the login `acme` or of the variable `ACME_KEY`.
+fn scene_with_saved_logins(
+    program: impl Fn(&Path) -> String,
+    arguments: impl Fn(&Path) -> String,
+) -> Scene {
+    let mut scene = Scene::new();
+    let package = scene.home().join(".strands/box/packages/1");
+    std::fs::create_dir_all(&package).expect("a package folder");
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources");
+    let built = Path::new(env!("CARGO_BIN_EXE_box"))
+        .parent()
+        .expect("a folder");
+    let programs = [
+        "box",
+        "strands-box-contain-trampoline",
+        "strands-box-sock-alias",
+    ];
+    let copied = Command::new("/bin/cp")
+        .arg("-R")
+        .arg(&resources)
+        .args(programs.map(|name| built.join(name)))
+        .arg(&package)
+        .status()
+        .expect("cp runs");
+    assert!(copied.success(), "a copy of the release");
+    let folder = package.join("resources/packs/saved");
+    std::fs::create_dir(&folder).expect("a pack folder");
+    let (program, arguments) = (program(&scene.home()), arguments(&scene.home()));
+    std::fs::write(
+        folder.join("pack.toml"),
+        pack_with_saved_logins(&program, &arguments),
+    )
+    .expect("a pack");
+    scene.program = package.join("box");
+    scene
+}
+
+fn pack_with_saved_logins(program: &str, arguments: &str) -> String {
+    format!(
+        r#"
+[pack]
+name = "@box/saved"
+version = 1
+kind = "agent"
+
+[inputs.saved.program]
+default = {program:?}
+values = [{program:?}]
+
+[inputs.saved.note]
+default = "none"
+
+[run]
+command = ["${{{{ inputs.saved.program }}}}"]
+
+[env]
+PATH = "/usr/bin:/bin"
+NOTE = "${{{{ inputs.saved.note }}}}"
+
+[saved-logins]
+arguments = [{arguments:?}]
+store = "~/logins"
+name-field = "name"
+key-field = "key"
+
+[egress.acme]
+destinations = ["api.acme.example"]
+optional = true
+login = "acme"
+secret.ref = "env://ACME_KEY"
+"#
+    )
+}
+
+fn bash(_: &Path) -> String {
+    "/bin/bash".into()
+}
+
+fn script(home: &Path) -> String {
+    home.join("ask.sh").display().to_string()
+}
+
+/// Write the script `~/ask.sh`, which prints `logins` and records where it ran in `~/asked`.
+fn program_with_logins(scene: &Scene, logins: &str) {
+    let home = scene.home();
+    let file = |name: &str| home.join(name).display().to_string();
+    std::fs::create_dir_all(home.join("logins")).expect("the program's store");
+    std::fs::write(home.join("logins/list.json"), logins).expect("its logins");
+    std::fs::write(
+        home.join("ask.sh"),
+        format!(
+            "echo \"$PWD ${{ACME_KEY-unset}}\" >> '{}'\ncat '{}'\n",
+            file("asked"),
+            file("logins/list.json")
+        ),
+    )
+    .expect("the program's script");
+}
+
+/// **A key saved in the agent's program reaches the agent only as a stand-in**, and wins over the
+/// variable of the terminal. `box` asks the program on the host in `/`, with no variable of the
+/// terminal, once for the names and once for the keys.
+#[test]
+fn a_saved_key_reaches_the_agent_only_as_a_stand_in() {
+    let scene = scene_with_saved_logins(bash, script);
+    let home = scene.home();
+    program_with_logins(&scene, r#"[{"name": "acme", "key": "the-saved-key"}]"#);
+    scene.profile("saved", "packs = [\"@box/saved\"]\n", PROBE_POLICY);
+    let output = scene
+        .command(&scene.workspace(), "saved", &["-c", "echo \"$ACME_KEY\""])
+        .env("ACME_KEY", "the-variable-key")
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(
+        stdout(&output).starts_with("strands_box_"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("optional routes: acme (saved login)"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("asked")).expect("the program ran"),
+        "/ unset\n/ unset\n"
+    );
+}
+
+/// **At a terminal, a login that stays out of the box is named on the screen, once for each list**:
+/// the agent's screen covers what `box` prints at the start, so without this the operator looks for a
+/// provider that is not there.
+#[test]
+fn a_login_that_stays_out_is_named_at_the_terminal_once() {
+    let scene = scene_with_saved_logins(bash, script);
+    program_with_logins(&scene, r#"[{"name": "browser"}]"#);
+    scene.profile("probe", "packs = [\"@box/saved\"]\n", PROBE_POLICY);
+    let line = "box: not in the box: browser, which bash signed in to without an API key.";
+    let ready = "printf 'READY\\n'\nIFS= read -r request\n";
+    // not a needle, because the agent's first screen covers it
+    let first = banner_run(&scene, &[], ready, &["READY"]);
+    assert!(first.contains(line), "{first}");
+    let again = banner_run(&scene, &[], ready, &["READY"]);
+    assert!(!again.contains("not in the box"), "{again}");
+}
+
+/// **A key that the host names and that does not work stops the run, with the reason**, because the
+/// agent would go on with another provider: an AWS profile whose helper fails, and logins that the
+/// agent's program does not print. A host that names neither starts without both providers.
+#[test]
+fn a_key_that_the_host_names_and_that_fails_stops_the_run() {
+    let scene = scene_with_saved_logins(bash, |_| "logins".into());
+    let aws = scene.home().join(".aws");
+    std::fs::create_dir_all(&aws).expect("a folder");
+    std::fs::write(
+        aws.join("config"),
+        "[profile work]\ncredential_process = /usr/bin/false\n",
+    )
+    .expect("the AWS configuration");
+    scene.profile(
+        "bedrock",
+        "packs = [\"@box/saved\", \"@box/bedrock\"]\n[options]\nbedrock.optional = true\n",
+        PROBE_POLICY,
+    );
+    let run = |variables: &[(&str, &str)]| {
+        scene
+            .command(&scene.workspace(), "bedrock", &["-c", "echo started"])
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .envs(variables.iter().copied())
+            .output()
+            .expect("box runs")
+    };
+    let without = run(&[]);
+    succeeded(&without);
+    assert_eq!(stdout(&without), "started\n");
+    assert!(
+        stderr(&without).contains("optional routes: none in the box; 2 without a key here"),
+        "{}",
+        stderr(&without)
+    );
+    let refused = |output: &Output, parts: &[&str]| {
+        assert!(!output.status.success(), "{}", stderr(output));
+        assert_eq!(stdout(output), "", "the agent started");
+        for part in parts {
+            assert!(stderr(output).contains(part), "{part}: {}", stderr(output));
+        }
+    };
+    refused(
+        &run(&[("AWS_PROFILE", "work")]),
+        &["B0104", "bedrock", "external process exited"],
+    );
+    std::fs::create_dir_all(scene.home().join("logins")).expect("a store with logins");
+    refused(
+        &run(&[]),
+        &["cannot read the keys saved in bash: it exited with"],
+    );
+}
+
+/// **The agent's program starts on the host only when `box` or the operator chose it and no box can
+/// write it**: what a project brings, or an earlier run wrote, never runs outside a sandbox.
+#[test]
+fn only_a_program_that_no_box_can_write_or_name_is_asked_for_its_logins() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let agent = |home: &Path| home.join("tools/bin/agent").display().to_string();
+    let scene = scene_with_saved_logins(agent, |_| "logins".into());
+    let home = scene.home();
+    let started = home.join("started");
+    std::fs::create_dir_all(home.join("logins")).expect("a store");
+    let project = scene.workspace().join("agent").display().to_string();
+    let scripted = home.join("tools/bin/scripted").display().to_string();
+    let stored = home.join(".strands/box/tools/agent").display().to_string();
+    for (program, interpreter) in [
+        (&agent(&home), "/bin/bash"),
+        (&project, "/bin/bash"),
+        (&scripted, &project),
+        (&stored, "/bin/bash"),
+    ] {
+        let program = Path::new(program);
+        std::fs::create_dir_all(program.parent().expect("a folder")).expect("a folder");
+        let text = format!("#!{interpreter}\ntouch '{}'\n", started.display());
+        std::fs::write(program, text).expect("the agent's program");
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+    }
+    scene.pack(
+        "acme",
+        &format!(
+            "[pack]\nname = \"acme\"\nversion = 1\nkind = \"agent\"\nextend = [\"@box/saved\"]\n\
+             [run]\ncommand = [{:?}]\n",
+            agent(&home)
+        ),
+    );
+    for (name, input) in [
+        (
+            "chooses",
+            "[inputs.saved.program]\nfrom = \"env:PROGRAM\"\n",
+        ),
+        ("narrows", "[inputs.saved.note]\nvalues = [\"none\"]\n"),
+    ] {
+        scene.pack(
+            name,
+            &format!("[pack]\nname = {name:?}\nversion = 1\nkind = \"support\"\n{input}"),
+        );
+    }
+    let own = "packs = [\"@box/saved\"]\n";
+    let with = |program: &str| {
+        format!("{own}[agent]\ncommand = [{program:?}]\n[project]\naccess = \"read\"\n")
+    };
+    let grant = |rest: &str| {
+        format!(
+            "{own}[agent.filesystem]\nwrite = [{:?}]\n{rest}",
+            home.join("tools").display().to_string()
+        )
+    };
+    let by_path = home.join("agent.toml").display().to_string();
+    let stopped = "a secret source runs outside every sandbox";
+    for (profile, text, said) in [
+        ("saved", own.to_string(), None),
+        ("saved", grant(""), Some("tools")),
+        (
+            "saved",
+            grant("deny_write = [\"~/tools/bin\"]\n"),
+            Some("tools"),
+        ),
+        ("saved", with(&project), Some(stopped)),
+        ("saved", with(&scripted), Some(stopped)),
+        ("saved", with(&stored), Some(stopped)),
+        (
+            "saved",
+            "packs = [\"@box/saved\", \"narrows\"]\n".to_string(),
+            None,
+        ),
+        (
+            "saved",
+            "packs = [\"@box/saved\", \"chooses\"]\n".to_string(),
+            Some("because the pack chooses could name another program"),
+        ),
+        (
+            "saved",
+            format!(
+                "{own}[secret-source.saved-login]\nprotocol = \"box.secret-source.v1\"\n\
+                 command = [\"/usr/bin/true\", \"{{ref}}\"]\n"
+            ),
+            Some("name this source otherwise"),
+        ),
+        (
+            "saved",
+            "packs = [\"acme\"]\n".to_string(),
+            Some("because the pack acme could name another program"),
+        ),
+        (
+            &by_path,
+            format!("{own}[profile]\nname = \"filed\"\n"),
+            Some("because a profile file that runs by its path could name another program"),
+        ),
+    ] {
+        if profile == by_path {
+            std::fs::write(&by_path, &text).expect("a profile file");
+        } else {
+            scene.profile(profile, &text, PROBE_POLICY);
+        }
+        let output = scene
+            .command(&scene.workspace(), profile, &[])
+            .output()
+            .expect("box runs");
+        let printed = stderr(&output);
+        let printed = printed.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(started.exists(), said.is_none(), "{text}: {printed}");
+        match said {
+            Some(said) => assert!(printed.contains(said), "{text}: {printed}"),
+            None => std::fs::remove_file(&started).expect("the mark of this run"),
+        }
+    }
 }
 
 /// On Linux, `.box` is the empty directory `box` creates so the run can deny it. Elsewhere it

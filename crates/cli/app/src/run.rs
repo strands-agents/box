@@ -29,13 +29,17 @@ use crate::profile::{
 };
 use crate::render::tool_rules;
 use crate::resources;
+use crate::saved_logins::{self, Saved, Taken};
 use crate::starter::{Menu, Starter, columns, short_name};
 use crate::storage_edit;
 use crate::storage_files::State;
 use crate::storage_sync::{
-    self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, is_link, is_real_path, remove_link,
+    self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, is_link, is_real_path, newly_left_out,
+    remove_link,
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
+use strands_box_cli_profile::optional_routes::OptionalRoutes;
+use strands_box_cli_profile::saved_logins::stranger;
 
 mod banner;
 #[cfg(test)]
@@ -135,6 +139,9 @@ pub(crate) struct Loaded<'a> {
 pub fn is_profile_path(argument: &str) -> bool {
     argument.contains('/') || argument.ends_with(".toml")
 }
+
+/// What the record of a profile's storage calls the lines about its optional routes.
+const OPTIONAL_ROUTES: &str = "optional routes";
 
 /// The file in a profile's storage that holds the path of the profile file that owns the name.
 const PROFILE_SOURCE: &str = ".profile-source";
@@ -289,7 +296,10 @@ fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
 /// collection that the operator's `config.toml` lists.
 pub(crate) fn lookup(host: &Host) -> Result<Lookup, Error> {
-    lookup_at(resources::root().ok().map(|root| root.join("packs")), host)
+    let named = host.variable_os(resources::VARIABLE);
+    let executable = crate::installation::executable().ok();
+    let root = resources::root_from(named, executable.as_deref()).ok();
+    lookup_at(root.map(|root| root.join("packs")), host)
 }
 
 /// [`lookup`] with `box`'s own packs in `vendored`.
@@ -320,6 +330,7 @@ pub(crate) struct CompiledRun {
     /// Each declared secret source, as `(scheme, program, the plugin that declares it)`, with no
     /// plugin for a source of the profile.
     pub(crate) sources: Vec<(String, String, Option<String>)>,
+    pub(crate) saved_logins: Taken,
 }
 
 pub(crate) struct RunSettings<'a> {
@@ -329,6 +340,7 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    pub(crate) saved_logins: Saved,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -405,6 +417,7 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
+    let program = resolved.agent.command.first().cloned().unwrap_or_default();
     let declared = plugin::sources(&layers)
         .into_iter()
         .map(|(scheme, plugin)| {
@@ -425,21 +438,32 @@ pub(crate) fn compile_run(
     let mut protected = protected(host, settings.install, extra_protected);
     protected.extend(resources.clone());
     let box_homes = host.box_homes();
-    let compiled = compile(&Run {
-        profile: &resolved,
-        policy: Some(&resolved.policy),
-        tool_rules: &rules,
-        workspace,
-        instance,
-        home: &host.home,
-        box_homes: &box_homes,
-        trusted: source.trusted,
-        protected: &protected,
-        resources: resources.as_deref(),
-        search_path: &host.search_path,
-        resolve: &resolved_path,
-        root: host.root,
-    })?;
+    let compiled = |profile: &Resolved| {
+        compile(&Run {
+            profile,
+            policy: Some(&profile.policy),
+            tool_rules: &rules,
+            workspace,
+            instance,
+            home: &host.home,
+            box_homes: &box_homes,
+            trusted: source.trusted,
+            protected: &protected,
+            resources: resources.as_deref(),
+            search_path: &host.search_path,
+            resolve: &resolved_path,
+            root: host.root,
+        })
+    };
+    let saved_logins = saved_logins::take(
+        &mut resolved,
+        &settings.saved_logins,
+        &program,
+        stranger(&layers, source.by_path),
+        host,
+        |profile| compiled(profile).map(drop),
+    )?;
+    let compiled = compiled(&resolved)?;
     Ok(CompiledRun {
         compiled,
         resolved,
@@ -449,6 +473,7 @@ pub(crate) fn compile_run(
         packs,
         plugins,
         sources: declared,
+        saved_logins,
     })
 }
 
@@ -511,8 +536,10 @@ pub struct Launch {
     profile: PathBuf,
     config: PathBuf,
     skipped: Vec<(String, String)>,
+    optional_routes: Option<String>,
     journal: PathBuf,
     not_copied: Vec<(String, String)>,
+    left_out: Vec<String>,
     synced: Vec<String>,
     mcp_unstarted: Vec<(String, String)>,
     mcp_servers: Vec<(String, String, String)>,
@@ -1187,6 +1214,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    saved_logins: Saved::Ask,
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1203,6 +1231,7 @@ impl Launcher {
                 compiled,
                 resolved,
                 hooks,
+                saved_logins,
                 ..
             } = run;
             let moved = if reused {
@@ -1286,6 +1315,16 @@ impl Launcher {
                 observations.mcp(&self.host.box_home, &resolved.servers.targets);
             }
             let project = project_notice(name, resolved.project, &tilde(home, &profile.path));
+            // last, because a run that stops before this shows nothing
+            let left_out = if resolved.optional_routes.any() {
+                let root = &compiled.storage.root;
+                create_real_directory(root, base)?;
+                let gave_way = resolved.optional_routes.gave_way_line();
+                let lines = gave_way.into_iter().chain(saved_logins.left_out).collect();
+                newly_left_out(root, OPTIONAL_ROUTES, lines)?
+            } else {
+                Vec::new()
+            };
             Ok(Launch {
                 name: instance.name.clone(),
                 home: home.clone(),
@@ -1298,7 +1337,9 @@ impl Launcher {
                 config,
                 journal: compiled.journal,
                 skipped: resolved.tools.skipped,
+                optional_routes: resolved.optional_routes.line(),
                 not_copied,
+                left_out,
                 synced,
                 mcp_unstarted: compiled.unstarted,
                 mcp_servers: resolved.servers.detected_lines(home),
@@ -1655,6 +1696,8 @@ pub struct Preview {
     pub warnings: Vec<String>,
     /// Each route with no secret, which only opens its hosts, as `(route, destinations)`.
     pub open_routes: Vec<(String, Vec<String>)>,
+    /// The optional routes, whose keys the shell that runs `box` holds or lacks.
+    pub optional_routes: OptionalRoutes,
 }
 
 impl Preview {
@@ -1724,6 +1767,16 @@ impl Preview {
             "open_routes": rows(&self.open_routes, |(route, destinations)| {
                 json!({"route": route, "destinations": destinations})
             }),
+            "optional_routes": {
+                "kept": rows(&self.optional_routes.kept, |(route, key)| {
+                    json!({"route": route, "key": key})
+                }),
+                "left_out": self.optional_routes.left_out,
+                "gave_way": rows(&self.optional_routes.gave_way, |(route, key)| {
+                    json!({"route": route, "key": key})
+                }),
+                "saved_logins": self.optional_routes.not_asked,
+            },
             "copies": rows(&self.copies, |(source, target, action)| {
                 json!({"source": source, "target": target, "action": action})
             }),
@@ -1777,6 +1830,12 @@ impl Preview {
         }
         if !self.policies.is_empty() {
             lines.push(("policies", self.policies.join(", ")));
+        }
+        if let Some(line) = self.optional_routes.line() {
+            lines.push(("optional", line));
+        }
+        if let Some(line) = self.optional_routes.gave_way_line() {
+            lines.push(("optional", line));
         }
         lines.push(("storage", self.storage.display().to_string()));
         lines.push(("project", self.project_row().to_string()));
@@ -1878,6 +1937,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                saved_logins: Saved::NotAsked,
             },
         )?;
         let CopyLines {
@@ -1890,6 +1950,7 @@ impl Launcher {
         Ok(Preview {
             warnings,
             open_routes: crate::compile::open_routes(&resolved.egress),
+            optional_routes: resolved.optional_routes.clone(),
             mcp_unstarted: compiled.unstarted.clone(),
             packs,
             plugins,
@@ -2415,9 +2476,20 @@ impl Launch {
         &self.skipped
     }
 
+    /// Which optional routes are in the box, and how many are not, for a profile that has any.
+    pub fn optional_routes(&self) -> Option<&str> {
+        self.optional_routes.as_deref()
+    }
+
     /// Each link or entry that a copy into storage left out, with the reason.
     pub fn not_copied(&self) -> &[(String, String)] {
         &self.not_copied
+    }
+
+    /// Each line about saved logins that stay out of the box, which a run says once for each change
+    /// of that list.
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
     }
 
     /// Each line about a copy that this run brought up to date with the host.
@@ -2552,11 +2624,17 @@ impl Launch {
         for (link, why) in self.not_copied() {
             eprintln!("box: did not copy {link}: {why}");
         }
+        for line in self.left_out() {
+            eprintln!("box: {line}");
+        }
         for notice in self.synced() {
             eprintln!("box: {notice}");
         }
         for (tool, why) in self.skipped() {
             eprintln!("box: skipped tool {tool}: {why}");
+        }
+        if let Some(line) = self.optional_routes() {
+            eprintln!("box: optional routes: {line}");
         }
         if let Some(line) = self.limits_dropped() {
             eprintln!("box: warning: ignored {line}");
@@ -2935,6 +3013,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    saved_logins: Saved::NotAsked,
                 },
             )
             .unwrap()
@@ -2958,6 +3037,11 @@ mod tests {
     /// A preview with one distinct row in each list, and `box_toml` as its `box.toml`.
     fn preview(box_toml: &str) -> Preview {
         let text = |text: &str| text.to_string();
+        let mut optional_routes = OptionalRoutes::default();
+        optional_routes.kept = vec![(text("groq"), text("GROQ_API_KEY"))];
+        optional_routes.left_out = 1;
+        optional_routes.gave_way = vec![(text("minimax"), text("MINIMAX_API_KEY"))];
+        optional_routes.not_asked = Some(text("opencode"));
         Preview {
             box_toml: text(box_toml),
             policy: text("@id(\"own\") permit (principal, action, resource);\n"),
@@ -3022,6 +3106,7 @@ mod tests {
                 text("login"),
                 vec![text("login.example.com"), text("auth.example.com:8443")],
             )],
+            optional_routes,
         }
     }
 
@@ -3062,6 +3147,12 @@ mod tests {
                 "route": "login",
                 "destinations": ["login.example.com", "auth.example.com:8443"],
             }],
+            "optional_routes": {
+                "kept": [{"route": "groq", "key": "GROQ_API_KEY"}],
+                "left_out": 1,
+                "gave_way": [{"route": "minimax", "key": "MINIMAX_API_KEY"}],
+                "saved_logins": "opencode",
+            },
             "copies": [{
                 "source": "~/.claude/rules",
                 "target": "config/rules",

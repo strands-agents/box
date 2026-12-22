@@ -4,9 +4,19 @@ name = "@box/anthropic"
 version = 1
 kind = "support"
 
+# A profile whose agent finds its provider by key, as OpenCode does, sets this: then a box whose
+# host lacks ANTHROPIC_API_KEY starts with no route here, as the agent on the host starts with no such
+# provider, instead of stopping (B0104).
+[inputs.anthropic.optional]
+description = "Leave this provider out of a box whose host lacks its key, instead of stopping the box."
+type = "bool"
+default = false
+
 # The box adds your API key to each request. The agent gets a stand-in value that starts with
 # sk-ant-, so a harness that checks the key's format accepts it.
 [egress.anthropic]
+optional = "${{ inputs.anthropic.optional }}"
+login = "anthropic"
 destinations = ["api.anthropic.com"]
 secret.ref = "env://ANTHROPIC_API_KEY"
 secret.header = "x-api-key"

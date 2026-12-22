@@ -440,6 +440,11 @@ fn agent_help() -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
+    let mut arguments = std::env::args_os().skip(1);
+    let verb = arguments.next();
+    if verb.as_deref() == Some(std::ffi::OsStr::new(strands_box_cli::SAVED_LOGINS_VERB)) {
+        return strands_box_cli::launch_saved_logins(arguments.collect());
+    }
     let mut command = command_style(cli());
     command.build();
     let parse_error = |error: clap::Error| {

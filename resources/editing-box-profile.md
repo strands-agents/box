@@ -193,7 +193,14 @@ rules are in [Model providers and network access](#model-providers-and-network-a
    side, and its `values` list names what the agent accepts.
 2. Put exactly one provider pack in `packs`, and set the agent's input to match it in `[options]`.
    Remove the provider pack that is no longer used. `box` does not refuse two provider packs, so
-   the check passes with both: read the routes in its output yourself.
+   the check passes with both: read the routes in its output yourself. An agent that finds each
+   provider by its key, such as OpenCode, has no such input: its profile keeps each provider pack
+   with `<provider>.optional = true` in `[options]`, and each run routes the providers whose key
+   the shell holds or the agent's own program saved. `@box/model-providers` has such a route for
+   each of about 300 more providers. For a provider that no pack has, add a route with
+   `optional = true`, and with `login = "<provider>"` when the agent saves its key under that name.
+   `key-variables` lists the variables of which the shell must set one, for a provider that the
+   agent finds by a variable that is not the route's secret.
 3. Set the provider's own inputs, such as `bedrock.region`.
 4. The route's `secret.ref` names where the key comes from: `env://<NAME>` is a variable in the
    shell that runs `box`, and `aws://<profile>` is an AWS profile. Tell the operator which one to
@@ -377,7 +384,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | File | Accepted contents |
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
-| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
+| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`, and `[saved-logins]`. `[saved-logins]` takes `arguments`, `store`, `name-field`, and `key-field`, for an agent that prints the provider keys saved in it; `box` uses it only in its own packs. It writes no `[agent]` table. |
 | Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
@@ -750,7 +757,8 @@ entries, not on the MCP table.
 Changing a model provider may require both a different provider pack or route and a different
 agent option, such as `claude.host`. Read their declarations together. Box does not verify that
 an agent/provider combination works; a profile can resolve yet send requests to an unrouted
-host. Keep one intended provider and remove obsolete settings through their owning files.
+host. Keep one intended provider, or for an agent that finds each provider by its key, each
+provider pack with its `optional` input on. Remove obsolete settings through their owning files.
 
 Routes declare the destinations the box permits and, optionally, a credential that Box Core
 adds to requests. A profile can override an existing route key or declare a route:
@@ -768,6 +776,7 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
 | `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
 | `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
+| `optional` | `true` or a bool input's placeholder: leave the route out when the shell that runs `box` sets no key for it, instead of stopping the box. The key is the `env://` variable; for `aws://` in `@box/bedrock`, one of its `key-variables`, such as `AWS_PROFILE`, never a profile in the AWS files. A value of only whitespace counts as unset. Any other route stays, and a key that is set and does not work stops the run |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
 also forward the credential in `env` or through an input. Give a credentialed route one

@@ -1327,6 +1327,173 @@ fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present
     }
 }
 
+/// An optional route gives way to each entry that Box Core would refuse beside it: an MCP server on
+/// its host, a route that one request could share with it, or a second stand-in in its variable.
+#[test]
+fn an_optional_route_gives_way_to_an_entry_that_shares_its_requests_or_its_variable() {
+    let scene = Scene::new();
+    let resolved = |entry: &str| {
+        scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = [\"/bin/x\"]\n\
+                 [egress.optional]\ndestinations = [\"api.example.com/v1\"]\noptional = true\n\
+                 secret.ref = \"env://SET\"\n{entry}"
+            )))
+            .expect("a resolve")
+    };
+    let stays = |entry: &str| {
+        let resolved = resolved(entry);
+        let stays = resolved.egress.contains_key("optional");
+        let line = resolved.optional_routes.gave_way_line();
+        assert_eq!(
+            line.is_some_and(|line| line.starts_with("not in the box: optional (SET), because")),
+            !stays,
+            "a key that the host names and that stays out is said"
+        );
+        stays
+    };
+    let route = |destination: &str| {
+        format!("[egress.own]\ndestinations = [\"{destination}\"]\nsecret.ref = \"env://UNSET\"\n")
+    };
+    for destination in ["api.example.com/v2", "api.example.com:8443", "example.com"] {
+        assert!(stays(&route(destination)), "{destination}");
+    }
+    assert!(
+        !stays(
+            "[egress.own]\ndestinations = [\"api.example.com/v1/files\"]\nsecret.ref = \"env://SET\"\n"
+        ),
+        "the other route takes the key to a part of the destination only"
+    );
+    for destination in [
+        "API.example.com",
+        "api.example.com:443/v1/chat",
+        "*.example.com",
+        "api.example.com/*/chat",
+    ] {
+        assert!(!stays(&route(destination)), "{destination}");
+    }
+    assert!(
+        !stays("[mcp.docs]\ntype = \"http\"\ndestinations = [\"api.example.com/mcp\"]\n"),
+        "Box Core takes an MCP server's host as a whole"
+    );
+    let elsewhere = |secret: &str| {
+        format!("[egress.own]\ndestinations = [\"other.example.com\"]\nsecret = {{ {secret} }}\n")
+    };
+    assert!(stays(&elsewhere("ref = \"env://SET\"")));
+    for secret in [
+        "ref = \"env://SET\", phantom_prefix = \"sk-\"",
+        "ref = \"op://Vault/Item/key\", env = [\"OTHER\", \"SET\"]",
+    ] {
+        assert!(!stays(&elsewhere(secret)), "{secret}");
+    }
+    assert!(
+        stays("[egress.own]\ndestinations = [\"api.example.com\"]\n"),
+        "a route with no credential becomes a policy rule, which Box Core sees no conflict with"
+    );
+    let served = resolved(
+        "[egress.own]\ndestinations = [\"api.example.com\"]\nsecret.ref = \"env://SET\"\n",
+    );
+    assert!(!served.egress.contains_key("optional"));
+    assert_eq!(
+        served.optional_routes.gave_way_line(),
+        None,
+        "the key has its host in the other route"
+    );
+}
+
+/// An optional route comes in when the host or the profile names its key, and gives way to a route
+/// before it that names its destination. In the box it is as any other route, so a key that fails
+/// stops the box.
+#[test]
+fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destination() {
+    let scene = Scene::new();
+    let route = |name: &str, host: &str, rest: &str| {
+        format!("[egress.{name}]\ndestinations = [\"{host}.example.com\"]\n{rest}\n")
+    };
+    let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
+    let resolved = |routes: &str| {
+        scene
+            .resolve(&profile(&format!("{agent}{routes}")))
+            .expect("a resolve")
+            .egress
+    };
+    let set = "optional = true\nsecret.ref = \"env://SET\"";
+    let egress = resolved(
+        &[
+            route("a", "one", set),
+            route("b", "one", set),
+            route("c", "two", set),
+            route(
+                "d",
+                "three",
+                "optional = true\nsecret.ref = \"env://EMPTY\"",
+            ),
+            route(
+                "e",
+                "four",
+                "optional = true\nsecret.ref = \"op://Vault/Item/key\"",
+            ),
+            route(
+                "f",
+                "five",
+                "optional = true\nkey-variables = [\"EMPTY\", \"UNSET\"]\nsecret.ref = \"aws://\"",
+            ),
+            route(
+                "g",
+                "six",
+                "optional = true\nkey-variables = [\"UNSET\", \"SET\"]\nsecret.ref = \"aws://\"",
+            ),
+            route(
+                "h",
+                "seven",
+                "optional = \"linux\"\nkey-variables = [\"UNSET\"]\nsecret.ref = \"aws://\"",
+            ),
+            route(
+                "i",
+                "eight",
+                "optional = true\nkey-variables = [\"UNSET\"]\nsecret.ref = \"aws://work\"",
+            ),
+            route("z", "two", "secret.ref = \"env://UNSET\""),
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        egress.keys().collect::<Vec<_>>(),
+        ["a", "e", "g", "h", "i", "z"],
+        "{egress}"
+    );
+    for (name, route) in &egress {
+        for key in ["optional", "key-variables"] {
+            assert!(route.get(key).is_none(), "{name}: {route}");
+        }
+    }
+    for (rest, why) in [
+        (
+            "key-variables = [\"SET\"]\nsecret.ref = \"aws://\"",
+            "`[egress.a] key-variables` needs `optional`",
+        ),
+        (
+            "optional = true\nkey-variables = []\nsecret.ref = \"aws://\"",
+            "`[egress.a] key-variables` is a list of variable names",
+        ),
+        (
+            "optional = true\nkey-variables = [1]\nsecret.ref = \"aws://\"",
+            "`[egress.a] key-variables` is a list of variable names",
+        ),
+        (
+            "login = \"acme\"\nsecret.ref = \"env://SET\"",
+            "`[egress.a] login` needs `optional`",
+        ),
+        (
+            "optional = true\nlogin = \"acme#key\"\nsecret.ref = \"env://SET\"",
+            "`[egress.a] login` is the provider's name",
+        ),
+    ] {
+        let reason = scene.refusal(&format!("{agent}{}", route("a", "one", rest)));
+        assert!(reason.contains(why), "{reason}");
+    }
+}
+
 #[test]
 fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
     let scene = Scene::new();
@@ -3371,6 +3538,66 @@ fn an_exec_folder_that_holds_a_write_grant_is_refused() {
         }
         other => panic!("{other}"),
     }
+}
+
+/// **`[saved-logins]` asks the agent's own program with literal arguments, in an agent pack
+/// alone.**
+#[test]
+fn saved_logins_ask_the_agents_own_program_in_an_agent_pack_alone() {
+    let scene = Scene::new();
+    let reason = |text: &str| match scene.resolve(&profile(text)) {
+        Err(Error::Profile { reason, .. }) => reason,
+        other => panic!("a refusal, not {other:?}"),
+    };
+    let table = |arguments: &str, store: &str| {
+        format!(
+            "[saved-logins]\narguments = {arguments}\nstore = \"{store}\"\nname-field = \"name\"\n\
+             key-field = \"key\"\n"
+        )
+    };
+    let run = "[run]\ncommand = [\"/bin/agent\"]\n";
+    for (arguments, store, expected) in [
+        (
+            "[]",
+            "~/logins",
+            "`arguments` is a list of literal arguments",
+        ),
+        (
+            "[\"${{ home }}\"]",
+            "~/logins",
+            "`arguments` is a list of literal arguments",
+        ),
+        (
+            "[\"list\"]",
+            "/logins",
+            "`store` is a folder under the home",
+        ),
+    ] {
+        scene.share("agent", &format!("{run}{}", table(arguments, store)));
+        let refused = reason("packs = [\"@box/agent\"]");
+        assert!(refused.contains(expected), "{arguments} {store}: {refused}");
+    }
+    scene.share("extra", &table("[\"list\"]", "~/logins"));
+    let refused = reason(&format!("packs = [\"@box/extra\"]\n{AGENT}"));
+    assert!(
+        refused.contains("`[saved-logins]` belongs in an agent pack"),
+        "{refused}"
+    );
+    scene.share(
+        "agent",
+        &format!(
+            "{run}{}[storage]\ndirectories = [\"home\"]\n",
+            table("[\"list\"]", "~/logins")
+        ),
+    );
+    let refused = reason(
+        "packs = [\"@box/agent\"]\n[[storage.files]]\nsource = \"~/logins/auth.json\"\n\
+         target = \"home/auth.json\"\n",
+    );
+    assert!(
+        refused.contains("the agent's pack lists in `[saved-logins] store`"),
+        "{refused}"
+    );
 }
 
 #[test]

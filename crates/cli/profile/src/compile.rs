@@ -15,6 +15,7 @@ use crate::profile::{
     Filesystem, PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved,
 };
 use crate::render::{Rules, SIGNAL_GROUPS, any_of, literal, pattern_below};
+use crate::saved_logins::asked;
 
 /// The names and directories of one run.
 #[derive(Debug, Clone)]
@@ -1187,11 +1188,10 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
     }
     for (scheme, source) in &profile.secret_source {
         let mut command = with_flag_values(owned(source.get("command")));
-        let interpreters: Vec<String> = command
-            .first()
-            .and_then(|program| source_interpreters(Path::new(program)).ok())
-            .unwrap_or_default()
-            .iter()
+        let programs = command.first().into_iter().chain(asked(&command));
+        let interpreters: Vec<String> = programs
+            .filter_map(|program| source_interpreters(Path::new(program)).ok())
+            .flatten()
             .filter_map(|path| path.to_str().map(str::to_string))
             .collect();
         command.extend(interpreters);
@@ -1575,16 +1575,18 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
         )?;
     }
     for (scheme, source) in &profile.secret_source {
+        // a source of neither the profile nor a plugin is `box`'s own, whose program is `box`
+        let asks_by_box = !profile.source_owners.contains_key(scheme);
         let command = with_flag_values(
             strings_in(source.get("command"))
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
         );
-        let interpreters = command
-            .first()
+        let programs = command.first().into_iter().chain(asked(&command));
+        let interpreters = programs
             .map(|program| source_interpreters(Path::new(program)))
-            .transpose()
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|reason| Error::Profile {
                 path: PathBuf::from(crate::plugin::command_name(
                     scheme,
@@ -1593,17 +1595,13 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                 line: None,
                 reason: format!("its program {reason}; a secret source runs outside every sandbox"),
             })?
-            .unwrap_or_default();
+            .concat();
         let files =
             command
                 .into_iter()
                 .enumerate()
                 .map(|(index, file)| {
-                    let what = if index == 0 {
-                        "its program"
-                    } else {
-                        "its file"
-                    };
+                    let what = if index == 0 { PROGRAM } else { "its file" };
                     (what, expand_home(run.home, Path::new(&file)), None)
                 })
                 .chain(
@@ -1627,7 +1625,10 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                 line: None,
                 reason,
             };
-            if let Some(root) = writable_root(&file, &profile, run) {
+            let root = writable_root(&file, &profile, run)
+                // an installed `box` lies there, in a folder that no run can write
+                .filter(|root| !(asks_by_box && what == PROGRAM && *root == THE_BOX_HOME));
+            if let Some(root) = root {
                 return Err(refused(format!(
                     "{what} {}{} lies in {root}, which a box can write; a secret source runs \
                      outside every sandbox",
@@ -1651,6 +1652,12 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// What a refusal calls the first entry of a secret source's command.
+const PROGRAM: &str = "its program";
+
+/// What a refusal calls a box home.
+const THE_BOX_HOME: &str = "the box home";
+
 /// The place that a box can write on any run that `path`, as written or real, lies in: the
 /// workspace, the run's storage, or a box home.
 fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'static str> {
@@ -1662,7 +1669,7 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
     .chain(
         run.box_homes
             .iter()
-            .map(|box_home| (box_home.as_path(), "the box home")),
+            .map(|box_home| (box_home.as_path(), THE_BOX_HOME)),
     )
     .filter(|(root, _)| !root.as_os_str().is_empty())
     .find(|(root, _)| crate::lang::lies_under(path, root))

@@ -18,6 +18,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
+| `[saved-logins]` | Agent packs. | How the agent's program prints the provider keys that you saved in it. See [The keys saved in the agent](#the-keys-saved-in-the-agent). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
@@ -67,6 +68,40 @@ A pack can select [incoming storage mounts](profiles-reference.md#incoming-stora
 in its process's `[filesystem] receive_mounts` list. These selections add to the profile's list
 for that process and grant no access. Guard the setting with `when = "linux"` when the pack
 also runs on macOS.
+
+### The keys saved in the agent
+
+Some agents save the provider keys that you give them, such as `opencode auth login`.
+`[saved-logins]` tells `box` how to ask the agent's program for them, on your machine, outside the
+box:
+
+```toml
+[saved-logins]
+arguments = ["auth", "export", "--standalone"]
+store = "~/.local/share/opencode"
+name-field = "integrationID"
+key-field = "value.key"
+```
+
+| Key | What it does |
+| --- | --- |
+| `arguments` | The arguments that make the agent's program print its logins as a JSON list. |
+| `store` | The folder where the program saves them, starting with `~/`. Without that folder, `box` asks nothing. No `[[storage.files]]` row copies a file from it, and while the program holds a key, no process in the box can reach the folder: a grant that reaches it stops the run. |
+| `name-field` | Where each entry names its provider, as JSON keys with a `.` between them. When two entries name one provider, the last one counts. |
+| `key-field` | Where each entry holds its API key. An entry without one, such as a browser login, brings in no route. |
+
+Each key is required, and each holds literal text, with no placeholders. A key brings in the
+optional route whose [`login`](profiles-reference.md#routes-and-other-hosts) names the provider.
+
+`box run` starts the program at most twice, in `/`, with only your `HOME` and `PATH=/usr/bin:/bin`:
+once for the names of the providers, and once, when a route takes a key, for Box Core to read the
+keys. If either start fails or takes more than 25 seconds, the run stops. Each key goes from the
+program to Box Core and to nothing else. `box profile show` never starts it.
+
+Because the program runs outside the box, `box` starts it only when `box`'s own pack or a named
+profile chose it. A program or a `#!` interpreter in the project, or one that the box can write, stops
+the run. With a profile file that you run by its path, an agent pack that isn't `box`'s own, or another
+pack that sets an input of the agent's command, the saved keys stay out of the box and the run says so.
 
 ## `[pack]`
 
@@ -189,8 +224,12 @@ A provider pack is a support pack with the `[egress.<name>]` route to a model ho
 `secret.ref` for its key, such as `@box/bedrock`. It declares nothing else to say that it is one.
 [Write a provider pack](packs.md#write-a-provider-pack) shows one.
 
-A profile names one provider beside its agent pack. `box` adds no check that the two work
-together, and `box profile create` never picks a provider. A profile still fails to resolve when a
+A profile names one provider beside its agent pack, or several for an agent that finds each
+provider by its key, such as OpenCode: each of their routes sets
+[`optional`](profiles-reference.md#routes-and-other-hosts), so a run leaves out each one whose key
+your shell lacks. One pack can hold many such routes, as
+[`@box/model-providers`](../../resources/packs/model-providers/README.md) does. `box` adds no check that the packs work together, and `box profile create` picks
+a provider only from `--with` or the starter. A profile still fails to resolve when a
 pack reads an input that no pack declares, when two packs declare one route, or when two packs'
 routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
 its model requests to a host that the profile does not route.

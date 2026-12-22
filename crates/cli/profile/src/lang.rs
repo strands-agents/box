@@ -9,6 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
+use crate::optional_routes::{OPTIONAL, OptionalRoutes, OwnKeys, reads_a_variable};
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
@@ -35,6 +36,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    crate::saved_logins::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -67,7 +69,14 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
+const NOT_IN_A_TOOL_PACK: &[&str] = &[
+    "agent",
+    "egress",
+    "mcp",
+    "tool",
+    "telemetry",
+    crate::saved_logins::TABLE,
+];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1401,7 +1410,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                crate::saved_logins::TABLE,
+            ],
         )
     } else {
         (
@@ -1437,6 +1454,18 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_project(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
+    }
+    if layer.shared
+        && crate::saved_logins::SavedLogins::of(&layer.table)?.is_some()
+        && !is_agent_pack(&layer.table)
+    {
+        return Err(Refusal::at(
+            format!(
+                "`[{}]` belongs in an agent pack: it asks the agent's own program",
+                crate::saved_logins::TABLE
+            ),
+            &[crate::saved_logins::TABLE],
+        ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
     if let Some(key) = layer
@@ -2970,7 +2999,7 @@ pub(crate) fn is_tool_pack(table: &toml::Table) -> bool {
 }
 
 /// Whether a pack is an agent pack: its `[pack] kind` is `"agent"`.
-fn is_agent_pack(table: &toml::Table) -> bool {
+pub(crate) fn is_agent_pack(table: &toml::Table) -> bool {
     pack_kind(table) == Some(AGENT_KIND)
 }
 
@@ -4226,6 +4255,9 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    pub(crate) optional_routes: OptionalRoutes,
+    /// How the agent's program prints the keys saved in it, from `[saved-logins]`.
+    pub(crate) saved_logins: Option<crate::saved_logins::SavedLogins>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4293,6 +4325,7 @@ struct Resolver<'a, S> {
     /// Each optional `deny` or `deny_write` entry whose `when` holds: its process, list, key, and
     /// path.
     optional_denies: Vec<(String, String, String, PathBuf)>,
+    optional_routes: OptionalRoutes,
 }
 
 /// The character that stands for a pack's literal `*` in a path until it is matched.
@@ -4371,6 +4404,8 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
+    let saved_logins =
+        crate::saved_logins::SavedLogins::of(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4418,6 +4453,7 @@ pub(crate) fn expand(
         list: None,
         grants: Vec::new(),
         optional_denies: Vec::new(),
+        optional_routes: OptionalRoutes::default(),
     };
     let mut table = resolver.fill(table).map_err(|reason| Unresolved {
         reason,
@@ -4493,12 +4529,19 @@ pub(crate) fn expand(
         hook_scripts: Vec::new(),
         refusals,
     };
+    let servers = table.get("mcp").and_then(toml::Value::as_table);
+    let servers = servers.cloned().unwrap_or_default();
+    if let Some(routes) = table.get_mut("egress").and_then(toml::Value::as_table_mut) {
+        resolver.optional_routes.keep_apart(routes, &servers, &[]);
+    }
     Ok(Expanded {
         table,
         storage,
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
+        optional_routes: resolver.optional_routes,
+        saved_logins,
     })
 }
 
@@ -6157,6 +6200,26 @@ impl<S: Sources> Resolver<'_, S> {
                         unwrap.push((key.clone(), value));
                     }
                 }
+                let mut optional = Vec::new();
+                let mut logins = Vec::new();
+                if at.as_slice() == ["egress"] {
+                    for (key, item) in table.iter_mut() {
+                        let Some(route) = item.as_table_mut().filter(|_| !off.contains(key)) else {
+                            continue;
+                        };
+                        let own = OwnKeys::take(key, route)?;
+                        if !self.is_optional(key, route)? {
+                            continue;
+                        }
+                        optional.push(key.clone());
+                        let held = own.names_key(route, |name| self.sources.env(name));
+                        match own.login.filter(|_| reads_a_variable(route)) {
+                            Some(login) => logins.push((key.clone(), login, held)),
+                            None if !held => off.push(key.clone()),
+                            None => {}
+                        }
+                    }
+                }
                 for key in off {
                     table.remove(&key);
                 }
@@ -6187,6 +6250,9 @@ impl<S: Sources> Resolver<'_, S> {
                     self.walk(item, at)?;
                     at.pop();
                 }
+                if at.as_slice() == ["egress"] {
+                    self.optional_routes = OptionalRoutes::settle(table, optional, logins);
+                }
             }
             _ => {}
         }
@@ -6205,6 +6271,15 @@ impl<S: Sources> Resolver<'_, S> {
             *entries = selected;
         }
         Ok(())
+    }
+
+    /// Whether the route `name` is optional, which its `optional` says and which this takes out.
+    fn is_optional(&mut self, name: &str, route: &mut toml::Table) -> Result<bool, String> {
+        match route.remove(OPTIONAL) {
+            None => Ok(false),
+            Some(toml::Value::Boolean(optional)) => Ok(optional),
+            Some(condition) => self.when(&condition, &format!("egress.{name} {OPTIONAL}")),
+        }
     }
 
     /// The value of the host variable that an `env` entry `{ from = "env:<NAME>" }` names, escaped

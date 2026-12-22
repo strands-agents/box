@@ -1017,10 +1017,11 @@ A model provider is a pack beside the agent's. It holds the route to a model hos
 `secret.ref` for its key. It is a `support` pack, and declares no marker that it is a provider.
 
 An agent pack is a pack of kind `agent`. A profile names one provider pack beside its
-agent pack, but `box` adds no provider check of its own. The merge still refuses two packs that declare
+agent pack, or several whose routes are [optional](#optional-routes) for an agent that finds each
+provider by its key, but `box` adds no provider check of its own. The merge still refuses two packs that declare
 one route or read one `env://` variable, and resolution refuses a placeholder that reads an input no pack declares. A combination
 that passes both and does not work fails when the agent runs. `box profile create` adds no
-provider: `--with` names it. The profile sets a key other than the pack's own with `secret.ref`
+provider of its own: `--with` or the starter names it. The profile sets a key other than the pack's own with `secret.ref`
 under the route.
 
 An agent pack that works with more than one provider, and needs a setting for one of them,
@@ -1034,13 +1035,106 @@ each request, so the agent finds its provider's usual variable. The agent's own 
 the model. When those settings name a provider that the profile does not route, the gateway refuses
 the requests with a `403` and the `x-strands-box-egress: refused` header.
 
+## Optional routes
+
+A route that sets `optional` to `true`, or to a placeholder for a `bool` input, stays out of the
+box when nobody names its key. A key that the host or the profile names must work: Box Core stops
+the run and says why (B0104), because an agent with several providers would otherwise go on with
+another one, which can cost money or send the work elsewhere. OpenCode offers each provider whose
+key it finds, so a profile with the provider packs and `optional` on gets the providers that OpenCode
+on the host offers, except that Bedrock takes only the key of its one sign-in, and a box with no key
+gets no provider route.
+
+`box` decides, in `optional_routes::OwnKeys::names_key`, and Box Core gets no `optional`:
+
+- `env://<NAME>`: the host names the key when the variable holds more than whitespace, because Box
+  Core takes a value of only whitespace as unset.
+- `aws://`: the host names the key when it sets one of the route's `key-variables`. Without
+  `key-variables`, the route stays.
+- Any other `secret.ref`, such as `op://...` or `aws://<profile>`: the reference names the key. Box
+  Core reads a named AWS profile on each request, so that one fails there and not at the start.
+- `credential.<id>`: the route stays.
+
+The generated permits name each route's hosts, so a route that `box` leaves out also closes its
+hosts, and a pack with hundreds of providers adds only the routes with a key to `box.toml` and to the
+policy.
+
+`key-variables` holds an agent's own rule for a source that is no variable. `@box/bedrock` lists the
+five variables that OpenCode checks before it offers Bedrock. A profile in the AWS files does not
+count there, because OpenCode reads those files only for the profile names of its sign-in form. `box`
+reads only whether a value is set
+([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)).
+
+Box Core refuses two routes for one destination, and one agent can take the key of one host from two
+variables. So `OptionalRoutes::keep_apart` takes out an optional route that one request could share with an MCP
+server, with a route that is not optional, or with an optional route before it in name order, and one
+that would put a second stand-in in a variable. A route with no credential takes nothing, because it
+becomes a policy rule. When the host names the key of a route that gives way, and that key does not
+already go to the same host by another route, the run says so. It compares hosts, ports, and paths as Box Core does
+(`DestinationPattern::overlaps`), and an MCP server's host as a whole. When it takes out less than
+Box Core refuses, the box does not start; it never sends a key to another host.
+
+`reference::Credentials` comes from the merged profile, before resolution, so no input or `env`
+entry can copy the variable of a route that a run leaves out. `@box/bedrock`, `@box/anthropic`,
+and `@box/openai` declare `<provider>.optional`, false by default, so a Claude Code or Codex profile
+still stops without its key. Each route of `@box/model-providers` is optional.
+
+`scripts/model_providers.py` writes the routes of `@box/model-providers`. It gives OpenCode a
+made-up key for each provider of its catalog, and records the host, the path, and the header that
+each key goes to, behind a proxy that dials nothing. The routes ship with the release and change
+only with a reviewed diff. `box` never reads a host from the catalog that OpenCode downloads,
+because the catalog's owner could then send a key to any host.
+
+## Saved logins
+
+`login` on an optional route names a provider in the logins that the agent's program saves, and an
+agent pack's `[saved-logins]` says how to ask for them. OpenCode takes a saved key before a variable
+(`resolveConnections` in core/src/integration.ts), so `SavedLogins::use_keys` puts the routes with a
+saved key ahead of the ones with a variable, and `OptionalRoutes::keep_apart` drops a later route
+that would put a second secret in one variable or on one host. `login` counts only while the route's
+secret is `env://`: a profile that points the route at a password manager chose where the key is.
+`box run` names each login that no route uses, and each route that gives way, with the reason, once
+for each change of these lines: the storage record holds the last one, as it does for the settings that a copy leaves out. At a terminal,
+the agent's screen covers what `box` prints at the start, so `run::terminal` writes these lines before
+the first screen, and the other start lines go only to the run's log.
+
+The keys never enter the `box` process before the box starts, a file, or an argument:
+
+1. `box run` declares `[secret-source.saved-login]`, whose command is `box __saved-logins` with the
+   agent's program, and compiles the profile. So the compile holds the agent's program and its `#!`
+   interpreters to [the rules of a secret source](plugins.md#safety-rules). When the program holds no
+   key, `box` takes the source out again, so the store limits no grant.
+2. `box run` starts `box __saved-logins names ...`, which starts the agent's program and prints only
+   the providers' names. For each match, `box` writes `secret.ref = "saved-login://keys#<provider>"`
+   and `secret.env` with the variable of the route's own `env://` reference.
+3. Box Core starts `box __saved-logins keys ...` once for all of these references, because they differ
+   only in `#<provider>`, and reads a JSON object from its standard output. The source's `reads` keeps
+   the store from every sandbox.
+
+When either start fails, the run stops: the agent's own program holds the key, so the host named it.
+
+The program runs outside the box, so only `box` or the operator may choose it.
+`saved_logins::stranger` keeps the saved keys out when a profile file runs by its path, or when a pack
+that is not `box`'s own is the agent pack or declares an input that the agent's command reads. The run
+says so and goes on. An installed `box` lies in the box home, where a secret source's program is otherwise
+refused, because boxes write their storage there. `compile` accepts only `box` itself there, for the
+source that `box` declares: no run can write the folder of a release.
+
+`box` could instead read the keys itself and hand them to Box Core as environment variables. Every
+program that `box` starts for the run, such as a `credential_process`, would then inherit them, and
+changing the environment of a process with threads is unsafe. The second start of the agent's program
+is the cost of the source. A compile during the run keeps the names that the run started with, so a
+policy edit asks nothing. `box profile show` starts no agent program and says that a run takes the
+saved keys.
+
 ## Routes with only `destinations`
 
 An `[egress.<name>]` route whose one key is `destinations`, a non-empty list of strings, in a pack
 or in the profile, names hosts that the agent reaches with no credential from the box, such as a
 login service. Box Core refuses an entry with no secret ("an entry with no secret declares only a
 destination, which policy already decides"), so `compile::is_open_route` keeps such a route out of
-`box.toml`. Each other route goes to `box.toml`, so Box Core still reads it: a misspelled
+`box.toml`. Each other route goes to `box.toml`, except an [optional route](#optional-routes)
+whose key is missing, so Box Core still reads it: a misspelled
 `secrets.ref`, a `header` outside `secret`, or `protocol = "mcp"` stops the run as before.
 `lang::check_secrets` refuses a `when` on a route's `secret` at load, because a `when` that drops
 it would leave a route with only `destinations`

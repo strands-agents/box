@@ -26,6 +26,18 @@ pub enum Error {
     #[error("box supports macOS and Linux")]
     UnsupportedPlatform,
 
+    /// The agent's program does not print the provider keys saved in it.
+    #[error(
+        "cannot read the keys saved in {program}: it {reason}. Start {program} outside the box to see \
+         why"
+    )]
+    SavedLogins {
+        /// The agent's program.
+        program: String,
+        /// What went wrong.
+        reason: String,
+    },
+
     /// `HOME` is unset or does not resolve.
     #[error("HOME is unset or does not resolve; box needs the operator home")]
     NoHome,

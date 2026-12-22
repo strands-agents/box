@@ -11,6 +11,7 @@ mod codex;
 mod git;
 mod go;
 mod kiro;
+mod model_providers;
 mod node;
 mod npm;
 mod pi;

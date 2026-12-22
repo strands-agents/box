@@ -31,6 +31,7 @@ mod report;
 mod resources;
 mod run;
 mod run_list;
+mod saved_logins;
 mod starter;
 mod storage_hooks;
 use strands_box_cli_profile::storage_edit;
@@ -55,7 +56,9 @@ pub use report::Report;
 pub use run::{
     HeldBoxes, Launch, Launcher, ListedStarter, Preparation, Preview, confirm, is_profile_path,
 };
+pub use saved_logins::launch as launch_saved_logins;
 pub use starter::Terminal;
+pub use strands_box_cli_profile::saved_logins::VERB as SAVED_LOGINS_VERB;
 pub use telemetry::{InstallationId, RunContext};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::FakeHost;
