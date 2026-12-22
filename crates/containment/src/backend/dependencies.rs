@@ -25,6 +25,11 @@ impl MissingReads {
             .insert(image.to_owned());
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
     pub(super) fn require_complete(&self, backend: &str) -> Result<(), ContainmentError> {
         // Box's supervise::trampoline_message allows 8192 characters, including error framing.
         const MAXIMUM_REASON_BYTES: usize = 6000;

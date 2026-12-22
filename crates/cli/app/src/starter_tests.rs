@@ -1398,6 +1398,8 @@ fn a_starter_needs_its_own_name_a_label_and_packs() {
 #[test]
 fn each_path_through_each_shipped_starter_writes_a_profile_that_resolves() {
     let host = crate::FakeHost::new();
+    // Kiro CLI's starter reads a runtime folder that Kiro CLI fills on the host.
+    std::fs::create_dir_all(host.home().join(".kiro-runtime")).expect("a runtime folder");
     let lookup = shipped_lookup(host.home().join(".strands/box/packs"));
     let menu = Menu::load(&lookup).expect("the shipped menu");
     assert!(!menu.starters.is_empty());

@@ -1190,6 +1190,143 @@ fn an_optional_entry_through_a_broken_link_is_dropped() {
     assert!(files[0].ends_with("present.json"), "{files:?}");
 }
 
+/// **An entry with `missing` reports a path that is not there as a host absence with that text**,
+/// so a pack can say how to make the folder, `box profile create` still saves the profile, and the
+/// path is granted as usual once the folder exists.
+#[test]
+fn an_entry_with_missing_names_the_absent_path_and_the_packs_reason() {
+    let scene = Scene::new();
+    let dir = tempfile::tempdir().expect("a folder");
+    let runtime = dir.path().join("runtime");
+    let text = format!(
+        "[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\nread = [\n\
+         {{ path = {runtime:?}, missing = \"Fill it with `x setup` first.\" }},\n]",
+        runtime = runtime.display().to_string(),
+    );
+    let error = scene
+        .compile(&profile(&text), None)
+        .expect_err("a missing folder");
+    let Error::NotOnHost { reason, .. } = &error else {
+        panic!("a host absence, which `box profile create` keeps, not {error:?}");
+    };
+    assert!(
+        reason.contains(&format!("names {}, which is not there", runtime.display())),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("Fill it with `x setup` first."),
+        "{reason}"
+    );
+    std::fs::create_dir(&runtime).expect("the folder");
+    let resolved = scene.resolve(&profile(&text)).expect("a resolve");
+    let read = &resolved.agent.filesystem.read;
+    assert!(
+        read.iter().any(|path| path.ends_with("runtime")),
+        "{read:?}"
+    );
+}
+
+/// **`missing` is refused with `optional` or a `*` path**: an optional entry is dropped when
+/// absent, so its text could never show, and a `*` path is never there as written, so it would
+/// always stop the run.
+#[test]
+fn an_entry_cannot_be_both_optional_and_missing() {
+    let reason = Scene::new().refusal(
+        "[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\nread = [\n\
+         { path = \"/nowhere\", optional = true, missing = \"never shown\" },\n]",
+    );
+    assert!(
+        reason.contains("holds both `optional` and `missing`"),
+        "{reason}"
+    );
+    let reason = Scene::new().refusal(
+        "[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\nread = [\n\
+         { path = \"/opt/x-*\", missing = \"never shown\" },\n]",
+    );
+    assert!(
+        reason.contains("holds `missing` and a `*` path"),
+        "{reason}"
+    );
+}
+
+/// **An optional deny inside a grant refuses the run when absent, and on Linux also when there**:
+/// Box drops an absent optional deny, so a file made there during the run would be reachable, and
+/// Box Core on Linux denies only the file at the path when the box starts. macOS denies a present
+/// path by path, a `deny_write` only meets a write grant, a `metadata` grant reads no file, and a
+/// deny with no grant around it loads.
+#[test]
+fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present_one() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let folder = dir.path().display();
+    let absent = format!("{folder}/secret");
+    let present = format!("{folder}/present");
+    std::fs::write(&present, "x").expect("a file");
+    let agent = |filesystem: &str| {
+        format!("[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\n{filesystem}")
+    };
+    let scene = Scene::new();
+    let on = |os: &'static str, text: &str| {
+        scene.resolve_with(
+            &profile(text),
+            &Context {
+                workspace: scene.workspace(),
+                os,
+            },
+        )
+    };
+    for (lists, reach, denied) in [
+        ("read", "deny", &absent),
+        ("read", "deny", &present),
+        ("exec", "deny", &absent),
+        ("write", "deny", &absent),
+        ("write", "deny_write", &absent),
+    ] {
+        let text = agent(&format!(
+            "{lists} = [\"{folder}\"]\n{reach} = [{{ path = \"{denied}\", optional = true }}]"
+        ));
+        let reason = on("linux", &text).expect_err(&text).to_string();
+        assert!(!reason.contains("  "), "one space between words: {reason}");
+        for part in [
+            denied.as_str(),
+            "is optional, so it can be absent or made again",
+        ] {
+            assert!(reason.contains(part), "{lists}/{reach}: {part}: {reason}");
+        }
+        let mac = on("macos", &text);
+        if denied == &present {
+            mac.unwrap_or_else(|error| panic!("macOS: {text}: {error:?}"));
+        } else {
+            let reason = mac.expect_err(&text).to_string();
+            assert!(reason.contains(denied.as_str()), "macOS: {reason}");
+        }
+    }
+    for text in [
+        agent(&format!(
+            "read = [\"{folder}\"]\ndeny_write = [{{ path = \"{absent}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "metadata = [\"{folder}\"]\ndeny = [{{ path = \"{absent}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "deny = [{{ path = \"{absent}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "deny = [{{ path = \"{present}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "read = [\"{folder}\"]\ndeny_write = [{{ path = \"{present}\", optional = true }}]"
+        )),
+        // The documented patterns: the project is granted by `[project]`, not a filesystem list.
+        "[agent]\ncommand = [\"/bin/x\"]\n[project]\naccess = \"write\"\n[filesystem]\n\
+         deny = [{ path = \"${{ workspace }}/.env\", optional = true }]\n\
+         deny_write = [{ path = \"${{ workspace }}/.venv\", optional = true }]"
+            .to_string(),
+    ] {
+        on("linux", &text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        on("macos", &text).unwrap_or_else(|error| panic!("macOS: {text}: {error:?}"));
+    }
+}
+
 #[test]
 fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
     let scene = Scene::new();
