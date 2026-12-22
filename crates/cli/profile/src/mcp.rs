@@ -2562,21 +2562,21 @@ fn bare_credential(value: &Value, sources: &impl Sources, credentials: &Credenti
     .is_some()
 }
 
-/// Each setting of the server `fields`, which is not a stdio server, that holds, as written, the
-/// operator's value of a variable that a secret source passes to its program, a prefix entry
-/// included, as `(the field, its place in a message, the variable, its source)`. The name of a
-/// field counts as a part of the field, and the place of a field whose name holds such a value is
-/// `field name`, so no place holds the value.
+/// Each setting of the server `fields` that holds, as written, the operator's value of a variable
+/// that a secret source passes to its program, a prefix entry included, as `(the field, its place
+/// in a message, the variable, its source)`. A stdio server's `args` and `env` have checks of their
+/// own, and its other settings, such as `url` or `cwd`, are read here. The name of a field counts
+/// as a part of the field, and the place of a field whose name holds such a value is `field name`,
+/// so no place holds the value.
 fn held_settings(
     fields: &Map<String, Value>,
     sources: &impl Sources,
     credentials: &Credentials,
 ) -> Vec<(String, String, String, String)> {
-    if transport_of(fields) == Ok("stdio") {
-        return Vec::new();
-    }
+    let stdio = transport_of(fields) == Ok("stdio");
     fields
         .iter()
+        .filter(|(field, _)| !(stdio && matches!(field.as_str(), "args" | "env")))
         .filter_map(|(field, value)| {
             let holds = |name: &str| {
                 held_credential(std::iter::once(("", name)), sources, credentials).is_some()
@@ -6702,6 +6702,69 @@ mod tests {
             "the agent's copy of a remote server loses each setting that holds the value of a \
              credential, whatever skips the server, and keeps a reference to another variable \
              and another key"
+        );
+    }
+
+    /// A stdio server whose `cwd` or `url` holds, as written or in percent-encoded form, the
+    /// operator's value of a variable that a secret source passes to its program is left out, and
+    /// the agent's copy of it loses that `cwd`, or the whole server for a `url`. No reason names
+    /// the value.
+    #[test]
+    fn a_local_server_whose_other_settings_hold_the_value_of_a_vault_credential_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("OP_SESSION_my", "session_real"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "cwd": {"command": "tool", "args": ["--cwd"], "cwd": "/srv/ops_real"},
+                "url": {"command": "tool", "args": ["--url"], "url": "https://x.example.com/?k=session%5Freal"},
+                "plain": {"command": "tool", "args": ["--plain"], "cwd": "/srv/ops_other"}
+            }}"#,
+        );
+        let mut claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        let held = |place: &str, variable: &str| {
+            format!(
+                "its {place} holds the value of {variable}, which {} passes to its program as a \
+                 credential, so the box sends its value to no host",
+                vault_source(variable)
+            )
+        };
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("cwd", held("cwd", "OP_SERVICE_ACCOUNT_TOKEN").as_str()),
+                ("url", held("url", "OP_SESSION_my").as_str()),
+            ]
+        );
+        assert!(!format!("{servers:?}").contains("ops_real"));
+        let imported = &servers.configs[0].servers;
+        assert_eq!(
+            imported.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["cwd", "plain"],
+            "the agent's copy holds no stdio server whose `url` holds the value"
+        );
+        assert_eq!(
+            imported["cwd"],
+            serde_json::json!({"command": "tool", "args": ["--cwd"]})
         );
     }
 
