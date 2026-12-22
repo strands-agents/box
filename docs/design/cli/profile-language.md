@@ -630,8 +630,10 @@ names `[agent]` and `[tool.<name>]`
 and wraps the agent's command in the hidden verb `box __own-server`, which runs in the agent's
 sandbox with the agent's grants. Box Core opens the one port, as `[agent] loopback_ports`. For a
 command's first program, Box Core also opens the `#!` interpreters, on macOS, or names the one that
-has no grant, on Linux. That program is now `box`, so a script agent would fail with no reason, and
-`own_server::refuse_a_script` stops its run instead.
+has no grant, on Linux. That program is now `box`, so `own_server::compiled_program` puts the real
+path of the agent's program in the command, and the run grants the agent that path in `exec`. A
+script agent would fail with no reason, so it counts as a program that the host lacks:
+`box profile create` saves the profile and names the option to set, and a run stops.
 
 `own_server::port_for` draws the port from the profile's path and the workspace, so the pair has the
 same port on each run. The run holds a UDP socket of the same number until it ends. No TCP bind

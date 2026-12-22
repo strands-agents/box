@@ -102,7 +102,8 @@ starts-its-own = ["editor"]
 | `starts-its-own` | Optional. The agent's commands that start the server themselves, by running the agent's program again with `arguments`, `port-flag`, and port `0`, written as in `direct-commands`. Such a command must give its server a password of its own. On Linux they run as given. On macOS the box allows no port that the kernel picks, so `box` runs the command from a copy of the program in the agent's `TMPDIR`, puts a small script in the copy's place once the program has started, and the script gives the server the run's port. Any other start of the program passes through unchanged. The box must let the agent run programs from the folder that `TMPDIR` names. `box` removes the copy when the command ends, and the command must end its server itself. |
 
 Each key but `direct-commands` and `starts-its-own` is required, and each holds literal text, with no placeholders.
-The agent's program must be a compiled program. `box` stops the run when it is a script.
+The agent's program must be a compiled program. `box` stops the run when it is a script. The program
+starts by its real path, so a link's own name doesn't reach it.
 
 What the server writes to standard error doesn't reach your terminal while it works. When the agent
 exits, the server's standard input closes, which tells it to stop. Ctrl-C reaches the agent and not

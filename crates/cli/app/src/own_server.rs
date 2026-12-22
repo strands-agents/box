@@ -119,10 +119,8 @@ pub(crate) fn give_the_agent_its_own_server(
         own.arguments.len().to_string(),
     ];
     command.extend(own.arguments.iter().cloned());
-    // Box Core lets the agent run the first program of its command, which is `box` from here on. A
-    // bare name is no path that `exec` can hold.
+    // Box Core lets the agent run the first program of its command, which is `box` from here on.
     if let Some(program) = agent.command.first()
-        && program.contains('/')
         && !agent.filesystem.exec.contains(program)
     {
         agent.filesystem.exec.push(program.clone());

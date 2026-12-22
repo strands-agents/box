@@ -1,8 +1,9 @@
 //! A pack's `[own-server]`: the agent's program also runs as the server that the agent calls.
 
-use std::path::Path;
+use std::path::PathBuf;
 
-use crate::lang::{OPEN, Refusal};
+use crate::host;
+use crate::lang::{Input, OPEN, PASSED_OVER, Refusal};
 use crate::program::shebang;
 
 /// The pack table that makes the agent a client of its own server.
@@ -181,16 +182,35 @@ fn commands(section: &toml::Table, key: &str) -> Result<Vec<Vec<String>>, Refusa
         .collect()
 }
 
-/// Refuse an agent whose program, found at `program`, is a script. `box` is the first program of its
-/// command, and only for that program does Box Core open the `#!` interpreters, on macOS, or name the
-/// one that has no grant, on Linux.
-pub(crate) fn refuse_a_script(program: &Path) -> Result<(), String> {
-    if shebang(program).is_empty() {
-        return Ok(());
+/// The real path of the agent's program `program`, which Box Core would start from `found`, or why
+/// no own server can run with it. `box` is the first program of the command, and only that one does
+/// Box Core find on `PATH`, follow through a link, and start through the interpreters of its `#!`
+/// line.
+pub(crate) fn compiled_program(
+    program: &str,
+    found: Option<PathBuf>,
+    inputs: &[Input],
+) -> Result<String, String> {
+    let found = found
+        .filter(|found| host::is_executable_file(found))
+        .ok_or_else(|| format!("no `{program}` that the agent can start"))?;
+    let real = host::resolved(&found);
+    if shebang(&real).is_empty() {
+        return host::utf8(&real).map_err(|error| error.to_string());
     }
+    let name = program.rsplit('/').next().unwrap_or_default();
+    let remedy = match inputs.iter().find(|input| input.value == program) {
+        Some(input) => format!(
+            ". Set `{}` in your profile's `[options]` to the compiled program that the script \
+             starts",
+            input.name
+        ),
+        None => String::new(),
+    };
     Err(format!(
-        "`[{TABLE}]` needs an agent whose program is compiled, and {} is a script",
-        program.display()
+        "no compiled `{name}` that the agent can start{PASSED_OVER}{} (a script, which the box \
+         cannot start){remedy}",
+        found.display()
     ))
 }
 

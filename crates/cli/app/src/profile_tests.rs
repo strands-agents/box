@@ -9232,7 +9232,8 @@ mod on_the_host {
     }
 
     /// **No run starts the server of an agent that is a script**, whether its command is a path or a
-    /// name on the agent's `PATH`, which a pack can set.
+    /// name on the agent's `PATH`, which a pack can set. `create` keeps such a profile and names the
+    /// option to set.
     #[test]
     fn a_script_with_its_own_server_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -9270,18 +9271,50 @@ mod on_the_host {
             let refused = start(command, "#!/bin/bash\n", "").expect_err("a script");
             assert!(
                 refused.ends_with(&format!(
-                    "`[own-server]` needs an agent whose program is compiled, and {path} is a script"
+                    "no compiled `acme` that the agent can start; passed over {path} (a script, \
+                     which the box cannot start)"
                 )),
                 "{refused}"
             );
         }
+        let input = "[inputs.acme.path]\ntype = \"program\"\nprogram = \"acme\"\n\
+                     search = [{ env = \"PATH\" }]\n";
+        let refused =
+            start("${{ inputs.acme.path }}", "#!/bin/bash\n", input).expect_err("a script");
+        let remedy = "/bin/acme (a script, which the box cannot start). Set `acme.path` in your \
+                      profile's `[options]` to the compiled program that the script starts";
+        assert!(refused.ends_with(remedy), "{refused}");
+        let created = host
+            .profile()
+            .name("made")
+            .with("acme")
+            .search_path(program.with_file_name(""))
+            .create()
+            .expect("an agent that is a script is a note");
+        for summary in [created.summary(false), created.guided_summary(false)] {
+            let words = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(words.contains(remedy), "{summary}");
+        }
+        let plain = host.home().join("bin/notes");
+        std::fs::write(&plain, "no program").expect("a file");
+        let plain = plain.display().to_string();
+        let refused = start(&plain, "a compiled program", "").expect_err("no program");
+        assert!(
+            refused.ends_with(&format!(": no `{plain}` that the agent can start")),
+            "{refused}"
+        );
         assert_eq!(start(&path, "a compiled program", ""), Ok(()));
         let env = format!("[env]\nPATH = \"{}\"\n", other.display());
+        let refused = start("acme", "a compiled program", &env).expect_err("no program");
+        assert!(
+            refused.ends_with(": no `acme` that the agent can start"),
+            "the agent's own `PATH` does not have it: {refused}"
+        );
         write(&other.join("acme"), "a compiled program");
         assert_eq!(start("acme", "#!/bin/bash\n", &env), Ok(()));
         write(&other.join("acme"), "#!/bin/bash\n");
         let refused = start("acme", "a compiled program", &env).expect_err("a script");
-        assert!(refused.contains("other/acme is a script"), "{refused}");
+        assert!(refused.contains("other/acme (a script"), "{refused}");
     }
 }
 
@@ -16014,7 +16047,10 @@ fn only_an_agent_pack_holds_an_own_server() {
             &format!("[pack]\nname = \"@box/{name}\"\nversion = 1\n{rest}{OWN}"),
         );
     };
-    pack("srv", "kind = \"agent\"\n[run]\ncommand = [\"/bin/srv\"]\n");
+    pack(
+        "srv",
+        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n",
+    );
     let own = scene
         .resolve(&profile("packs = [\"@box/srv\"]"))
         .expect("an agent pack with its own server")

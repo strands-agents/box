@@ -409,16 +409,19 @@ fn resolve_tools(
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
     if resolved.own_server.is_some()
-        && let Some(program) = resolved.agent.command.first()
+        && let Some(program) = resolved.agent.command.first_mut()
     {
         let found = match resolved.agent.env.get("PATH") {
-            _ if Path::new(program).is_absolute() => Some(PathBuf::from(program)),
+            _ if Path::new(program).is_absolute() => Some(PathBuf::from(&*program)),
             Some(path) => crate::host::find_on(path.as_ref(), program),
             None => sources.search(program),
         };
-        if let Some(found) = found {
-            crate::own_server::refuse_a_script(&found).map_err(invalid)?;
-        }
+        *program = crate::own_server::compiled_program(program, found, &resolved.inputs).map_err(
+            |reason| Error::NotOnHost {
+                path: path.to_path_buf(),
+                reason,
+            },
+        )?;
     }
     resolved.tools = tools;
     Ok((resolved, expanded.mcp_sources))

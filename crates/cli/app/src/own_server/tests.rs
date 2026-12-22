@@ -23,11 +23,6 @@ fn the_launcher_reads_the_command_that_box_run_writes() {
     assert_eq!(agent.command[..2], ["/opt/box", VERB]);
     assert_eq!(agent.loopback_ports, [23456]);
     assert_eq!(agent.filesystem.exec, ["/opt/opencode"]);
-    let mut by_name = Process::default();
-    by_name.command = vec!["opencode".into()];
-    give_the_agent_its_own_server(&mut by_name, &own, Path::new("/opt/box"), 23456)
-        .expect("wrapped");
-    assert!(by_name.filesystem.exec.is_empty(), "exec holds paths only");
     let request = Request::parse(agent.command[2..].iter().map(OsString::from).collect())
         .expect("the launcher reads its command");
     assert_eq!(

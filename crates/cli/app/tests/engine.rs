@@ -1218,7 +1218,8 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
 
 /// **An agent whose pack has `[own-server]` starts after its server, inside the box**, with the server's
 /// URL and a password. The URL's port is the one that Box Core opens, and a later run has it again. The
-/// agent is `awk`, a compiled program on every host: its server is a script that `awk` reads, and its
+/// agent is `awk`, a compiled program on every host, which the pack names by its path and then by its
+/// name, and which can be a link: its server is a script that `awk` reads, and its
 /// client gets the URL as its field separator.
 #[test]
 fn an_agent_starts_after_its_own_server_on_its_profiles_port() {
@@ -1232,9 +1233,7 @@ fn an_agent_starts_after_its_own_server_on_its_profiles_port() {
 }"#,
     )
     .expect("the server");
-    scene.pack(
-        "served",
-        r#"
+    let pack = r#"
 [pack]
 name = "served"
 version = 1
@@ -1258,11 +1257,14 @@ password-variable = "AGENT_PASSWORD"
 [env]
 PATH = "/usr/bin:/bin"
 TMPDIR = "${{ workspace }}"
-"#,
-    );
+"#;
     let client = r#"BEGIN { print FS, length(ENVIRON["AGENT_PASSWORD"]); exit 7 }"#;
     scene.profile("served", "packs = [\"served\"]", PROBE_POLICY);
-    for _ in 0..2 {
+    for program in ["${{ inputs.served.path }}", "awk"] {
+        scene.pack(
+            "served",
+            &pack.replace("${{ inputs.served.path }}", program),
+        );
         let output = scene
             .command(&scene.workspace(), "served", &[client])
             .output()
