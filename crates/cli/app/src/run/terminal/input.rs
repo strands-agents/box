@@ -446,6 +446,7 @@ mod tests {
                 reload: 0..0,
                 message: 0..0,
                 policy_notice: false,
+                clipboard: 0..0,
             },
         ));
         input.mouse.tracking = 1003;
@@ -643,6 +644,7 @@ mod tests {
                     reload: 7..22,
                     message: 0..0,
                     policy_notice: false,
+                    clipboard: 0..0,
                 },
             ));
             let mut agent = Vec::new();

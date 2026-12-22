@@ -21,6 +21,7 @@ const BORDER: Color = Color::Rgb(102, 113, 121);
 const ACCENT: Color = Color::Rgb(74, 222, 128);
 const HOVER: Color = Color::Rgb(255, 255, 255);
 const DENIAL: Color = Color::Rgb(104, 52, 46);
+const CLIPBOARD: Color = Color::Rgb(40, 72, 104);
 const POLICY_ON: Color = Color::Rgb(37, 75, 56);
 const POLICY_ON_BADGE: Color = Color::Rgb(47, 115, 74);
 const POLICY_RELOADED: Color = Color::Rgb(92, 64, 16);
@@ -103,6 +104,12 @@ impl Panel {
                     } else {
                         Modifier::empty()
                     }),
+            );
+        }
+        if !heading.clipboard.is_empty() {
+            self.buffer.set_style(
+                span_area(&heading.clipboard, row),
+                Style::default().fg(TEXT).bg(CLIPBOARD),
             );
         }
         if !heading.policy_notice && !heading.reload.is_empty() {
@@ -679,6 +686,43 @@ mod tests {
         assert_eq!(text(&panel), before);
         assert_eq!(panel.buffer[(0, 0)].fg, Color::Indexed(29));
         assert_eq!(panel.buffer[(199, 0)].bg, Color::Reset);
+    }
+
+    /// **The status line says that the agent wrote the clipboard**, whole, on an 80-column terminal,
+    /// for five seconds. A denial or a policy that is off shows beside it, so neither hides it.
+    #[test]
+    fn a_clipboard_write_by_the_agent_shows_beside_a_denial_and_with_policy_off() {
+        let said = "CLIPBOARD CHANGED";
+        let ago = |seconds| Some(Instant::now() - Duration::from_secs(seconds));
+        for (width, minimized) in [(79, true), (79, false), (200, true), (200, false)] {
+            let mut banner = sample(0);
+            let shows = |banner: &Banner, notice: &str| {
+                let panel = banner.view(width, minimized);
+                let (row, heading) = panel.heading.as_ref().unwrap();
+                let row_text = heading.line.as_str();
+                assert!(row_text.contains(said), "{width} {minimized}: {row_text}");
+                assert!(row_text.contains(notice), "{width} {minimized}: {row_text}");
+                let start = display_width(row_text.split(said).next().unwrap()) as u16;
+                assert_eq!(panel.buffer[(start, *row)].bg, CLIPBOARD);
+                let end = start + said.len() as u16;
+                assert_eq!(panel.buffer[(end - 1, *row)].bg, CLIPBOARD);
+                for outside in [start - 1, end] {
+                    assert_ne!(panel.buffer[(outside, *row)].bg, CLIPBOARD);
+                }
+                let titled =
+                    minimized || !banner.policy.enabled || row_text.contains("Top Denials");
+                assert!(titled, "{width}: {row_text}");
+            };
+            banner.clipboard_at = ago(4);
+            shows(&banner, "● box");
+            banner.record(false, "fs:read", "/p/secret", Some("refused"), "secret");
+            shows(&banner, if minimized { "BLOCKED fs:" } else { "" });
+            banner.policy.enabled = false;
+            banner.policy.changed_at = ago(600);
+            shows(&banner, "POLICY OFF");
+            banner.clipboard_at = ago(6);
+            assert!(!text(&banner.view(width, minimized)).contains(said));
+        }
     }
 
     #[test]

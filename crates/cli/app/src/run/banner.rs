@@ -69,6 +69,8 @@ pub(super) struct Banner {
     pub(super) box_file: String,
     pub(super) policy_file: String,
     pub(super) copied: Option<(String, Instant)>,
+    /// When the agent last wrote the clipboard.
+    pub(super) clipboard_at: Option<Instant>,
     /// The `box runs history` commands for this run, which the full view offers to copy.
     pub(super) history: Option<HistoryCommands>,
     blocked: u64,
@@ -87,6 +89,7 @@ pub(super) struct Heading {
     pub(super) activity: Range<usize>,
     pub(super) message: Range<usize>,
     pub(super) policy_notice: bool,
+    pub(super) clipboard: Range<usize>,
 }
 
 impl Banner {
@@ -109,6 +112,7 @@ impl Banner {
             box_file: box_file.into(),
             policy_file: policy_file.into(),
             copied: None,
+            clipboard_at: None,
             history: None,
             blocked: 0,
             total: 0,
@@ -238,7 +242,7 @@ impl Banner {
 
     pub(super) fn recent_denial(&self) -> Option<&Operation> {
         self.denial_at
-            .filter(|at| at.elapsed() < Duration::from_secs(5))
+            .filter(|at| is_fresh(*at))
             .and_then(|_| self.denials.back().map(Arc::as_ref))
     }
 
@@ -248,16 +252,31 @@ impl Banner {
         activity_start: Option<usize>,
         minimized: bool,
     ) -> Heading {
-        let identity = if self.policy.enabled {
+        let mut identity = if self.policy.enabled {
             "● box"
         } else {
             "○ box"
+        }
+        .to_owned();
+        // Beside a denial, not in its place: the agent can cause both at once.
+        let clipboard = if self.clipboard_at.is_some_and(is_fresh) {
+            let start = display_width(&identity) + 3;
+            identity.push_str(" • CLIPBOARD CHANGED");
+            start..display_width(&identity).min(columns)
+        } else {
+            0..0
         };
-        let profile = format!(" • {}", self.profile);
+        let identity = identity.as_str();
+        // Its room goes to the notices for those seconds.
+        let profile = if clipboard.is_empty() {
+            format!(" • {}", self.profile)
+        } else {
+            String::new()
+        };
         let policy_notice = self
             .policy
             .changed_at
-            .is_some_and(|at| !self.policy.enabled || at.elapsed() < Duration::from_secs(5));
+            .is_some_and(|at| !self.policy.enabled || is_fresh(at));
         let message = policy_notice
             .then(|| {
                 match (self.policy.enabled, self.policy.failed) {
@@ -303,8 +322,11 @@ impl Banner {
         let policy_space = display_width(identity)
             + if self.policy.pending {
                 policy_width
-            } else {
+            } else if clipboard.is_empty() {
                 display_width(" •  POLICY OFF ")
+            } else {
+                // No room for a notice that does not show, so the activity title keeps its place.
+                policy_width.min(display_width(" •  POLICY OFF "))
             };
         let activity_start = activity_start.filter(|start| {
             policy_space <= start.saturating_sub(2)
@@ -449,6 +471,7 @@ impl Banner {
             reload,
             message,
             policy_notice,
+            clipboard,
             line: format!("{left}{}{suffix}", " ".repeat(remaining)),
             policy: if suffix.is_empty() {
                 0..0
@@ -463,6 +486,11 @@ impl Banner {
             activity,
         }
     }
+}
+
+/// Whether a notice about something that happened `at` this moment still shows.
+pub(super) fn is_fresh(at: Instant) -> bool {
+    at.elapsed() < Duration::from_secs(5)
 }
 
 pub(super) fn clean(text: &str) -> String {

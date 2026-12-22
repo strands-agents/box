@@ -177,6 +177,16 @@ With the activity banner off, your terminal also decides whether the agent can r
 Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
 set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
 
+## The agent can replace your clipboard
+
+A program in a terminal can write to your clipboard, and agents use that for their own copy commands.
+So the agent can put a command there that runs when you paste it into a shell. The banner says
+**CLIPBOARD CHANGED** for each write, but it can't tell whether you asked for the copy, and it doesn't
+show the text. It also says so when your terminal refuses the write.
+
+With the banner on, `box` drops a write that holds control characters other than a tab or a new line,
+and the agent can't read your clipboard. With the banner off, both pass, and nothing tells you.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
