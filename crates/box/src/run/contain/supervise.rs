@@ -750,6 +750,7 @@ impl Contained {
         enum Completion {
             Workload(Result<ExitStatus, BoxError>),
             Hosted(BoxError),
+            Unheld(BoxError),
         }
         let unheld = async {
             match self.own_ports.as_mut() {
@@ -762,24 +763,20 @@ impl Contained {
                 Completion::Workload(status)
             }
             failure = self.hosted.stopped() => Completion::Hosted(failure),
-            // An own port that the box could not hold may be open to other machines.
-            failure = unheld => Completion::Hosted(failure),
+            failure = unheld => Completion::Unheld(failure),
         };
-        // No grace for an agent with own ports, which shares the host's loopback: a client that
-        // outlives its server would call whichever program took the port, and a program on an
-        // address the box could not hold would go on serving other machines.
-        let no_grace = self.own_ports.is_some();
-        if matches!(completion, Completion::Hosted(_)) {
-            if no_grace {
-                let _ = self.group.terminate();
+        match completion {
+            Completion::Workload(_) => {}
+            Completion::Hosted(_) => {
+                let _ = self.group.stop().await;
             }
-            let _ = self.group.stop().await;
+            // No grace: a program on an address the box could not hold serves other machines.
+            Completion::Unheld(_) => {
+                let _ = self.group.terminate();
+                let _ = self.group.stop().await;
+            }
         }
-        let termination_result = if no_grace {
-            self.group.terminate()
-        } else {
-            self.group.release().await
-        };
+        let termination_result = self.group.release().await;
         // A piped run never claimed the terminal, so there is nothing to give back.
         let terminal_result = match self.terminal.as_mut() {
             Some(terminal) => terminal.restore(),
@@ -806,7 +803,7 @@ impl Contained {
         let outcome = (|| {
             let status = match completion {
                 Completion::Workload(result) => result?,
-                Completion::Hosted(failure) => return Err(failure),
+                Completion::Hosted(failure) | Completion::Unheld(failure) => return Err(failure),
             };
             termination_result?;
             terminal_result?;

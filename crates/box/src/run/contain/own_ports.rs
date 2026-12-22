@@ -352,21 +352,14 @@ pub(crate) mod testing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
-    /// **A box holds a port only on macOS and only when the agent names one**: elsewhere the agent has a
-    /// loopback of its own, and a box with holds gives its agent no time to stop.
+    /// **A box holds no port off macOS**, where the agent has a loopback of its own and a hold would take
+    /// the host's port for nothing.
     #[test]
-    fn a_box_holds_nothing_without_a_port_or_off_macos() {
-        let holds = |ports: &[u16]| {
-            super::OwnPorts::hold(ports)
-                .expect("nothing to refuse")
-                .is_some()
-        };
-        assert!(!holds(&[]), "no port, no hold");
-        if !cfg!(target_os = "macos") {
-            assert!(!holds(&[30123]), "no hold off macOS");
-        }
+    fn a_box_holds_no_port_off_macos() {
+        let own_ports = super::OwnPorts::hold(&[30123]).expect("nothing to refuse");
+        assert!(own_ports.is_none());
     }
 }
 

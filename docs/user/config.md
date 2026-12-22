@@ -867,10 +867,7 @@ loopback_ports = [30123]
   also counts as in use for up to 30 seconds after a run whose server closed a connection first, so
   a second run on the same port can need that wait.
 - The box stops with `B0707`, and kills each process of the agent at once, when it cannot keep the
-  port held.
-- On macOS, when the agent's command exits, the box kills each process that it left in the box's
-  process group at once. On the shared loopback, a client that outlived its server would call
-  whichever program took the port.
+  port held while the agent runs.
 - A program that the agent starts in a session of its own, as `setsid` does, leaves the box's
   process group on macOS, so the box kills it neither at the end nor on `B0707`. It outlives the
   run, and once the box's holds close it can bind the port on every IPv4 address of the Mac.
