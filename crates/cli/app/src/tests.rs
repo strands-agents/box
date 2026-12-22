@@ -3097,7 +3097,11 @@ fn a_bun_agent_whose_program_or_code_folder_a_box_could_change_is_refused() {
     code_pack(&host, &program, b"#!/bin/sh\nexit 0\n", "", "");
     let refused = refusal(&host);
     assert!(
-        refused.contains("box reads the table that Bun 1.4 writes"),
+        refused.contains("box reads the table that Bun 1.4 writes")
+            && refused.contains(
+                "If the program is a launcher script or a shim, name the program it starts in \
+                 the agent's command"
+            ),
         "{refused}"
     );
     code_pack(&host, &host.project().join("bin/agent"), &bytes, "", "");
@@ -3115,4 +3119,43 @@ fn a_bun_agent_whose_program_or_code_folder_a_box_could_change_is_refused() {
     std::fs::write(&pack, text.replace(&named, "command = [\"agent\"]")).expect("a pack");
     let refused = refusal(&host);
     assert!(refused.contains("has no full path"), "{refused}");
+}
+
+#[test]
+fn a_launcher_script_chosen_by_an_input_is_a_step_at_create_and_a_refusal_that_names_the_input() {
+    let host = FakeHost::new();
+    crate::test_support::brew_program(&host, "bunagent");
+    operator_pack(
+        &host,
+        "bunagent",
+        "kind = \"agent\"\nextend = [\"@box/base\"]\n[inputs.bunagent.path]\ntype = \"program\"\n\
+         program = \"bunagent\"\n[run]\ncommand = [\"${{ inputs.bunagent.path }}\"]\n[code]\n\
+         runtime = \"bun\"\n",
+    );
+    let created = host
+        .profile()
+        .with("bunagent")
+        .create()
+        .expect("a launcher script is a step, not a refusal");
+    let summary = created
+        .summary(false)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hint = "If the program is a launcher script or a shim, set `bunagent.path` in your \
+                profile's `[options]` to the program it starts";
+    assert!(
+        summary.contains("bunagent is not on this host now") && summary.contains(hint),
+        "{summary}"
+    );
+    created.write(false).expect("a write");
+    let refused = host
+        .launcher()
+        .prepare("bunagent", &host.project(), None)
+        .expect_err("a refusal")
+        .to_string();
+    assert!(
+        refused.contains("box reads the table that Bun 1.4 writes") && refused.contains(hint),
+        "{refused}"
+    );
 }
