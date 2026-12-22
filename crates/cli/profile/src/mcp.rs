@@ -2444,6 +2444,40 @@ fn percent_unescaped(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Each word of `text` that is standard or URL-safe base64, decoded, as the `user:password` of an
+/// `Authorization: Basic` header carries a value. A word that does not decode yields nothing.
+fn base64_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|separator: char| separator.is_whitespace() || separator == ',')
+        .filter(|word| word.len() >= 4)
+        .filter_map(base64_decoded)
+}
+
+/// `word` decoded from standard or URL-safe base64, with or without its `=` padding.
+fn base64_decoded(word: &str) -> Option<String> {
+    let digits = word.trim_end_matches('=');
+    let mut bytes = Vec::with_capacity(digits.len() * 3 / 4);
+    let mut buffer = 0_u32;
+    let mut bits = 0;
+    for byte in digits.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(digit);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
 /// variable, its source)`. A value holds it as written or in percent-encoded form.
@@ -2468,6 +2502,7 @@ fn held_credential<'a>(
         let (name, _) = env.clone().find(|(_, held)| {
             held.contains(value.as_str())
                 || (held.contains('%') && percent_unescaped(held).contains(value.as_str()))
+                || base64_words(held).any(|decoded| decoded.contains(value.as_str()))
         })?;
         Some((name, variable, source))
     })
@@ -6465,6 +6500,23 @@ mod tests {
         );
     }
 
+    /// A base64 word decodes with or without its padding, in the standard and the URL-safe
+    /// alphabet, and a word with another sign decodes to nothing.
+    #[test]
+    fn a_base64_word_decodes_with_or_without_padding() {
+        assert_eq!(
+            base64_decoded("dXNlcjpvcHNfcmVhbA==").as_deref(),
+            Some("user:ops_real")
+        );
+        assert_eq!(
+            base64_decoded("dXNlcjpvcHNfcmVhbA").as_deref(),
+            Some("user:ops_real")
+        );
+        assert_eq!(base64_decoded("Pz8_").as_deref(), Some("???"));
+        assert_eq!(base64_decoded("not base64!"), None);
+        assert!(base64_words("Basic dXNlcjpvcHNfcmVhbA==").any(|word| word == "user:ops_real"));
+    }
+
     /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
     /// text stays as written and hides no value after it.
     #[test]
@@ -6702,6 +6754,49 @@ mod tests {
             "the agent's copy of a remote server loses each setting that holds the value of a \
              credential, whatever skips the server, and keeps a reference to another variable \
              and another key"
+        );
+    }
+
+    /// A remote server whose `Authorization: Basic` header carries, base64-encoded, the
+    /// operator's value of a variable that a secret source passes to its program is left out, and
+    /// the agent's copy of it loses that header.
+    #[test]
+    fn a_remote_server_with_the_value_of_a_vault_credential_in_a_basic_header_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        // `user:ops_real` and `user:ops_other` in base64.
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "basic": {"url": "https://basic.example.com", "headers": {"Authorization": "Basic dXNlcjpvcHNfcmVhbA=="}},
+                "other": {"url": "https://other.example.com", "headers": {"Authorization": "Basic dXNlcjpvcHNfb3RoZXI="}}
+            }}"#,
+        );
+        let mut claude_row = with_roles(row(&claude, &["s"]), &[("headers", "header-references")]);
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "basic",
+                "its headers Authorization holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the \
+                 plugin @box/1password passes to its program as a credential, so the box sends \
+                 its value to no host"
+            )]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["other"]
+        );
+        assert_eq!(
+            servers.configs[0].servers["basic"],
+            serde_json::json!({"url": "https://basic.example.com"})
         );
     }
 
