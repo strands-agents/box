@@ -10071,25 +10071,12 @@ mod tests {
                 .iter()
                 .flat_map(|text| code_words(text))
                 .collect();
-            let reference_tables: Vec<String> = list
-                .tables()
-                .map(|((path, heading, header), counted)| {
-                    let only = counted
-                        .map(|keys| format!(" only for {keys:?}"))
-                        .unwrap_or_default();
-                    format!("{header} under \"{heading}\" in {path}{only}")
-                })
-                .collect();
             for key in list.keys {
                 let gap = (list.table, *key);
                 match (without_a_row.contains(key), REFERENCE_GAPS.contains(&gap)) {
                     (false, _) => {}
                     (true, true) => reference_gaps.push(gap),
-                    (true, false) => missing.push(format!(
-                        "{} `{key}`: no key table row names it, in {}",
-                        list.table,
-                        reference_tables.join(", or ")
-                    )),
+                    (true, false) => missing.push(no_row_failure(&list, key, &pages)),
                 }
                 match (guide_words.contains(key), GUIDE_GAPS.contains(&gap)) {
                     _ if list.guide.is_empty() => {}
@@ -10223,6 +10210,15 @@ mod tests {
             without_a_row("a pack's [mcp.<name>]", &["type"], &pages),
             ["type"]
         );
+        // the failure also names the words to extend, for a row that documents the key
+        let failure = no_row_failure(&key_list("[mcp.<name>.mach]"), "type", &pages);
+        assert!(
+            failure.ends_with(
+                "names it too: if that row documents this key, add it to that table's words in \
+                 key_lists()"
+            ),
+            "{failure}"
+        );
         // a route's `url` in "Which fields take a placeholder"
         assert_eq!(
             without_a_row("[telemetry.<label>]", &["project", "url"], &pages),
@@ -10238,6 +10234,15 @@ mod tests {
         assert_eq!(
             keys_without_a_row(&key_list("[tool.<name>]"), &pages),
             ["command"]
+        );
+        // and still names the list's own table, where the row is missing
+        let failure = no_row_failure(&key_list("[tool.<name>]"), "command", &pages);
+        assert!(
+            failure.contains(
+                "no key table row names it, in | Key | What it does | under \"A tool table in the \
+                 full form\""
+            ),
+            "{failure}"
         );
     }
 
@@ -10519,28 +10524,10 @@ mod tests {
     /// The keys of `list` that no first cell of its tables names in code, a borrowed table counting only its words.
     fn keys_without_a_row(list: &KeyList, pages: &Pages) -> Vec<&'static str> {
         let mut named = BTreeSet::new();
-        for ((path, heading, header), counted) in list.tables() {
-            // a table under a subheading is the subheading's
-            let own: Vec<&str> = section(pages, path, heading)
-                .into_iter()
-                .take_while(|line| !line.starts_with('#'))
-                .collect();
-            let tables: Vec<&[&str]> = own
-                .split(|line| !line.starts_with('|'))
-                .filter(|table| table.first() == Some(&header))
-                .collect();
-            assert!(
-                !tables.is_empty(),
-                "{path} has no table {header} under \"{heading}\" above its first subheading"
-            );
-            let first_cells = tables
-                .iter()
-                // after the header row and the row of dashes
-                .flat_map(|table| table.iter().skip(2))
-                .filter_map(|row| row.strip_prefix('|')?.split('|').next());
+        for (table, counted) in list.tables() {
             named.extend(
-                first_cells
-                    .flat_map(code_words)
+                first_cell_words(pages, table)
+                    .into_iter()
                     .filter(|word| counted.is_none_or(|keys| keys.contains(word))),
             );
         }
@@ -10548,6 +10535,59 @@ mod tests {
             .iter()
             .copied()
             .filter(|key| !named.contains(key))
+            .collect()
+    }
+
+    /// The failure for a `key` of `list` that no counted row names, with a hint for a borrowed row.
+    fn no_row_failure(list: &KeyList, key: &str, pages: &Pages) -> String {
+        let tables: Vec<String> = list
+            .tables()
+            .map(|((path, heading, header), counted)| {
+                let only = counted
+                    .map(|keys| format!(" only for {keys:?}"))
+                    .unwrap_or_default();
+                format!("{header} under \"{heading}\" in {path}{only}")
+            })
+            .collect();
+        let failure = format!(
+            "{} `{key}`: no key table row names it, in {}",
+            list.table,
+            tables.join(", or ")
+        );
+        // a borrowed row may name the word for another key, so the row in its own table stays named
+        match list
+            .borrowed
+            .iter()
+            .find(|&&(table, _)| first_cell_words(pages, table).contains(key))
+        {
+            Some(((path, heading, _), _)) => format!(
+                "{failure}; a row under \"{heading}\" in {path} names it too: if that row \
+                 documents this key, add it to that table's words in key_lists()"
+            ),
+            None => failure,
+        }
+    }
+
+    /// The code words, without placeholders, of each first cell below a table's header and dashes.
+    fn first_cell_words(pages: &Pages, (path, heading, header): KeyTable) -> BTreeSet<&str> {
+        // a table under a subheading is the subheading's
+        let own: Vec<&str> = section(pages, path, heading)
+            .into_iter()
+            .take_while(|line| !line.starts_with('#'))
+            .collect();
+        let tables: Vec<&[&str]> = own
+            .split(|line| !line.starts_with('|'))
+            .filter(|table| table.first() == Some(&header))
+            .collect();
+        assert!(
+            !tables.is_empty(),
+            "{path} has no table {header} under \"{heading}\" above its first subheading"
+        );
+        tables
+            .iter()
+            .flat_map(|table| table.iter().skip(2))
+            .filter_map(|row| row.strip_prefix('|')?.split('|').next())
+            .flat_map(code_words)
             .collect()
     }
 
