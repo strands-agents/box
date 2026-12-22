@@ -161,8 +161,8 @@ Three more items in `~/.strands/box` need no edits. `installation.toml` holds th
 holds each release that [the installer](install.md#what-the-installer-adds) put on this computer.
 [Upgrade or choose a version](install.md#upgrade-or-choose-a-version) says which old releases you
 can delete. `code/` holds one folder of native libraries for each agent program file of a pack with
-a [code folder](packs-reference.md#code-the-agents-code-folder). The agent can read it, but not
-write it.
+a [code folder](packs-reference.md#code-the-agents-code-folder). The agent can read the folder
+of its program, but not write it.
 
 ## Deleting files
 

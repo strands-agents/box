@@ -262,7 +262,7 @@ stops before it runs the program at all. Set it to a program outside your projec
 ### The code folder doesn't hold what box wrote
 
 ```text
-box: error: the code folder /Users/you/.strands/box/code/2acaa978... does not hold what box writes for /Users/you/.npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe: .bun-501-1c3b2337968e21fc.dylib is not the copy that box writes; delete the folder, and the next run writes it again
+box: error: the code folder /Users/you/.strands/box/code/2acaa978... does not hold what box writes for /Users/you/.local/bin/agent: .bun-501-1c3b2337968e21fc.dylib is not the copy that box writes; delete the folder, and the next run writes it again
 ```
 
 An agent pack with a [code folder](packs-reference.md#code-the-agents-code-folder) keeps the
