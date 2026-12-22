@@ -499,15 +499,21 @@ fn a_request_path_literal_under_a_not_equal_comparison_warns_too() {
     );
 }
 
-/// The load lowers an `unless` body and a `!=` to a negated `when`. A `program` comparison there
-/// only narrows what the rule exempts, so it earns no warning, and one beside it in `when` does.
+/// The load lowers an `unless` body and a `!=` to a negated `when`. A `program` comparison the rule
+/// negates only narrows what the rule exempts, so it earns no warning. A second negation restores
+/// the comparison, and so does one beside it in a plain `when`.
 #[test]
-fn a_spawn_forbid_that_names_program_only_under_a_negation_has_no_warning() {
+fn a_spawn_forbid_counts_a_program_comparison_by_the_parity_of_its_negations() {
     let home = Home::new();
     for (index, (clauses, warns)) in [
+        (r#"when { context.input.program == "git" }"#, true),
         (r#"unless { context.input.program == "git" }"#, false),
         (r#"when { context.input.program != "git" }"#, false),
         (r#"when { !(context.input.program == "git") }"#, false),
+        (r#"when { !(!(context.input.program == "git")) }"#, true),
+        (r#"when { !(!(!(context.input.program == "git"))) }"#, false),
+        (r#"unless { context.input.program != "git" }"#, true),
+        (r#"unless { !(context.input.program == "git") }"#, true),
         (
             r#"when { context.input.program like "g*" } unless { context.input.program == "gh" }"#,
             true,

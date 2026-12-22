@@ -329,11 +329,17 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
-        // A comparison under a negation only narrows what the rule exempts, and a pattern that
-        // starts with a wildcard already reaches a path spelling. The load lowers an `unless` body
-        // and a `!=` to a negated `when`.
+        // A comparison the rule negates only narrows what it exempts, and a pattern that starts
+        // with a wildcard already reaches a path spelling. A second negation restores the
+        // comparison. The load lowers an `unless` body and a `!=` to a negated `when`.
         let mut negated = Collected::default();
-        collect_negated(&est["conditions"], &mut negated);
+        for condition in est["conditions"].as_array().into_iter().flatten() {
+            collect_negated(
+                &condition["body"],
+                condition["kind"] == "unless",
+                &mut negated,
+            );
+        }
         let names_program = |comparisons: &[(String, Comparison)]| {
             comparisons
                 .iter()
@@ -346,8 +352,7 @@ pub(crate) fn judge_naming(
         };
         if policy.effect() == cedar_policy::Effect::Forbid
             && names_spawn(policy)
-            && names_program(&found.comparisons)
-                > names_program(&excluded) + names_program(&negated.comparisons)
+            && names_program(&found.comparisons) > names_program(&negated.comparisons)
             && !found
                 .comparisons
                 .iter()
@@ -1595,34 +1600,39 @@ fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
-            if let Some(operands) = fields.get("==") {
-                compare(&operands["left"], &operands["right"], out);
-            }
-            if let Some(operands) = fields.get("like")
-                && let Some(attribute) = input_attribute(&operands["left"])
-                && let Some(elements) = pattern_elements(&operands["pattern"])
-            {
-                out.judged.insert(std::ptr::from_ref(&operands["left"]));
-                out.comparisons
-                    .push((attribute, Comparison::Like(elements)));
-            }
-            if let Some(operands) = fields.get("contains") {
-                for member in set_members(&operands["left"]) {
-                    compare(member, &operands["right"], out);
-                }
-            }
-            for method in ["containsAny", "containsAll"] {
-                if let Some(operands) = fields.get(method) {
-                    for member in set_members(&operands["left"]) {
-                        for other in set_members(&operands["right"]) {
-                            compare(member, other, out);
-                        }
-                    }
-                }
-            }
+            collect_here(fields, out);
             fields.values().for_each(|value| collect(value, out));
         }
         _ => {}
+    }
+}
+
+/// The comparisons one expression makes itself, leaving out those of the expressions inside it.
+fn collect_here(fields: &serde_json::Map<String, Value>, out: &mut Collected) {
+    if let Some(operands) = fields.get("==") {
+        compare(&operands["left"], &operands["right"], out);
+    }
+    if let Some(operands) = fields.get("like")
+        && let Some(attribute) = input_attribute(&operands["left"])
+        && let Some(elements) = pattern_elements(&operands["pattern"])
+    {
+        out.judged.insert(std::ptr::from_ref(&operands["left"]));
+        out.comparisons
+            .push((attribute, Comparison::Like(elements)));
+    }
+    if let Some(operands) = fields.get("contains") {
+        for member in set_members(&operands["left"]) {
+            compare(member, &operands["right"], out);
+        }
+    }
+    for method in ["containsAny", "containsAll"] {
+        if let Some(operands) = fields.get(method) {
+            for member in set_members(&operands["left"]) {
+                for other in set_members(&operands["right"]) {
+                    compare(member, other, out);
+                }
+            }
+        }
     }
 }
 
@@ -1653,16 +1663,21 @@ fn compare(left: &Value, right: &Value, out: &mut Collected) {
     }
 }
 
-/// Every comparison under a `!`, as [`collect`] reads it.
-fn collect_negated(node: &Value, out: &mut Collected) {
+/// Every comparison under an odd number of `!`, counting `negated` as one, as [`collect`] reads it.
+fn collect_negated(node: &Value, negated: bool, out: &mut Collected) {
     match node {
-        Value::Array(items) => items.iter().for_each(|item| collect_negated(item, out)),
-        Value::Object(fields) => match fields.get("!") {
-            Some(negation) => collect(negation, out),
-            None => fields
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_negated(item, negated, out)),
+        Value::Object(fields) => {
+            if negated {
+                collect_here(fields, out);
+            }
+            let negated = negated != fields.contains_key("!");
+            fields
                 .values()
-                .for_each(|value| collect_negated(value, out)),
-        },
+                .for_each(|value| collect_negated(value, negated, out));
+        }
         _ => {}
     }
 }
@@ -2108,6 +2123,7 @@ mod tests {
                 r#"context.input.program like "g*""#,
                 r#"["git", "gh"].contains(context.input.program)"#,
                 r#"context.input.program == "git" && context.input has arg1 && context.input.arg1 == "push""#,
+                r#"!(!(context.input.program == "git"))"#,
             ] {
                 let policies = parsed(&format!(
                     r#"@id("no_git")
