@@ -988,7 +988,9 @@ symlink in its place, and supplies agent read/write grants and policy automatica
 `[storage] runnable` lists declared directories whose files the agent may run as programs and load as
 libraries, such as `runnable = ["cache", "tmp"]`. Only an agent pack takes it, for an agent that
 unpacks or installs code and then runs it. A tool or MCP server that can write one of them stops the
-run. Every other folder that the agent can write stays not runnable.
+run. Every other folder that the agent can write stays not runnable. On Linux, a library or a program
+there also needs the system libraries that it links: add a read of their folder, such as
+`{ path = "/usr/lib64", optional = true, when = "linux" }`.
 
 Read the existing copy and its source before changing a `[[storage.files]]` row. Changing the
 host source alone does not update an existing ordinary copy.
