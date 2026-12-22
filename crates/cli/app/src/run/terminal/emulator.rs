@@ -23,6 +23,8 @@ pub(super) struct Emulator {
     osc: Osc,
     full_redraw: bool,
     drawn_selection: Option<SelectionRange>,
+    /// The program wrote the clipboard since the last `take_copied`.
+    copied: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +91,7 @@ impl Emulator {
             osc: Osc::Ground,
             full_redraw: true,
             drawn_selection: None,
+            copied: false,
         }
     }
 
@@ -133,6 +136,7 @@ impl Emulator {
                         .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
                     {
                         copy_to_clipboard(output, clipboard, &text);
+                        self.copied = true;
                     }
                     continue;
                 }
@@ -159,6 +163,11 @@ impl Emulator {
             replies.extend_from_slice(reply.as_bytes());
         }
         replies
+    }
+
+    /// Whether the program wrote the clipboard since the last call.
+    pub(super) fn take_copied(&mut self) -> bool {
+        std::mem::take(&mut self.copied)
     }
 
     pub(super) fn mode(&self) -> TermMode {
@@ -634,6 +643,7 @@ mod tests {
                 let mut output = Vec::new();
                 assert!(emulator.take_replies(&mut output).is_empty());
                 assert!(output.is_empty(), "clipboard {target}, U+{code:04X}");
+                assert!(!emulator.take_copied(), "nothing reached the clipboard");
             }
             for text in ["", "hello", "界 café 👋\n\tsecond line"] {
                 let encoded = STANDARD.encode(text);
@@ -642,6 +652,8 @@ mod tests {
                 let mut output = Vec::new();
                 assert!(emulator.take_replies(&mut output).is_empty());
                 assert_eq!(output, request.as_bytes());
+                assert!(emulator.take_copied());
+                assert!(!emulator.take_copied(), "one notice for each write");
             }
         }
     }

@@ -193,7 +193,9 @@ Press **Ctrl+]** to expand the banner. Hover over each file path and check that 
 the buttons, with no underline. Click each path and check that its label shows `Copied path` in blue
 for two seconds, then returns to its file label without further input. Paste it into an editor. Check that
 the pasted path is complete, including when the banner shortens it. Use a terminal that supports
-clipboard writes and permits them. Click the activity heading to change its view, then minimize
+clipboard writes and permits them. Then select text in an agent that copies a selection itself, such as
+OpenCode, and check that the footer says `CLIPBOARD CHANGED` beside the box's name for five seconds, on an
+80-column terminal too. Click the activity heading to change its view, then minimize
 the banner again. Type and paste a prompt, and resize the terminal while the agent is active. Check that
 the cursor remains in the agent area and that pasted control characters do not toggle the banner.
 Press **Ctrl+\\** to turn policy off, then click `Ctrl+\ policy on/off` to restore it without restarting
@@ -207,6 +209,7 @@ and with `NO_COLOR=1`. The copy notice remains readable without color.
 Pasting Ctrl+\\ must not change policy.
 Drag across agent text while the agent updates, release, and paste into an editor.
 Check that the pasted text matches the selection, including wrapped lines and Unicode.
+Copy in the agent once more, quit within five seconds, and check that the last lines name the clipboard.
 Scroll to earlier agent output, select text there, and check the pasted text.
 Scroll back down, then scroll up and type or paste to return to the prompt.
 After exit, check that the shell accepts input and has its default cursor style and mouse behavior.

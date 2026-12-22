@@ -108,6 +108,16 @@ If you don't trust the work, clone the project into a new folder and run `box ru
 instead. When you've read the changes (step 1 first), bring back the ones you want as a patch:
 run `git diff > ~/agent.patch` in the clone, and `git apply ~/agent.patch` in your project.
 
+## The agent can replace your clipboard
+
+A program in a terminal can write to your clipboard, and agents use that for their own copy commands.
+So the agent can put a command there that runs when you paste it into a shell. The banner says
+**CLIPBOARD CHANGED** for each write, but it can't tell whether you asked for the copy, and it doesn't
+show the text. It also says so when your terminal refuses the write.
+
+With the banner on, `box` drops a write that holds control characters other than a tab or a new line,
+and the agent can't read your clipboard. With the banner off, both pass, and nothing tells you.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
