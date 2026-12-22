@@ -622,8 +622,7 @@ reaches, `tool::let_the_agent_start` gives the agent the program of each one tha
 name that `PATH` found, which can be a link to a file of another name. It puts that name's folder last
 on the agent's `PATH`, so the folder's other programs replace no name that the agent resolved before. Box Core
 stops a run whose agent has one grant twice, so a grant that another one of the agent covers, such as
-an `exec` on the program's folder, is left out. When the name is a link into another folder, the agent
-also gets `metadata` on the link's folder: macOS follows a link such as `../lib/cli` only then.
+an `exec` on the program's folder, is left out.
 
 The load checks run on the moved table, so a refusal names the full key, such as `[agent]
 command`, and `Refusal::in_file` finds its line under `[run]` or the top-level table. A profile

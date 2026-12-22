@@ -97,7 +97,8 @@ read_file = [
 - The agent gets the program and nothing else. So the pack adds what the program needs: an `exec`
   entry for the script and for the `/usr/bin/env` of its `#!` line, a `read` of the script's folder,
   the settings file that Homebrew's `node` reads, or `GIT_CONFIG_NOSYSTEM = "1"` in `[env]` for `git`
-  on macOS.
+  on macOS. Node also looks at each folder on the way to a script behind a link, so Homebrew's `npm`
+  needs `metadata` on `/opt/homebrew/bin` and `/opt/homebrew/Cellar`.
 - A tool that a profile writes with `command`, and not with `program`, is not opened.
 
 ## `[pack]`

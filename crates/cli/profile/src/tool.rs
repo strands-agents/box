@@ -740,14 +740,7 @@ pub(crate) fn let_the_agent_start(resolved: &mut Resolved, tools: &Tools, home: 
         if !filesystem.exec.iter().any(|entry| covers(entry, program)) {
             filesystem.exec.push(program.display().to_string());
         }
-        let folder = name.parent().unwrap_or(&name);
-        // macOS follows a link such as `../lib/cli` only where the process may look at its folder.
-        let linked = program.parent() != Some(folder) && !reads_at(folder);
-        let looks = &mut filesystem.metadata;
-        if linked && !looks.iter().any(|entry| covers(entry, folder)) {
-            looks.push(folder.display().to_string());
-        }
-        let folder = folder.display().to_string();
+        let folder = name.parent().unwrap_or(&name).display().to_string();
         if let Some(path) = resolved.agent.env.get_mut("PATH")
             && !path.split(':').any(|entry| entry == folder)
         {

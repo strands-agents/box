@@ -7814,7 +7814,7 @@ mod on_the_host {
                 .generate()
                 .expect("a configuration");
             let file: toml::Table = toml::from_str(generated.box_toml()).expect("TOML");
-            ["exec", "read", "metadata"].map(|key| {
+            ["exec", "read"].map(|key| {
                 let list = file["agent"]["filesystem"].get(key);
                 let mut list: Vec<String> = list
                     .and_then(toml::Value::as_array)
@@ -7831,30 +7831,17 @@ mod on_the_host {
         let covered = format!("exec = [{whole:?}]\nread = [{whole:?}]");
         let (reads_bin, reads_lib) = (format!("read = [{bin:?}]"), format!("read = [{lib:?}]"));
         let reads_file = format!("read = [{cli:?}]");
-        let looks = format!("metadata = [{whole:?}]");
-        for (tools, grants, exec, read, metadata) in [
-            ("[\"node\"]", "", &node, vec![&node], vec![]),
-            ("[\"node\"]", &*covered, &whole, vec![&whole], vec![]),
-            ("[\"node\", \"nodejs\"]", "", &node, vec![&link], vec![]),
-            ("[\"nodejs\", \"node\"]", "", &node, vec![&link], vec![]),
-            ("[\"cli\"]", "", &cli, vec![&cli_link], vec![&bin]),
-            ("[\"cli\"]", &reads_bin, &cli, vec![&bin, &cli], vec![]),
-            (
-                "[\"cli\"]",
-                &reads_lib,
-                &cli,
-                vec![&cli_link, &lib],
-                vec![&bin],
-            ),
-            ("[\"cli\"]", &reads_file, &cli, vec![&cli_link], vec![&bin]),
-            ("[\"cli\"]", &looks, &cli, vec![&cli_link], vec![&whole]),
+        for (tools, grants, exec, read) in [
+            ("[\"node\"]", "", &node, vec![&node]),
+            ("[\"node\"]", &*covered, &whole, vec![&whole]),
+            ("[\"node\", \"nodejs\"]", "", &node, vec![&link]),
+            ("[\"nodejs\", \"node\"]", "", &node, vec![&link]),
+            ("[\"cli\"]", "", &cli, vec![&cli_link]),
+            ("[\"cli\"]", &reads_bin, &cli, vec![&bin, &cli]),
+            ("[\"cli\"]", &reads_lib, &cli, vec![&cli_link, &lib]),
+            ("[\"cli\"]", &reads_file, &cli, vec![&cli_link]),
         ] {
-            let [has_exec, has_read, has_metadata] = generated(tools, grants);
-            assert_eq!(
-                has_metadata.iter().collect::<Vec<_>>(),
-                metadata,
-                "{tools} {grants}"
-            );
+            let [has_exec, has_read] = generated(tools, grants);
             assert_eq!(has_exec, std::slice::from_ref(exec), "{tools} {grants}");
             assert_eq!(
                 has_read.iter().collect::<Vec<_>>(),
