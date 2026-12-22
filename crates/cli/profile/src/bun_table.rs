@@ -852,11 +852,17 @@ mod tests {
         }
     }
 
+    /// **A packed file is copied only when it is a library for the program's system and CPU**: not
+    /// a file of the other system, of another CPU, of 32 bits, or a program.
     #[test]
     fn a_packed_library_for_another_system_or_cpu_is_not_copied() {
         let mut other_cpu = library(System::Linux, b"x86-64");
         other_cpu[18..20].copy_from_slice(&62_u16.to_le_bytes());
-        let program = program(
+        let mut elf32 = library(System::Linux, b"32-bit");
+        elf32[4] = 1;
+        let mut elf_program = library(System::Linux, b"program");
+        elf_program[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        let linux = program(
             System::Linux,
             &[
                 (
@@ -866,9 +872,31 @@ mod tests {
                 ),
                 ("/$bunfs/root/b.so", LOADER_FILE, &other_cpu),
                 ("/$bunfs/root/c.node", LOADER_NAPI, b"not a library"),
+                ("/$bunfs/root/d.so", LOADER_FILE, &elf32),
+                ("/$bunfs/root/e.so", LOADER_FILE, &elf_program),
             ],
         );
-        assert_eq!(native_libraries(&program, System::Linux, 0), Ok(Vec::new()));
+        assert_eq!(native_libraries(&linux, System::Linux, 0), Ok(Vec::new()));
+        let mut other_cpu = library(System::Macos, b"x86-64");
+        other_cpu[4..8].copy_from_slice(&0x0100_0007_u32.to_le_bytes());
+        let mut macho32 = library(System::Macos, b"32-bit");
+        macho32[0..4].copy_from_slice(&0xfeed_face_u32.to_le_bytes());
+        let mut macho_program = library(System::Macos, b"program");
+        macho_program[12..16].copy_from_slice(&2_u32.to_le_bytes());
+        let macos = program(
+            System::Macos,
+            &[
+                (
+                    "/$bunfs/root/a.dylib",
+                    LOADER_FILE,
+                    &library(System::Linux, b"elf"),
+                ),
+                ("/$bunfs/root/b.dylib", LOADER_FILE, &other_cpu),
+                ("/$bunfs/root/c.dylib", LOADER_FILE, &macho32),
+                ("/$bunfs/root/d.dylib", LOADER_FILE, &macho_program),
+            ],
+        );
+        assert_eq!(native_libraries(&macos, System::Macos, 501), Ok(Vec::new()));
     }
 
     /// **A packed library built for the other C library is not copied**, and one that names no C
