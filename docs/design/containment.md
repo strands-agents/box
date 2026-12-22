@@ -161,7 +161,7 @@ the same four plus `network`. One translator turns each of them into a set of sa
   entry is exact. `write` doesn't imply `read`.
 
 On Linux, the trusted process prepares filesystem grants for each new sandbox launch.
-It keeps open references to the objects it approved and sends their recorded identities to the launcher.
+It resolves permitted links first, then opens the resolved path without following links in any component. It keeps open references to the objects it approved and sends their recorded identities to the launcher.
 The launcher reopens each grant's path and refuses a different object before applying the sandbox.
 
 This check covers the handoff for one launch. It compares object identity, not file contents.
