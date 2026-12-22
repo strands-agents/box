@@ -176,6 +176,10 @@ when temporal {
 };
 ```
 
+The box prints a `P0106` warning for this rule, because the rule names `git` by `program`, the
+first word as the agent typed it. The `git_local` permit from step 4 names `program` too, so a path
+spelling such as `/usr/bin/git commit` has no permit and is refused.
+
 `::request` counts every attempt in the window, including the one being decided and each refused
 one. `::response` counts only commands that ran, and carries the exit status as `output.status`.
 A new or changed history rule starts counting when the box restarts with it.

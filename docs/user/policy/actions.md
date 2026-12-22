@@ -180,6 +180,11 @@ more:
 | `program_path` | String | The resolved binary, spelled `~/…` under the operator's home and absolute elsewhere. |
 | `credential_reads?` | Set of String | The credential stores that `box.toml` names for this program under its `[tool.<name>]` table, such as `~/.aws`. |
 
+On `shell:spawn`, `program` holds the first word after expansion, as the agent typed it. `git` and
+`/usr/bin/git` are two values of `program` for one binary, and `program_path` is the same for both.
+A `forbid` on a spawned program compares `program_path`. A `forbid` on `shell:spawn` that compares
+`program` and not `program_path` loads with a warning.
+
 On `shell:spawn`, `cwd` names the program's launch directory. For programs launched through
 Strands Shell, the selected `[tool.<name>]` or `[agent]` table's `workspace` takes precedence.
 Otherwise, Box checks the caller's resolved directory against the agent's workspace and the

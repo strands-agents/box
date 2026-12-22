@@ -321,6 +321,52 @@ fn a_program_spelled_as_a_path_warns_because_it_matches_only_that_spelling() {
     assert!(!spawns(&engine, "wget"));
 }
 
+/// `program` is the first word as it was typed, so a `forbid` on it alone misses a path spelling of
+/// the same program; `program_path` is the same for every spelling.
+#[test]
+fn a_spawn_forbid_on_program_alone_warns_and_the_program_path_form_forbids_every_spelling() {
+    const SPAWN_ALL: &str = r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource);"#;
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-program",
+            &format!(
+                r#"{SPAWN_ALL}
+                @id("no_curl")
+                forbid(principal, action == Box::Action::"shell:spawn", resource)
+                when {{ context.input.program == "curl" }};"#
+            ),
+        )
+        .expect("a forbid on the program alone loads with a warning");
+    assert_eq!(
+        engine.warnings(),
+        [PolicyWarning::SpawnForbidOnProgramAlone {
+            rule: "rule @id(\"no_curl\")".to_string()
+        }]
+    );
+    assert_eq!(engine.warnings()[0].code().as_str(), "P0106");
+    assert!(!spawns(&engine, "curl"), "the typed name is forbidden");
+    assert!(
+        spawns(&engine, "/usr/bin/curl"),
+        "and the path spelling of the same program slips past the rule"
+    );
+
+    let engine = home
+        .open(
+            "spawn-forbid-program-path",
+            &format!(
+                r#"{SPAWN_ALL}
+                @id("no_curl")
+                forbid(principal, action == Box::Action::"shell:spawn", resource)
+                when {{ context.input.program_path == "/usr/bin/curl" }};"#
+            ),
+        )
+        .expect("a forbid on the resolved file loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    assert!(!spawns(&engine, "curl"));
+    assert!(!spawns(&engine, "/usr/bin/curl"));
+}
+
 #[test]
 fn a_pattern_over_a_sibling_of_the_home_loads_without_a_finding() {
     let home = Home::new();

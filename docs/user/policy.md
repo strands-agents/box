@@ -287,7 +287,7 @@ a failure with no later pass, or once the last pass is more than an hour old, it
 @description("Run the tests first.")
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program == "git" &&
+  context.input.program_path == "/usr/bin/git" &&
   context.input has arg1 && context.input.arg1 == "commit"
 }
 unless temporal {
@@ -1019,10 +1019,10 @@ Plan how to preserve active budgets before upgrading a box with these predicates
 build carries one address field, and a predicate on `ip4` or `ip6` does not match it. There is no
 rewind, so a counting rule that spans such a build starts its count again.
 
-The two spellings below load with a warning, as does
+The three spellings below load with a warning, as does
 [a URL path that is not in canonical form](#forbid-one-url-path-on-a-host). The first compares
-`program` with a path. `program` holds the name the first word resolved to; a binary of the
-surrounding OS is a `shell:spawn`, and its resolved path is in `program_path`:
+`program` with a path. On `shell:exec`, `program` holds the name the first word resolved to; a
+binary of the surrounding OS is a `shell:spawn`, and its resolved path is in `program_path`:
 
 ```text
 @id("no_bin_rm")
@@ -1032,6 +1032,20 @@ when { context.input.program == "/bin/rm" };
 
 ```text
 rule @id("no_bin_rm") compares context.input.program with "/bin/rm", which matches only a first word spelled that way; compare context.input.program_path to match the resolved binary
+```
+
+The second is a `forbid` on `shell:spawn` that compares `program` and not `program_path`. On
+`shell:spawn`, `program` holds the first word as the agent typed it, so the rule matches `git` and
+misses `/usr/bin/git`. `program_path` is the same for every spelling:
+
+```text
+@id("no_git")
+forbid (principal, action == Box::Action::"shell:spawn", resource)
+when { context.input.program == "git" };
+```
+
+```text
+rule @id("no_git") forbids a shell:spawn by context.input.program and not context.input.program_path; program holds the first word as it was typed, so another spelling of the same program compares differently; compare context.input.program_path, the resolved file, to hold for every spelling
 ```
 
 A pattern that names the operator's home after a wildcard may match nothing:

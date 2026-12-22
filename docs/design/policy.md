@@ -431,7 +431,8 @@ The inert-rule check sorts each rule into one of three classes:
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
   a conditional `permit`. A `path` literal on `http:request` or `websocket:connect` that differs
   from what the gateway's own path canonicalizer returns for it also warns, because the gateway
-  presents only that form.
+  presents only that form. So does a `forbid` on `shell:spawn` that compares `program` and not
+  `program_path`, because `program` holds the first word as the agent typed it.
   A `like` pattern that starts with `/` and can match the home or a path
   under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
   the absolute spelling and a decision reports the home as `~/…`, but it still matches paths

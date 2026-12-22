@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
-use crate::schema::action::FS_OTHER;
+use crate::schema::action::{FS_OTHER, SHELL_SPAWN};
 use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
@@ -145,6 +145,12 @@ pub enum PolicyWarning {
         /// The spelling to write, or why no request path can be the literal.
         advice: String,
     },
+    /// A `forbid` on `shell:spawn` compares `program`, the first word as typed, and not
+    /// `program_path`, so another spelling of the same program compares differently.
+    SpawnForbidOnProgramAlone {
+        /// The rule, by `@id` when it has one.
+        rule: String,
+    },
 }
 
 impl PolicyWarning {
@@ -156,6 +162,7 @@ impl PolicyWarning {
             Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
             Self::PatternAboveHome { .. } => diagnostics::Code::P0104,
             Self::RequestPathNotCanonical { .. } => diagnostics::Code::P0105,
+            Self::SpawnForbidOnProgramAlone { .. } => diagnostics::Code::P0106,
         }
     }
 }
@@ -224,6 +231,13 @@ impl std::fmt::Display for PolicyWarning {
                 formatter,
                 "{rule} compares context.input.{PATH} with \"{literal}\", which no request path \
                  equals: {advice}"
+            ),
+            Self::SpawnForbidOnProgramAlone { rule } => write!(
+                formatter,
+                "{rule} forbids a shell:spawn by context.input.{PROGRAM} and not \
+                 context.input.{PROGRAM_PATH}; {PROGRAM} holds the first word as it was typed, so \
+                 another spelling of the same program compares differently; compare \
+                 context.input.{PROGRAM_PATH}, the resolved file, to hold for every spelling"
             ),
         }
     }
@@ -311,6 +325,15 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
+        let compares =
+            |attribute: &str| found.comparisons.iter().any(|(name, _)| name == attribute);
+        if policy.effect() == cedar_policy::Effect::Forbid
+            && names_spawn(policy)
+            && compares(PROGRAM)
+            && !compares(PROGRAM_PATH)
+        {
+            warnings.push(PolicyWarning::SpawnForbidOnProgramAlone { rule: rule.clone() });
+        }
         for (attribute, comparison) in found.comparisons {
             let Some(checks) = scope.checks(&attribute) else {
                 // A request path is never refused: only a literal is held to the gateway's spelling.
@@ -383,6 +406,18 @@ pub(crate) fn judge_naming(
         }
     }
     Ok(warnings)
+}
+
+/// Whether the rule's scope names `shell:spawn`.
+fn names_spawn(policy: &Policy) -> bool {
+    let uids = match policy.action_constraint() {
+        ActionConstraint::Any => return false,
+        ActionConstraint::Eq(uid) => vec![uid],
+        ActionConstraint::In(uids) => uids,
+    };
+    uids.iter().any(|uid| {
+        uid.type_name().to_string() == BOX_ACTION_TYPE && uid.id().escaped() == SHELL_SPAWN
+    })
 }
 
 /// Whether every action in the rule's scope is `fs:other`.
@@ -2023,6 +2058,66 @@ mod tests {
                 .to_string()
                 .contains("context.input.program_path")
         );
+    }
+
+    #[test]
+    fn a_spawn_forbid_on_program_alone_warns_and_names_program_path() {
+        for scope in [
+            r#"action == Box::Action::"shell:spawn""#,
+            r#"action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"]"#,
+        ] {
+            for condition in [
+                r#"context.input.program == "git""#,
+                r#"context.input.program like "g*""#,
+                r#"["git", "gh"].contains(context.input.program)"#,
+                r#"context.input.program == "git" && context.input has arg1 && context.input.arg1 == "push""#,
+            ] {
+                let policies = parsed(&format!(
+                    r#"@id("no_git")
+                    forbid(principal, {scope}, resource)
+                    when {{ {condition} }};"#
+                ));
+                let warnings = judge(&policies, &anchored()).expect("a warning, not a refusal");
+                assert_eq!(
+                    warnings,
+                    vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                        rule: "rule @id(\"no_git\")".to_string()
+                    }],
+                    "{scope} {condition}"
+                );
+                assert_eq!(warnings[0].code(), diagnostics::Code::P0106);
+                assert!(
+                    warnings[0].to_string().ends_with(
+                        "compare context.input.program_path, the resolved file, to hold for every \
+                         spelling"
+                    ),
+                    "{}",
+                    warnings[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_permit_a_forbid_that_compares_program_path_and_a_shell_exec_rule_have_no_spawn_warning() {
+        for source in [
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" && context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input has arg1 && context.input.arg1 == "push" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:exec", resource)
+               when { context.input.program == "rm" };"#,
+        ] {
+            assert_eq!(
+                judge(&parsed(source), &anchored()).expect("the rule loads"),
+                vec![],
+                "{source}"
+            );
+        }
     }
 
     #[test]
