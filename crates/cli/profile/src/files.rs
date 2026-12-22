@@ -1,8 +1,8 @@
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use nix::libc;
 
@@ -218,6 +218,53 @@ pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<
     Ok(Some(names))
 }
 
+/// The folder that `opened` holds, or `None` when the path has a missing part, a link, or a file.
+pub fn if_real(opened: std::io::Result<OwnedFd>) -> std::io::Result<Option<OwnedFd>> {
+    match opened {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Every name in `directory`, other than `.` and `..`.
+pub fn names_at(directory: &OwnedFd) -> std::io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in nix::dir::Dir::from(directory.try_clone()?)?.iter() {
+        let entry = entry?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name != "." && name != ".." {
+            names.push(name.to_os_string());
+        }
+    }
+    Ok(names)
+}
+
+/// What the link `name` in `directory` names, or `None` when `name` is not a link.
+pub fn read_link_at(
+    directory: &OwnedFd,
+    name: impl AsRef<OsStr>,
+) -> std::io::Result<Option<PathBuf>> {
+    match nix::fcntl::readlinkat(Some(directory.as_raw_fd()), name.as_ref()) {
+        Ok(to) => Ok(Some(to.into())),
+        Err(nix::errno::Errno::EINVAL) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Make `name` in `directory` a link to `source`, and fail when `name` exists.
+pub fn link_at(source: &Path, directory: &OwnedFd, name: impl AsRef<OsStr>) -> std::io::Result<()> {
+    let directory = Some(directory.as_raw_fd());
+    Ok(nix::unistd::symlinkat(source, directory, name.as_ref())?)
+}
+
 /// Open `name` in `directory` with `flags`, never through a link.
 pub fn open_at(
     directory: &OwnedFd,
@@ -405,8 +452,8 @@ pub(crate) fn make_directory_at(
     zero_or_errno(status)
 }
 
-pub fn unlink_at(directory: &OwnedFd, name: &str) -> std::io::Result<()> {
-    remove_at(directory, OsStr::new(name), false)
+pub fn unlink_at(directory: &OwnedFd, name: impl AsRef<OsStr>) -> std::io::Result<()> {
+    remove_at(directory, name.as_ref(), false)
 }
 
 #[cfg(test)]
@@ -419,6 +466,48 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let root = directory.path().canonicalize().expect("canonical");
         (directory, root)
+    }
+
+    #[test]
+    fn links_are_read_made_and_removed_in_the_open_directory_after_its_path_is_replaced() {
+        let (_directory, root) = root();
+        let (path, moved, other) = (root.join("a"), root.join("moved"), root.join("other"));
+        let odd = OsStr::from_bytes(b"odd\xff");
+        std::fs::create_dir(&path).expect("a folder");
+        std::fs::create_dir(&other).expect("another folder");
+        std::fs::write(path.join("file"), "").expect("a file");
+        symlink("/old", path.join(odd)).expect("a link");
+        symlink("/other", other.join(odd)).expect("a link in the other folder");
+        let folder = open_directory_below(&path, &root).expect("an open folder");
+        std::fs::rename(&path, &moved).expect("a moved folder");
+        symlink(&other, &path).expect("a link in its place");
+
+        let mut names = names_at(&folder).expect("the names");
+        names.sort();
+        assert_eq!(names, [OsStr::new("file"), odd]);
+        assert_eq!(names_at(&folder).expect("the names again").len(), 2);
+        assert_eq!(
+            read_link_at(&folder, odd).expect("a link"),
+            Some("/old".into())
+        );
+        assert_eq!(read_link_at(&folder, "file").expect("a file"), None);
+        let absent = read_link_at(&folder, "absent").expect_err("no entry");
+        assert_eq!(absent.kind(), std::io::ErrorKind::NotFound);
+
+        unlink_at(&folder, odd).expect("a removed link");
+        link_at(Path::new("/new"), &folder, "new").expect("a new link");
+        let exists = link_at(Path::new("/new"), &folder, "file").expect_err("a file is kept");
+        assert_eq!(exists.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(std::fs::symlink_metadata(moved.join(odd)).is_err());
+        assert_eq!(
+            std::fs::read_link(moved.join("new")).expect("a link"),
+            Path::new("/new")
+        );
+        assert_eq!(
+            std::fs::read_link(other.join(odd)).expect("a kept link"),
+            Path::new("/other")
+        );
+        assert!(std::fs::symlink_metadata(other.join("new")).is_err());
     }
 
     #[test]

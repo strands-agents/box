@@ -1,7 +1,7 @@
 //! Files that tests write: programs, scripts, and links.
 
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// An executable file with no `#!` line, as a compiled program is.
 pub fn binary(path: &Path) {
@@ -156,4 +156,90 @@ pub fn npm_codex(prefix: &Path, platforms: &[&str]) -> Vec<std::path::PathBuf> {
             )
         })
         .collect()
+}
+
+/// Swap what `one` and `other` name, in one step.
+fn exchange(one: &Path, other: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (one, other) = (
+        std::ffi::CString::new(one.as_os_str().as_bytes())?,
+        std::ffi::CString::new(other.as_os_str().as_bytes())?,
+    );
+    let here = nix::libc::AT_FDCWD;
+    // SAFETY: both names are valid C strings that outlive the call.
+    #[cfg(target_os = "macos")]
+    let swapped = unsafe {
+        nix::libc::renameatx_np(
+            here,
+            one.as_ptr(),
+            here,
+            other.as_ptr(),
+            nix::libc::RENAME_SWAP,
+        )
+    } == 0;
+    // SAFETY: as above; the call takes two descriptors, two C strings, and one flag word.
+    #[cfg(not(target_os = "macos"))]
+    let swapped = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_renameat2,
+            here,
+            one.as_ptr(),
+            here,
+            other.as_ptr(),
+            nix::libc::RENAME_EXCHANGE,
+        )
+    } == 0;
+    if swapped {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Call `run` `times` times while another thread keeps swapping the folder `folder` with a link to
+/// `elsewhere`, then put the folder back and check that one more call returns true. A link that
+/// `run` removes is made again.
+pub fn while_swapped(folder: &Path, elsewhere: &Path, times: usize, run: impl Fn() -> bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let link = folder.with_extension("swapped");
+    std::os::unix::fs::symlink(elsewhere, &link).expect("a link");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                match exchange(folder, &link) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::os::unix::fs::symlink(elsewhere, folder).expect("a link again");
+                    }
+                    swapped => swapped.expect("a swap"),
+                }
+            }
+        });
+        let calls = || {
+            for _ in 0..times {
+                run();
+            }
+        };
+        let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(calls));
+        done.store(true, Ordering::Relaxed);
+        called.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
+    if !std::fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir()) {
+        let _ = std::fs::remove_file(folder);
+        std::fs::rename(&link, folder).expect("the folder in its place");
+    }
+    assert!(run(), "a call with the folder in its place");
+}
+
+/// Each name in `folder` with what it links to, sorted.
+pub fn links_in(folder: &Path) -> Vec<(std::ffi::OsString, Option<PathBuf>)> {
+    let mut names: Vec<_> = std::fs::read_dir(folder)
+        .expect("a folder")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            (entry.file_name(), std::fs::read_link(entry.path()).ok())
+        })
+        .collect();
+    names.sort();
+    names
 }

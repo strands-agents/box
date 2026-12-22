@@ -4201,8 +4201,6 @@ pub struct StorageLink {
     pub source: PathBuf,
     /// The link, or with `link-children` the folder of links, in the tool's storage directory.
     pub target: PathBuf,
-    /// The tool's storage directory that holds the target.
-    pub root: PathBuf,
     /// Whether the target is a folder with one link for each entry of the source folder
     /// (`mode = "link-children"`), not one link to the source (`mode = "link"`).
     pub children: bool,
@@ -5094,7 +5092,6 @@ impl<S: Sources> Resolver<'_, S> {
                 links.push(StorageLink {
                     source,
                     target,
-                    root,
                     children,
                     at,
                 });
