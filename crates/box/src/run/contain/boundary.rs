@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
-use containment::{ContainmentConfig, Network, Operation, Scope};
+use containment::{ContainmentConfig, ContainmentWarning, Network, Operation, Scope};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
@@ -875,6 +875,15 @@ impl Boundary {
             .chain(chain_identities.iter())
             .filter_map(|identity| writable_grant(identity).map(|grant| (identity.clone(), grant)))
             .collect();
+        // What else this sandbox may both write and run, beside the identities in `writable`.
+        let containment_warnings: Vec<ContainmentWarning> = containment
+            .warnings()
+            .into_iter()
+            .filter(|warning| {
+                !matches!(warning, ContainmentWarning::WritableAndExecutable { executable, .. }
+                    if writable.iter().any(|(identity, _)| identity == executable))
+            })
+            .collect();
         // Mirrors the broad-exec wiring above, so the disclosure names the carve-out exactly when the
         // leaf renders it.
         let broad_exec = launch.runtime_reach == RuntimeReach::Leaf;
@@ -890,6 +899,7 @@ impl Boundary {
             home: &home,
             path: composed.get("PATH").map(String::as_str).unwrap_or_default(),
             writable: &writable,
+            containment_warnings: &containment_warnings,
             program: &program_identity,
             command_listed,
             broad_exec,
@@ -1068,6 +1078,7 @@ struct DisclosureInputs<'a> {
     home: &'a Path,
     path: &'a str,
     writable: &'a [(PathBuf, PathBuf)],
+    containment_warnings: &'a [ContainmentWarning],
     program: &'a Path,
     command_listed: bool,
     broad_exec: bool,
@@ -1268,6 +1279,12 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
             ),
         ));
     }
+    messages.extend(
+        inputs
+            .containment_warnings
+            .iter()
+            .map(|warning| (Kind::Coded(Code::B0212), format!("{table} {warning}"))),
+    );
     messages
 }
 
@@ -4442,6 +4459,39 @@ mod tests {
         assert!(
             disclosure.contains("strands-box: warning[B0212]: [agent] interpreter")
                 && disclosure.contains(&interpreter.display().to_string()),
+            "{disclosure}"
+        );
+    }
+
+    /// **A path that is granted both `write` and `exec` is disclosed as a warning**, once, and the
+    /// command inside one keeps its own line only.
+    #[test]
+    fn a_path_granted_write_and_exec_is_disclosed_as_a_warning() {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec();
+        spec.command = vec![fixture.path("tools/run").display().to_string()];
+        spec.filesystem.read = vec![fixture.path("tools"), fixture.path("scratch")];
+        spec.filesystem.write = spec.filesystem.read.clone();
+        spec.filesystem.exec = vec![fixture.path("tools/run"), fixture.path("scratch")];
+
+        #[cfg(target_os = "linux")]
+        spec.filesystem
+            .exec
+            .push(Path::new("/bin/sh").canonicalize().expect("sh exists"));
+        let disclosure = fixture.translate(&spec, "[agent]", &[]).disclosure();
+
+        let warnings: Vec<&str> = disclosure
+            .lines()
+            .filter(|line| line.contains("warning["))
+            .collect();
+        let scratch = fixture.path("scratch");
+        assert!(
+            matches!(warnings.as_slice(), [command, pair]
+            if command.starts_with("strands-box: warning[B0212]: [agent] command ")
+                && pair.starts_with(&format!(
+                    "strands-box: warning[B0212]: [agent] {} is both writable and executable",
+                    scratch.display()
+                ))),
             "{disclosure}"
         );
     }

@@ -129,7 +129,7 @@ codes! {
     B0209 => strands_box note, "clear-text MCP telemetry disclosures", "A telemetry target receives each MCP tool call's arguments and output in clear text.";
     B0210 => strands_box note, "native egress disclosures", "A process connects to the network directly, with no egress gateway, no network policy decision, and no credential injection.";
     B0211 => strands_box note, "native trust disclosures", "Box gives a process with native egress no proxy and no certificate authority, so its client uses its own defaults.";
-    B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches the program it runs, so the process can replace that program.";
+    B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches a program it may run, so the process can replace that program.";
     B0213 => strands_box note, "log-only mode disclosures", "The policy runs in log-only mode, so each denial is recorded and the action goes ahead.";
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";

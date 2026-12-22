@@ -88,6 +88,29 @@ fn a_read_write_project_is_reached_by_the_workloads_own_syscalls() {
     );
 }
 
+/// **The box names a path that the agent may both write and run, once, and prints nothing about it in
+/// the agent's own output.**
+#[test]
+fn a_path_that_may_be_written_and_run_is_named_by_the_box_alone() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    let box_ = Request::with_policy("fs-write-and-run", PERMIT_EVERY_EFFECT)
+        .agent_list("read", &["{workspace}"])
+        .agent_list("write", &["{workspace}"])
+        .agent_list("exec", &["{workspace}"])
+        .expect();
+
+    let output = box_.bash("echo ran");
+
+    assert_eq!(stdout(&output), "ran\n", "{output:?}");
+    let said = stderr(&output);
+    let warning = "strands-box: warning[B0212]: [agent] ";
+    assert_eq!(said.matches(warning).count(), 1, "{said}");
+    assert!(!said.contains("H0402"), "{said}");
+}
+
 /// **A `read` entry naming the workspace reads and refuses to write**, so the two lists are two
 /// grants and not one.
 #[test]

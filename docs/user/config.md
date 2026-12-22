@@ -1128,7 +1128,10 @@ Let the filesystem update finish, then retry the launch.
 grant. When the agent's `command` or one of its interpreters lies inside a writable grant, the
 startup disclosure carries a warning:
 `strands-box: warning[B0212]: [agent] command <path> lies inside the writable grant <path>, so the
-process can replace the program it runs`.
+process can replace the program it runs`. An `exec` entry that overlaps a `write` entry gets the same
+warning:
+`strands-box: warning[B0212]: [agent] <path> is both writable and executable: the write grant <path>
+reaches it, so the workload can replace a program it is authorized to run`.
 
 <a id="linux-writable-libraries"></a>
 
