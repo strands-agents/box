@@ -134,6 +134,7 @@ codes! {
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
+    B0217 => strands_box note, "enrichment disclosures", "Box sends what the workload is about to do to an enrichment helper program, reports what a helper did, or a declared enrichment entry is unused.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";

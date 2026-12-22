@@ -217,6 +217,7 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
 | Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
+| What an enrichment helper answered | `strands.box.enrichment.<name>.answered` (a Bool), `.labels` (an array of strings), `.how` (a string), and `.latency_ms` (an integer) on a `net:connect` decision, for each [`[enrichment.<name>]`](config.md#enrichmentname) table |
 
 `strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
 values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
@@ -234,6 +235,25 @@ blocks.
 
 A record whose cause is `internal_fault` also carries the key `error.type`, with the value
 `strands.box.policy.evaluation_error`.
+
+The `strands.box.enrichment.*` keys state the answer the decision read. An entry whose helper gave
+no answer carries `answered = false` and empty `labels`, and so does an entry that no rule reads. A
+`net:connect` decision in a box that declares no `[enrichment.<name>]` table carries none of them,
+and no other action carries them. `.how` says how Box got the answer:
+
+| `.how` | Meaning |
+|---|---|
+| `asked` | The helper answered this decision's question. |
+| `cache` | Box held an answer from an earlier question. |
+| `skipped` | Box asked nothing, because the policy refuses the host whatever the helper answers. [Ask an enrichment helper about each host](egress.md#ask-an-enrichment-helper-about-each-host) states when that is. |
+| `address` | The host is an IP address, which Box never asks about. |
+| `unread` | No rule reads the entry. |
+| `timeout` | The helper did not answer within `timeout`. |
+| `error` | The helper answered an error. |
+| `down` | The helper stopped answering or was not running: it exited or wrote a line Box cannot read, it could not be started, or Box was still starting it again. |
+| `busy` | 64 questions to the helper were already waiting. |
+
+`.latency_ms` is the time the question took, and appears only when Box asked the helper.
 
 The action value carries the vocabulary term alone, so a reader sees `fs:read` rather than
 `Box::Action::"fs:read"`. Every other value is reported as the enforcement point holds it. A spawn

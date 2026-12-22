@@ -464,6 +464,54 @@ when {
 
 A permit on the name doesn't admit `127.0.0.1:4259`, and a wildcard host permit includes the name.
 
+<a id="rules-on-an-enrichment-answer"></a>
+## Rules on an enrichment answer
+
+A box with an [`[enrichment.<name>]`](config.md#enrichmentname) table asks a helper program about
+the DNS name of a host the workload connects to, and each `net:connect` carries the answer as
+`context.input.enrichment.<name>`:
+
+- `answered` is `true` when the helper answered about the host. It is `false` when the helper gave
+  no answer in time, answered an error, wasn't running, or wasn't asked.
+- `labels` holds the labels the helper gave, from the table's `labels`. It is empty when `answered`
+  is `false`.
+
+[Ask an enrichment helper about each host](egress.md#ask-an-enrichment-helper-about-each-host)
+states when Box asks a helper and what it keeps.
+
+Beside your `net:connect` permits, this pair refuses a host that the helper labels `malware`, and a
+host it gave no answer about:
+
+```text
+@id("block_malware")
+@description("The enrichment helper labels this host as malware.")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.labels.contains("malware") };
+
+@id("require_answer")
+@description("The enrichment helper gave no answer about this host.")
+forbid (principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered };
+```
+
+An unanswered host carries no labels, so `block_malware` alone lets it through: with no
+`require_answer`, a helper that stops answering lets every host through. Whether an outage of the
+helper refuses a host is your rule to write, and `require_answer` is that rule.
+
+A connection to an IP address reads `answered: false`, so `require_answer` refuses it. [A connection
+to an IP address](egress.md#a-connection-to-an-ip-address) shows how to let one address through.
+
+History records each `net:connect` with the `enrichment` record its decision read, so a `when
+temporal` clause can read a past `answered`, as `Box::Action::"net:connect"::request{
+input.enrichment.threat.answered: false }`. It cannot match a past label: a predicate argument
+cannot be a set, so `input.enrichment.threat.labels: ["malware"]` is refused when the policy loads,
+with `temporal predicate arguments cannot contain array constants`.
+
+A running box keeps the set of entries its rules read, because it started a helper for each one,
+and whether a `when temporal` clause reads an entry, because that decides which hosts Box asks
+about. A reload of the running box's policy that changes either is refused, and the current policy
+stays in place. Restart the box to apply it.
+
 ## Log-only mode
 
 Log-only mode trials a policy without enforcing it. Box decides every action as usual, but a denial
@@ -666,6 +714,32 @@ when { context.input.operation == Box::FsReadOperation::"list" };
 ```text
 policy fails schema validation: for policy `policy_0`: entity `Box::FsReadOperation::"list"` is of an enumerated entity type, but `"list"` is not declared as a valid eid at line 1, column 1 (valid entity eids: "read_content", "read_metadata", "enumerate", "read_link", "change_dir", "exec")
 ```
+
+### A rule that reads an entry no table declares
+
+A rule reads `context.input.enrichment.<name>` only for a `<name>` that an
+[`[enrichment.<name>]`](config.md#enrichmentname) table in `box.toml` declares. This one reads
+`threat` in a box that declares no table:
+
+```text
+@id("require_answer")
+forbid (principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered };
+```
+
+```text
+policy fails schema validation: for policy `policy_0`, attribute `input.enrichment` in context for Box::Action::"net:connect" not found at line 3, column 10 (did you mean `host`?)
+```
+
+In a box that declares other tables, the refusal names `input.enrichment.threat` and suggests a
+declared name, such as ``(did you mean `reputation`?)``. A box with an MCP server checks its policy
+before the server's tool schemas arrive, and there the refusal reads:
+
+```text
+policy fails schema validation: rule @id("require_answer") (rule 1) reads context.input.enrichment.threat, but the box declares no [enrichment.threat] table; declare the table, or read an entry the box declares
+```
+
+Declare the table, or read the name it declares.
 
 ### An optional field read without a guard
 
