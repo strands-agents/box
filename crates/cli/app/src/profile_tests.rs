@@ -8137,6 +8137,42 @@ mod on_the_host {
         assert!(!keyed.contains("The signed route"), "{keyed}");
         operator_pack(
             &host,
+            "providers",
+            "[egress.needed]\ndestinations = [\"needed.example.com\"]\n\
+             secret.ref = \"env://NEEDED_KEY\"\n\
+             [egress.maybe]\noptional = true\ndestinations = [\"maybe.example.com\"]\n\
+             secret.ref = \"env://MAYBE_KEY\"\n\
+             [egress.held]\noptional = true\ndestinations = [\"held.example.com\"]\n\
+             secret.ref = \"env://HELD_KEY\"\n\
+             [egress.named]\noptional = true\ndestinations = [\"named.example.com\"]\n\
+             secret.ref = \"aws://work\"\n",
+        );
+        let steps = |optional: &str| {
+            host.profile()
+                .name("providers")
+                .with("mine")
+                .with("providers")
+                .with("anthropic")
+                .option("anthropic.optional", optional)
+                .environment(&[("HELD_KEY", "a-test-value")])
+                .create()
+                .expect("an agent missing is a note")
+                .next_steps(false)
+        };
+        let left_out = steps("true");
+        for asked in ["in NEEDED_KEY.", "in HELD_KEY.", "AWS profile work."] {
+            assert!(left_out.contains(asked), "{asked}: {left_out}");
+        }
+        for key in ["MAYBE_KEY", "ANTHROPIC_API_KEY"] {
+            assert!(
+                !left_out.contains(key),
+                "a run leaves the route out, so nobody has to find its key {key}: {left_out}"
+            );
+        }
+        let kept = steps("false");
+        assert!(kept.contains("in ANTHROPIC_API_KEY."), "{kept}");
+        operator_pack(
+            &host,
             "corp",
             "[inputs.corp.auth]\ntype = \"string\"\nvalues = [\"aws\", \"key\"]\n\
              from = \"env:CORP_AUTH\"\ndefault = \"key\"\n\
@@ -8209,21 +8245,17 @@ mod on_the_host {
         };
         let signed = route("\"${{ inputs.gate.signed }}\"");
         let keyed = route("{ variable = \"inputs.gate.signed\", equals = \"false\" }");
-        assert!(crate::create::input_condition_fails(
-            &signed, &options, &none
-        ));
-        assert!(!crate::create::input_condition_fails(
-            &keyed, &options, &none
-        ));
-        assert!(
-            !crate::create::input_condition_fails(&signed, &toml::Table::new(), &none),
+        let holds = |route: &toml::Value, profile: &toml::Table| {
+            crate::create::input_condition(&route["when"], profile, &none)
+        };
+        assert_eq!(holds(&signed, &options), Some(false));
+        assert_eq!(holds(&keyed, &options), Some(true));
+        assert_eq!(
+            holds(&signed, &toml::Table::new()),
+            None,
             "a value that nothing sets keeps the route"
         );
-        assert!(!crate::create::input_condition_fails(
-            &route("\"macos\""),
-            &options,
-            &none
-        ));
+        assert_eq!(holds(&route("\"macos\""), &options), None);
     }
 
     #[test]

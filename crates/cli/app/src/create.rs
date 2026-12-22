@@ -11,6 +11,7 @@ use crate::profile::{PROFILE_FILE, Profile, Profiles, validate_name};
 use crate::reference::Sources;
 use crate::starter;
 use crate::tool::{Found, Tools};
+use strands_box_cli_profile::optional_routes::{OPTIONAL, names_key};
 
 /// What `box profile create` writes into a new profile.
 #[derive(Debug, Clone)]
@@ -442,8 +443,15 @@ impl Settings {
                 _ => None,
             })
             .unwrap_or_default();
-        egress
-            .retain(|_, route| !input_condition_fails(route, &profile.table, &merged.declarations));
+        let sources = HostSources::new(&self.host, path, &process_env);
+        egress.retain(|name, route| {
+            let holds =
+                |key: &str| input_condition(route.get(key)?, &profile.table, &merged.declarations);
+            // A run leaves out an optional route with no key here, so no step asks for one
+            holds("when") != Some(false)
+                && (holds(OPTIONAL) != Some(true)
+                    || names_key(name, route, |variable| sources.env(variable)))
+        });
         Ok(Draft {
             profile,
             text,
@@ -474,52 +482,42 @@ fn editing_starter(profile: &Profile, lookup: &Lookup) -> Result<String, Error> 
     ))
 }
 
-/// Whether `route` has a `when` on an input that the profile's `[options]`, or else the literal
-/// `default` of an input that reads nothing from the host, does not meet:
-/// `{ variable = "inputs.<name>", equals = ... }`, or `"${{ inputs.<name> }}"` for a `bool`. Any
-/// other `when` is kept.
-pub(crate) fn input_condition_fails(
-    route: &toml::Value,
+/// Whether `condition`, a route's `when` or `optional`, holds for the profile's `[options]`, or else
+/// for the literal `default` of an input that reads nothing from the host: `true` or `false`,
+/// `{ variable = "inputs.<name>", equals = ... }`, or `"${{ inputs.<name> }}"` for a `bool`. `None`
+/// for any other condition, which only a run decides.
+pub(crate) fn input_condition(
+    condition: &toml::Value,
     profile: &toml::Table,
-    declarations: &std::collections::BTreeMap<String, lang::Declaration>,
-) -> bool {
-    let (variable, equals) = match route.get("when") {
-        Some(toml::Value::Table(condition)) => match (
-            condition.get("variable").and_then(toml::Value::as_str),
-            condition.get("equals").and_then(toml::Value::as_str),
-        ) {
-            (Some(variable), Some(equals)) => (variable, equals),
-            _ => return false,
-        },
-        Some(toml::Value::String(text)) => match text
-            .trim()
-            .strip_prefix("${{")
-            .and_then(|rest| rest.strip_suffix("}}"))
-        {
-            Some(variable) => (variable.trim(), "true"),
-            None => return false,
-        },
-        _ => return false,
+    declarations: &BTreeMap<String, lang::Declaration>,
+) -> Option<bool> {
+    let (variable, equals) = match condition {
+        toml::Value::Boolean(holds) => return Some(*holds),
+        toml::Value::Table(condition) => (
+            condition.get("variable")?.as_str()?,
+            condition.get("equals")?.as_str()?,
+        ),
+        toml::Value::String(text) => {
+            let variable = text.trim().strip_prefix("${{")?.strip_suffix("}}")?;
+            (variable.trim(), "true")
+        }
+        _ => return None,
     };
-    let Some(name) = variable.strip_prefix("inputs.") else {
-        return false;
-    };
-    let mut options = std::collections::BTreeMap::new();
-    if let Some(section) = profile.get("options")
-        && lang::collect_values(section, &mut Vec::new(), &mut options).is_err()
-    {
-        return false;
+    let name = variable.strip_prefix("inputs.")?;
+    let mut options = BTreeMap::new();
+    if let Some(section) = profile.get("options") {
+        lang::collect_values(section, &mut Vec::new(), &mut options).ok()?;
     }
     if let Some(value) = options.get(name) {
-        return value != equals;
+        return Some(value == equals);
     }
-    let Some(declaration) = declarations.get(name) else {
-        return false;
-    };
-    !declaration.reads_host()
-        && declaration
-            .default_value()
-            .is_some_and(|value| !value.contains("${{") && value != equals)
+    let declaration = declarations
+        .get(name)
+        .filter(|declaration| !declaration.reads_host())?;
+    let default = declaration
+        .default_value()
+        .filter(|value| !value.contains("${{"))?;
+    Some(default == equals)
 }
 
 fn update_options(old: &mut dyn toml_edit::TableLike, new: &dyn toml_edit::TableLike) {
@@ -563,7 +561,8 @@ pub(crate) struct Draft {
     /// The policy starter the profile starts from, and the `policy.dw` copied from it.
     pub(crate) policy: Option<(PolicyStarter, String)>,
     pub(crate) agent: String,
-    /// The merged `[egress]` table, with its placeholders as written.
+    /// The merged `[egress]` table without each route that a run leaves out, as far as the profile and
+    /// the host's variables say so, with its placeholders as written.
     pub(crate) egress: toml::Table,
 }
 

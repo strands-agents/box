@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A route's key that leaves the route out of the box when nobody names its secret.
-pub(crate) const OPTIONAL: &str = "optional";
+pub const OPTIONAL: &str = "optional";
 
 /// An optional route's key that names the variables of which the host sets one, for an agent that
 /// offers a provider by a variable that is not the route's secret. They do not count for a secret
@@ -89,6 +89,18 @@ impl OwnKeys {
                 .is_none_or(|variable| by_host && set(variable)),
         }
     }
+}
+
+/// Whether the host or the profile names the key of the optional `route`, as a pack writes it.
+pub fn names_key(
+    name: &str,
+    route: &toml::Value,
+    variable: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(mut route) = route.as_table().cloned() else {
+        return false;
+    };
+    OwnKeys::take(name, &mut route).is_ok_and(|own| own.names_key(&route, variable))
 }
 
 /// Whether the route's secret is a variable of the host.
