@@ -47,7 +47,7 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 | Key | What it holds |
 | --- | --- |
-| `kind` | `"secret-source"`, the default, for a plugin that reads secrets, or `"enrichment"`, for a plugin whose helper answers questions about each host the agent connects to ([An enrichment plugin](#an-enrichment-plugin)). |
+| `kind` | `"secret-source"`, for a plugin that reads secrets, or `"enrichment"`, for a plugin whose helper answers questions about each host the agent connects to ([An enrichment plugin](#an-enrichment-plugin)). |
 | `scheme` | The part of a reference before `://`, such as `op` for `op://Personal/GitHub/token`. A secret-source plugin only. |
 
 ## Inputs

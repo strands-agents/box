@@ -123,10 +123,16 @@ struct AnswerLabel {
     confidence: String,
 }
 
+/// The `id` of an answer line, which Box reads before the rest so a malformed answer fails only
+/// its own question.
+#[derive(Deserialize)]
+struct AnswerId {
+    id: u64,
+}
+
 /// One answer line: labels with a ttl, or an error.
 #[derive(Deserialize)]
 struct Answer {
-    id: u64,
     #[serde(default)]
     labels: Option<Vec<AnswerLabel>>,
     #[serde(default)]
@@ -531,29 +537,16 @@ fn read_answers(
                     let _ = ready.send(Some(line));
                     continue;
                 }
-                let Ok(answer) = serde_json::from_str::<Answer>(&line) else {
+                let Ok(AnswerId { id }) = serde_json::from_str::<AnswerId>(&line) else {
                     pending.fail();
                     return;
                 };
-                let reply = match (answer.labels, answer.error) {
-                    (_, Some(_)) => Reply::Error,
-                    (Some(labels), None) => Reply::Labels(Classification {
-                        labels: labels
-                            .into_iter()
-                            .filter_map(|label| {
-                                Confidence::of_answer(&label.confidence)
-                                    .map(|confidence| (label.label, confidence))
-                            })
-                            .collect(),
-                        ttl: Duration::from_secs(answer.ttl_seconds.unwrap_or(0)),
-                    }),
-                    (None, None) => Reply::Error,
-                };
+                let reply = serde_json::from_str::<Answer>(&line).map_or(Reply::Error, reply);
                 let waiting = pending
                     .waiting
                     .lock()
                     .ok()
-                    .and_then(|mut waiting| waiting.remove(&answer.id));
+                    .and_then(|mut waiting| waiting.remove(&id));
                 // An answer to a question that already timed out has no one waiting.
                 if let Some(waiting) = waiting {
                     let _ = waiting.try_send(reply);
@@ -561,6 +554,27 @@ fn read_answers(
             }
         });
     first
+}
+
+/// The reply an answer line gives: an error for an answer with an error, with no labels, or with a
+/// label whose confidence is not `HIGH`, `MEDIUM`, or `LOW`, so a host Box cannot read an answer
+/// about reads unanswered and no answer about it is kept.
+fn reply(answer: Answer) -> Reply {
+    let (Some(labels), None) = (answer.labels, answer.error) else {
+        return Reply::Error;
+    };
+    labels
+        .into_iter()
+        .map(|label| {
+            Confidence::of_answer(&label.confidence).map(|confidence| (label.label, confidence))
+        })
+        .collect::<Option<_>>()
+        .map_or(Reply::Error, |labels| {
+            Reply::Labels(Classification {
+                labels,
+                ttl: Duration::from_secs(answer.ttl_seconds.unwrap_or(0)),
+            })
+        })
 }
 
 /// One line of at most [`MAXIMUM_LINE`] bytes without its newline, or `None` at the end of stdout,
@@ -603,6 +617,10 @@ while read -r line; do
     *slow.example*) sleep 2; printf '{"id":%s,"labels":[]}\n' "$id";;
     *error.example*) printf '{"id":%s,"error":"no answer"}\n' "$id";;
     *garbage.example*) echo 'not json'; sleep 5;;
+    *upper.example*) printf '{"id":%s,"labels":[{"label":"malware","confidence":"HIGH"}],"ttl_seconds":300}\n' "$id";;
+    *lower.example*) printf '{"id":%s,"labels":[{"label":"malware","confidence":"high"}],"ttl_seconds":300}\n' "$id";;
+    *noconf.example*) printf '{"id":%s,"labels":[{"label":"malware"}],"ttl_seconds":300}\n' "$id";;
+    *notlist.example*) printf '{"id":%s,"labels":"malware","ttl_seconds":300}\n' "$id";;
     *) printf '{"id":%s,"labels":[]}\n' "$id";;
   esac
 done
@@ -686,6 +704,28 @@ done
         assert_eq!(names, wanted, "the helper's environment is composed: {env}");
         assert!(env.lines().any(|line| line == format!("PATH={FIXED_PATH}")));
         assert_eq!(fixture.read("cwd").trim(), WORKING_DIRECTORY);
+    }
+
+    /// An answer Box cannot read past its `id`, such as a label with no confidence or one spelled
+    /// another way, fails only its own question, which reads as an error and is kept by no cache,
+    /// and the helper goes on answering.
+    #[test]
+    fn a_malformed_label_fails_only_its_question() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let upper = fixture.ask("upper.example").expect("a readable answer");
+        assert_eq!(upper.labels, [("malware".to_string(), Confidence::High)]);
+        for host in ["lower.example", "noconf.example", "notlist.example"] {
+            let answer = fixture.ask(host);
+            assert!(
+                matches!(answer, Err(Unanswered::Error)),
+                "{host}: {:?}",
+                answer.map(|classification| classification.labels)
+            );
+        }
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        assert_eq!(fixture.starts(), 1, "no malformed label ends the helper");
     }
 
     /// A helper that exits reads down for the question that ended it and for each question while

@@ -1948,8 +1948,10 @@ helper answers on its stdout. A line holds at most 64 KiB.
 
 A line that is not JSON, a line without an `id` or with an `id` that is not a whole number, and a
 line that is too long end the helper: Box stops it, every waiting question reads unanswered, and Box
-starts it again in the background. An answer with an `id` and neither `labels` nor `error` reads as
-an error. A label whose `confidence` is not `HIGH`, `MEDIUM`, or `LOW` is dropped.
+starts it again in the background. Any other answer Box cannot read reads as an error for its own
+question alone, and Box keeps no answer about that host: an answer with neither `labels` nor
+`error`, a `labels` that is not a list, and a label without a `label` or whose `confidence` is not
+`HIGH`, `MEDIUM`, or `LOW`.
 
 ### What is refused
 

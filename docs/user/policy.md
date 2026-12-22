@@ -494,9 +494,11 @@ forbid (principal, action == Box::Action::"net:connect", resource)
 unless { context.input.enrichment.threat.answered };
 ```
 
-An unanswered host carries no labels, so `block_malware` alone lets it through: with no
-`require_answer`, a helper that stops answering lets every host through. Whether an outage of the
-helper refuses a host is your rule to write, and `require_answer` is that rule.
+An unanswered host carries no labels, so `block_malware` alone lets it through. The workload can
+make a host read unanswered, not only an outage of the helper: it can connect to an IP address, keep
+more questions waiting than the helper's limit, or ask about enough names at once that a question
+passes its `timeout`. So `block_malware` alone is a list the workload can get around, and
+`require_answer` is the rule that closes it.
 
 A connection to an IP address reads `answered: false`, so `require_answer` refuses it. [A connection
 to an IP address](egress.md#a-connection-to-an-ip-address) shows how to let one address through.

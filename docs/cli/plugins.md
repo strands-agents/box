@@ -43,14 +43,17 @@ A plugin of kind `"enrichment"` names a helper program that labels each host the
 box profile create claude --with claude,bedrock,blocklist
 ```
 
-Box asks the helper about each host before your policy decides the connection, and a rule reads the answer:
+Box asks the helper about each host before your policy decides the connection, and your rules read the answer. This pair refuses a host the helper labels `malware`, and a host it gave no answer about:
 
 ```text
 forbid (principal, action == Box::Action::"net:connect", resource)
 when { context.input.enrichment.threat.labels.contains("malware") };
+
+forbid (principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered };
 ```
 
-Box asks only when a rule reads the entry. A host the helper did not answer about reads `answered: false`, so a rule that refuses it is yours to write. [An enrichment plugin](plugins-reference.md#an-enrichment-plugin) lists its keys.
+Keep the second rule. A host the helper did not answer about reads `answered: false` and has no labels, so the first rule alone lets it through, and the agent can cause that: it can connect to an IP address, or ask about more hosts at once than the helper answers in time. Box asks only when a rule reads the entry. [An enrichment plugin](plugins-reference.md#an-enrichment-plugin) lists its keys, and [Rules on an enrichment answer](../user/policy.md#rules-on-an-enrichment-answer) says when an entry reads `answered: false`.
 
 ## What is in a plugin
 
