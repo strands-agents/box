@@ -164,7 +164,7 @@ impl std::fmt::Display for SubmissionError {
     }
 }
 
-/// Dogwood 1.1.2 has no separate clock-error variant: both clock skew and exhausted timestamps
+/// The pinned Dogwood local engine has no separate clock-error variant: both clock skew and exhausted timestamps
 /// are `Rejected`. Recognize only its complete clock-skew diagnostic, including numeric bounds.
 /// Other rejections and storage errors must remain observable failures.
 fn is_clock_skew_refusal(message: &str) -> bool {
@@ -1552,11 +1552,14 @@ pub(crate) fn check_against(
     // keeps an authoring mistake from becoming a permanent hole.
     let validation = Validator::new().validate(&lowered);
     if !validation.validation_passed() {
-        let (messages, findings): (Vec<String>, Vec<Finding>) = validation
+        let found: Vec<(String, Finding)> = validation
             .validation_errors()
             .map(|error| validation_finding(&lowered, error, positions))
-            .map(|(message, finding)| (message, place(finding, source, authored)))
-            .unzip();
+            .collect();
+        let (messages, findings): (Vec<String>, Vec<Finding>) =
+            without_consequent_impossibility(found)
+                .map(|(message, finding)| (message, place(finding, source, authored)))
+                .unzip();
         let joined = messages
             .iter()
             .zip(&findings)
@@ -2071,6 +2074,27 @@ fn validation_finding(
     }
     (message, finding)
 }
+
+/// The validator's findings without an impossible-policy finding for a rule that has another one.
+fn without_consequent_impossibility(
+    found: Vec<(String, Finding)>,
+) -> impl Iterator<Item = (String, Finding)> {
+    let impossible = |message: &str| {
+        cedar_policy_id(message).is_some_and(|(_, rest)| rest.starts_with(IMPOSSIBLE_POLICY))
+    };
+    let otherwise_refused: BTreeSet<String> = found
+        .iter()
+        .filter(|(message, _)| !impossible(message))
+        .filter_map(|(message, _)| cedar_policy_id(message).map(|(id, _)| id.to_string()))
+        .collect();
+    found.into_iter().filter(move |(message, _)| {
+        !impossible(message)
+            || cedar_policy_id(message).is_none_or(|(id, _)| !otherwise_refused.contains(id))
+    })
+}
+
+/// The start of the validator's finding for a rule no request can satisfy.
+const IMPOSSIBLE_POLICY: &str = "policy is impossible";
 
 /// The Cedar policy id that a validator message names, such as `policy_0`, and the rest of it.
 fn cedar_policy_id(message: &str) -> Option<(&str, &str)> {
@@ -4156,7 +4180,7 @@ when temporal {
     }
 
     #[test]
-    #[ignore = "Dogwood 1.1.2 temporal gensyms are not stable: #59"]
+    #[ignore = "Dogwood temporal gensyms are not stable: #59"]
     fn expansion_is_stable_under_whitespace_and_keeps_each_call_distinct() {
         let expanded = |source: &str| {
             parse_policy_source(source)
@@ -4804,7 +4828,7 @@ when temporal {
 "#;
 
     #[test]
-    #[ignore = "Dogwood 1.1.2 temporal gensyms are not stable: #59"]
+    #[ignore = "Dogwood temporal gensyms are not stable: #59"]
     fn a_whitespace_only_edit_keeps_an_exhausted_macro_budget_closed() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");

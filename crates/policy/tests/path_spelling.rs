@@ -449,27 +449,22 @@ fn a_filesystem_path_rule_stays_off_an_http_request_with_the_same_path() {
 }
 
 #[test]
-fn a_cross_type_operation_comparison_loads_without_a_finding_and_never_matches() {
-    // KNOWN GAP, pinned so it cannot change silently. Cedar permits `==` across entity
-    // types, so an `fs:read` rule that compares `operation` with a `FsWriteOperation` value
-    // is statically false: it loads, raises no finding, and never matches.
+fn a_cross_type_operation_comparison_is_refused_at_load() {
+    // Cedar permits `==` across entity types, so an `fs:read` rule that compares `operation`
+    // with a `FsWriteOperation` value is statically false. Loading refuses it rather than
+    // installing a permit that never matches.
     let home = Home::new();
-    let engine = home
+    let refused = home
         .open(
             "cross-type",
             r#"@id("cross_type")
             permit(principal, action == Box::Action::"fs:read", resource)
             when { context.input.operation == Box::FsWriteOperation::"write_content" };"#,
         )
-        .expect("KNOWN GAP: a cross-type comparison loads");
+        .expect_err("a rule that can never match is refused");
     assert!(
-        engine.warnings().is_empty(),
-        "KNOWN GAP: no finding names the comparison; got {:?}",
-        engine.warnings()
-    );
-    assert!(
-        !reads(&engine, &home.approved("project/notes.md")),
-        "the permit the author believes exists matches no read"
+        format!("{refused:?}").contains("policy is impossible"),
+        "the refusal says the rule can never match: {refused:?}"
     );
 }
 

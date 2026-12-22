@@ -38,6 +38,21 @@ fn unknown_action_aborts_startup() {
         matches!(e, PolicyError::UnknownAction(_)),
         "expected UnknownAction, got {e:?}"
     );
+    assert!(
+        !e.to_string().contains("policy is impossible"),
+        "the typo is the whole refusal, not also an impossible rule: {e}"
+    );
+}
+
+#[test]
+fn an_impossible_rule_with_no_other_error_is_refused() {
+    let e = expect_load_error(
+        r#"permit(principal, action == Box::Action::"fs:read", resource) when { false };"#,
+    );
+    assert!(
+        e.to_string().contains("policy is impossible"),
+        "an impossible rule alone is still refused: {e}"
+    );
 }
 
 #[test]

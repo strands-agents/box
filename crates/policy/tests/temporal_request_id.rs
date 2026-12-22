@@ -507,7 +507,7 @@ when temporal { formerly within 3600s (
 fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    // The engine is 1.1.2; only the captured event fields or action vocabulary are old.
+    // The engine is current; only the captured event fields or action vocabulary are old.
     // Initialize its history generation on an empty store before installing that historical fixture.
     drop(PolicyEngine::open(Vec::new(), &path).expect("current history generation recorded"));
 
