@@ -1054,7 +1054,7 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
   that folder. A link listed next to its own file is refused as granted twice.
 - A link inside a credential store, such as `~/.ssh/config`, is refused. Name the file itself.
 - The links in between, such as `/etc/alternatives/cc`, and the folders that hold them are not
-  granted.
+  granted. On macOS, a program can still test that the folder of each link exists.
 - A link to a directory, and a link in `write`, `write_file`, `exec`, `list` or `metadata`, is still
   refused.
 - The disclosure shows the entry as `read_file   /usr/bin/cc -> /usr/bin/gcc`.

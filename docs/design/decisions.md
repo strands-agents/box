@@ -490,10 +490,11 @@ the file the link resolves to, and the box also shows that file at the link's na
 program runs a helper by the name `PATH` finds. Granting only the target left that name missing,
 so cargo failed with `linker 'cc' not found` on Linux. The links in between, such as
 `/etc/alternatives/cc`, are not granted: Linux binds the file at the named path, and macOS allows
-reading the metadata of each link on the way, linked folders included. For a linked folder below
-the link's own folder, such as `current` in `helper -> current/file`, the path asked for through it,
-`current/file`, is granted the same way, because macOS tests that path's existence before it
-follows `current`. A linked folder anywhere else, such as `current` in
+reading the metadata of each link on the way, linked folders included. macOS also shows that the
+folder of each link exists, because a target such as `../lib/cli` leads the lookup back through it.
+For a linked folder below the link's own folder, such as `current` in `helper -> current/file`, the
+path asked for through it, `current/file`, is granted the same way, because macOS tests that path's
+existence before it follows `current`. A linked folder anywhere else, such as `current` in
 `~/.local/bin/java -> ~/.sdkman/candidates/java/current/bin/java` or `/tmp` in a link to
 `/tmp/build/out`, gets no such path, so on macOS the link's own name may still fail to open. The grant is built from one lookup of the link, compared
 with the file the run approved, so a hop swapped after the spawn check is refused rather than
