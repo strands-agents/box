@@ -42,7 +42,7 @@ pub(crate) fn prepare_mount_inspection() -> std::io::Result<()> {
 /// by a path Box does not choose and the refusal is the only thing that bounds it.
 pub(crate) const BROKER_SOCKET_PATH_LIMIT: usize = 103;
 
-/// The workload's `PATH`, executed and never read.
+/// The workload's `PATH`, executed; macOS never reads its aliases, and Linux leaves them readable.
 const BIN_DIRECTORY: &str = "bin";
 
 /// Where the shim binds the socket the workload connects to.
