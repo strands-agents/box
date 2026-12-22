@@ -213,7 +213,6 @@ fn a_connect_socket_and_the_runtime_devices_are_usable_on_read_only_mounts() {
         .allow(Path::new("/dev/null"), Operation::Write, Scope::File)
         .unwrap();
     let view = MountView::plan(&config).unwrap();
-    let staged = |path: &Path| root.join(path.strip_prefix("/").unwrap());
     let mount_flags = |path: &Path| {
         let path = path_to_c(path).unwrap();
         let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -233,7 +232,8 @@ fn a_connect_socket_and_the_runtime_devices_are_usable_on_read_only_mounts() {
         {
             view.establish(entry, &root).unwrap();
         }
-        let socket = staged(&socket.canonicalize().unwrap());
+        nested_grants::enter_staged_root(&root);
+        let socket = socket.canonicalize().unwrap();
         std::os::unix::net::UnixStream::connect(&socket).unwrap();
         // Setting the mode and times the socket already has changes nothing where it is permitted.
         let metadata = std::fs::metadata(&socket).unwrap();
@@ -259,11 +259,11 @@ fn a_connect_socket_and_the_runtime_devices_are_usable_on_read_only_mounts() {
         // The host's device nodes are read and written, and their metadata is left alone: the
         // read-only mount is what refuses a change to it.
         for device in DEVICE_NODES {
-            let device = staged(Path::new(device));
-            std::fs::write(&device, b"discarded").unwrap();
+            let device = Path::new(device);
+            std::fs::write(device, b"discarded").unwrap();
             let mut byte = [0_u8; 1];
-            std::io::Read::read(&mut std::fs::File::open(&device).unwrap(), &mut byte).unwrap();
-            let flags = mount_flags(&device);
+            std::io::Read::read(&mut std::fs::File::open(device).unwrap(), &mut byte).unwrap();
+            let flags = mount_flags(device);
             assert_ne!(flags & libc::ST_RDONLY, 0, "{}", device.display());
             assert_eq!(flags & libc::ST_NODEV, 0, "{}", device.display());
         }
