@@ -117,9 +117,7 @@ async fn open(egress: &EgressRouting, authority: &str) -> io::Result<hyper::upgr
         proxy.host_str().unwrap_or("127.0.0.1"),
         proxy.port_or_known_default().unwrap_or(80)
     );
-    let stream = TcpStream::connect(address)
-        .await
-        .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error))?;
+    let stream = dial_gateway(&address).await?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(refused_connection)?;
@@ -156,6 +154,36 @@ async fn open(egress: &EgressRouting, authority: &str) -> io::Result<hyper::upgr
     ))
 }
 
+/// Connect to the gateway at `address` within its bound, with Nagle's algorithm off.
+async fn dial_gateway(address: &str) -> io::Result<TcpStream> {
+    connect_gateway(address, TcpStream::connect(address)).await
+}
+
+/// Await `connect` to the gateway at `address` within its bound, as a refused connection on any
+/// failure.
+async fn connect_gateway(
+    address: &str,
+    connect: impl std::future::Future<Output = io::Result<TcpStream>>,
+) -> io::Result<TcpStream> {
+    let bound = super::GATEWAY_DIAL_BOUND;
+    let stream = match tokio::time::timeout(bound, connect).await {
+        Ok(connected) => {
+            connected.map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error))?
+        }
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!(
+                    "the egress gateway at {address} did not accept a connection within {bound:?}"
+                ),
+            ));
+        }
+    };
+    // Best-effort: small CONNECT and TLS writes otherwise wait for acknowledgements.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// The `Basic` credentials a URL's user information names, as an HTTP client sends them.
 fn basic_credentials(url: &url::Url) -> Option<String> {
     use base64::Engine as _;
@@ -179,4 +207,38 @@ fn basic_credentials(url: &url::Url) -> Option<String> {
 
 fn refused_connection(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connect the gateway never answers, as to a listener whose backlog is full, fails at the
+    /// bound instead of waiting for the kernel's connect timeout.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_gateway_connect_fails_at_its_bound() {
+        let start = tokio::time::Instant::now();
+        let unanswered = connect_gateway("127.0.0.1:9", std::future::pending());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(60), unanswered)
+            .await
+            .expect("the connect ends at its own bound, not the test's")
+            .expect_err("a connect that never completes is refused");
+        assert_eq!(start.elapsed(), super::super::GATEWAY_DIAL_BOUND);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(
+            error.to_string().contains("did not accept a connection"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_connection_has_tcp_nodelay_set() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stream = dial_gateway(&address).await.unwrap();
+        assert!(
+            stream.nodelay().unwrap(),
+            "Nagle's algorithm is off on the tunnel's gateway socket"
+        );
+    }
 }

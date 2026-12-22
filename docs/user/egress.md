@@ -675,6 +675,8 @@ re-routes to one:
 
 A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
 the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
+The gateway gives each address of a host three seconds to accept the connection, and all of them
+ten seconds together.
 When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
 box prints the resolver's error on stderr:
 `strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.

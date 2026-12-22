@@ -1,9 +1,10 @@
 //! The accept loop and per-connection handler.
 
 use std::io;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::audit::RequestId;
 
@@ -302,7 +303,67 @@ fn open_upstream(
     pinned: &PinnedDestination,
     correlation: &RequestId,
 ) -> std::result::Result<TcpStream, OpenUpstreamError> {
+    let budget = DialBudget::for_upstream(Instant::now());
+    open_upstream_within(state, connect, pinned, correlation, &budget, dial_upstream)
+}
+
+/// The time all of one request's dials to its pinned addresses may take together.
+// Without it, an address that drops SYNs holds the gateway thread, the connection slot, and the
+// workload's request for the kernel's connect timeout, often over two minutes per address.
+const UPSTREAM_DIAL_BUDGET: Duration = Duration::from_secs(10);
+
+/// The time one pinned address may take to accept its dial.
+// It covers a first SYN and the kernel's retransmission after one second, with time for a slow
+// path to answer, and leaves the budget room to fall back past three addresses that do not answer.
+const UPSTREAM_DIAL_BOUND: Duration = Duration::from_secs(3);
+
+/// The deadline one request's upstream dials share, and the bound on each.
+struct DialBudget {
+    deadline: Instant,
+    bound: Duration,
+}
+
+impl DialBudget {
+    /// A budget of `total` from `now`, with each dial bounded by `bound`.
+    fn starting(now: Instant, total: Duration, bound: Duration) -> Self {
+        Self {
+            deadline: now + total,
+            bound,
+        }
+    }
+
+    /// The budget of one request's upstream dials, starting at `now`.
+    fn for_upstream(now: Instant) -> Self {
+        Self::starting(now, UPSTREAM_DIAL_BUDGET, UPSTREAM_DIAL_BOUND)
+    }
+
+    /// The bound for a dial at `now`, never zero, or `None` once the budget is spent.
+    fn next_dial(&self, now: Instant) -> Option<Duration> {
+        let left = self.deadline.saturating_duration_since(now);
+        (!left.is_zero()).then(|| left.min(self.bound))
+    }
+}
+
+/// Dial `address` within `bound`, which `TcpStream::connect_timeout` refuses when zero.
+fn dial_upstream(address: SocketAddr, bound: Duration) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&address, bound)
+}
+
+/// Decide and dial each pinned address in order while `budget` lasts, dialing through `dial`.
+fn open_upstream_within(
+    state: &SharedState,
+    connect: &ConnectRequest,
+    pinned: &PinnedDestination,
+    correlation: &RequestId,
+    budget: &DialBudget,
+    mut dial: impl FnMut(SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> std::result::Result<TcpStream, OpenUpstreamError> {
     for address in pinned.pinned_addrs() {
+        // Checked before the address is decided, so a spent budget claims no permit it cannot
+        // record an outcome for, and the addresses left are neither decided nor dialed.
+        let Some(bound) = budget.next_dial(Instant::now()) else {
+            break;
+        };
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
         // service and holds a second connection slot. Decided before policy, so no permit can open
@@ -370,7 +431,7 @@ fn open_upstream(
             correlation.clone(),
         );
 
-        let upstream = match TcpStream::connect(address) {
+        let upstream = match dial(address, bound) {
             Ok(upstream) => upstream,
             Err(error) => {
                 permit
@@ -843,6 +904,161 @@ mod tests {
         assert!(
             upstream.nodelay().unwrap(),
             "Nagle's algorithm is off on the upstream socket"
+        );
+    }
+
+    /// The bound on each dial is the per-address bound while the budget lasts, then the time left,
+    /// and never zero, which `TcpStream::connect_timeout` would refuse.
+    #[test]
+    fn a_dial_budget_bounds_each_dial_by_the_time_left() {
+        let start = Instant::now();
+        let budget = DialBudget::starting(start, Duration::from_secs(10), Duration::from_secs(3));
+        assert_eq!(budget.next_dial(start), Some(Duration::from_secs(3)));
+        assert_eq!(
+            budget.next_dial(start + Duration::from_secs(8)),
+            Some(Duration::from_secs(2)),
+            "a dial late in the budget gets only the time left"
+        );
+        assert_eq!(
+            budget.next_dial(start + Duration::from_secs(10) - Duration::from_nanos(1)),
+            Some(Duration::from_nanos(1))
+        );
+        assert_eq!(budget.next_dial(start + Duration::from_secs(10)), None);
+        assert_eq!(budget.next_dial(start + Duration::from_secs(11)), None);
+    }
+
+    /// A request's upstream dials get the three seconds each and ten together that the egress
+    /// design page states.
+    #[test]
+    fn an_upstream_budget_is_three_seconds_a_dial_and_ten_in_all() {
+        let start = Instant::now();
+        let budget = DialBudget::for_upstream(start);
+        assert_eq!(budget.next_dial(start), Some(Duration::from_secs(3)));
+        assert_eq!(
+            budget.next_dial(start + Duration::from_secs(9)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(budget.next_dial(start + Duration::from_secs(10)), None);
+    }
+
+    /// The upstream dial honours its bound: `connect_timeout` refuses a zero bound, where an
+    /// unbounded `connect` would ignore the bound and connect.
+    #[test]
+    fn an_upstream_dial_is_bounded_by_its_argument() {
+        let origin = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let error = dial_upstream(origin.addr, Duration::ZERO)
+            .expect_err("a zero bound is refused, not dialed without a bound");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        dial_upstream(origin.addr, Duration::from_secs(2)).expect("a live origin connects");
+    }
+
+    /// Pinned addresses that each hold their dial to its bound, as one that drops SYNs does, end
+    /// the request when the budget is spent: the dials add up to the budget, not past it, and an
+    /// address left when it runs out is neither decided nor dialed.
+    #[test]
+    fn unanswered_dials_cannot_add_up_past_the_request_budget() {
+        let (total, bound) = (Duration::from_millis(300), Duration::from_millis(200));
+        let policy = AddressPolicy::permit_all();
+        let shared = state(policy.clone());
+        let port = 9;
+        let ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST); 3];
+        let pinned = PinnedDestination::from_ips(port, ips);
+        let mut bounds = Vec::new();
+        let start = Instant::now();
+        let budget = DialBudget::starting(start, total, bound);
+        let result = open_upstream_within(
+            &shared,
+            &connect_to("silent.test", port),
+            &pinned,
+            &RequestId::new("test"),
+            &budget,
+            |_, bound| {
+                bounds.push(bound);
+                std::thread::sleep(bound);
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            },
+        );
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(OpenUpstreamError::Failed)));
+        assert_eq!(bounds.len(), 2, "the third address finds the budget spent");
+        assert_eq!(
+            bounds[0], bound,
+            "the first dial gets the per-address bound"
+        );
+        assert!(
+            !bounds[1].is_zero() && bounds[1] <= total - bound,
+            "the second dial gets only the time left: {bounds:?}"
+        );
+        assert!(
+            bounds.iter().sum::<Duration>() <= total,
+            "the dials stay within the budget: {bounds:?}"
+        );
+        assert_eq!(
+            policy.seen().len(),
+            2,
+            "no permit is claimed past the budget"
+        );
+        assert!(
+            elapsed < total + Duration::from_secs(1),
+            "the request ends near its budget, after {elapsed:?}"
+        );
+    }
+
+    /// A loopback listener that never accepts, with its backlog filled so the kernel drops each
+    /// further SYN, as a destination that drops SYNs does; the queued sockets must outlive it.
+    #[cfg(target_os = "linux")]
+    fn unanswering_listener() -> (TcpListener, Vec<TcpStream>) {
+        let listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while queued.len() < 4096 {
+            match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                Ok(stream) => queued.push(stream),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return (listener, queued),
+                Err(error) => panic!("required setup: filling the backlog of {address}: {error}"),
+            }
+        }
+        panic!(
+            "required setup: {address} accepted {} connections without dropping one",
+            queued.len()
+        );
+    }
+
+    /// Through the production dial, an address that drops SYNs gives way at its three-second bound
+    /// to the next pinned address, where an unbounded dial would wait for the kernel's connect
+    /// timeout, often over two minutes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_address_that_drops_the_dial_gives_way_to_the_next_at_its_bound() {
+        let (silent, _queued) = unanswering_listener();
+        let port = silent.local_addr().unwrap().port();
+        let live = second_loopback_recorder(port);
+        let pinned = PinnedDestination::from_ips(
+            port,
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST), live.addr.ip()],
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let shared = state(AddressPolicy::permit_all());
+            let start = Instant::now();
+            let peer = open_upstream(
+                &shared,
+                &connect_to("silent.test", port),
+                &pinned,
+                &RequestId::new("test"),
+            )
+            .map(|upstream| upstream.peer_addr().unwrap());
+            let _ = done.send((peer.ok(), start.elapsed()));
+        });
+        let (peer, elapsed) = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the dial to the silent address is still waiting after 20 s");
+        assert_eq!(peer, Some(live.addr), "the next address answers");
+        assert!(
+            elapsed >= UPSTREAM_DIAL_BOUND - Duration::from_millis(100)
+                && elapsed < UPSTREAM_DIAL_BOUND + Duration::from_secs(2),
+            "the silent address held the dial for {elapsed:?}"
         );
     }
 
