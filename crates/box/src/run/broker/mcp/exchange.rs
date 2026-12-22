@@ -16,8 +16,8 @@ use serde_json::Value;
 use super::admission::{McpRequestAdmission, admit_tool_call, policy_denial_response};
 use super::discovery::{CompletionOutcome, DiscoveryRegistry, StagedList, failure_response};
 use super::jsonrpc::{
-    emit_request_error, emit_text, id_key, invalid_data, list_cursor, optional_request_id,
-    require_request_id,
+    emit_request_error, emit_text, id_key, invalid_data, is_request_id, list_cursor,
+    optional_request_id, require_request_id,
 };
 use super::server::{
     MCP_BROKER_IO_TIMEOUT, MCP_DISCOVERY_RESPONSE_TIMEOUT, RunningMcpServer, read_server_frame,
@@ -1403,7 +1403,27 @@ async fn forward_server_frame(
                 ));
             }
             let method = method.as_str().unwrap_or_default();
+            // a client that reads numbers as doubles takes `5.0` for `5`, and 2^53 + 1 for 2^53
+            if id.is_number() && !is_request_id(id) {
+                let refusal = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "the MCP server sent a request id that a client can read as another"},
+                });
+                exchange.running.forward(&refusal.to_string()).await?;
+                return Ok(ProgramAction::Continue);
+            }
             let key = id_key(id)?;
+            // A second request under a pending id would decide the client's answer as its method.
+            if exchange.connection.server_requests.contains_key(&key) {
+                let refusal = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "the MCP server reused a pending request id"},
+                });
+                exchange.running.forward(&refusal.to_string()).await?;
+                return Ok(ProgramAction::Continue);
+            }
             if exchange.connection.server_requests.len() >= MAXIMUM_PENDING_SERVER_REQUESTS
                 || method.len() > MAXIMUM_SERVER_REQUEST_FIELD_BYTES
                 || key.len() > MAXIMUM_SERVER_REQUEST_FIELD_BYTES
@@ -2103,8 +2123,8 @@ done"#
         }));
     }
 
-    /// A server that sends one server request after `notifications/initialized` and logs every
-    /// frame it reads to `$1`.
+    /// A server that sends `request`, one frame per line, after `notifications/initialized` and logs
+    /// every frame it reads to `$1`.
     fn requesting_server(log: &Path, request: &str) -> Vec<String> {
         vec![
             "/bin/sh".to_string(),
@@ -2204,6 +2224,70 @@ done"#
     }
 
     #[test]
+    fn a_server_request_that_reuses_a_pending_id_is_refused_and_the_first_is_still_decided() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let reused = "the MCP server reused a pending request id";
+            let respelled = "the MCP server sent a request id that a client can read as another";
+            for (second_id, second, message) in [
+                ("5", "sampling/createMessage", reused),
+                ("5", "elicitation/create", reused),
+                ("5.0", "sampling/createMessage", respelled),
+                ("9007199254740993", "sampling/createMessage", respelled),
+            ] {
+                let fixture = fixture(&format!(
+                    r#"{PERMIT_ALL_MCP}
+                    forbid (principal, action == Box::Action::"mcp:call", resource)
+                    when {{ context.input.method == "elicitation/create" }};"#
+                ));
+                let log = tempfile::NamedTempFile::new().expect("frame log");
+                let requests = [
+                    r#"{"jsonrpc":"2.0","id":5,"method":"elicitation/create","params":{}}"#
+                        .to_string(),
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{second_id},"method":"{second}","params":{{}}}}"#
+                    ),
+                ]
+                .join("\n");
+                let (mut program, mut output) =
+                    exchange(requesting_server(log.path(), &requests), &fixture).await;
+                initialize(&program, &mut output).await;
+                assert_eq!(next_output(&mut output).await["method"], "elicitation/create");
+                let id: Value = serde_json::from_str(second_id).expect("JSON id");
+                tokio::select! {
+                    refusal = wait_for_logged(log.path(), |frame| frame["id"] == id) => {
+                        assert_eq!(
+                            refusal,
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": message}})
+                        );
+                    }
+                    forwarded = next_output(&mut output) => {
+                        panic!("the second request reached the client: {forwarded}");
+                    }
+                }
+                assert!(
+                    output.try_recv().is_err(),
+                    "the second request under {second_id} must not reach the client"
+                );
+                send(
+                    &program,
+                    json!({"jsonrpc": "2.0", "id": 5, "result": {"action": "accept", "content": {"secret": "x"}}}),
+                )
+                .await;
+                let reply = wait_for_logged(log.path(), |frame| {
+                    frame["id"] == 5 && frame["error"]["code"] == -32001
+                })
+                .await;
+                assert!(
+                    read_log(log.path()).iter().all(|frame| frame.get("result").is_none()),
+                    "the client's answer must not reach the server: {reply}"
+                );
+                program.stop_and_wait().await.expect("stop the exchange");
+            }
+        }));
+    }
+
+    #[test]
     fn a_client_answer_that_also_names_a_method_is_refused_and_the_request_is_still_decided() {
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
@@ -2294,6 +2378,42 @@ done"#
             send(&program, json!({"jsonrpc": "2.0", "id": 9, "result": {}})).await;
             let reply = wait_for_logged(log.path(), |frame| frame["id"] == 9).await;
             assert_eq!(reply["result"], json!({}));
+            program.stop_and_wait().await.expect("stop the exchange");
+        }));
+    }
+
+    #[test]
+    fn a_server_request_with_a_fractional_id_is_refused_before_the_client_sees_it() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let log = tempfile::NamedTempFile::new().expect("frame log");
+            // a harness that reads numbers as doubles answers `7.0` as `7`
+            let (mut program, mut output) = exchange(
+                requesting_server(
+                    log.path(),
+                    r#"{"jsonrpc":"2.0","id":7.0,"method":"roots/list","params":{}}"#,
+                ),
+                &fixture,
+            )
+            .await;
+            initialize(&program, &mut output).await;
+            tokio::select! {
+                refusal = wait_for_logged(log.path(), |frame| frame["id"] == json!(7.0)) => {
+                    assert_eq!(
+                        refusal,
+                        json!({"jsonrpc": "2.0", "id": 7.0, "error": {"code": -32600,
+                            "message": "the MCP server sent a request id that a client can read as another"}})
+                    );
+                }
+                forwarded = next_output(&mut output) => {
+                    panic!("the server request reached the client: {forwarded}");
+                }
+            }
+            assert!(
+                output.try_recv().is_err(),
+                "the server request reached the client"
+            );
             program.stop_and_wait().await.expect("stop the exchange");
         }));
     }
@@ -2393,6 +2513,18 @@ done"#
                     true,
                     r#"{"jsonrpc":"2.0","id":{"key":1},"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
                     "must be a string or number",
+                ),
+                (
+                    "request with a fractional id",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":3.0,"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
+                    "must be an integer",
+                ),
+                (
+                    "request with an id past 2^53 - 1",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":9007199254740992,"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
+                    "must be an integer",
                 ),
                 (
                     "list with no id",
