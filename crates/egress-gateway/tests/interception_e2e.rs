@@ -1702,6 +1702,70 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
+/// An upstream that echoes the request line it received, as a redirect target and in its body.
+fn request_line_echo_upstream(host: &str) -> TlsUpstream {
+    TlsUpstream::start_custom(host, |tls, request| {
+        use std::io::Write as _;
+        let target = request
+            .raw
+            .split(' ')
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let body = format!("{{\"url\":\"{target}\"}}");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nLocation: {target}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    })
+}
+
+/// A query-parameter secret goes upstream percent-encoded, so an upstream that echoes the request
+/// URL returns the encoded spelling; it reaches the workload redacted in a header and the body.
+#[test]
+fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
+    let host = "api.query-echo.test";
+    let secret = "q+secret/with=chars";
+    let upstream = request_line_echo_upstream(host);
+    let port = upstream.port();
+    let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+        RouteSpec::opaque(
+            pat(host, port),
+            env_locator(secret),
+            InjectMode::query_param("api_key").expect("a valid query placement"),
+        ),
+    ))
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = Arc::new(opened.into_vault());
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+    let response = client.read_response();
+
+    let seen = upstream.last_request().raw;
+    assert!(
+        seen.contains("api_key=q%2Bsecret%2Fwith%3Dchars"),
+        "the upstream receives the encoded secret: {seen:?}"
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert!(
+        !response.contains("q%2Bsecret%2Fwith%3Dchars") && !response.contains(secret),
+        "the echoed secret must be redacted: {response:?}"
+    );
+    assert!(
+        response.contains("Location: /v1/echo?api_key=[REDACTED]")
+            && response.contains("{\"url\":\"/v1/echo?api_key=[REDACTED]\"}"),
+        "{response:?}"
+    );
+}
+
 /// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
 /// the text the second starts with.
 const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";

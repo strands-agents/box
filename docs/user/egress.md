@@ -93,6 +93,11 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+with the hex digits in uppercase or in lowercase, because the request carries it encoded. It does
+not match a credential that a server encodes in only some places, encodes twice, writes with a
+space as `+`, or writes with uppercase and lowercase hex digits mixed in one value.
+
 ## Several credentials on one route
 
 An API that takes two keys on one request gets one route with a `credential` table. Each entry is
