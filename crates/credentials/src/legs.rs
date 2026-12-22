@@ -356,14 +356,32 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
         // request URL carries the encoded spelling, not the literal one. The request writes
         // uppercase `%XX`; an upstream can also normalise it to lowercase, so scan both when they
         // differ. A secret made only of unreserved bytes encodes to the literal already listed.
+        // An upstream that rebuilds the query as an HTML form writes a space as `+` instead.
         for upper in [true, false] {
-            let encoded = percent_encoded(secret, upper);
-            if !forms.iter().any(|known| known.as_str() == encoded.as_str()) {
-                forms.push(encoded);
+            for encoded in [percent_encoded(secret, upper), form_encoded(secret, upper)] {
+                if !forms.iter().any(|known| known.as_str() == encoded.as_str()) {
+                    forms.push(encoded);
+                }
             }
         }
     }
     forms
+}
+
+/// `value` as `application/x-www-form-urlencoded` writes it: percent-encoded, with a space as `+`.
+fn form_encoded(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for &byte in value.as_bytes() {
+        if byte == b' ' {
+            out.push('+');
+        } else if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            push_hex(&mut out, byte, upper);
+        }
+    }
+    out
 }
 
 /// Whether the request holds any value where `location` reads the phantom, counting a query key
@@ -652,6 +670,30 @@ mod tests {
             .map(|form| form.to_string())
             .collect();
         assert_eq!(forms, ["unreserved_9.~-value"]);
+    }
+
+    /// A `QueryParam` secret holding a space is also listed with the space as `+`, in both hex
+    /// cases, after the `%20` spellings; a literal `+` still encodes as `%2B`.
+    #[test]
+    fn query_param_wire_forms_include_a_space_written_as_plus() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let forms: Vec<String> = wire_forms(&inject, "a b+c/d")
+            .iter()
+            .map(|form| form.to_string())
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "a b+c/d",
+                "a%20b%2Bc%2Fd",
+                "a+b%2Bc%2Fd",
+                "a%20b%2bc%2fd",
+                "a+b%2bc%2fd",
+            ]
+        );
+        // Without a space, the `+` spelling equals the `%20` one and is listed once.
+        let forms = wire_forms(&inject, "q+secret/with=chars");
+        assert_eq!(forms.len(), 3);
     }
 
     /// Every credential is scanned as text in any response, and as percent-encoded text and S3 hex

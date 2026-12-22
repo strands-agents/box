@@ -1702,7 +1702,24 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
-/// An upstream that echoes the request line it received, as a redirect target and in its body.
+/// `target` with each percent-escape's hex digits in lowercase.
+fn lowercase_escapes(target: &str) -> String {
+    let mut out = String::with_capacity(target.len());
+    let mut hex_left = 0;
+    for ch in target.chars() {
+        if hex_left > 0 {
+            out.push(ch.to_ascii_lowercase());
+            hex_left -= 1;
+        } else {
+            hex_left = if ch == '%' { 2 } else { 0 };
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// An upstream that echoes the request target it received as a redirect, and in its body as
+/// received, with lowercase hex, and with each `%20` written as `+`.
 fn request_line_echo_upstream(host: &str) -> TlsUpstream {
     TlsUpstream::start_custom(host, |tls, request| {
         use std::io::Write as _;
@@ -1712,7 +1729,11 @@ fn request_line_echo_upstream(host: &str) -> TlsUpstream {
             .nth(1)
             .unwrap_or_default()
             .to_string();
-        let body = format!("{{\"url\":\"{target}\"}}");
+        let body = format!(
+            "{{\"url\":\"{target}\",\"lower\":\"{}\",\"form\":\"{}\"}}",
+            lowercase_escapes(&target),
+            target.replace("%20", "+")
+        );
         write!(
             tls,
             "HTTP/1.1 200 OK\r\nLocation: {target}\r\nContent-Type: application/json\r\n\
@@ -1725,11 +1746,13 @@ fn request_line_echo_upstream(host: &str) -> TlsUpstream {
 }
 
 /// A query-parameter secret goes upstream percent-encoded, so an upstream that echoes the request
-/// URL returns the encoded spelling; it reaches the workload redacted in a header and the body.
+/// URL returns an encoded spelling; each one the gateway knows reaches the workload redacted, in a
+/// header and the body.
 #[test]
 fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
     let host = "api.query-echo.test";
-    let secret = "q+secret/with=chars";
+    let secret = "q+secret/with=chars and space";
+    let encoded = "q%2Bsecret%2Fwith%3Dchars%20and%20space";
     let upstream = request_line_echo_upstream(host);
     let port = upstream.port();
     let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
@@ -1751,17 +1774,27 @@ fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
 
     let seen = upstream.last_request().raw;
     assert!(
-        seen.contains("api_key=q%2Bsecret%2Fwith%3Dchars"),
+        seen.contains(&format!("api_key={encoded}")),
         "the upstream receives the encoded secret: {seen:?}"
     );
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    for spelling in [
+        secret.to_string(),
+        encoded.to_string(),
+        lowercase_escapes(encoded),
+        encoded.replace("%20", "+"),
+    ] {
+        assert!(
+            !response.contains(&spelling),
+            "{spelling:?} must be redacted: {response:?}"
+        );
+    }
+    let redacted = "/v1/echo?api_key=[REDACTED]";
     assert!(
-        !response.contains("q%2Bsecret%2Fwith%3Dchars") && !response.contains(secret),
-        "the echoed secret must be redacted: {response:?}"
-    );
-    assert!(
-        response.contains("Location: /v1/echo?api_key=[REDACTED]")
-            && response.contains("{\"url\":\"/v1/echo?api_key=[REDACTED]\"}"),
+        response.contains(&format!("Location: {redacted}"))
+            && response.contains(&format!(
+                "{{\"url\":\"{redacted}\",\"lower\":\"{redacted}\",\"form\":\"{redacted}\"}}"
+            )),
         "{response:?}"
     );
 }

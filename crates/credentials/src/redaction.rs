@@ -353,6 +353,34 @@ mod tests {
         }
     }
 
+    /// A `QueryParam` secret echoed with each encoding the gateway knows, uppercase hex, lowercase
+    /// hex, and `+` for a space, is redacted whole and across every chunk split.
+    #[test]
+    fn each_encoded_spelling_of_a_query_param_secret_redacts_across_chunks() {
+        let secret = secret("pass word+1/x");
+        let inject = InjectMode::query_param("api_key").unwrap();
+        for (spelling, echoed) in [
+            ("uppercase", "pass%20word%2B1%2Fx"),
+            ("lowercase", "pass%20word%2b1%2fx"),
+            ("plus for a space", "pass+word%2B1%2Fx"),
+            ("plus for a space, lowercase", "pass+word%2b1%2fx"),
+        ] {
+            let body = format!("echo {echoed} end");
+            assert_eq!(
+                whole_body(&secret, &inject, body.as_bytes()),
+                b"echo [REDACTED] end",
+                "{spelling}"
+            );
+            for split in 0..=body.len() {
+                let mut redactor = ResponseRedactor::new(&secret, &inject);
+                let mut actual = redactor.push(&body.as_bytes()[..split]);
+                actual.extend(redactor.push(&body.as_bytes()[split..]));
+                actual.extend(redactor.finish());
+                assert_eq!(actual, b"echo [REDACTED] end", "{spelling}, split {split}");
+            }
+        }
+    }
+
     /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
     #[test]
     fn every_partition_of_a_basic_auth_body_matches_whole_body_redaction() {

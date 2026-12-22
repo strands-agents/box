@@ -94,9 +94,10 @@ replaces a short or common password wherever it appears in a response. On any ot
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
 With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
-with the hex digits in uppercase or in lowercase, because the request carries it encoded. It does
-not match a credential that a server encodes in only some places, encodes twice, writes with a
-space as `+`, or writes with uppercase and lowercase hex digits mixed in one value.
+with the hex digits in uppercase or in lowercase, and with a space written as `%20` or as `+`,
+because the request carries it encoded. It does not match a credential that a server encodes in
+only some places, encodes twice, or writes with uppercase and lowercase hex digits mixed in one
+value.
 
 ## Several credentials on one route
 
