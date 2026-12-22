@@ -495,7 +495,7 @@ fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports
         let started = Instant::now();
         let (worker, done) = gateway.drop_in_background();
         done.recv_timeout(WAIT)
-            .expect("the upstream deadline must let gateway shutdown finish");
+            .expect("shutdown must end a response that stalls after its head");
         worker.join().unwrap();
         assert!(started.elapsed() < WAIT, "shutdown exceeded its test bound");
         let outcome = recording
