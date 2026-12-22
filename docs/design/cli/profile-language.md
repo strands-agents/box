@@ -628,7 +628,10 @@ names `[agent]` and `[tool.<name>]`
 `lang::check_kind` takes `[own-server]` in an agent pack only, and `OwnServer::of` reads it
 ([the keys](../../cli/packs-reference.md#the-agents-own-server)). `compile_run` then picks the port
 and wraps the agent's command in the hidden verb `box __own-server`, which runs in the agent's
-sandbox with the agent's grants. Box Core opens the one port, as `[agent] loopback_ports`.
+sandbox with the agent's grants. Box Core opens the one port, as `[agent] loopback_ports`. For a
+command's first program, Box Core also opens the `#!` interpreters, on macOS, or names the one that
+has no grant, on Linux. That program is now `box`, so a script agent would fail with no reason, and
+`own_server::refuse_a_script` stops its run instead.
 
 `own_server::port_for` draws the port from the profile's path and the workspace, so the pair has the
 same port on each run. The run holds a UDP socket of the same number until it ends. No TCP bind

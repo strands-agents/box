@@ -1,6 +1,9 @@
 //! A pack's `[own-server]`: the agent's program also runs as the server that the agent calls.
 
+use std::path::Path;
+
 use crate::lang::{OPEN, Refusal};
+use crate::program::shebang;
 
 /// The pack table that makes the agent a client of its own server.
 pub const TABLE: &str = "own-server";
@@ -176,6 +179,19 @@ fn commands(section: &toml::Table, key: &str) -> Result<Vec<Vec<String>>, Refusa
             Ok(words)
         })
         .collect()
+}
+
+/// Refuse an agent whose program, found at `program`, is a script. `box` is the first program of its
+/// command, and only for that program does Box Core open the `#!` interpreters, on macOS, or name the
+/// one that has no grant, on Linux.
+pub(crate) fn refuse_a_script(program: &Path) -> Result<(), String> {
+    if shebang(program).is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "`[{TABLE}]` needs an agent whose program is compiled, and {} is a script",
+        program.display()
+    ))
 }
 
 /// `value`, refused when it is empty or names a placeholder: `box` copies each one as written.

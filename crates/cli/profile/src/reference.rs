@@ -408,6 +408,18 @@ fn resolve_tools(
     // After the checks that need every tool, so a script whose interpreter only `extend` brings
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
+    if resolved.own_server.is_some()
+        && let Some(program) = resolved.agent.command.first()
+    {
+        let found = match resolved.agent.env.get("PATH") {
+            _ if Path::new(program).is_absolute() => Some(PathBuf::from(program)),
+            Some(path) => crate::host::find_on(path.as_ref(), program),
+            None => sources.search(program),
+        };
+        if let Some(found) = found {
+            crate::own_server::refuse_a_script(&found).map_err(invalid)?;
+        }
+    }
     resolved.tools = tools;
     Ok((resolved, expanded.mcp_sources))
 }

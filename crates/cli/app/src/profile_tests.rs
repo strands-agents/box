@@ -9230,6 +9230,59 @@ mod on_the_host {
         assert!(!created.text().contains("[project]"), "{}", created.text());
         assert_eq!(created.profile().table.get("project"), None);
     }
+
+    /// **No run starts the server of an agent that is a script**, whether its command is a path or a
+    /// name on the agent's `PATH`, which a pack can set.
+    #[test]
+    fn a_script_with_its_own_server_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let host = FakeHost::new();
+        let program = host.home().join("bin/acme");
+        std::fs::create_dir_all(program.parent().expect("a parent")).expect("a folder");
+        let other = host.home().join("other");
+        std::fs::create_dir_all(&other).expect("a folder");
+        let write = |program: &Path, content: &str| {
+            std::fs::write(program, content).expect("the agent's program");
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
+                .expect("a program");
+        };
+        let start = |command: &str, content: &str, env: &str| {
+            write(&program, content);
+            operator_pack(
+                &host,
+                "acme",
+                &format!(
+                    "[run]\ncommand = [\"{command}\"]\n\
+                     [own-server]\narguments = [\"serve\"]\nport-flag = \"--port\"\n\
+                     ready-key = \"url\"\nclient-flag = \"--server\"\n\
+                     password-variable = \"ACME_PASSWORD\"\n{env}"
+                ),
+            );
+            let launcher = host.launcher().search_path(program.with_file_name(""));
+            let started = launcher.prepare("acme", &host.project(), None);
+            started.map(drop).map_err(|refused| refused.to_string())
+        };
+        let profile = host.home().join(".strands/box/profiles/acme/profile.toml");
+        std::fs::create_dir_all(profile.parent().expect("a parent")).expect("a folder");
+        std::fs::write(profile, "packs = [\"acme\"]\n").expect("a profile");
+        let path = program.display().to_string();
+        for command in [path.as_str(), "acme"] {
+            let refused = start(command, "#!/bin/bash\n", "").expect_err("a script");
+            assert!(
+                refused.ends_with(&format!(
+                    "`[own-server]` needs an agent whose program is compiled, and {path} is a script"
+                )),
+                "{refused}"
+            );
+        }
+        assert_eq!(start(&path, "a compiled program", ""), Ok(()));
+        let env = format!("[env]\nPATH = \"{}\"\n", other.display());
+        write(&other.join("acme"), "a compiled program");
+        assert_eq!(start("acme", "#!/bin/bash\n", &env), Ok(()));
+        write(&other.join("acme"), "#!/bin/bash\n");
+        let refused = start("acme", "a compiled program", &env).expect_err("a script");
+        assert!(refused.contains("other/acme is a script"), "{refused}");
+    }
 }
 
 #[test]

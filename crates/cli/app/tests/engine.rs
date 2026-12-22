@@ -1216,29 +1216,22 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
     assert_eq!(stdout(&output), "saved|typed\n");
 }
 
-/// The program of an agent that is a client of its own server: `served serve --port <port>` is the
-/// server, and `served --server <url> ...` prints what the client got.
-const SERVED: &str = r#"#!/bin/bash
-if [ "$1" = serve ]; then
-  printf '{"url":"http://127.0.0.1:%s"}\n' "$3"
-  while read -r _; do :; done
-  exit 0
-fi
-echo "$* ${#AGENT_PASSWORD}"
-exit 7
-"#;
-
 /// **An agent whose pack has `[own-server]` starts after its server, inside the box**, with the server's
-/// URL and a password. The URL's port is the one that Box Core opens, and a later run has it again.
+/// URL and a password. The URL's port is the one that Box Core opens, and a later run has it again. The
+/// agent is `awk`, a compiled program on every host: its server is a script that `awk` reads, and its
+/// client gets the URL as its field separator.
 #[test]
 fn an_agent_starts_after_its_own_server_on_its_profiles_port() {
-    use std::os::unix::fs::PermissionsExt as _;
     let scene = Scene::new();
-    let bin = scene.home().join("bin");
-    std::fs::create_dir(&bin).expect("a folder of programs");
-    std::fs::write(bin.join("served"), SERVED).expect("the agent's program");
-    std::fs::set_permissions(bin.join("served"), std::fs::Permissions::from_mode(0o755))
-        .expect("a program");
+    std::fs::write(
+        scene.workspace().join("serve.awk"),
+        r#"BEGIN {
+  printf "{\"url\":\"http://127.0.0.1:%s\"}\n", ARGV[3]
+  fflush()
+  while ((getline line < "-") > 0) {}
+}"#,
+    )
+    .expect("the server");
     scene.pack(
         "served",
         r#"
@@ -1249,32 +1242,29 @@ kind = "agent"
 
 [inputs.served.path]
 type = "program"
-program = "served"
-search = ["${{ home }}/bin"]
+program = "awk"
+search = ["/usr/bin"]
 
 [run]
 command = ["${{ inputs.served.path }}"]
 
 [own-server]
-arguments = ["serve"]
+arguments = ["-f", "serve.awk", "serve"]
 port-flag = "--port"
 ready-key = "url"
-client-flag = "--server"
+client-flag = "-F"
 password-variable = "AGENT_PASSWORD"
 
 [env]
 PATH = "/usr/bin:/bin"
 TMPDIR = "${{ workspace }}"
-
-[filesystem]
-read_file = ["${{ inputs.served.path }}"]
-exec = ["/bin/bash"]
 "#,
     );
+    let client = r#"BEGIN { print FS, length(ENVIRON["AGENT_PASSWORD"]); exit 7 }"#;
     scene.profile("served", "packs = [\"served\"]", PROBE_POLICY);
     for _ in 0..2 {
         let output = scene
-            .command(&scene.workspace(), "served", &["hi"])
+            .command(&scene.workspace(), "served", &[client])
             .output()
             .expect("box runs");
         assert_eq!(output.status.code(), Some(7), "{output:?}");
@@ -1289,10 +1279,7 @@ exec = ["/bin/bash"]
             .collect();
         assert_eq!(ports.len(), 1, "each run has the profile's port: {ports:?}");
         let port = ports.first().expect("a port").replace(['[', ']'], "");
-        assert_eq!(
-            stdout(&output),
-            format!("--server http://127.0.0.1:{port} hi 43\n")
-        );
+        assert_eq!(stdout(&output), format!("http://127.0.0.1:{port} 43\n"));
     }
 }
 
