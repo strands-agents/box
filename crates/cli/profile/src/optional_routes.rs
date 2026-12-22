@@ -327,11 +327,20 @@ fn overlap(one: &str, other: &str, whole_host: bool) -> bool {
     let same_port = port == other_port
         || (port.is_none() && web(&other_port))
         || (other_port.is_none() && web(&port));
-    let same_path = path.starts_with(&other_path)
-        || other_path.starts_with(&path)
-        || path.starts_with('*')
-        || other_path.starts_with('*');
+    let same_path = match (path.strip_prefix('*'), other_path.strip_prefix('*')) {
+        (None, None) => takes(&path, &other_path) || takes(&other_path, &path),
+        (Some(end), Some(other_end)) => end.ends_with(other_end) || other_end.ends_with(end),
+        _ => true,
+    };
     same_host && (whole_host || (same_port && same_path))
+}
+
+/// Whether the path `prefix` takes each path that starts with `path`: it ends where a part of
+/// `path` ends, so `v1` takes `v1/chat` and not `v1beta`.
+fn takes(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| {
+        prefix.is_empty() || prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')
+    })
 }
 
 /// Whether `port` is one that a destination with no port names.
@@ -344,7 +353,8 @@ fn parts(destination: &str) -> (String, Option<String>, String) {
     let (host, port) = crate::compile::authority(destination);
     let path = destination.split_once('/').map_or("", |(_, path)| path);
     let port = port.map(str::to_string);
-    (host.to_ascii_lowercase(), port, path.to_string())
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (host, port, path.to_string())
 }
 
 /// Whether `wide` names each request that `narrow` names. A pattern in `wide` counts for nothing,
@@ -352,7 +362,7 @@ fn parts(destination: &str) -> (String, Option<String>, String) {
 fn holds(wide: &str, narrow: &str) -> bool {
     let ((host, port, path), narrow) = (parts(wide), parts(narrow));
     let same_port = port == narrow.1 || (port.is_none() && web(&narrow.1));
-    host == narrow.0 && same_port && narrow.2.starts_with(&path)
+    host == narrow.0 && same_port && takes(&path, &narrow.2)
 }
 
 /// Each variable that holds the stand-in of a secret of `entry`.

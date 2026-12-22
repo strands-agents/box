@@ -1327,10 +1327,62 @@ fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present
     }
 }
 
-/// An optional route gives way to each entry that Box Core would refuse beside it: an MCP server on
-/// its host, a route that one request could share with it, or a second stand-in in its variable.
+/// An optional route gives way to another route exactly where Box Core refuses the two together.
 #[test]
-fn an_optional_route_gives_way_to_an_entry_that_shares_its_requests_or_its_variable() {
+fn an_optional_route_gives_way_to_a_route_that_box_core_refuses_beside_it() {
+    const DESTINATIONS: [&str; 13] = [
+        "example.com",
+        "API.example.com",
+        "api.example.com.",
+        "api.example.com:443/v1/chat",
+        "api.example.com:8443",
+        "api.example.com/v1",
+        "api.example.com/v1/",
+        "api.example.com/v1beta",
+        "api.example.com/v2",
+        "api.example.com/*/chat",
+        "api.example.com/*/models",
+        "*.example.com",
+        "*.api.example.com/v1",
+    ];
+    let scene = Scene::new();
+    let pair = |one: &str, other: &str, optional: bool| {
+        profile(&format!(
+            "{MINIMAL}[egress.one]\ndestinations = [\"{one}\"]\nsecret.ref = \"env://UNSET\"\n\
+             [egress.other]\ndestinations = [\"{other}\"]\nsecret.ref = \"env://SET\"\n\
+             optional = {optional}\n"
+        ))
+    };
+    for (index, one) in DESTINATIONS.iter().enumerate() {
+        for other in &DESTINATIONS[index..] {
+            let resolved = scene.resolve(&pair(one, other, true)).expect("a resolve");
+            let gives_way = !resolved.egress.contains_key("other");
+            let compiled = scene
+                .compile(&pair(one, other, false), None)
+                .expect("a compile");
+            let instance = scene.instance();
+            std::fs::create_dir_all(&instance.directory).expect("the run directory");
+            let config = instance.directory.join("box.toml");
+            std::fs::write(&config, &compiled.box_toml).expect("box.toml");
+            std::fs::write(instance.directory.join("policy.dw"), &compiled.policy)
+                .expect("policy.dw");
+            let refused = match strands_box::check_policy(config) {
+                Ok(_) => false,
+                Err(refusal) => {
+                    let refusal = refusal.to_string();
+                    assert!(refusal.contains("overlaps"), "{one}, {other}: {refusal}");
+                    true
+                }
+            };
+            assert_eq!(gives_way, refused, "{one}, {other}");
+        }
+    }
+}
+
+/// An optional route also gives way to an MCP server on its host, and to a second stand-in in its
+/// variable, and says so while its key does not already go to all of its destinations.
+#[test]
+fn an_optional_route_gives_way_to_a_server_on_its_host_and_to_another_stand_in() {
     let scene = Scene::new();
     let resolved = |entry: &str| {
         scene
@@ -1352,26 +1404,12 @@ fn an_optional_route_gives_way_to_an_entry_that_shares_its_requests_or_its_varia
         );
         stays
     };
-    let route = |destination: &str| {
-        format!("[egress.own]\ndestinations = [\"{destination}\"]\nsecret.ref = \"env://UNSET\"\n")
-    };
-    for destination in ["api.example.com/v2", "api.example.com:8443", "example.com"] {
-        assert!(stays(&route(destination)), "{destination}");
-    }
     assert!(
         !stays(
             "[egress.own]\ndestinations = [\"api.example.com/v1/files\"]\nsecret.ref = \"env://SET\"\n"
         ),
         "the other route takes the key to a part of the destination only"
     );
-    for destination in [
-        "API.example.com",
-        "api.example.com:443/v1/chat",
-        "*.example.com",
-        "api.example.com/*/chat",
-    ] {
-        assert!(!stays(&route(destination)), "{destination}");
-    }
     assert!(
         !stays("[mcp.docs]\ntype = \"http\"\ndestinations = [\"api.example.com/mcp\"]\n"),
         "Box Core takes an MCP server's host as a whole"
@@ -1398,6 +1436,18 @@ fn an_optional_route_gives_way_to_an_entry_that_shares_its_requests_or_its_varia
         served.optional_routes.gave_way_line(),
         None,
         "the key has its host in the other route"
+    );
+    let half = scene
+        .resolve(&profile(
+            "[agent]\ncommand = [\"/bin/x\"]\n\
+             [egress.optional]\ndestinations = [\"api.example.com/v1\", \"api.example.com/v1beta\"]\n\
+             optional = true\nsecret.ref = \"env://SET\"\n\
+             [egress.own]\ndestinations = [\"api.example.com/v1\"]\nsecret.ref = \"env://SET\"\n",
+        ))
+        .expect("a resolve");
+    assert!(
+        half.optional_routes.gave_way_line().is_some(),
+        "the other route takes the key to `v1` and not to `v1beta`"
     );
 }
 

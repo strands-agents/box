@@ -85,7 +85,7 @@ key-field = "value.key"
 
 | Key | What it does |
 | --- | --- |
-| `arguments` | The arguments that make the agent's program print its logins as a JSON list. |
+| `arguments` | The arguments that make the agent's program print its logins as a JSON list. `box` gives them to the first element of `[run] command`, so for an agent that is a Node script, Node gets them and not the script. |
 | `store` | The folder where the program saves them, starting with `~/`. Without that folder, `box` asks nothing. No `[[storage.files]]` row copies a file from it, and while the program holds a key, no process in the box can reach the folder: a grant that reaches it stops the run. |
 | `name-field` | Where each entry names its provider, as JSON keys with a `.` between them. When two entries name one provider, the last one counts. |
 | `key-field` | Where each entry holds its API key. An entry without one, such as a browser login, brings in no route. |
