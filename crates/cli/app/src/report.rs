@@ -190,6 +190,21 @@ fn credential_steps(routes: &[Route], declared: &BTreeMap<String, Option<String>
         .collect()
 }
 
+/// One note for each enrichment entry: which plugin's helper Box asks, and that it runs outside
+/// every sandbox.
+fn enrichment_notes(entries: &[(String, String)]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|(entry, plugin)| {
+            format!(
+                "Before policy decides each connection, Box asks the helper of {plugin} about the \
+                 host, and rules read its answer as `context.input.enrichment.{entry}`. The helper \
+                 runs outside every sandbox."
+            )
+        })
+        .collect()
+}
+
 /// What discovery found on the host, as the report lists it.
 struct Found<'a> {
     home: &'a Path,
@@ -356,6 +371,7 @@ impl CreatedProfile {
             ));
         }
         notes.extend(credential_steps(&self.routes, &self.sources));
+        notes.extend(enrichment_notes(&self.enrichment));
         if !notes.is_empty() {
             let _ = writeln!(out, "\n{}", paint.section("Before running"));
             for note in notes {
@@ -450,6 +466,14 @@ impl CreatedProfile {
                 policy.name,
                 shown(&self.home, &copy)
             );
+        }
+        let enrichment = enrichment_notes(&self.enrichment);
+        if !enrichment.is_empty() {
+            let _ = writeln!(out, "{}", paint.section("Enrichment"));
+            for note in enrichment {
+                let _ = writeln!(out, "  • {}", paint.wrap(&note, 4));
+            }
+            out.push('\n');
         }
         let _ = writeln!(out, "{}", paint.section("Files"));
         let _ = writeln!(

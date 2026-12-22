@@ -1,6 +1,6 @@
 # Box plugins
 
-A plugin lets the box read a secret, such as an API token, from your password manager when it starts. You list the plugin in your profile and name the secret on a route. The agent never sees the secret: it gets a placeholder, and the box puts the real value on each request that your policy allows.
+A plugin lets the box read a secret, such as an API token, from your password manager when it starts. You list the plugin in your profile and name the secret on a route. The agent never sees the secret: it gets a placeholder, and the box puts the real value on each request that your policy allows. A plugin of kind `"enrichment"` instead labels each host the agent connects to, for your policy to read ([Label each host with a plugin](#label-each-host-with-a-plugin)).
 
 This page explains what a plugin is, how to use one, and how to write one. Every key a plugin can hold, and every rule a plugin follows, is in the [plugin reference](plugins-reference.md).
 
@@ -34,6 +34,23 @@ To read a pack's key from your vault, set it on the pack's route in your profile
 ref = "op://Private/Anthropic/credential"
 env = "ANTHROPIC_API_KEY"
 ```
+
+## Label each host with a plugin
+
+A plugin of kind `"enrichment"` names a helper program that labels each host the agent connects to, such as a program that checks a blocklist. List it with `--with` when you create the profile:
+
+```sh
+box profile create claude --with claude,bedrock,blocklist
+```
+
+Box asks the helper about each host before your policy decides the connection, and a rule reads the answer:
+
+```text
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.labels.contains("malware") };
+```
+
+Box asks only when a rule reads the entry. A host the helper did not answer about reads `answered: false`, so a rule that refuses it is yours to write. [An enrichment plugin](plugins-reference.md#an-enrichment-plugin) lists its keys.
 
 ## What is in a plugin
 

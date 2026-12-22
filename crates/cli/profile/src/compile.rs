@@ -141,6 +141,8 @@ struct EngineConfig<'a> {
         skip_serializing_if = "toml::Table::is_empty"
     )]
     secret_source: toml::Table,
+    #[serde(skip_serializing_if = "toml::Table::is_empty")]
+    enrichment: toml::Table,
     #[serde(
         rename = "experimental-features",
         skip_serializing_if = "toml::Table::is_empty"
@@ -442,6 +444,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         gateway,
         telemetry,
         secret_source: profile.secret_source,
+        enrichment: profile.enrichment,
         experimental_features,
     };
     let tool_text = run.tool_rules.text();
@@ -1210,6 +1213,29 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             operator_path: false,
         });
     }
+    for (entry, table) in &profile.enrichment {
+        let mut command = with_flag_values(owned(table.get("command")));
+        let interpreters: Vec<String> = command
+            .first()
+            .and_then(|program| source_interpreters(Path::new(program)).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|path| path.to_str().map(str::to_string))
+            .collect();
+        command.extend(interpreters);
+        found.push(Reach {
+            table: format!("{}.{entry}", crate::plugin::ENRICHMENT),
+            command,
+            completed: Vec::new(),
+            arguments: Vec::new(),
+            exec: Vec::new(),
+            receive_mounts: Vec::new(),
+            write: Vec::new(),
+            write_protected: Vec::new(),
+            search_path: None,
+            operator_path: false,
+        });
+    }
     found
 }
 
@@ -1646,6 +1672,65 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                     None => reason,
                 })
             })?;
+        }
+    }
+    for (entry, table) in &profile.enrichment {
+        let name = || {
+            PathBuf::from(match profile.enrichment_owners.get(entry) {
+                Some(plugin) => format!("[run] command of the plugin {plugin}"),
+                None => format!("[{}.{entry}] command", crate::plugin::ENRICHMENT),
+            })
+        };
+        let refused = |reason: String| Error::Profile {
+            path: name(),
+            line: None,
+            reason,
+        };
+        let command = with_flag_values(
+            strings_in(table.get("command"))
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        let interpreters = command
+            .first()
+            .map(|program| source_interpreters(Path::new(program)))
+            .transpose()
+            .map_err(|reason| {
+                refused(format!(
+                    "its program {reason}; an enrichment helper runs outside every sandbox"
+                ))
+            })?
+            .unwrap_or_default();
+        let files = command
+            .into_iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let what = if index == 0 {
+                    "its program"
+                } else {
+                    "its file"
+                };
+                (what, expand_home(run.home, Path::new(&file)))
+            })
+            .chain(
+                interpreters
+                    .into_iter()
+                    .map(|interpreter| ("its interpreter", interpreter)),
+            )
+            .filter(|(_, file)| file.is_absolute());
+        for (what, file) in files {
+            if let Some(root) = writable_root(&file, &profile, run) {
+                return Err(refused(format!(
+                    "{what} {} lies in {root}, which a box can write; an enrichment helper runs \
+                     outside every sandbox",
+                    file.display()
+                )));
+            }
+            let Some(real) = crate::host::canonical(&file) else {
+                continue;
+            };
+            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(refused)?;
         }
     }
     Ok(())

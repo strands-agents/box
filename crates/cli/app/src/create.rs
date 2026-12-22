@@ -281,11 +281,31 @@ impl Settings {
                 .collect::<Result<_, _>>()?,
         };
         let mut packs: Vec<String> = Vec::new();
+        let mut plugins: Vec<String> = Vec::new();
         for pack in &self.with {
             let pack = if self.full_names {
+                // A starter's answer and an edited profile list full names, and a `--with` plugin
+                // passes through a starter's answer beside its packs.
+                if lookup.table(pack).is_err() && lookup.has_plugin(pack) {
+                    if !plugins.contains(pack) {
+                        plugins.push(pack.clone());
+                    }
+                    continue;
+                }
                 pack.clone()
             } else {
-                lookup.full_name(pack).map_err(refuse)?
+                match lookup.full_name(pack) {
+                    Ok(pack) => pack,
+                    Err(not_a_pack) => match plugin_named(&lookup, pack) {
+                        Some(plugin) => {
+                            if !plugins.contains(&plugin) {
+                                plugins.push(plugin);
+                            }
+                            continue;
+                        }
+                        None => return Err(refuse(not_a_pack)),
+                    },
+                }
             };
             if !packs.contains(&pack) {
                 table(&pack)?;
@@ -333,6 +353,13 @@ impl Settings {
             list.push(pack.as_str());
         }
         text.push_str(&format!("packs = {list}\n"));
+        if !plugins.is_empty() {
+            let mut list = toml_edit::Array::new();
+            for plugin in &plugins {
+                list.push(plugin.as_str());
+            }
+            text.push_str(&format!("plugins = {list}\n"));
+        }
         let policy = match &self.policy {
             Some(policy) => {
                 let starter = PolicyStarter::find(policy, &lookup).map_err(refuse)?;
@@ -403,6 +430,9 @@ impl Settings {
             if saved.packs() != packs {
                 document["packs"] = changes["packs"].clone();
             }
+            if let Some(plugins) = changes.get("plugins") {
+                document["plugins"] = plugins.clone();
+            }
             if policy.is_some() {
                 document["policies"] = changes["policies"].clone();
                 if !document.contains_key(lang::PROJECT)
@@ -452,6 +482,19 @@ impl Settings {
             egress,
         })
     }
+}
+
+/// The plugin a `--with` entry that names no pack names: the operator's plugin of that name,
+/// else `@box/<name>`, or the full name as written.
+pub(crate) fn plugin_named(lookup: &Lookup, name: &str) -> Option<String> {
+    let candidates = if name.contains('/') {
+        vec![name.to_string()]
+    } else {
+        vec![name.to_string(), format!("{}{name}", lang::VENDORED)]
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| lookup.has_plugin(candidate))
 }
 
 fn editing_starter(profile: &Profile, lookup: &Lookup) -> Result<String, Error> {
@@ -1035,6 +1078,7 @@ impl NewProfile {
         };
         let layers = profile.layers(None, &lookup)?;
         let declared = crate::plugin::sources(&layers).into_iter().collect();
+        let enrichment = crate::plugin::enrichment_entries(&layers);
         let egress = match profile.resolve(None, &lookup, &mut sources, &inputs) {
             Ok(resolved) => {
                 sources.discovery.agent = resolved.agent.command.first().map(PathBuf::from);
@@ -1089,6 +1133,7 @@ impl NewProfile {
             shadowing,
             routes: routes(&egress),
             sources: declared,
+            enrichment,
             policy,
             policy_text,
             policy_from,
@@ -1192,6 +1237,8 @@ pub struct CreatedProfile {
     /// The plugin that declares each `[secret-source.<scheme>]`, by scheme, with no plugin for a
     /// source of the profile.
     pub(crate) sources: BTreeMap<String, Option<String>>,
+    /// Each enrichment entry, with the plugin that declares it.
+    pub(crate) enrichment: Vec<(String, String)>,
     /// The policy starter the profile starts from.
     pub(crate) policy: Option<PolicyStarter>,
     /// The `policy.dw` that `write` copies into the profile folder.

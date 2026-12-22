@@ -282,6 +282,7 @@ mod trial {
         dropped: Vec<(String, String)>,
         inputs: Vec<(String, String, String)>,
         hooks: Vec<crate::lang::HookImport>,
+        helpers: Vec<(String, String, String)>,
     }
 
     #[allow(unreachable_pub, dead_code)]
@@ -383,6 +384,7 @@ mod trial {
                 compiled,
                 discovery,
                 resolved,
+                helpers,
                 ..
             } = compile_run(
                 Loaded {
@@ -440,6 +442,7 @@ mod trial {
                     .into_iter()
                     .map(|input| (input.name, input.value, input.source))
                     .collect(),
+                helpers,
             })
         }
     }
@@ -448,6 +451,11 @@ mod trial {
         /// The canonical project folder.
         pub fn project(&self) -> &Path {
             &self.project
+        }
+
+        /// Each enrichment entry the run's overview lists, as (entry, program, plugin).
+        pub fn helpers(&self) -> &[(String, String, String)] {
+            &self.helpers
         }
 
         /// The compiled `box.toml`.

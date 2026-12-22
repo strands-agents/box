@@ -20,6 +20,10 @@ pub const HEADER: &str = "plugin";
 /// The table that declares how Box Core reads a secret with a host program.
 pub const SECRET_SOURCE: &str = "secret-source";
 
+/// The table that declares a host program that Box Core asks about each host the workload
+/// connects to.
+pub const ENRICHMENT: &str = "enrichment";
+
 /// The table of a plugin that names its program and how Box Core reads the program's output.
 const RUN: &str = "run";
 
@@ -37,10 +41,32 @@ const FILESYSTEM: &str = "filesystem";
 const PLUGIN_KEYS: &[&str] = &[HEADER, "inputs", RUN, ENV, PROTECT];
 
 /// The keys of a plugin's `[plugin]` header.
-pub(crate) const HEADER_KEYS: &[&str] = &["name", "version", "kind", "scheme"];
+pub(crate) const HEADER_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "kind",
+    "scheme",
+    "entry",
+    "subject",
+    "output",
+    "labels",
+    "min_confidence",
+];
+
+/// The keys of a `[plugin]` header that only an enrichment plugin holds.
+const ENRICHMENT_HEADER_KEYS: &[&str] = &["entry", "subject", "output", "labels", "min_confidence"];
 
 /// The keys of a plugin's `[run]`, which Box Core's table holds under the same names.
 const RUN_KEYS: &[&str] = &["command", "output"];
+
+/// The keys of an enrichment plugin's `[run]`, which Box Core's table holds under the same names.
+const ENRICHMENT_RUN_KEYS: &[&str] = &["command", "timeout", "start-timeout", "max-age"];
+
+/// The most labels one enrichment plugin declares, as Box Core allows.
+const MAXIMUM_LABELS: usize = 8;
+
+/// The contract between Box Core and the program of an enrichment plugin.
+const ENRICHMENT_PROTOCOL: &str = "box.enrichment.v1";
 
 /// The keys of one entry of a plugin's `[env]`.
 const ENV_KEYS: &[&str] = &["from"];
@@ -51,14 +77,37 @@ const PROTECT_KEYS: &[&str] = &["env", "paths"];
 /// The key of Box Core's table that a plugin's `[protect] paths` fills.
 const PROTECTED_PATHS: &str = "deny";
 
+/// The key of Box Core's `[enrichment.<entry>]` table that an enrichment plugin's
+/// `[protect] paths` fills.
+const ENRICHMENT_READS: &str = "reads";
+
 /// The contract between Box Core and the program of a secret source, which `box` writes for a
 /// plugin.
 const PROTOCOL: &str = "box.secret-source.v1";
 
 /// The values of `[plugin] kind`.
-const KINDS: &[&str] = &[SECRET_SOURCE];
+const KINDS: &[&str] = &[SECRET_SOURCE, ENRICHMENT];
+
+/// The `[plugin] kind` of `table`, or `secret-source` when it names none, which `check` refuses.
+fn kind_of(table: &toml::Table) -> &str {
+    table
+        .get(HEADER)
+        .and_then(|header| header.get("kind"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(SECRET_SOURCE)
+}
+
+/// Whether `table`, a plugin that `check` passed, declares an enrichment entry.
+fn is_enrichment(table: &toml::Table) -> bool {
+    kind_of(table) == ENRICHMENT
+}
 
 impl Lookup {
+    /// Whether `name` names a plugin that exists.
+    pub fn has_plugin(&self, name: &str) -> bool {
+        self.plugin_folder(name).is_ok()
+    }
+
     /// The folder of the plugin `name`: `@box/<name>` in the `plugins` folder beside the shipped
     /// packs, and any other name in the `plugins` folder beside the operator's packs.
     pub(crate) fn plugin_folder(&self, name: &str) -> Result<PathBuf, String> {
@@ -166,6 +215,17 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
         .into());
     };
     lang::refuse_header_not_first(text, HEADER, "a plugin")?;
+    if table.contains_key(ENRICHMENT) {
+        return Err(Refusal::at(
+            format!(
+                "a plugin holds no `[{ENRICHMENT}.<entry>]` table; a plugin of kind \
+                 {ENRICHMENT:?} names its entry in `[{HEADER}] entry`, its program in `[{RUN}] \
+                 command`, each variable that the program gets in `[{ENV}]`, and what the box \
+                 keeps from the agent in `[{PROTECT}] paths`"
+            ),
+            &[ENRICHMENT],
+        ));
+    }
     if table.contains_key(SECRET_SOURCE) {
         return Err(Refusal::at(
             format!(
@@ -199,19 +259,34 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
     match header.get("kind") {
         None => {
             return Err(Refusal::at(
-                format!("`[{HEADER}]` needs `kind`: {SECRET_SOURCE:?}"),
+                format!("`[{HEADER}]` needs `kind`: {SECRET_SOURCE:?} or {ENRICHMENT:?}"),
                 &[HEADER],
             ));
         }
         Some(toml::Value::String(kind)) if KINDS.contains(&kind.as_str()) => {}
         Some(_) => {
             return Err(Refusal::at(
-                format!("`[{HEADER}] kind` is {SECRET_SOURCE:?}"),
+                format!("`[{HEADER}] kind` is {SECRET_SOURCE:?} or {ENRICHMENT:?}"),
                 &[HEADER, "kind"],
             ));
         }
     }
+    if is_enrichment(table) {
+        check_enrichment_header(header)?;
+    } else if let Some(key) = ENRICHMENT_HEADER_KEYS
+        .iter()
+        .find(|key| header.contains_key(**key))
+    {
+        return Err(Refusal::at(
+            format!(
+                "`[{HEADER}] {key}` belongs to a plugin of kind {ENRICHMENT:?}; a plugin of kind \
+                 {SECRET_SOURCE:?} names its `scheme`"
+            ),
+            &[HEADER, key],
+        ));
+    }
     match header.get("scheme") {
+        _ if is_enrichment(table) => {}
         None => {
             return Err(Refusal::at(
                 format!(
@@ -261,16 +336,141 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
     check_protect(table)
 }
 
+/// Refuse the `[plugin]` header of an enrichment plugin whose `entry` is not a lowercase name,
+/// whose `subject` is not `host`, whose `output` is not `labels`, whose `labels` are not one to
+/// eight unique lowercase names, whose `min_confidence` is not HIGH, MEDIUM, or LOW, or that names
+/// a `scheme`.
+fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
+    if header.contains_key("scheme") {
+        return Err(Refusal::at(
+            format!(
+                "`[{HEADER}] scheme` belongs to a plugin of kind {SECRET_SOURCE:?}; a plugin of \
+                 kind {ENRICHMENT:?} names its `entry`"
+            ),
+            &[HEADER, "scheme"],
+        ));
+    }
+    let is_label = |name: &str| {
+        name.len() <= 32
+            && name.starts_with(|first: char| first.is_ascii_lowercase())
+            && name
+                .chars()
+                .all(|character| matches!(character, 'a'..='z' | '0'..='9' | '_'))
+    };
+    match header.get("entry") {
+        Some(toml::Value::String(entry)) if is_label(entry) => {}
+        Some(_) => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}] entry` is a name of lowercase letters, digits, and `_` that \
+                     starts with a letter, such as \"dns\": rules read it as \
+                     `context.input.enrichment.<entry>`"
+                ),
+                &[HEADER, "entry"],
+            ));
+        }
+        None => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}]` of a plugin of kind {ENRICHMENT:?} needs `entry`: the name that \
+                     rules read as `context.input.enrichment.<entry>`, such as \"dns\""
+                ),
+                &[HEADER],
+            ));
+        }
+    }
+    match header.get("subject").and_then(toml::Value::as_str) {
+        Some("host") => {}
+        Some("body") => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}] subject` is \"host\"; Box does not yet ask a helper about a \
+                     request body"
+                ),
+                &[HEADER, "subject"],
+            ));
+        }
+        _ => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}]` of a plugin of kind {ENRICHMENT:?} needs `subject = \"host\"`: \
+                     Box asks the program about each host that the workload connects to"
+                ),
+                &[HEADER, "subject"],
+            ));
+        }
+    }
+    if header.get("output").and_then(toml::Value::as_str) != Some("labels") {
+        return Err(Refusal::at(
+            format!(
+                "`[{HEADER}]` of a plugin of kind {ENRICHMENT:?} needs `output = \"labels\"`: the \
+                 program answers with labels from `labels`"
+            ),
+            &[HEADER, "output"],
+        ));
+    }
+    let labels: Option<Vec<&str>> = header
+        .get("labels")
+        .and_then(toml::Value::as_array)
+        .and_then(|labels| labels.iter().map(toml::Value::as_str).collect());
+    let at = [HEADER, "labels"];
+    let Some(labels) = labels.filter(|labels| (1..=MAXIMUM_LABELS).contains(&labels.len())) else {
+        return Err(Refusal::at(
+            format!(
+                "`[{HEADER}] labels` is a list of one to {MAXIMUM_LABELS} labels that the program \
+                 can answer with, such as [\"malware\"]"
+            ),
+            &at,
+        ));
+    };
+    if let Some(label) = labels.iter().find(|label| !is_label(label)) {
+        return Err(Refusal::at(
+            format!(
+                "`[{HEADER}] labels` holds {label:?}; a label is at most 32 lowercase letters, \
+                 digits, and `_`, and starts with a letter"
+            ),
+            &at,
+        ));
+    }
+    if let Some(label) = labels
+        .iter()
+        .enumerate()
+        .find(|(index, label)| labels[..*index].contains(label))
+        .map(|(_, label)| label)
+    {
+        return Err(Refusal::at(
+            format!("`[{HEADER}] labels` holds {label:?} twice"),
+            &at,
+        ));
+    }
+    match header.get("min_confidence") {
+        None => Ok(()),
+        Some(toml::Value::String(level)) if ["HIGH", "MEDIUM", "LOW"].contains(&level.as_str()) => {
+            Ok(())
+        }
+        Some(_) => Err(Refusal::at(
+            format!("`[{HEADER}] min_confidence` is \"HIGH\", \"MEDIUM\", or \"LOW\""),
+            &[HEADER, "min_confidence"],
+        )),
+    }
+}
+
 /// Refuse a plugin with no `[run]`, and a `[run]` that holds a key other than `command` and
 /// `output`, whose `command` is not a list of strings that starts with a `program` input of the
 /// plugin, or reads the folder of a pack's program or an input that the plugin does not declare,
 /// or whose `output` is not a string.
 fn check_run(file: &toml::Table) -> Result<(), Refusal> {
+    let enrichment = is_enrichment(file);
     let Some(run) = file.get(RUN) else {
+        let does = match enrichment {
+            true => "that Box asks about each host",
+            false => "that reads a secret",
+        };
         return Err(Refusal::at(
             format!(
-                "a plugin of kind {SECRET_SOURCE:?} needs `[{RUN}]` with `command`: the program \
-                 that reads a secret, then its arguments"
+                "a plugin of kind {:?} needs `[{RUN}]` with `command`: the program {does}, then \
+                 its arguments",
+                kind_of(file)
             ),
             &[HEADER, "kind"],
         ));
@@ -278,9 +478,22 @@ fn check_run(file: &toml::Table) -> Result<(), Refusal> {
     let Some(run) = run.as_table() else {
         return Err(Refusal::at(format!("`{RUN}` is a table"), &[RUN]));
     };
-    if let Some(key) = run.keys().find(|key| !RUN_KEYS.contains(&key.as_str())) {
+    let keys = match enrichment {
+        true => ENRICHMENT_RUN_KEYS,
+        false => RUN_KEYS,
+    };
+    if let Some(key) = run.keys().find(|key| !keys.contains(&key.as_str())) {
+        let what = format!("the `[{RUN}]` of a plugin of kind {:?}", kind_of(file));
+        return Err(Refusal::at(unknown_key(&what, key, keys), &[RUN, key]));
+    }
+    if enrichment
+        && let Some((key, _)) = run
+            .iter()
+            .filter(|(key, _)| key.as_str() != "command")
+            .find(|(_, value)| !value.is_str())
+    {
         return Err(Refusal::at(
-            unknown_key(&format!("a plugin's `[{RUN}]`"), key, RUN_KEYS),
+            format!("`[{RUN}] {key}` is a duration, as a string such as \"500ms\""),
             &[RUN, key],
         ));
     }
@@ -337,6 +550,7 @@ fn check_run(file: &toml::Table) -> Result<(), Refusal> {
         ));
     }
     match run.get("output") {
+        _ if enrichment => Ok(()),
         Some(toml::Value::String(_)) | None => Ok(()),
         Some(_) => Err(Refusal::at(
             format!("`[{RUN}] output` is a string, such as \"json\""),
@@ -427,6 +641,16 @@ fn check_protect(file: &toml::Table) -> Result<(), Refusal> {
     }
     if let Some(names) = protect.get("env") {
         let at = [PROTECT, "env"];
+        if is_enrichment(file) {
+            return Err(Refusal::at(
+                format!(
+                    "a plugin of kind {ENRICHMENT:?} holds no `[{PROTECT}] env`: Box gives its \
+                     program each variable of `[{ENV}]` as a plain setting, and reads no secret \
+                     for it"
+                ),
+                &at,
+            ));
+        }
         let Some(names) = names.as_array() else {
             return Err(Refusal::at(
                 format!("`[{PROTECT}] env` is a list of the names of variables"),
@@ -527,7 +751,68 @@ fn host_path(entry: &str) -> Option<String> {
 /// and `[protect]` as the one `[secret-source.<scheme>]` table that Box Core reads. A variable of
 /// `[env]` that `[protect] env` names is a credential, and each other one is a plain setting. Each
 /// pass list keeps the order of `[env]` in the file.
-fn translated(mut file: toml::Table, text: &str) -> toml::Table {
+fn translated(file: toml::Table, text: &str) -> toml::Table {
+    match is_enrichment(&file) {
+        true => enrichment_translated(file, text),
+        false => source_translated(file, text),
+    }
+}
+
+/// The enrichment plugin `file`, which `check` passed and whose text is `text`, with its header,
+/// `[run]`, `[env]`, and `[protect] paths` as the one `[enrichment.<entry>]` table that Box Core
+/// reads. The helper gets each variable of `[env]`, in the order of the file, and the box keeps
+/// each path of `[protect] paths` from the agent, each tool, and each MCP server.
+fn enrichment_translated(mut file: toml::Table, text: &str) -> toml::Table {
+    let header = file.get(HEADER).and_then(toml::Value::as_table);
+    let field = |key: &str| header.and_then(|header| header.get(key)).cloned();
+    let entry = field("entry")
+        .and_then(|entry| entry.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let mut table = toml::Table::new();
+    table.insert("protocol".into(), ENRICHMENT_PROTOCOL.into());
+    for key in ["subject", "labels"] {
+        if let Some(value) = field(key) {
+            table.insert(key.into(), value);
+        }
+    }
+    if let Some(level) =
+        field("min_confidence").and_then(|level| level.as_str().map(str::to_string))
+    {
+        table.insert("min-confidence".into(), level.to_ascii_lowercase().into());
+    }
+    if let Some(toml::Value::Table(run)) = file.remove(RUN) {
+        table.extend(run);
+    }
+    let env = match file.remove(ENV) {
+        Some(toml::Value::Table(env)) => env,
+        _ => toml::Table::new(),
+    };
+    let passed = in_file_order(text, &env);
+    if !passed.is_empty() {
+        table.insert("pass-env".into(), passed.into());
+    }
+    let paths: Vec<String> = file
+        .remove(PROTECT)
+        .as_ref()
+        .and_then(|protect| protect.get("paths"))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .filter_map(host_path)
+        .collect();
+    if !paths.is_empty() {
+        table.insert(ENRICHMENT_READS.into(), paths.into());
+    }
+    let mut entries = toml::Table::new();
+    entries.insert(entry, toml::Value::Table(table));
+    file.insert(ENRICHMENT.into(), toml::Value::Table(entries));
+    file
+}
+
+/// The secret-source plugin `file`, which `check` passed and whose text is `text`, as
+/// [`translated`] describes.
+fn source_translated(mut file: toml::Table, text: &str) -> toml::Table {
     let scheme = file
         .get(HEADER)
         .and_then(|header| header.get("scheme"))
@@ -899,11 +1184,15 @@ pub fn refuse_path_profile_programs(
         .in_file(&profile.path, &profile.text));
     }
     for plugin in layers.iter().filter(|layer| layer.plugin) {
-        let read = [plugin.table.get("inputs"), plugin.table.get(SECRET_SOURCE)]
-            .into_iter()
-            .flatten()
-            .flat_map(placeholders)
-            .find(|name| name == "profile" || name.starts_with("profile."));
+        let read = [
+            plugin.table.get("inputs"),
+            plugin.table.get(SECRET_SOURCE),
+            plugin.table.get(ENRICHMENT),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(placeholders)
+        .find(|name| name == "profile" || name.starts_with("profile."));
         if let Some(placeholder) = read {
             return Err(Refusal::at(
                 format!(
@@ -1099,6 +1388,49 @@ pub(crate) fn declared(layers: &[Layer]) -> Result<BTreeMap<String, String>, Str
         }
     }
     Ok(owners)
+}
+
+/// Each enrichment entry that a plugin declares, with the name of the plugin, refusing two
+/// plugins that declare one entry.
+pub(crate) fn entries(layers: &[Layer]) -> Result<BTreeMap<String, String>, String> {
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
+    for layer in layers.iter().filter(|layer| layer.plugin) {
+        let declared = layer
+            .table
+            .get(ENRICHMENT)
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(toml::Table::keys);
+        for entry in declared {
+            if let Some(first) = owners.get(entry) {
+                return Err(format!(
+                    "the plugins {first} and {} both declare the enrichment entry `{entry}`, and \
+                     rules read one answer for each entry; keep one of them",
+                    layer.name
+                ));
+            }
+            owners.insert(entry.clone(), layer.name.clone());
+        }
+    }
+    Ok(owners)
+}
+
+/// Each enrichment entry of `layers`, in the order of `plugins`, as `(entry, the plugin that
+/// declares it)`.
+pub fn enrichment_entries(layers: &[Layer]) -> Vec<(String, String)> {
+    layers
+        .iter()
+        .filter(|layer| layer.plugin)
+        .flat_map(|layer| {
+            layer
+                .table
+                .get(ENRICHMENT)
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(toml::Table::keys)
+                .map(|entry| (entry.clone(), layer.name.clone()))
+        })
+        .collect()
 }
 
 /// Refuse a reference in a scheme of `declared` that the pack `pack` writes in `table`. The scheme
@@ -1300,6 +1632,18 @@ mod tests {
                 &self.plugin_file(name),
                 &format!(
                     "[plugin]\nname = \"@box/{name}\"\nversion = 1\nkind = \"secret-source\"\n{body}"
+                ),
+            );
+        }
+
+        /// Write the shipped enrichment plugin `@box/<name>`, with a header that `header`
+        /// completes, then `body`.
+        fn enrichment(&self, name: &str, header: &str, body: &str) {
+            self.write(
+                &self.plugin_file(name),
+                &format!(
+                    "[plugin]\nname = \"@box/{name}\"\nversion = 1\nkind = \"enrichment\"\n\
+                     {header}{body}"
                 ),
             );
         }
@@ -1593,11 +1937,11 @@ mod tests {
             ),
             (
                 format!("[plugin]\nname = \"@box/op\"\nversion = 1\n{op}"),
-                "`[plugin]` needs `kind`: \"secret-source\"",
+                "`[plugin]` needs `kind`: \"secret-source\" or \"enrichment\"",
             ),
             (
                 format!("[plugin]\nname = \"@box/op\"\nversion = 1\nkind = \"support\"\n{op}"),
-                "`[plugin] kind` is \"secret-source\"",
+                "`[plugin] kind` is \"secret-source\" or \"enrichment\"",
             ),
             (
                 format!("{header}{op}[requires]\nbox = \">=9.0.0\"\n"),
@@ -1605,7 +1949,8 @@ mod tests {
             ),
             (
                 format!("{header}engine = \">=0.1.0\"\n{op}"),
-                "`[plugin]` holds the unknown key `engine`; `[plugin]` holds `name`, `version`, `kind`, `scheme`",
+                "`[plugin]` holds the unknown key `engine`; `[plugin]` holds `name`, `version`, \
+                 `kind`, `scheme`, `entry`, `subject`, `output`, `labels`, `min_confidence`",
             ),
             (
                 format!(
@@ -1688,18 +2033,18 @@ mod tests {
             ),
             (
                 format!("[run]\ncommand = {good}\nhosts = [\"my.1password.com\"]\n"),
-                "a plugin's `[run]` holds the unknown key `hosts`; a plugin's `[run]` holds \
-                 `command`, `output`",
+                "the `[run]` of a plugin of kind \"secret-source\" holds the unknown key `hosts`; \
+                 the `[run]` of a plugin of kind \"secret-source\" holds `command`, `output`",
             ),
             (
                 format!("[run]\ncommand = {good}\nwhen = \"macos\"\n"),
-                "a plugin's `[run]` holds the unknown key `when`; a plugin's `[run]` holds \
-                 `command`, `output`",
+                "the `[run]` of a plugin of kind \"secret-source\" holds the unknown key `when`; \
+                 the `[run]` of a plugin of kind \"secret-source\" holds `command`, `output`",
             ),
             (
                 format!("[run]\ncommand = {good}\nprotocol = \"box.secret-source.v1\"\n"),
-                "a plugin's `[run]` holds the unknown key `protocol`; a plugin's `[run]` holds \
-                 `command`, `output`",
+                "the `[run]` of a plugin of kind \"secret-source\" holds the unknown key `protocol`; \
+                 the `[run]` of a plugin of kind \"secret-source\" holds `command`, `output`",
             ),
             ("[run]\noutput = \"json\"\n".to_string(), strings),
             ("[run]\ncommand = \"op read\"\n".to_string(), strings),
@@ -2134,6 +2479,247 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["command", "protocol"],
             "an empty `[env]` and an empty `[protect]` write no empty list"
+        );
+    }
+
+    /// The header of an enrichment plugin with the entry `dns`.
+    const DNS_HEADER: &str = "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n\
+                              labels = [\"malware\", \"dga\"]\n";
+
+    /// The body of an enrichment plugin whose program is the input `blocklist.path`.
+    const BLOCKLIST_BODY: &str = "[inputs.blocklist.path]\ntype = \"program\"\n\
+                                  program = \"blocklist\"\n\
+                                  [run]\ncommand = [\"${{ inputs.blocklist.path }}\", \"--quiet\"]\n";
+
+    #[test]
+    fn an_enrichment_plugin_reaches_the_merge_as_the_table_that_box_core_reads() {
+        let shelf = Shelf::new();
+        shelf.enrichment(
+            "blocklist",
+            &format!("{DNS_HEADER}min_confidence = \"MEDIUM\"\n"),
+            "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+             [run]\ncommand = [\"${{ inputs.blocklist.path }}\", \"--quiet\"]\n\
+             timeout = \"250ms\"\nstart-timeout = \"5s\"\nmax-age = \"10m\"\n\
+             [env]\nBLOCKLIST_FILE = { from = \"env:BLOCKLIST_FILE\" }\n\
+             AWS_REGION = { from = \"env:AWS_REGION\" }\n\
+             [protect]\npaths = [\"${{ home }}/.config/blocklist\", \"/etc/blocklist\"]\n",
+        );
+        let layers = shelf
+            .layers("plugins = [\"@box/blocklist\"]")
+            .expect("a chain");
+        let wanted: toml::Value = toml::from_str(
+            "[dns]\nprotocol = \"box.enrichment.v1\"\nsubject = \"host\"\n\
+             labels = [\"malware\", \"dga\"]\nmin-confidence = \"medium\"\n\
+             command = [\"${{ inputs.blocklist.path }}\", \"--quiet\"]\n\
+             timeout = \"250ms\"\nstart-timeout = \"5s\"\nmax-age = \"10m\"\n\
+             pass-env = [\"BLOCKLIST_FILE\", \"AWS_REGION\"]\n\
+             reads = [\"~/.config/blocklist\", \"/etc/blocklist\"]\n",
+        )
+        .expect("TOML");
+        assert_eq!(
+            layers[0].table[ENRICHMENT], wanted,
+            "the layer holds Box Core's table under the entry, with the header's subject and \
+             labels, the confidence in lowercase, each variable of `[env]` in the order of the \
+             file, and `[protect] paths` as the paths that the helper reads"
+        );
+        for key in [RUN, ENV, PROTECT, SECRET_SOURCE] {
+            assert!(
+                !layers[0].table.contains_key(key),
+                "the layer holds no `{key}`, which the merge would read as the agent's"
+            );
+        }
+        let merged = merge(&layers).expect("a merge");
+        assert_eq!(
+            merged.table.keys().collect::<Vec<_>>(),
+            [ENRICHMENT],
+            "nothing of the plugin reaches the agent"
+        );
+        assert_eq!(merged.table[ENRICHMENT], wanted);
+        assert_eq!(
+            merged.entries,
+            BTreeMap::from([("dns".to_string(), "@box/blocklist".to_string())]),
+            "the merge names the plugin that declares each entry"
+        );
+        assert_eq!(
+            enrichment_entries(&layers),
+            [("dns".to_string(), "@box/blocklist".to_string())]
+        );
+        shelf.enrichment("blocklist", DNS_HEADER, BLOCKLIST_BODY);
+        let layers = shelf
+            .layers("plugins = [\"@box/blocklist\"]")
+            .expect("a chain");
+        assert_eq!(
+            layers[0].table[ENRICHMENT]["dns"]
+                .as_table()
+                .expect("a table")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["command", "labels", "protocol", "subject"],
+            "a plugin with no confidence, `[env]`, or `[protect]` leaves Box Core's defaults and \
+             writes no empty list"
+        );
+    }
+
+    #[test]
+    fn an_enrichment_plugins_header_names_one_entry_a_host_subject_and_its_labels() {
+        let shelf = Shelf::new();
+        let refused = |header: &str, body: &str| {
+            shelf.enrichment("blocklist", header, body);
+            shelf.refusal("plugins = [\"@box/blocklist\"]")
+        };
+        let labels = "subject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n";
+        for (header, wanted) in [
+            (labels.to_string(), "needs `entry`"),
+            (
+                format!("entry = \"Dns\"\n{labels}"),
+                "`[plugin] entry` is a name",
+            ),
+            (
+                format!("entry = \"9dns\"\n{labels}"),
+                "`[plugin] entry` is a name",
+            ),
+            (
+                format!("entry = \"dns-x\"\n{labels}"),
+                "`[plugin] entry` is a name",
+            ),
+            (
+                "entry = \"dns\"\noutput = \"labels\"\nlabels = [\"malware\"]\n".to_string(),
+                "needs `subject = \"host\"`",
+            ),
+            (
+                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n"
+                    .to_string(),
+                "does not yet ask a helper about a request body",
+            ),
+            (
+                "entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n".to_string(),
+                "needs `output = \"labels\"`",
+            ),
+            (
+                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = []\n"
+                    .to_string(),
+                "one to 8 labels",
+            ),
+            (
+                format!(
+                    "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [{}]\n",
+                    (0..9)
+                        .map(|n| format!("\"l{n}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "one to 8 labels",
+            ),
+            (
+                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n\
+                 labels = [\"Malware\"]\n"
+                    .to_string(),
+                "holds \"Malware\"; a label is",
+            ),
+            (
+                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n\
+                 labels = [\"dga\", \"dga\"]\n"
+                    .to_string(),
+                "holds \"dga\" twice",
+            ),
+            (
+                format!("{DNS_HEADER}min_confidence = \"medium\"\n"),
+                "`[plugin] min_confidence` is \"HIGH\", \"MEDIUM\", or \"LOW\"",
+            ),
+            (
+                format!("{DNS_HEADER}scheme = \"op\"\n"),
+                "`[plugin] scheme` belongs to a plugin of kind \"secret-source\"",
+            ),
+        ] {
+            let reason = refused(&header, BLOCKLIST_BODY);
+            assert!(reason.contains(wanted), "{header:?}: {reason}");
+        }
+        for (body, wanted) in [
+            (
+                "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n",
+                "a plugin of kind \"enrichment\" needs `[run]` with `command`: the program that \
+                 Box asks about each host",
+            ),
+            (
+                &format!("{BLOCKLIST_BODY}output = \"json\"\n"),
+                "unknown key `output`",
+            ),
+            (
+                &format!("{BLOCKLIST_BODY}timeout = 5\n"),
+                "`[run] timeout` is a duration",
+            ),
+            (
+                &format!(
+                    "{BLOCKLIST_BODY}[env]\nTOKEN = {{ from = \"env:TOKEN\" }}\n\
+                     [protect]\nenv = [\"TOKEN\"]\n"
+                ),
+                "a plugin of kind \"enrichment\" holds no `[protect] env`",
+            ),
+            (
+                "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+                 [run]\ncommand = [\"/usr/bin/blocklist\"]\n",
+                "a plugin finds it with an input",
+            ),
+            (
+                &format!("{BLOCKLIST_BODY}[enrichment.dns]\nlabels = [\"x\"]\n"),
+                "a plugin holds no `[enrichment.<entry>]` table",
+            ),
+        ] {
+            let reason = refused(DNS_HEADER, body);
+            assert!(reason.contains(wanted), "{body:?}: {reason}");
+        }
+        shelf.plugin("op", &format!("entry = \"dns\"\n{}", source("op")));
+        let reason = shelf.refusal("plugins = [\"@box/op\"]");
+        assert!(
+            reason.contains("`[plugin] entry` belongs to a plugin of kind \"enrichment\""),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn only_one_plugin_declares_an_enrichment_entry() {
+        let shelf = Shelf::new();
+        shelf.enrichment("blocklist", DNS_HEADER, BLOCKLIST_BODY);
+        shelf.enrichment("other", DNS_HEADER, BLOCKLIST_BODY);
+        let reason = shelf.refusal("plugins = [\"@box/blocklist\", \"@box/other\"]");
+        assert!(
+            reason.contains(
+                "the plugins @box/blocklist and @box/other both declare the enrichment entry `dns`"
+            ),
+            "{reason}"
+        );
+        shelf.enrichment(
+            "other",
+            &DNS_HEADER.replace("\"dns\"", "\"reputation\""),
+            &BLOCKLIST_BODY.replace("blocklist.path", "other.path"),
+        );
+        let merged = shelf
+            .merged("plugins = [\"@box/blocklist\", \"@box/other\"]")
+            .expect("two entries merge");
+        assert_eq!(
+            merged.table[ENRICHMENT]
+                .as_table()
+                .expect("a table")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["dns", "reputation"]
+        );
+        let reason = shelf.refusal("[enrichment.dns]\nprotocol = \"box.enrichment.v1\"\n");
+        assert!(
+            reason.contains(
+                "a profile declares no enrichment entry; a plugin of kind \"enrichment\" declares \
+                 one"
+            ),
+            "{reason}"
+        );
+        shelf.pack(
+            "feeds",
+            "[enrichment.dns]\nprotocol = \"box.enrichment.v1\"\n",
+        );
+        let reason = shelf.refusal("packs = [\"@box/feeds\"]");
+        assert!(
+            reason.contains("@box/feeds is a pack, and a pack declares no enrichment entry"),
+            "{reason}"
         );
     }
 
