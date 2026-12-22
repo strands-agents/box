@@ -299,8 +299,8 @@ the run lock and before the workload starts, which is when it reconciles a newer
 a dropped MCP server, so no exec from that box's workload is in flight. `aliases::materialize` takes
 the lock as an argument, and
 `box_project::a_run_on_a_running_box_is_refused_before_it_touches_an_alias` pins it. Two residual
-risks remain. A process that escaped an earlier run's process group can still exec a name the next
-run replaces. An operator who removes a box directory while its `run` is alive still kills that
+risks remain. On macOS, a process that left its process group and outlived a `run` that was killed
+can still exec a name the next run replaces. An operator who removes a box directory while its `run` is alive still kills that
 box's own execs. The surrounding OS must assess one more file per box at that box's first run. It
 serializes those assessments, so boxes that start together wait for the preceding assessments.
 `every_alias_shares_the_boxs_own_image_inode_and_not_the_installed_one` and

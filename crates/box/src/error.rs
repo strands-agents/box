@@ -96,6 +96,7 @@ impl Internal {
                     Code::B0112.into()
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
+                SuperviseError::Outlived { .. } => Code::B1009.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
                 | SuperviseError::Wait { .. }
@@ -866,6 +867,11 @@ pub(crate) enum SuperviseError {
     #[error("workload process control failed: {reason}")]
     Ingress { reason: String },
 
+    /// Programs that the run started still run at its end, or the box could not look for them.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[error("ending the programs that this run started: {reason}")]
+    Outlived { reason: String },
+
     /// Native filesystem policy could not be set up or kept running.
     #[cfg_attr(not(feature = "native-filesystem-policy"), allow(dead_code))]
     #[error("workload process control failed: {reason}")]
@@ -1009,7 +1015,14 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 37] = [
+        let cases: [(BoxError, Kind); 38] = [
+            (
+                SuperviseError::Outlived {
+                    reason: "3 of the run's processes still run".into(),
+                }
+                .into(),
+                Code::B1009.into(),
+            ),
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),

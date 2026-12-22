@@ -872,6 +872,12 @@ pub(crate) fn render_profile_with_streams(
                 service.seatbelt_filter()
             ));
     }
+    if let Some(mark) = config.run_mark() {
+        cells
+            .entry(RUNTIME_SERVICES)
+            .or_default()
+            .push_str(&format!("(allow mach-lookup {})\n", mark.seatbelt_filter()));
+    }
 
     // Leaf-only: a bundled JS/Node runtime calls `getifaddrs` at startup. It reads the `net.*`
     // sysctls and opens a routing socket. This is host information, never egress: the `(deny
@@ -1052,6 +1058,10 @@ fn apply_validated_profile(
     let profile = render_profile_with_streams(config, &InheritedStreams::of_this_process())?;
     config.require_live_path_identities()?;
     apply(&profile)?;
+    #[cfg(target_os = "macos")]
+    if let Some(mark) = config.run_mark() {
+        mark.require_on_this_process()?;
+    }
     config.require_live_file_identities()
 }
 
@@ -1565,6 +1575,59 @@ mod tests {
             1,
             "an image is read, never exec'd: {profile}"
         );
+    }
+
+    /// The smallest configuration that this profile renders, with `mark` when there is one.
+    fn marked_by(mark: Option<&crate::RunMark>) -> ContainmentConfig {
+        let config = ContainmentConfig::new()
+            .set_network(Network::localhost().connect(41080))
+            .expect("localhost")
+            .allow("/bin/ls", Operation::Exec, Scope::File)
+            .expect("exec grant");
+        match mark {
+            Some(mark) => config.mark(mark),
+            None => config,
+        }
+    }
+
+    /// **A profile allows the lookup of its run's mark, once, and a profile with no mark allows none**,
+    /// so the mark finds the processes of its own run alone.
+    #[test]
+    fn a_profile_allows_its_own_runs_mark_alone() {
+        let name = "strands-box-0123456789abcdef0123456789abcdef";
+        let mark: crate::RunMark = serde_json::from_str(&format!("\"{name}\"")).expect("a mark");
+        let marked = marked_by(Some(&mark));
+        let profile = render_profile(&marked).expect("the profile renders");
+        assert_eq!(profile.matches("strands-box-").count(), 1, "{profile}");
+        assert!(
+            profile.contains(&format!("(allow mach-lookup (global-name \"{name}\"))")),
+            "{profile}"
+        );
+        let reloaded = ContainmentConfig::from_json(&marked.to_json().expect("the wire form"))
+            .expect("the trampoline loads it");
+        assert_eq!(render_profile(&reloaded).expect("it renders"), profile);
+
+        let plain = marked_by(None);
+        assert!(!render_profile(&plain).unwrap().contains("strands-box-"));
+        assert!(
+            !plain.to_json().unwrap().contains("run_mark"),
+            "a trampoline that knows no mark still loads a configuration without one"
+        );
+    }
+
+    /// **A process whose sandbox does not carry its run's mark never starts its program**, because the
+    /// run could not find what it leaves behind.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandbox_that_does_not_carry_the_mark_refuses_the_launch() {
+        // Stands in for a macOS that takes the profile and whose `sandbox_check` does not see the rule.
+        let applied_nothing = |_: &str| Ok(());
+        let mark = crate::RunMark::draw().expect("a mark");
+        let error = apply_validated_profile(&marked_by(Some(&mark)), applied_nothing)
+            .expect_err("no sandbox carries the mark");
+        assert!(error.to_string().contains("the run's mark"), "{error}");
+        apply_validated_profile(&marked_by(None), applied_nothing)
+            .expect("a configuration with no mark asks for none");
     }
 
     /// **An exec literal whose image the floor refuses fails the render**, so a forbidden image

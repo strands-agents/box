@@ -510,6 +510,30 @@ impl Contained {
         })
     }
 
+    /// Spawn a workload in its sandbox, away from the test's own standard streams.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn testing_spawn_contained(
+        boundary: Boundary,
+        layout: &BoxRoot,
+        hosted: crate::run::hosted::HostedBox,
+    ) -> Result<Self, BoxError> {
+        let mut signals = Signals::listen()?;
+        // Tests share the host's process-wide signal handlers.
+        signals.restore_default = false;
+        let signals = Some(signals);
+        Self::spawn_with(
+            boundary,
+            layout,
+            hosted,
+            Stdio::null,
+            false,
+            None,
+            signals,
+            || {},
+        )
+        .await
+    }
+
     /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
@@ -696,6 +720,14 @@ impl Contained {
             }
         };
 
+        #[cfg(target_os = "macos")]
+        let launched = {
+            let check = hosted.mark_check(group.leader);
+            move || {
+                check();
+                launched();
+            }
+        };
         // The one reader of the setup status, started once per spawn.
         #[cfg(unix)]
         if let Err(error) = trampoline.watch_launch(launched) {
