@@ -898,6 +898,83 @@ fn a_lent_body_keeps_a_credential_placeholder_and_never_holds_the_secret() {
     );
 }
 
+/// A body question reads the request's path and body from its `http:request` attempt, so both
+/// stay the workload's own when a credential is spliced into the path or the query: the real
+/// secret reaches the upstream and never the path or body a body helper is asked about.
+#[test]
+fn a_lent_path_and_body_hold_no_path_or_query_secret() {
+    const SECRET: &str = "sk_live_never_in_a_lent_path";
+    let cases = [
+        (
+            "lendpath.test",
+            InjectMode::url_path("/v1/{}/models").expect("a valid url-path placement"),
+        ),
+        (
+            "lendquery.test",
+            InjectMode::query_param("key").expect("a valid query placement"),
+        ),
+    ];
+    for (host, mode) in cases {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(destination(host, port), env_locator(SECRET), mode),
+        ))
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(
+            destination(host, port),
+            Arc::new(opened.into_vault()),
+        )]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handle = MitmInterceptor::start(
+            config_for(host, &upstream),
+            controls,
+            Arc::new(RecordingInterceptor::allowing(events.clone())),
+        )
+        .unwrap();
+        let (target, path) = if host == "lendpath.test" {
+            let path = format!("/v1/{phantom}/models");
+            (path.clone(), path)
+        } else {
+            (
+                format!("/v1/models?key={phantom}"),
+                "/v1/models".to_string(),
+            )
+        };
+        let body = format!(r#"{{"note":"{phantom}"}}"#);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("POST", &target, &[], body.as_bytes());
+        assert_eq!(client.read_status(), 200, "{host}");
+        let seen = upstream.last_request().raw.clone();
+        assert!(
+            seen.contains(SECRET),
+            "{host}: the route attaches the real secret: {seen}"
+        );
+
+        let lent: Vec<(String, BodySeen)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Attempt(AttemptSnapshot::HttpRequest { path, body, .. }) => {
+                    Some((path.clone(), body.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lent,
+            vec![(path, BodySeen::Held(body.into_bytes()))],
+            "{host}: the lent path is the workload's, without its query, and the body its own"
+        );
+        assert!(
+            !format!("{lent:?}").contains(SECRET),
+            "{host}: no lent path or body holds the secret: {lent:?}"
+        );
+    }
+}
+
 /// A plain-HTTP upstream on loopback that reads one request, keeps its body after the first
 /// `answer_after` bytes, and answers `reply`. Returns its port and the body it read.
 fn plain_upstream(
