@@ -423,6 +423,32 @@ mod tests {
         }
     }
 
+    /// A failed exchange tells the workload only its category's word, so text from an origin's
+    /// certificate or the gateway's internals never reaches it; the reason stays on stderr.
+    #[test]
+    fn a_failed_exchange_tells_the_workload_only_its_category() {
+        let connect = ConnectRequest {
+            host: "api.example.com".to_string(),
+            port: 443,
+        };
+        let reason = "upstream TLS handshake: certificate is only valid for \u{1b}[31mevil.example";
+        let error = ProxyError::Io(reason.to_string())
+            .classified(crate::FailureCategory::CertificateWrongName);
+        let answer = answered(&connect, None, Err(error));
+        assert_eq!(answer.status, 502);
+        assert_eq!(
+            answer.headers.get(crate::PROXY_ORIGIN_HEADER),
+            Some(crate::PROXY_FAILURE_VALUE)
+        );
+        let body = crate::transport::socket::block_on(crate::intercept::mitm::http1::collect(
+            answer.body,
+            1024,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, b"certificate-wrong-name");
+    }
+
     /// An empty body keeps the length a `HEAD` response states; any other length goes.
     #[test]
     fn an_empty_body_keeps_the_stated_length() {

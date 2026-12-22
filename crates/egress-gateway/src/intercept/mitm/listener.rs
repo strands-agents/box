@@ -1164,9 +1164,65 @@ mod tests {
             invited(&shared),
         );
         assert!(
-            matches!(result, Err(OpenUpstreamError::Failed)),
+            matches!(
+                result,
+                Err(OpenUpstreamError::Failed(FailureCategory::DidNotResolve))
+            ),
             "a backend that resolves to nothing fails closed"
         );
+    }
+
+    /// A backend whose address refuses the dial is named as refusing, so the workload is told how
+    /// the dial failed and not only that it did.
+    #[test]
+    fn a_backend_that_refuses_the_dial_is_named_as_refusing() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let dial = BackendDial {
+            host: "127.0.0.1".to_string(),
+            port,
+            tls: false,
+            path_prefix: String::new(),
+        };
+        let pattern = credentials::DestinationPattern::parse("api.github.com").unwrap();
+        let shared = state_with_backends(AddressPolicy::permit_all(), vec![(pattern, dial)]);
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 443),
+            &RequestId::new("t"),
+            invited(&shared),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(OpenUpstreamError::Failed(FailureCategory::Refused))
+            ),
+            "the refused dial is named"
+        );
+    }
+
+    /// Every failure before the upstream connects is marked as the gateway's own and its body is
+    /// the category's word alone, so a client never reads it as the origin's reply or a success.
+    #[test]
+    fn a_failure_before_the_upstream_connects_is_marked_and_names_only_its_category() {
+        for &category in FailureCategory::ALL {
+            let response = OpenUpstreamError::Failed(category).response();
+            assert_eq!(response.status, 502);
+            assert_eq!(
+                response.headers.get(crate::PROXY_ORIGIN_HEADER),
+                Some(crate::PROXY_FAILURE_VALUE),
+                "{category:?}"
+            );
+            let body = crate::transport::socket::block_on(super::super::http1::collect(
+                response.body,
+                1024,
+            ))
+            .unwrap()
+            .unwrap();
+            assert_eq!(body, category.word().as_bytes());
+        }
     }
 
     /// An authority that permits everything and keeps each outcome recorded on a host decision.
@@ -1212,8 +1268,11 @@ mod tests {
         );
 
         assert!(
-            matches!(result, Err(OpenUpstreamError::Failed)),
-            "the workload still gets the failure's 502"
+            matches!(
+                result,
+                Err(OpenUpstreamError::Failed(FailureCategory::DidNotResolve))
+            ),
+            "the workload still gets the failure's 502, naming the failed lookup"
         );
         assert!(
             matches!(

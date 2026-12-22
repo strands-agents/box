@@ -1395,7 +1395,10 @@ mod tests {
             let bytes = crate::transport::socket::block_on(http1::collect(response.body, 16384))
                 .unwrap()
                 .unwrap();
-            assert_eq!(bytes, b"effect interceptor unavailable");
+            assert_eq!(
+                bytes,
+                crate::FailureCategory::CouldNotComplete.word().as_bytes()
+            );
         }
     }
 

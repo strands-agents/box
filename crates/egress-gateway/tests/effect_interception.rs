@@ -15,8 +15,8 @@ use credentials::{
 };
 use egress_gateway::{
     AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
-    EffectOutcome, EffectPermit, EgressDecision, Emitter, McpFrame, MitmConfig, MitmInterceptor,
-    PROXY_ORIGIN_HEADER, StubEmitter,
+    EffectOutcome, EffectPermit, EgressDecision, Emitter, FailureCategory, McpFrame, MitmConfig,
+    MitmInterceptor, PROXY_ORIGIN_HEADER, StubEmitter,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
@@ -304,15 +304,18 @@ fn wait_for_event_count(events: &Arc<Mutex<Vec<Event>>>, expected: usize) -> Vec
     }
 }
 
-/// Assert that `response` is the gateway's own failure, and that it names `reason`.
-fn assert_gateway_failure(response: &str, reason: &str) {
+/// Assert that `response` is the gateway's own failure, that its body is `category`'s word alone,
+/// and that the operator's `reason` never reaches the workload.
+fn assert_gateway_failure(response: &str, category: FailureCategory, reason: &str) {
     assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
     assert_eq!(
         harness::header_value(response, PROXY_ORIGIN_HEADER),
         Some("failed"),
         "{response}"
     );
-    assert!(response.contains(reason), "{response}");
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    assert_eq!(body, category.word(), "{response}");
+    assert!(!response.contains(reason), "{response}");
 }
 
 #[test]
@@ -619,7 +622,11 @@ fn request_outcome_sink_failure_on_an_empty_reply_hides_the_interceptor_error() 
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
     client.send_request("GET", "/", &[], b"");
     let response = client.read_response();
-    assert_gateway_failure(&response, "recording upstream request outcome failed");
+    assert_gateway_failure(
+        &response,
+        FailureCategory::CouldNotComplete,
+        "recording upstream request outcome failed",
+    );
     assert!(!response.contains("test outcome sink failed"), "{response}");
 }
 
@@ -931,8 +938,11 @@ fn an_upstream_that_answers_mid_upload_ends_the_exchange_promptly() {
     );
     // The upstream's own 413 doesn't reach the workload: the gateway reads a reply only after the
     // whole request is written, so the failed write ends the exchange as a gateway failure.
-    assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
-    assert!(reply.contains("upstream exchange"), "{reply}");
+    assert_gateway_failure(
+        &reply,
+        FailureCategory::ClosedWithoutReply,
+        "upstream exchange",
+    );
     let events = wait_for_event_count(&shared, 5);
     assert!(
         matches!(
@@ -1050,7 +1060,11 @@ fn a_request_with_no_reply_records_its_delivery_without_a_status() {
 
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/no-reply", &[], b"effect");
-    assert_gateway_failure(&client.read_response(), "upstream exchange");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::ClosedWithoutReply,
+        "upstream exchange",
+    );
 
     let events = wait_for_event_count(&shared, 5);
     assert_eq!(
@@ -2204,7 +2218,11 @@ fn an_upstream_that_never_replies_is_bounded_by_the_read_deadline() {
     let started = Instant::now();
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/silent", &[], b"effect");
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the deadline bounds the wait: {:?}",
@@ -2254,7 +2272,11 @@ fn an_upstream_that_drips_its_reply_is_bounded_by_the_read_deadline() {
     let started = Instant::now();
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("GET", "/drip", &[], b"");
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the deadline bounds the exchange as a whole: {:?}",
@@ -2295,7 +2317,11 @@ fn an_upstream_that_never_drains_the_request_is_bounded_by_the_write_deadline() 
     let body = vec![b'x'; 12 << 20];
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/deaf", &[], &body);
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the deadline bounds the write: {:?}",
@@ -2346,7 +2372,11 @@ fn an_upstream_that_sips_the_request_is_bounded_by_the_write_deadline() {
     let body = vec![b'x'; 12 << 20];
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/sip", &[], &body);
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the deadline bounds the writes as a whole: {:?}",
@@ -2427,7 +2457,11 @@ fn an_upstream_that_sips_a_plain_request_is_bounded_by_the_write_deadline() {
     proxy.write_all(&body).unwrap();
     let mut reply = Vec::new();
     let _ = proxy.read_to_end(&mut reply);
-    assert_gateway_failure(&String::from_utf8_lossy(&reply), "upstream deadline passed");
+    assert_gateway_failure(
+        &String::from_utf8_lossy(&reply),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the deadline bounds the writes as a whole: {:?}",

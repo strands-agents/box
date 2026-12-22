@@ -228,6 +228,43 @@ mod tests {
         assert_eq!(ProxyError::Bind("x".into()).http_status(), 503);
     }
 
+    /// Each category has its own word and reads back from it, so a client can name the failure
+    /// from the body alone; any other text names none.
+    #[test]
+    fn every_category_word_reads_back_as_its_category() {
+        let mut words = std::collections::HashSet::new();
+        for &category in FailureCategory::ALL {
+            assert!(
+                words.insert(category.word()),
+                "{category:?} shares its word"
+            );
+            assert_eq!(FailureCategory::from_word(category.word()), Some(category));
+        }
+        assert_eq!(
+            FailureCategory::from_word("upstream connect failed: resolving x"),
+            None
+        );
+    }
+
+    /// A classified error keeps the reason, status, and category it was made with, so the
+    /// operator's line is unchanged while the workload is told the category.
+    #[test]
+    fn a_classified_error_keeps_its_reason_status_and_category() {
+        let error =
+            ProxyError::Io("upstream deadline passed".into()).classified(FailureCategory::TimedOut);
+        assert_eq!(error.to_string(), "io error: upstream deadline passed");
+        assert_eq!(error.http_status(), 502);
+        assert_eq!(error.category(), FailureCategory::TimedOut);
+        assert_eq!(
+            ProxyError::Io("x".into()).category(),
+            FailureCategory::CouldNotComplete
+        );
+        assert_eq!(
+            ProxyError::ResponseLimit("x".into()).category(),
+            FailureCategory::ResponseTooLarge
+        );
+    }
+
     #[test]
     fn credential_error_maps_to_config_fail_closed() {
         let err = credentials::CredentialError::Credential("bad".into());

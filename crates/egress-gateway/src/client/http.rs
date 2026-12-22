@@ -630,6 +630,39 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// A certificate fault from rustls is named by kind, so the workload learns which fault it was
+    /// from a fixed word and never the certificate's own text.
+    #[test]
+    fn an_upstream_certificate_fault_is_named_by_kind() {
+        use rustls::{CertificateError, Error};
+        let failed = |error: Error| io::Error::new(io::ErrorKind::InvalidData, error);
+        for (error, category) in [
+            (
+                Error::InvalidCertificate(CertificateError::Expired),
+                FailureCategory::CertificateExpired,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidForName),
+                FailureCategory::CertificateWrongName,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                FailureCategory::CertificateUnknownIssuer,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::BadSignature),
+                FailureCategory::CertificateRefused,
+            ),
+            (Error::HandshakeNotComplete, FailureCategory::TlsHandshake),
+        ] {
+            assert_eq!(tls_category(&failed(error)), category);
+        }
+        assert_eq!(
+            tls_category(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            FailureCategory::ClosedWithoutReply
+        );
+    }
+
     const HEAD: &[u8] =
         b"POST /v1 HTTP/1.1\r\nAuthorization: Bearer real\r\nConnection: close\r\nContent-Length: 2\r\n\r\n";
 
