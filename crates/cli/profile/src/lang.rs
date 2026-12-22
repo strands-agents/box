@@ -5454,6 +5454,7 @@ impl<S: Sources> Resolver<'_, S> {
     ) -> Result<Vec<StorageFile>, String> {
         let mut files: Vec<StorageFile> = Vec::new();
         let mut gates: Vec<Option<String>> = Vec::new();
+        let mut stale: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let at = match tool {
                 None => format!("storage.files[{index}]"),
@@ -5516,6 +5517,26 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(when) = row.get("when")
                 && !self.when(when, &format!("{at} when"))?
             {
+                // A synced folder that an earlier run copied stays in storage when its row turns
+                // off, so say where it is.
+                if tool.is_none()
+                    && row.get("sync") == Some(&toml::Value::Boolean(true))
+                    && let Some(source) = row.get("source").and_then(toml::Value::as_str)
+                    && let Some(relative) = row.get("target").and_then(toml::Value::as_str)
+                    && let Ok((target, shown)) = self.target_in(relative, &at, None)
+                    && target.exists()
+                {
+                    let source = self.substitute(source, &format!("{at} source"), true)?;
+                    stale.push((
+                        target,
+                        PathBuf::from(source),
+                        format!(
+                            "this profile no longer copies it, and the copy an earlier run made \
+                             stays in the box: delete {shown} in the profile's storage to take \
+                             it out"
+                        ),
+                    ));
+                }
                 continue;
             }
             let optional = match row.get("optional") {
@@ -5609,6 +5630,13 @@ impl<S: Sources> Resolver<'_, S> {
                 sync,
                 exclude,
             });
+        }
+        // Another row that copies to the same target, such as the row with the opposite `when`,
+        // keeps it current.
+        for (target, source, reason) in stale {
+            if !files.iter().any(|file| file.target == target) {
+                self.skipped.insert(target, (source, reason));
+            }
         }
         Ok(files)
     }

@@ -239,6 +239,48 @@ fn a_claude_run_leaves_the_hosts_subagents_out_unless_import_agents_is_on() {
     }
 }
 
+/// A profile that copied the host's subagents before `claude.import-agents` was off keeps that
+/// copy, and each run says where it is and how to take it out. With the input on, the run copies
+/// and says nothing.
+#[test]
+fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
+    for (answer, named) in [("false", true), ("true", false)] {
+        let host = FakeHost::new();
+        host.profile()
+            .with("claude")
+            .with("bedrock")
+            .option("claude.import-agents", answer)
+            .create()
+            .expect("a profile")
+            .write(false)
+            .expect("a write");
+        strands_box_cli_profile::fixtures::write(
+            &host.home().join(".claude/agents/db-analyst.md"),
+            SUBAGENT,
+        );
+        let stale = storage_root(&host.home().join(".strands/box"), "claude")
+            .join("agent/config/agents/db-analyst.md");
+        strands_box_cli_profile::fixtures::write(&stale, SUBAGENT);
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .expect("a launch");
+        let notice = (
+            "~/.claude/agents".to_string(),
+            "this profile no longer copies it, and the copy an earlier run made stays in the \
+             box: delete agent/config/agents in the profile's storage to take it out"
+                .to_string(),
+        );
+        assert_eq!(
+            launch.not_copied().contains(&notice),
+            named,
+            "{answer}: {:?}",
+            launch.not_copied()
+        );
+        assert!(stale.exists(), "{answer}: box deletes nothing in storage");
+    }
+}
+
 #[test]
 fn a_claude_run_with_import_agents_copies_each_subagent_whole() {
     // A folder copy cannot drop keys: this is the trade-off that the input's warning states.
