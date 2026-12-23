@@ -2472,6 +2472,35 @@ mod tests {
         );
     }
 
+    /// When a `basic_auth` response stops scanning for a token past its grace, the bytes that
+    /// token's scrubbers held pass through the scrubbers of a token Box still keeps, so the
+    /// body comes out in order.
+    #[test]
+    fn a_basic_auth_token_past_its_grace_passes_its_held_bytes_on_in_order() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let tokens = [
+            ("1970-01-01T00:01:40Z", "fake-user:first-pass-0123"),
+            ("1970-01-01T00:01:50Z", "fake-user:second-pass-0123"),
+            ("1970-01-01T00:02:16Z", "fake-user:third-pass-0123"),
+            ("2099-01-01T00:00:00Z", "fake-user:fourth-pass-0123"),
+        ];
+        let vault = rotating_vault_of("rotate-order-basic", tokens, InjectMode::basic_auth());
+        let token = rotating_token(&vault, "first.example.com");
+        read_next(&token, &clock, 85, tokens[0].1, tokens[1].1);
+        read_next(&token, &clock, 106, tokens[1].1, tokens[2].1);
+        // The scrubbers of the third token come first, then the first token's, then the second's.
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let opening: Vec<u8> = (b'a'..=b'z').cycle().take(300).collect();
+        let mut body = open.push(&opening);
+        assert!(body.len() < opening.len(), "every scrubber holds bytes");
+        // The first token is past its grace at 130 and the second is kept until 140.
+        read_next(&token, &clock, 131, tokens[2].1, tokens[3].1);
+        body.extend(open.finish());
+        assert_eq!(body, opening);
+    }
+
     #[test]
     fn credsd_refresh_is_shared_audited_backed_off_and_pins_each_response() {
         let clock = crate::rotating::tests::ManualClock::install();
