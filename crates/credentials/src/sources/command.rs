@@ -30,7 +30,7 @@ use crate::{CredentialError, Locator, Result, Secret, SecretSourceCommand, redac
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most bytes a program may write to stdout.
-const STDOUT_LIMIT: usize = 1024 * 1024;
+pub(super) const STDOUT_LIMIT: usize = 1024 * 1024;
 
 /// The most bytes of a program's stderr the runner keeps: the last ones.
 const STDERR_CAPTURE: usize = 8 * 1024;
@@ -39,7 +39,7 @@ const STDERR_CAPTURE: usize = 8 * 1024;
 const STDERR_EXCERPT: usize = 512;
 
 /// The `PATH` every program receives.
-const FIXED_PATH: &str = "/usr/bin:/bin";
+pub(super) const FIXED_PATH: &str = "/usr/bin:/bin";
 
 /// The directory every program starts in.
 const WORKING_DIRECTORY: &str = "/";
@@ -60,25 +60,28 @@ const REDACTED: &str = "[REDACTED]";
 /// The operator's environment as the source reads it, so a test reads no host state.
 type Environment = Box<dyn Fn() -> Vec<(OsString, OsString)> + Send + Sync>;
 
-/// The time and stdout bounds of one run.
+/// The bounds of one run.
 #[derive(Debug, Clone, Copy)]
-struct Bounds {
-    timeout: Duration,
-    stdout: usize,
+pub(super) struct Bounds {
+    pub(super) timeout: Duration,
+    pub(super) stdout: usize,
+    /// Whether the runner stops a program that outlasts the timeout, or leaves it running.
+    pub(super) stops: bool,
 }
 
 /// The bounds of a declared source's program.
 const BOUNDS: Bounds = Bounds {
     timeout: TIMEOUT,
     stdout: STDOUT_LIMIT,
+    stops: true,
 };
 
 /// One variable of a program's environment.
-struct ChildVariable {
-    name: OsString,
-    value: OsString,
+pub(super) struct ChildVariable {
+    pub(super) name: OsString,
+    pub(super) value: OsString,
     /// Whether `pass-secret-env` named it, so its value is hidden in a failure.
-    secret: bool,
+    pub(super) secret: bool,
 }
 
 /// Which bytes of a pipe a reader keeps when the program writes more than the limit.
@@ -111,7 +114,7 @@ struct Captured {
 }
 
 /// Why one run produced no secret.
-struct Failure {
+pub(super) struct Failure {
     reason: String,
     stderr: Option<Captured>,
 }
@@ -126,7 +129,7 @@ impl Failure {
     }
 
     /// The reason, then the end of the program's stderr with each of `hidden` replaced.
-    fn describe(self, hidden: &[impl AsRef<[u8]>]) -> String {
+    pub(super) fn describe(self, hidden: &[impl AsRef<[u8]>]) -> String {
         let said = self
             .stderr
             .map(|said| excerpt(&said, hidden))
@@ -396,7 +399,7 @@ fn reader(
 }
 
 /// The device and inode that `metadata` holds, which name one file however its path is spelled.
-fn identity(metadata: std::io::Result<std::fs::Metadata>) -> Option<(u64, u64)> {
+pub(super) fn identity(metadata: std::io::Result<std::fs::Metadata>) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     metadata
         .ok()
@@ -410,7 +413,7 @@ fn stop(child: &mut Child) {
 }
 
 /// Run `program` with no shell, no stdin, and only `environment`, and return its stdout.
-fn run(
+pub(super) fn run(
     program: &Path,
     arguments: &[String],
     environment: &[ChildVariable],
@@ -440,7 +443,12 @@ fn run(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                stop(&mut child);
+                if bounds.stops {
+                    stop(&mut child);
+                } else {
+                    // collects the exit, so no zombie stays
+                    let _ = std::thread::Builder::new().spawn(move || child.wait());
+                }
                 return Err(Failure::plain(format!(
                     "did not finish within {:?}",
                     bounds.timeout

@@ -62,7 +62,9 @@ Neither form signs with an AWS SSO or `aws login` profile. To sign in that way, 
 Both `aws://` forms run any `credential_process` in your AWS configuration outside the box. The box
 can't write `~/.aws`, but if you move that configuration with `AWS_CONFIG_FILE` or
 `AWS_SHARED_CREDENTIALS_FILE`, keep the new place out of your project and every other folder the box
-can write.
+can write. Keep the `credential_process` program out of those folders too, and give its full path. The
+program starts in `/`, and the box doesn't look for it, or for the programs it starts, in your project.
+It has 5 seconds, so sign in before you start the box.
 
 ## The credentials daemon
 
