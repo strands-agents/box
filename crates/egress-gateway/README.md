@@ -127,15 +127,23 @@ A capability returns either its mutations — empty when it does not apply to th
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
-The response leg follows the host, not the route. A server can echo on one route a secret it
-received on another, so every response from a host is scanned for each fixed secret a capability
-can send to that host, on any port or path, and each request to that host asks for
-`accept-encoding: identity`. An encoded response from such a host is refused, as on the bound
-route, so a host that sends pre-compressed objects whatever the request asks for is refused on
-every route once a route binds a fixed secret there. Every streamed response from such a host
-waits for the scrubber's fixed tail. The host is the name the request used: the same server under
-another name or address is not scanned. A rotating token, and the credentials a signed request
-carried, are scanned for only in the response to the request that carried them.
+The response leg follows the host, not the route. Every response from a host is scanned for each
+fixed secret a capability can send to that host, on any port or path, and a wildcard route's
+secret is also scanned for on the host the wildcard is written under. Two rules keep the legs in
+step:
+
+- The scrubbers a response is scanned with are one list, and every other per-response check reads
+  that list. `CapabilitySet::host_scrubbers` builds it, and `header_edits` reads it.
+- Whatever the request leg does because the response is scanned, it does to every request to that
+  host, whether or not a route matched. `CapabilitySet::scans_host` decides, and
+  `CapabilitySet::prepare_scanned_request` sets `accept-encoding: identity`.
+
+An encoded response from such a host is refused, as on the bound route, so a host that sends
+pre-compressed objects whatever the request asks for is refused on every route once a route binds
+a fixed secret there. Every streamed response from such a host waits for the scrubber's fixed
+tail. The host is the name the request used: the same server under another name or address is not
+scanned. A rotating token, and the credentials a signed request carried, are scanned for only in
+the response to the request that carried them.
 
 The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
 signed AWS request carried, with the request through response delivery. The separate
@@ -288,7 +296,8 @@ when no byte moves in either direction for that long, and each byte starts the w
 
 Responses stream through bounded buffers, including credentialed responses and ordinary HTTP MCP
 results. Credential controls scrub headers before release and body chunks before delivery, including
-matches across chunk boundaries. A nonempty encoded response to a credentialed request is refused.
+matches across chunk boundaries. A nonempty encoded response to a credentialed request, or from a
+host whose responses are scanned, is refused.
 `ResponseLimits::max_body_bytes` bounds collected requests and HTTP MCP `tools/list` responses;
 its default remains 16 MiB. A request body over it with a `Content-Length` streams to the upstream
 instead of being collected, unless a credential route, a backend, or an MCP server needs the whole

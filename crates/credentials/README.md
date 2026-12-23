@@ -69,8 +69,9 @@ signed route the call is accepted and changes nothing, because there is no injec
 |---|---|
 | `attach_with_redactor(req)` | The request edits and the optional response scrubber for this exchange. Returns `Ok(None)` if no route matches. |
 | `attach_for(req)` | The request edits alone. Refuses routes with rotating tokens. |
-| `redact_leaks(res)` | Edits for echoes, in a complete response, of each fixed secret a route can send to the response's host on any port or path, each once. |
-| `other_route_redactors(destination)` | One owned scrubber per fixed secret a route can send to the destination's host on any port or path, for a streamed response, leaving out the one `response_redactor(destination)` returns. |
+| `redact_leaks(res)` | Edits for copies, in a complete response, of each fixed secret a route can send to the response's host on any port or path, and of a wildcard route's secret on the host the wildcard is written under, each once. |
+| `other_route_redactors(destination)` | One owned scrubber per fixed secret `redact_leaks` scans the destination's host for, for a streamed response, leaving out the one `response_redactor(destination)` returns. |
+| `scans_host(host)` | Whether `redact_leaks` scans a response from the host for any fixed secret. It builds no scrubber. |
 | `response_redactor(destination)` | An owned scrubber for a fixed secret in a streamed response. |
 
 Use `attach_with_redactor` for expiring tokens and for signed AWS routes. Keep the returned

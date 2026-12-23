@@ -85,7 +85,7 @@ when { context.input.host == "api.github.com" };
 | `query_param` | `<param>=<credential>` in the query string | `<param>=<placeholder>` |
 
 With `basic_auth`, the gateway replaces three forms of the credential with `[REDACTED]` in a
-response from the route's destinations: the whole `user:password` text, its base64 value, and the
+response from [the route's hosts](#responses-from-a-routes-host): the whole `user:password` text, its base64 value, and the
 password alone. When the password is empty, the gateway replaces the user name alone instead.
 Otherwise it never replaces the user name alone. For an API that takes its key as the user name,
 store the credential as `<key>:` with an empty password when the server accepts one. When it does
@@ -164,6 +164,38 @@ A request without the placeholder goes on without this credential, and policy st
 request that carries another value where the placeholder goes is refused, as it is with `required =
 true`. For a query parameter, a key with no value counts as a value there, and so does each spelling
 of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
+
+## Responses from a route's host
+
+The gateway replaces each copy of a credential that Box reads once when it starts, from `env://` or
+a declared scheme, with `[REDACTED]` in the headers and the body of a response. It does this for
+every response from a host that a route's `destinations` name, on any port and any path, and not
+only for the response to a request that carried the credential. Under a wildcard entry such as
+`*.example.com`, that is every subdomain and `example.com` itself.
+
+So every request to such a host is treated the same way, whether or not it matches a route:
+
+- The gateway sets `Accept-Encoding: identity` on the request, so that it can read the response. A
+  request whose own signature covers `Accept-Encoding` can then fail at the server.
+- The gateway refuses a compressed response that has a body, with
+  `response blocked by egress control`. A server that sends compressed files whatever the request
+  asks for is refused on every path and port of that host.
+- A streamed response holds back its last bytes until more bytes or the end of the response
+  arrive: one byte fewer than the credential's length, for each credential the host is scanned
+  for. A stream that sends one short event and then waits, such as a server-sent event or a long
+  poll, delivers the end of that event late.
+
+The gateway does not scan for:
+
+- The same server under another name or address, such as `127.0.0.1` for `host.box.internal`,
+  another DNS name, an IP address, or a [backend](#backends) reached by its own name.
+- A credsd token, or the credentials of a signed request, in a response on another route of the
+  host. The gateway replaces each of these only in the response to the request that carried it.
+- A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms under
+  [Placement](#placement).
+- A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
+- Part of a credential in a body, when two credentials of one host overlap: one ends with the text
+  that the other starts with. A header value has no such gap.
 
 ## Destinations
 
@@ -627,7 +659,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host). |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

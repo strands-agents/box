@@ -241,8 +241,10 @@ flowchart TD
 2. The gateway gives the request to each route whose destination matches it. A route with
    [several credentials](#several-credentials-on-one-route) runs each of them. A request that
    matches no route goes on with no secret added. If an `env://` route can send its secret to the
-   request's host on some other port or path, the gateway still sets `Accept-Encoding: identity`,
-   so that the response can be scanned.
+   request's host on some other port or path, or names that host's subdomains with a wildcard, the
+   gateway still sets `Accept-Encoding: identity`, so that the response can be scanned. Whatever
+   the gateway does to a request because its response is scanned, it does to every request to that
+   host, not only to a request that matched a route.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
    gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed.
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
@@ -250,8 +252,9 @@ flowchart TD
 5. The gateway refuses a compressed response to a credentialed request, and to any request to a
    host an `env://` route can send its secret to, because it can't scan one. It replaces each copy
    of every `env://` secret a route can send to the response's host, on any port or path, in the
-   headers and the body with `[REDACTED]`: a server that received the secret on one route can
-   return it from another. With `basic_auth`, the secret reaches the server in more than one form, so the
+   headers and the body with `[REDACTED]`. A wildcard route's secret is also replaced in a response
+   from the host the wildcard is written under. The secrets a response is scanned for are one list,
+   and every other check of that response reads the same list. With `basic_auth`, the secret reaches the server in more than one form, so the
    gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
    route is scanned the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key
@@ -457,7 +460,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted, on every port and path of every host name its route can send it to | The same server under another name or address, such as `127.0.0.1` for `host.box.internal`, another DNS name, an IP address, or a backend a route re-routes to reached by its own name. A token route's token, or a signed route's credentials, echoed on another route of the host than the request that carried them. A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential, or two fixed secrets one host can receive, overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the host in the original value and writes one marker over each stretch they cover. |
+| A copy of an `env://` secret in a response is redacted, on every port and path of every host name its route can send it to, and of the host a wildcard is written under | The same server under another name or address, such as `127.0.0.1` for `host.box.internal`, another DNS name, an IP address, or a backend a route re-routes to reached by its own name. A token route's token, or a signed route's credentials, echoed on another route of the host than the request that carried them. A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential, or two fixed secrets one host can receive, overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the host in the original value and writes one marker over each stretch they cover. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
