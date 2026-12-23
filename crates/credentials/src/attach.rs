@@ -199,7 +199,7 @@ impl Redactions {
         )
     }
 
-    /// Scan `res` for each of `forms` under `inject`, returning `None` if none leaked.
+    /// Scan `res` for each of `forms` under `inject`, returning `None` when none appears.
     pub(crate) fn scan_forms(
         res: &Inbound<'_>,
         forms: &[crate::legs::Spelling],

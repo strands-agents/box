@@ -1465,6 +1465,11 @@ mod tests {
         )
     }
 
+    /// [`token_reply`] carrying `token` in place of its own.
+    fn token_reply_of(expires_at: &str, token: &str) -> String {
+        token_reply(expires_at).replace("ghp_vault_example", token)
+    }
+
     /// An opaque `credsd://` route on `host`, attached as a bearer token.
     fn credsd_token_route(host: &str) -> RouteSpec {
         RouteSpec::opaque(
@@ -1633,10 +1638,8 @@ mod tests {
     /// A vault holding one token route on `first.example.com` whose first token expires at 100s
     /// and whose second never does, with the request that presents the placeholder.
     fn rotating_vault(name: &str, check: PhantomCheck) -> (Vault, String) {
-        let second =
-            token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", "second-token");
-        let first =
-            token_reply(r#""1970-01-01T00:01:40Z""#).replace("ghp_vault_example", "first-token");
+        let second = token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token");
+        let first = token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token");
         let socket = credsd_answering(name, [first, second]);
         let opened = Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -1671,7 +1674,7 @@ mod tests {
             scrubbed(redactor.unwrap(), body),
             b"old [REDACTED] new [REDACTED]"
         );
-        let leaks = |vault: &Vault| {
+        let scrub = |vault: &Vault| {
             vault
                 .redact_leaks(Inbound {
                     destination: dest("first.example.com", 443, "/"),
@@ -1680,13 +1683,13 @@ mod tests {
                 })
                 .and_then(|found| found.body().map(<[u8]>::to_vec))
         };
-        assert_eq!(leaks(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
+        assert_eq!(scrub(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
 
         // Kept for a grace past expiry, then forgotten, so the kept set stays bounded.
         clock.set(100 + crate::rotating::RETIRED_GRACE.as_secs() - 1);
-        assert_eq!(leaks(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
+        assert_eq!(scrub(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
         clock.set(100 + crate::rotating::RETIRED_GRACE.as_secs());
-        assert_eq!(leaks(&vault).unwrap(), b"old first-token new [REDACTED]");
+        assert_eq!(scrub(&vault).unwrap(), b"old first-token new [REDACTED]");
     }
 
     #[test]
@@ -1714,11 +1717,9 @@ mod tests {
         let socket = credsd_answering(
             "rotate-split",
             [
-                token_reply(r#""1970-01-01T00:01:40Z""#)
-                    .replace("ghp_vault_example", "first-token"),
-                token_reply(r#""1970-01-01T00:03:20Z""#)
-                    .replace("ghp_vault_example", "second-token"),
-                token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", third),
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:03:20Z""#, "second-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, third),
             ],
         );
         let vault = Vault::open(
@@ -1760,14 +1761,14 @@ mod tests {
         // 86 s of real time have passed, so the first token is valid until 100 s; the wall clock
         // alone steps to 200 s.
         clock.set_split(86, 200);
-        let leaks = vault
+        let found = vault
             .redact_leaks(Inbound {
                 destination: dest("first.example.com", 443, "/"),
                 headers: &[],
                 body: b"old first-token",
             })
             .and_then(|found| found.body().map(<[u8]>::to_vec));
-        assert_eq!(leaks.as_deref(), Some(&b"old [REDACTED]"[..]));
+        assert_eq!(found.as_deref(), Some(&b"old [REDACTED]"[..]));
     }
 
     /// A response that stays open stops scanning for a token once it is past its grace and Box
@@ -1778,12 +1779,9 @@ mod tests {
         let socket = credsd_answering(
             "rotate-forget",
             [
-                token_reply(r#""1970-01-01T00:01:40Z""#)
-                    .replace("ghp_vault_example", "first-token"),
-                token_reply(r#""1970-01-01T00:05:00Z""#)
-                    .replace("ghp_vault_example", "second-token"),
-                token_reply(r#""2099-01-01T00:00:00Z""#)
-                    .replace("ghp_vault_example", "third-token"),
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:05:00Z""#, "second-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "third-token"),
             ],
         );
         let vault = Vault::open(
@@ -1823,8 +1821,8 @@ mod tests {
         let socket = credsd_answering(
             "rotate-query",
             [
-                token_reply(r#""1970-01-01T00:01:40Z""#).replace("ghp_vault_example", "b a b"),
-                token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", "c/d e"),
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "b a b"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "c/d e"),
             ],
         );
         let vault = Vault::open(
@@ -1889,9 +1887,8 @@ mod tests {
     fn more_than_four_replaced_tokens_are_all_redacted_and_warned_about_once() {
         let clock = crate::rotating::tests::ManualClock::install();
         let tenant = "kept-tokens";
-        let reply = |expires_at: &str, value: &str| {
-            token_reply(&format!("\"{expires_at}\"")).replace("ghp_vault_example", value)
-        };
+        let reply =
+            |expires_at: &str, value: &str| token_reply_of(&format!("\"{expires_at}\""), value);
         let socket = credsd_answering(
             "rotate-many",
             [
