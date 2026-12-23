@@ -277,8 +277,11 @@ impl CapabilitySet {
                 .into_iter()
                 .filter(|name| req.headers.contains(name))
                 .collect();
-            if let Some(notice) = self.range_notice(route, &removed) {
-                diagnostics::diag!(B0602, "{notice}");
+            if let Some(line) = self.range_notice(route, &removed) {
+                let _ =
+                    std::io::Write::write_all(&mut diagnostics::stderr().lock(), line.as_bytes());
+                #[cfg(test)]
+                PRINTED_NOTICES.with(|printed| printed.borrow_mut().push(line));
             }
         }
         for mutation in edits {
@@ -290,8 +293,8 @@ impl CapabilitySet {
         Ok(response)
     }
 
-    /// The notice for the first request on `route`'s host that leaves without the range fields in
-    /// `removed`, naming that host as written and the fields, never a value or a request target.
+    /// The warning line for the first request on `route`'s host that leaves without the range
+    /// fields in `removed`, naming that host as written and the fields, never a value or a target.
     fn range_notice(&self, route: &DestinationPattern, removed: &[&str]) -> Option<String> {
         if removed.is_empty() {
             return None;
@@ -303,11 +306,17 @@ impl CapabilitySet {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(host.clone());
         first.then(|| {
-            format!(
-                "{host}: a request on this credential route was sent without {fields}, so the \
-                 server returns the whole response. A resumed or ranged download on this route \
-                 fetches the whole body. Reported once for this host.",
-                fields = removed.join(", ")
+            // Not `diag!`: the crate's source constant exists only with `tls-intercept`, and a coded
+            // message names its code's source.
+            diagnostics::text(
+                diagnostics::Source::StrandsBox,
+                diagnostics::Kind::Coded(diagnostics::Code::B0602),
+                format_args!(
+                    "{host}: a request on this credential route was sent without {fields}, so \
+                     the server returns the whole response. A resumed or ranged download on this \
+                     route fetches the whole body. Reported once for this host.",
+                    fields = removed.join(", ")
+                ),
             )
         })
     }
@@ -418,6 +427,13 @@ impl CapabilitySet {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The range warnings printed on this thread, so a test reads the line without capturing stderr.
+    static PRINTED_NOTICES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Fold the outcomes of each capability, keyed by its pattern. Every attachment forces
@@ -884,6 +900,37 @@ mod tests {
         assert_eq!(left, [("accept-encoding", "identity")]);
     }
 
+    /// A request that loses a range field prints the whole warning line once for its route's host,
+    /// and a request that carries none prints nothing.
+    #[test]
+    fn a_request_that_loses_a_range_field_prints_one_warning_line() {
+        let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+        let set = CapabilitySet::new(vec![capability]);
+        let send = |range: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            headers.append("X-Trace", "bytes=7-9");
+            if let Some(range) = range {
+                headers.append("range", range);
+            }
+            let mut req = request("api.example.com", headers);
+            set.apply_to_request(&mut req).unwrap();
+            PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut()))
+        };
+
+        assert_eq!(send(None), Vec::<String>::new());
+        assert_eq!(
+            send(Some("bytes=0-9")),
+            [
+                "strands-box: warning[B0602]: api.example.com: a request on this credential \
+                 route was sent without Range, so the server returns the whole response. A \
+                 resumed or ranged download on this route fetches the whole body. Reported once \
+                 for this host.\n"
+            ]
+        );
+        assert_eq!(send(Some("bytes=10-19")), Vec::<String>::new());
+    }
+
     /// The operator is told once for each route host, with the names of the fields removed and
     /// nothing from the request, and is told nothing when no field was removed.
     #[test]
@@ -896,9 +943,10 @@ mod tests {
         assert_eq!(
             set.range_notice(&api, &["Range", "If-Range"]).as_deref(),
             Some(
-                "api.example.com: a request on this credential route was sent without Range, \
-                 If-Range, so the server returns the whole response. A resumed or ranged \
-                 download on this route fetches the whole body. Reported once for this host."
+                "strands-box: warning[B0602]: api.example.com: a request on this credential \
+                 route was sent without Range, If-Range, so the server returns the whole \
+                 response. A resumed or ranged download on this route fetches the whole body. \
+                 Reported once for this host.\n"
             )
         );
         assert_eq!(set.range_notice(&api, &["Range"]), None);
@@ -908,9 +956,10 @@ mod tests {
         assert_eq!(
             set.range_notice(&wild, &["x-ms-range"]).as_deref(),
             Some(
-                "*.example.net: a request on this credential route was sent without x-ms-range, \
-                 so the server returns the whole response. A resumed or ranged download on this \
-                 route fetches the whole body. Reported once for this host."
+                "strands-box: warning[B0602]: *.example.net: a request on this credential route \
+                 was sent without x-ms-range, so the server returns the whole response. A \
+                 resumed or ranged download on this route fetches the whole body. Reported once \
+                 for this host.\n"
             )
         );
     }
