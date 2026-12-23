@@ -921,7 +921,9 @@ fn run(
     banner: Option<bool>,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let launcher = run_launcher(banner).agent_arguments(args);
+    let launcher = run_launcher(banner)
+        .agent_arguments(args)
+        .asks(interactive());
     let (launch, session) = prepare_run(
         name,
         box_id,
@@ -1012,9 +1014,10 @@ fn ask_shared(shared: &SharedFiles) -> Result<(), Error> {
         "{}\nCheck each file first. Run `{}` anyway?",
         shared.text, shared.profile
     );
-    match Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
-        .pick(&question, &["Stop", "Run"])?
-    {
+    let (mut input, mut output) = (std::io::stdin().lock(), std::io::stderr());
+    let mut terminal = Terminal::stdio(&mut input, &mut output);
+    let question = terminal.show(&shared.contents, &question);
+    match terminal.pick(&question, &["Stop", "Run"])? {
         1 => Ok(()),
         _ => Err(Error::StarterAborted { question }),
     }

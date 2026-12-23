@@ -128,7 +128,8 @@ doesn't ask about:
 - A box that ran with another `BOX_HOME`.
 - A file that a program loads by itself, such as a `package.json` script, a `Makefile`, a module that
   a script imports, or a program in an `exec` folder. A folder that a command names is one of these.
-- An argument that an earlier box of the same profile could write, when the new box can write it too.
+- A file that an argument or a variable names, when only an earlier box of the same profile could write
+  it and the new box can write it too.
   `box` compares the profile names, so a profile file that you run by its path counts as the same
   profile as an earlier one with its name.
 - A script inside a longer command string, such as `bash -c "scripts/publish.sh --prod"`.
@@ -137,8 +138,9 @@ doesn't ask about:
   in `awk -fprog.awk`.
 - A link that leads to the profile file you name. `box` checks the file itself.
 - A path in the `args` of an MCP server that `box` imports from your agent's settings.
-- A file that `box` copies into storage, such as your agent's settings, or that a starter reads while
-  it creates a profile.
+- A folder that `box` copies into storage, such as one with your agent's skills. It does ask about a
+  single file that it copies, such as your agent's settings.
+- A file that a starter reads while it creates a profile.
 
 ## File times on macOS
 
@@ -471,4 +473,4 @@ asks for, and each `git pull` reaches your profiles on their next run. So clone 
 whose changes you would accept into your own `packs/` folder. The agent can't change it, because
 each run protects all of `~/.strands/box`.
 
-A profile file that you run by its path ([Run a profile file](cli.md#run-a-profile-file)), such as one that a repository you cloned keeps, can't declare a [secret source](plugins.md) or set the program of a plugin (the [plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) has the rules). But it still chooses which secret goes to which host. With a plugin listed, it can name any item of your vault that your sign-in can read, and a host to send it to, as it can name any variable of your shell with `env://`. Run only a profile file that you trust, as you would a script.
+A profile file that you run by its path ([Run a profile file](cli.md#run-a-profile-file)), such as one that a repository you cloned keeps, can't declare a [secret source](plugins.md) or set the program of a plugin (the [plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) has the rules). But it still chooses which secret goes to which host. With a plugin listed, it can name any item of your vault that your sign-in can read, and a host to send it to, as it can name any variable of your shell with `env://`. It can also give the box your files, such as a key in `~/.ssh`, and have `box` write a log of the run to a file of yours. So at a terminal `box` [shows you the file and asks](troubleshooting.md#a-profile-file-needs-your-yes), and asks again when the file changes. Your yes covers the text of the file and of its `policies` files, and nothing else in the project: when a `source` or a `read` path in the file leads through a link in the project, a later `git pull` can point that link at another of your files, and `box` doesn't ask again. Without a terminal it doesn't ask, so there run only a profile file that you trust, as you would a script.

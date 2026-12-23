@@ -259,6 +259,42 @@ has one. Then the message names the setting and ends `box runs no program from t
 stops before it runs the program at all. Set it to a program outside your project and outside every
 `write` folder.
 
+### A profile file needs your yes
+
+```text
+"~/src/my-app/.box/profile.toml":
++ [profile]
++ name = "my-app"
++ [agent]
++ command = ["claude"]
++ [storage]
++ directories = ["config"]
++ [[storage.files]]
++ source = "~/.ssh/id_ed25519"
++ target = "config/key"
+
+box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first. Run `my-app` anyway?
+```
+
+You ran a profile file by its path, such as one that came with a project you cloned. The file decides
+which of your files the box can read, which of your keys it can use, and which hosts it can reach. So
+`box` shows you the file and its `policies` files. This one copies your SSH key into the box. Read them,
+then pick **Run** or **Stop**.
+
+`box` remembers what you said yes to. When a file changes, also when you changed it yourself, `box` asks
+again. It then shows only what changed, with a few lines around it: a new line has a `+`, and a removed
+line has a `-`. When the text is longer than your window, the question says so. Scroll up, or open each
+file, before you answer.
+
+[`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
+cover other files that the profile names, such as a script beside it.
+
+`box` doesn't ask about a profile in `~/.strands/box/profiles/`. It also doesn't ask when its input or
+its error output isn't a terminal, such as in CI. There the command that names the file is the yes. A
+file that [an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses) still stops
+that run.
+
 ### An earlier box could write a file this run uses
 
 ```text
@@ -285,13 +321,15 @@ file again after you read it:
 Still running: b-5b8e3d70c92f14ab. A running box can change a file after you check it, so stop it first.
 ```
 
-The question covers the programs that the run starts, the files that their arguments name, also
-after `--`, imported hook scripts, the MCP settings files it reads, and the profile file with its
-rule files. `box` can't tell a script from data, so it asks about both. The profile of the earlier
+The question covers the programs that the run starts, the files that their arguments and variables
+name, also after `--`, the files it copies into storage, the hooks files it reads with their scripts,
+the MCP settings files it reads, and the profile file with its rule files. `box` can't tell a script from
+data, so it asks about both. The profile of the earlier
 box can be gone: `box` reads what each earlier box could write from its folder in
 `~/.strands/box/r/`. If that folder doesn't say whose box it was, the question says only `a box`.
 
-An argument doesn't ask when only boxes of the same profile could write it and the new box can too.
+A file that an argument or a variable names doesn't ask when only boxes of the same profile could write
+it and the new box can too.
 Your profile already lets its own box change that file.
 
 If the file changes often, such as a database, or each run gets a new one, keep it in a folder of its

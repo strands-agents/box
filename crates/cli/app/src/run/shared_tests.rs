@@ -1,9 +1,25 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::shared::SharedFiles;
 use crate::test_support::{FakeHost, link, operator_pack, script, script_with, write};
 
 const WRITES_PROJECT: &str = "[project]\naccess = \"write\"";
+
+/// A pack that imports the hooks of `~/shared/hooks.json`.
+const HOOKS_PACK: &str = r#"
+[storage]
+directories = ["config"]
+[[storage.hooks]]
+source = "${{ home }}/shared/hooks.json"
+target = "config/hooks.json"
+kind = "json"
+key = ["hooks", "*"]
+command = ["run"]
+[[storage.hooks.set]]
+key = ["run"]
+value = ". ${{ script }}"
+"#;
 
 /// Save the profile `name` with the lines `rest`, in place of an earlier one.
 fn profile(host: &FakeHost, name: &str, rest: &str) {
@@ -271,6 +287,78 @@ fn a_profile_file_and_its_policy_ask_after_a_box_in_the_folder_above() {
     }
 }
 
+/// A project can bring its own profile file, so a person reads it, and later what changed in it.
+#[test]
+fn a_profile_file_that_runs_by_its_path_shows_a_person_each_version() {
+    let host = FakeHost::new();
+    let project = host.project();
+    let file = project.join(".box/profile.toml");
+    let rules = project.join(".box/rules.dw");
+    write(&file, BY_FILE);
+    write(&rules, "");
+    let argument = file.display().to_string();
+    let asked_by = |launcher: Launcher, name: &str| {
+        let mut questions = Vec::new();
+        let ask = |shared: &SharedFiles| {
+            questions.push((shared.text.clone(), shared.contents.clone()));
+            Ok(())
+        };
+        let prepared = launcher.prepare_asking(name, &project, None, ask);
+        prepared
+            .result
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        questions
+    };
+    let person = || host.launcher().asks(true);
+    let shows = |names: &[&str], contents: &str| {
+        let reach = "sets what the box of `byfile` can reach, such as your files and your keys";
+        let line = |name: &&str| format!("\"~/project/.box/{name}\" {reach}");
+        let lines: Vec<String> = names.iter().map(line).collect();
+        let question = (lines.join("\n"), contents.to_string());
+        assert_eq!(asked_by(person(), &argument), [question]);
+        assert_eq!(asked_by(person(), &argument), [], "the yes holds");
+    };
+    let lines = |mark: &str, text: &str| -> String {
+        text.lines()
+            .map(|line| format!("{mark} {line}\n"))
+            .collect()
+    };
+    let block = |names: &str, text: &str| format!("{names}:\n{text}\n");
+    let profile_file = "\"~/project/.box/profile.toml\"";
+    let rules_file = "\"~/project/.box/rules.dw\"";
+
+    assert_eq!(asked_by(host.launcher(), &argument), [], "no one to ask");
+    let whole = block(profile_file, &lines("+", BY_FILE));
+    shows(&["profile.toml", "rules.dw"], &whole);
+    write(&rules, "// new");
+    shows(&["rules.dw"], &block(rules_file, "+ // new\n"));
+    let added = "[agent.env]\nA = \"\\u001b\"\n";
+    let text = format!("{BY_FILE}{added}");
+    write(&file, &text);
+    let marks = crate::shared::marked(BY_FILE, &text);
+    assert!(marks.ends_with(&lines("+", added)), "{marks}");
+    shows(&["profile.toml"], &block(profile_file, &marks));
+
+    // the rules show once, and those of the last yes have no mark
+    write(&project.join(".box/more.dw"), "// more");
+    let more = text.replace("[\"rules.dw\"]", "[\"more.dw\", \"rules.dw\"]");
+    write(&file, &more);
+    let marks = block(profile_file, &crate::shared::marked(&text, &more));
+    let both = format!("\"~/project/.box/more.dw\", {rules_file}");
+    let rules = block(&both, "+ // more\n+ \n  // new\n");
+    shows(
+        &["profile.toml", "more.dw", "rules.dw"],
+        &[marks, rules].concat(),
+    );
+
+    profile(&host, "claude", WRITES_PROJECT);
+    assert_eq!(
+        asked_by(person(), "claude"),
+        [],
+        "the operator's own profile"
+    );
+}
+
 /// A box that runs meanwhile can change a file after `box` has parsed it.
 #[test]
 fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
@@ -373,30 +461,25 @@ fn each_way_that_a_run_uses_a_file_asks_about_it() {
         script(&shared.join(name), "exit 0");
     }
     write(&shared.join("serve.sh"), "");
-    write(&shared.join("vault.conf"), "");
+    for name in ["vault.conf", "start.sh", "ca.pem", "settings"] {
+        write(&shared.join(name), "");
+    }
     script_with(&home.join("kept/direct"), &format!("#!{}\n", at("python")));
     script_with(&home.join("kept/named"), "#!/usr/bin/env python\n");
     // the first `#!` line leads to one that box does not follow
     script_with(&home.join("kept/chain"), &format!("#!{}\n", at("odd")));
     script_with(&shared.join("odd"), "#!/usr/bin/env -i python\n");
     write(
-        &home.join(".agent/hooks.json"),
+        &shared.join("hooks.json"),
         &serde_json::json!({ "hooks": { "after": { "run": at("hook.sh") } } }).to_string(),
     );
-    operator_pack(
-        &host,
-        "hooks",
-        "[storage]\ndirectories = [\"config\"]\n[[storage.hooks]]\n\
-         source = \"${{ home }}/.agent/hooks.json\"\ntarget = \"config/hooks.json\"\n\
-         kind = \"json\"\nkey = [\"hooks\", \"*\"]\ncommand = [\"run\"]\n\
-         [[storage.hooks.set]]\nkey = [\"run\"]\nvalue = \". ${{ script }}\"\n",
-    );
+    operator_pack(&host, "hooks", HOOKS_PACK);
     profile(&host, "writer", "filesystem.write = [\"~/shared\"]");
     run(&host, "writer");
     let server = "[mcp.server]\ntype = \"stdio\"\ncommand = ";
     let source = "[secret-source.vault]\nprotocol = \"box.secret-source.v1\"\ncommand = ";
     let search = format!("env.PATH = \"{}:/usr/bin:/bin\"", shared.display());
-    for (use_, lines, file) in [
+    for (use_, lines, files) in [
         ("program", publish(&shared.join("check")), "check"),
         ("found", format!("{server}[\"check\"]\n{search}"), "check"),
         ("interpreter", publish(&home.join("kept/direct")), "python"),
@@ -429,7 +512,26 @@ fn each_way_that_a_run_uses_a_file_asks_about_it() {
             ),
             "vault.conf",
         ),
-        ("hook", String::new(), "hook.sh"),
+        (
+            "variable",
+            format!("env.BASH_ENV = \"{}\"", at("start.sh")),
+            "start.sh",
+        ),
+        (
+            "variable of a server",
+            format!("{server}[\"/usr/bin/true\"]\nenv.CA = \"{}\"", at("ca.pem")),
+            "ca.pem",
+        ),
+        (
+            "copy",
+            format!(
+                "[storage]\ndirectories = [\"kept\"]\n[[storage.files]]\nsource = \"{}\"\n\
+                 target = \"kept/settings\"",
+                at("settings")
+            ),
+            "settings",
+        ),
+        ("hook", String::new(), "hooks.json hook.sh"),
     ] {
         profile(&host, "user", &lines);
         if use_ == "hook" {
@@ -441,8 +543,9 @@ fn each_way_that_a_run_uses_a_file_asks_about_it() {
             );
         }
         let question =
-            format!("a box of `writer` could write \"~/shared/{file}\", which `user` uses");
-        assert_eq!(asked(&host, "user"), [question], "{use_}");
+            |file| format!("a box of `writer` could write \"~/shared/{file}\", which `user` uses");
+        let questions: Vec<_> = files.split(' ').map(question).collect();
+        assert_eq!(asked(&host, "user"), [questions.join("\n")], "{use_}");
         assert_eq!(asked(&host, "user"), [""; 0], "{use_}");
         std::fs::remove_dir_all(home.join(".strands/box/storage/user")).expect("forget");
     }
@@ -536,7 +639,65 @@ fn an_argument_asks_unless_only_the_same_profile_could_write_it() {
     assert_eq!(user(command, WRITES_PROJECT).len(), 1, "no name to read");
 }
 
-/// A rule file has the hash of the joined policy, and an argument the hash of the file.
+/// The value of a variable is judged as an argument is.
+#[test]
+fn a_variable_asks_unless_only_the_same_profile_could_write_it() {
+    let host = FakeHost::new();
+    let file = host.project().join("start.sh");
+    write(&file, "v1");
+    let variable = format!("env.BASH_ENV = \"{}\"\n", file.display());
+    profile(&host, "user", &format!("{variable}{WRITES_PROJECT}"));
+    run(&host, "user");
+    run(&host, "user");
+    profile(&host, "user", &variable);
+    assert_eq!(asked(&host, "user").len(), 1, "out of its reach now");
+}
+
+/// `box` takes no hook from a hooks file that leads into the project.
+#[test]
+fn a_hooks_file_that_box_does_not_read_asks_nothing() {
+    let host = FakeHost::new();
+    let file = host.project().join("hooks.json");
+    write(&file, "{ \"hooks\": {} }");
+    link(
+        &file.display().to_string(),
+        &host.home().join("shared/hooks.json"),
+    );
+    operator_pack(&host, "hooks", HOOKS_PACK);
+    write(
+        &host.home().join(".strands/box/profiles/user/profile.toml"),
+        &format!(
+            "packs = [\"@box/base\", \"hooks\"]\n[agent]\n\
+             command = [\"/usr/bin/true\"]\n{WRITES_PROJECT}\n"
+        ),
+    );
+    run(&host, "user");
+    run(&host, "user");
+}
+
+/// A box that still runs can change a file after `box` has read it.
+#[test]
+fn a_yes_is_for_the_text_that_box_read() {
+    let host = FakeHost::new();
+    shared_script(&host);
+    let launcher = host.launcher();
+    let instance = preview_instance(&launcher.host.box_home);
+    let shared = launcher.shared("release", &instance).expect("the records");
+    let file = host.project().join("publish.sh");
+    let read = |text| Used {
+        text: Some(text),
+        ..file.clone().into()
+    };
+    let Err(Error::SharedFiles(question)) = shared.check([read("one")]) else {
+        panic!("no question");
+    };
+    launcher.allow(&question).expect("a yes");
+    let shared = launcher.shared("release", &instance).expect("the records");
+    shared.check([read("one")]).expect("the yes holds");
+    shared.check([read("two")]).expect_err("another text");
+}
+
+/// A rule file has the text of the joined policy, and an argument the hash of the file.
 #[test]
 fn a_rule_file_that_a_command_also_names_asks_once() {
     let host = FakeHost::new();

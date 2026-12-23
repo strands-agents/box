@@ -1664,23 +1664,33 @@ no box from it. One that `box` cannot read stops the run.
 
 `shared::used_files` names what the run uses, files only: the program of the agent, of each tool, of
 each stdio MCP server, and of each secret source, with its `#!` interpreters, each existing file in
-their arguments and in those after `--`, and each imported hook script. An argument counts whether it is
-a script or data: `box` cannot tell them apart, and a box that can write a file can change how it looks.
-It does not count against earlier boxes of the same profile when the run's own box can write it
-(`Used::own`): the profile accepts that its box changes its own arguments, such as a database, or the
-source of a server that the agent works on. A program always counts. `compile_run` adds the profile
-file, its policy files, and each MCP source that waits for an answer. `box` holds such a source back
-(`Sources::check_settings`), so its servers are known, and asked about, only after a yes. The arguments
-of a detected server that no profile extends are left out, as in [the run's own
-check](decisions.md#a-detected-servers-arguments-are-not-programs).
+their arguments and in those after `--`, each existing file that is the value of one of their
+variables, the source of each copy into storage, and each script of an imported hook. An argument or a variable counts whether it is a script or data: `box` cannot tell them apart,
+and a box that can write a file can change how it looks. It does not count against earlier boxes of the
+same profile when the run's own box can write it (`Used::own`): the profile accepts that its box
+changes its own arguments, such as a database, or the source of a server that the agent works on. A
+program always counts. `compile_run` adds the profile file, its policy files, each file that it
+imported hooks from, and each MCP source that waits for an answer. A hooks file that `box` refuses to
+read does not count. `box` holds such a source back (`Sources::check_settings`), so its servers are
+known, and asked about, only after a yes. The arguments of a detected server that no profile extends
+are left out, as in [the run's own check](decisions.md#a-detected-servers-arguments-are-not-programs).
 
 An interpreter after an `env` line with a flag or an assignment, other than `env -S <program>`, is not
 followed. The interpreters before that line still count.
 
+At a terminal (`Launcher::asks`), a profile file that runs by its path and its policy files need an
+answer whoever wrote them (`Used::by_path`), and not only when an earlier box could write them. `box`
+prints their text before the question. `shared::marked` marks all the lines between the first and the
+last change, so it can mark a line that did not change, and never leaves one that did without a mark.
+It leaves out the other lines, except for the nearest ones. A character that a terminal does not show
+as itself gets an escape. When the window cannot hold the text, the question says how many lines it has
+(`Terminal::show`), so no line can leave the window unnoticed.
+
 The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
 profile's box can write: the real path of each file, and the SHA-256 of its contents. For the profile
-file it is the text that `box` parsed, and for each rule file the joined policy, so a box that runs
-meanwhile cannot change what the yes covers. After a yes, `box` prepares the run again and reads each
+file and a hooks file it is the text that `box` parsed, and for each rule file the joined policy, so a
+box that runs meanwhile cannot change what the yes covers. The profile file and the rules of a run by
+its path are kept as text, so that the next question can mark what changed. After a yes, `box` prepares the run again and reads each
 file again, so a file that changed during the question asks again. A policy that `box` reloads during
 the run is not compared. When another box that could write the file still holds the lock on its run
 folder, the question names it, because it can change the file after the answer. The box that this run

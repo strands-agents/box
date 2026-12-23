@@ -439,14 +439,24 @@ other write, and a project that holds a recorded profile file outside its own `.
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
 
+At a terminal, `box run` shows a profile file that it runs by its path, with its policy files, and asks
+before it uses them. After a change it asks again and marks the lines that the last yes did not cover.
+Such a file can come with a project, and it names host files, host variables, credentials, log
+destinations, and hosts. The answer is kept with [those about earlier
+boxes](#a-file-an-earlier-box-could-write-needs-a-yes). Without a terminal the run starts, because the
+command that names the file is the choice, and no one can answer on a new CI machine.
+
 **Rejected.** A `--profile` flag: the positional argument already names the profile. The file name
 or a hash of the path as the name: many projects use `profile.toml`, so a file name collides, and a
 hash changes when the project moves, which leaves its storage behind. Reusing the top-level `name`:
 `box.toml` holds the box's name there. `BOX_HOME`: it moves every profile, run, and storage folder,
-not one profile.
+not one profile. A list of the settings that reach the host, such as `[[storage.files]]` or a file in
+`[telemetry]`, to refuse or to name in the question: a new profile key would pass until someone added it
+to the list, and the file itself says more than a summary.
 
 **Cost.** Two clones of one project need two names. A moved profile file is refused until its old
-storage is removed. The editing guide is not refreshed for a profile file.
+storage is removed. The editing guide is not refreshed for a profile file. The operator's own edit asks
+once too, because `box` cannot tell who made it.
 
 <a id="the-binary-owns-the-profile-editing-guide"></a>
 ### The release owns the standalone profile editing guide
@@ -1933,10 +1943,10 @@ the next run. A project file could become an input only if the box is denied wri
 brings it in yet. Other host files that `box` reads, such as a program's `#!` line, have no such
 check, and [the trusted-directory check](#a-run-cannot-write-what-a-later-run-trusts) refuses a
 program under a write grant. The check knows only this profile's write grants. `box run` asks
-before it reads an MCP source that
+before it reads an MCP source or copies a file that
 [an earlier box could write](#a-file-an-earlier-box-could-write-needs-a-yes), but a starter source
-and a copied file get no question, so a box of another profile that can write
-`~/.claude/settings.json` can choose a starter answer and a copied setting. At create, the starter check also knows only the write grants that it can fill before the answers
+gets no question, so a box of another profile that can write `~/.claude/settings.json` can choose a
+starter answer. At create, the starter check also knows only the write grants that it can fill before the answers
 ([detection](detection.md#what-detection-never-reads)), and detection reads a file under any other
 grant. If detection refused every source for such a grant, the operator would answer each question
 that the source answers.
@@ -1945,15 +1955,15 @@ that the source answers.
 ### `box run` asks once before it uses a file that an earlier box could write
 
 A box can write a file that a later run uses with other keys and routes: a script that another profile
-runs, or a profile file that the operator runs by its path. The run's own grants do not show it, because
-the box had another profile or another folder. Each run folder holds the `box.toml` that its box ran
-with, and so the exact places that the box could write. Before `box run` starts a program, reads an MCP
-source, or uses its own profile file, it compares that file with each of those records. If one covers
-it, `box` names the file and asks. A yes holds until the contents change ([profile
-language](profile-language.md#files-that-an-earlier-box-could-write)). Without a terminal the run stops.
-An argument does not ask about earlier boxes of the same profile when the run's own box can write it
-too, because the profile already accepts that. The answer only starts or stops the run. It changes no
-grant, so two runs of one profile still get the same ones ([a run sets no
+runs, or a profile file that the operator runs by its path. The run's own grants do not show it,
+because the box had another profile or another folder. Each run folder holds the `box.toml` that its
+box ran with, and so the exact places that the box could write. Before `box run` starts a program,
+reads an MCP source, copies a file into storage, or uses its own profile file, it compares that file
+with each of those records. If one covers it, `box` names the file and asks. A yes holds until the
+contents change ([profile language](profile-language.md#files-that-an-earlier-box-could-write)).
+Without a terminal the run stops. An argument or a variable does not ask about earlier boxes of the
+same profile when the run's own box can write the file too, because the profile already accepts that. The answer only starts or
+stops the run. It changes no grant, so two runs of one profile still get the same ones ([a run sets no
 input](#box-run-takes-no-option-values)).
 
 **Rejected.** A comparison with the saved profiles: it guesses which profile runs in which folder, so

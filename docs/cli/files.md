@@ -139,7 +139,8 @@ own settings folder. The agent can write to the folders in `agent/` and nowhere 
 servers the agent runs.
 
 Beside `default/`, `.shared-files.json` holds your answers about
-[files that an earlier box could write](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses).
+[files that an earlier box could write](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses)
+and about [a profile file that you run by its path](troubleshooting.md#a-profile-file-needs-your-yes).
 No box can change it. `box profile reset` deletes it with the rest, and then `box run` asks again.
 
 A box in one project can read and change what the profile keeps for every other project, so give a

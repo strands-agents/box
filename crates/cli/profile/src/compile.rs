@@ -1100,6 +1100,8 @@ pub(crate) struct Reach {
     /// Each element of `command` that a reference completes, with that reference.
     completed: Vec<(String, String)>,
     pub(crate) arguments: Vec<String>,
+    /// The value of each variable that the process gets.
+    pub(crate) variables: Vec<String>,
     exec: Vec<String>,
     receive_mounts: Vec<String>,
     write: Vec<String>,
@@ -1117,6 +1119,7 @@ pub(crate) fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             command: process.command.clone(),
             completed: Vec::new(),
             arguments: Vec::new(),
+            variables: process.env.values().cloned().collect(),
             exec: process.filesystem.exec.clone(),
             receive_mounts: process
                 .filesystem
@@ -1170,6 +1173,13 @@ pub(crate) fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             command,
             completed: Vec::new(),
             arguments,
+            variables: entry
+                .get("env")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(|env| env.values())
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect(),
             exec: list("exec"),
             receive_mounts: list("receive_mounts"),
             write: list("write")
@@ -1202,6 +1212,7 @@ pub(crate) fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             command,
             completed,
             arguments: Vec::new(),
+            variables: Vec::new(),
             exec: Vec::new(),
             receive_mounts: Vec::new(),
             write: Vec::new(),

@@ -143,6 +143,8 @@ run in, or in the project's `.box` folder, and outside every write grant.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 
+At a terminal, `box` shows you a profile file that you run by its path and asks before it runs it, and asks again when the file or one of its `policies` files changes ([A profile file needs your yes](troubleshooting.md#a-profile-file-needs-your-yes)).
+
 ### Run in the same box again
 
 Each run gets a new box, so a rule such as "at most 50 model calls an hour" starts counting from

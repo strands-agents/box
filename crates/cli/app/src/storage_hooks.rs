@@ -51,13 +51,15 @@ pub(crate) struct Imported {
     pub(crate) disable_all: bool,
     /// Whether the host file could not be read, so the copy keeps its `disable-key` value.
     pub(crate) host_unread: bool,
+    /// The text of the host file that `hooks` comes from.
+    pub(crate) text: Option<String>,
 }
 
 /// Read `row`'s host file and keep each hook that runs one shell script.
 pub(crate) fn import(row: &HookImport, refusals: &Refusals, home: &Path) -> Imported {
     let mut imported = Imported::default();
     let shown = tilde(home, &row.source);
-    let settings = match row
+    let HostFile { text, settings } = match row
         .refused
         .clone()
         .map_or(Ok(()), Err)
@@ -65,7 +67,7 @@ pub(crate) fn import(row: &HookImport, refusals: &Refusals, home: &Path) -> Impo
         .and_then(|()| passes_no_writable_place(&row.source, "hooks file", refusals, home))
         .and_then(|()| read_json(&row.source, refusals))
     {
-        Ok(Some(settings)) => settings,
+        Ok(Some(read)) => read,
         Ok(None) => return imported,
         Err(reason) => {
             imported.host_unread = true;
@@ -112,6 +114,7 @@ pub(crate) fn import(row: &HookImport, refusals: &Refusals, home: &Path) -> Impo
         inspected: 0,
         refused: Bounded::default(),
     };
+    imported.text = Some(text);
     imported.hooks = walk.keep(hooks, steps, &Label::default());
     imported.scripts = walk.scripts;
     imported.refused = walk.refused.items;
@@ -805,9 +808,16 @@ fn passes_no_writable_place(
     Ok(())
 }
 
+/// A host file as [`read_json`] read it.
+#[derive(Debug)]
+struct HostFile {
+    text: String,
+    settings: Map<String, Value>,
+}
+
 /// The JSON object in `path`, or `None` when the file is absent, refused when the file box opened
 /// lies in a refused root.
-fn read_json(path: &Path, refusals: &Refusals) -> Result<Option<Map<String, Value>>, String> {
+fn read_json(path: &Path, refusals: &Refusals) -> Result<Option<HostFile>, String> {
     let Some((file, _, real)) = admit(path)? else {
         return Ok(None);
     };
@@ -818,7 +828,7 @@ fn read_json(path: &Path, refusals: &Refusals) -> Result<Option<Map<String, Valu
     file.take(MAX_SETTINGS_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|error| error.to_string())?;
-    parse_object(&text).map(Some)
+    parse_object(&text).map(|settings| Some(HostFile { text, settings }))
 }
 
 /// [`admit`] for a path that must still be its own real path, which is the path box checked.
@@ -987,11 +997,8 @@ mod tests {
         assert!(refused.contains("the workspace"), "{refused}");
         let host = fixture.home.join(".agent/host.json");
         std::fs::write(&host, r#"{"hooks": {}}"#).expect("settings");
-        assert!(
-            read_json(&host, &fixture.refusals())
-                .expect("read")
-                .is_some()
-        );
+        let read = read_json(&host, &fixture.refusals()).expect("read");
+        assert_eq!(read.expect("settings").text, r#"{"hooks": {}}"#);
     }
 
     /// A target whose folder does not exist yet is created without following a link.

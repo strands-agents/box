@@ -1,4 +1,5 @@
-//! What `box run` asks before it uses a file that an earlier box could write.
+//! What `box run` asks before it uses a file that an earlier box could write, or a profile file that
+//! it runs by its path.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -10,7 +11,7 @@ use super::{Hold, Instance, Launcher, PROFILE_RECORD, Preparation, hold, profile
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, open_regular};
 use crate::host::{box_home_base, resolved, tilde};
-use crate::shared::{Grants, SharedFiles, Used, places};
+use crate::shared::{Grants, SharedFiles, Used, marked, places};
 
 /// The record of the operator's answers: in the profile's storage folder, beside its namespaces,
 /// where no box can write.
@@ -30,16 +31,19 @@ pub(crate) struct Shared {
     current: String,
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
-    /// The SHA-256 that the operator answered yes to, by real path.
+    /// What the operator answered yes to, by real path, as [`SharedFiles::answers`] has it.
     answers: BTreeMap<String, String>,
+    /// Whether a profile file that runs by its path needs an answer, whoever wrote it.
+    by_path: bool,
 }
 
 impl Shared {
-    /// Refuse the files of `used` that need an answer. The first use of a file decides its hash.
+    /// Refuse the files of `used` that need an answer. The first use of a file decides its contents.
     pub(crate) fn check<'t>(&self, used: impl IntoIterator<Item = Used<'t>>) -> Result<(), Error> {
         let mut seen = BTreeSet::new();
         let mut answers = self.answers.clone();
         let mut text = Vec::new();
+        let mut shown: Vec<Shown> = Vec::new();
         let mut running = BTreeSet::new();
         for used in used {
             if used.text.is_none() && !used.file.is_file() {
@@ -56,11 +60,40 @@ impl Shared {
                 })
                 .filter(|(_, name)| !used.own || name.as_ref() != Some(&self.profile))
                 .collect();
-            if writers.is_empty() || !seen.insert(places[0].clone()) {
+            let by_path = self.by_path && used.by_path;
+            if (writers.is_empty() && !by_path) || !seen.insert(places[0].clone()) {
                 continue;
             }
-            let sha256 = sha256(&places[0], used.text)?;
-            if answers.insert(places[0].display().to_string(), sha256.clone()) == Some(sha256) {
+            let read = match used.text {
+                Some(text) if used.by_path => text.to_string(),
+                Some(text) => format!("{:x}", Sha256::digest(text)),
+                None => sha256(&places[0])?,
+            };
+            let before = answers.insert(places[0].display().to_string(), read.clone());
+            if before.as_ref() == Some(&read) {
+                continue;
+            }
+            if used.by_path {
+                let file = format!("{:?}", tilde(&self.home, &used.file));
+                // each rule file has the text of all of them
+                match shown.iter_mut().find(|it| it.text == read) {
+                    Some(it) => {
+                        it.files.push(file);
+                        it.before = it.before.take().or(before);
+                    }
+                    None => shown.push(Shown {
+                        files: vec![file],
+                        before,
+                        text: read,
+                    }),
+                }
+            }
+            if writers.is_empty() {
+                text.push(format!(
+                    "{:?} sets what the box of `{}` can reach, such as your files and your keys",
+                    tilde(&self.home, &used.file),
+                    self.profile
+                ));
                 continue;
             }
             for (id, _) in &writers {
@@ -91,21 +124,36 @@ impl Shared {
         Err(Error::SharedFiles(SharedFiles {
             profile: self.profile.clone(),
             text: text.join("\n"),
+            contents: shown.iter().map(Shown::marked).collect(),
             answers,
         }))
     }
 }
 
-fn sha256(path: &Path, read: Option<&str>) -> Result<String, Error> {
-    let mut hash = Sha256::new();
-    match read {
-        Some(text) => hash.update(text),
-        None => {
-            open_regular(path)
-                .and_then(|mut file| std::io::copy(&mut file, &mut hash))
-                .map_err(|source| io_error("read", path, source))?;
+/// A text that the question shows.
+struct Shown {
+    files: Vec<String>,
+    /// The text of the last yes.
+    before: Option<String>,
+    text: String,
+}
+
+impl Shown {
+    /// The names of the files, then the text with its changes marked.
+    fn marked(&self) -> String {
+        let marked = marked(self.before.as_deref().unwrap_or_default(), &self.text);
+        match marked.is_empty() {
+            true => marked,
+            false => format!("{}:\n{marked}\n", self.files.join(", ")),
         }
     }
+}
+
+fn sha256(path: &Path) -> Result<String, Error> {
+    let mut hash = Sha256::new();
+    open_regular(path)
+        .and_then(|mut file| std::io::copy(&mut file, &mut hash))
+        .map_err(|source| io_error("read", path, source))?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -144,6 +192,7 @@ impl Launcher {
             answers: answers
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_default(),
+            by_path: self.asks,
         })
     }
 

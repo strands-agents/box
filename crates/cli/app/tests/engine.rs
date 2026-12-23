@@ -1267,10 +1267,54 @@ fn stopped_to_ask(output: &Output, question: &str) {
 const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
                       [project]\naccess = \"read\"\n";
 
-#[test]
-fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
+/// The screen of `command`, whose question about a run of `profile` gets the answer `keys` and which
+/// exits with `code`.
+fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
     use std::io::{Read as _, Write as _};
 
+    let (child, mut terminal) = spawn_at_terminal(command);
+    let mut screen = Vec::new();
+    let mut bytes = [0; 4096];
+    while !String::from_utf8_lossy(&screen).contains(&format!("Run `{profile}` anyway?")) {
+        let count = terminal.read(&mut bytes).expect("the question");
+        assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
+        screen.extend_from_slice(&bytes[..count]);
+    }
+    terminal.write_all(keys.as_bytes()).expect("an answer");
+    // A closed terminal can end with EIO.
+    let _ = terminal.read_to_end(&mut screen);
+    let screen = String::from_utf8_lossy(&screen).into_owned();
+    assert_eq!(wait_for_output(child).status.code(), Some(code), "{screen}");
+    screen
+}
+
+#[test]
+fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let file = scene.workspace().join(".box/profile.toml");
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("a .box folder");
+    std::fs::write(&file, format!("{PRINTS}[profile]\nname = \"cloned\"\n")).expect("a profile");
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
+        let command = scene.command(&scene.workspace(), "./.box/profile.toml", &[]);
+        let screen = answered(command, "cloned", keys, code);
+        for text in ["+ command = [\"/bin/echo\", \"ran\"]\r\n", last] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        assert!(!screen.contains("more than this window"), "{screen}");
+        assert_eq!(scene.runs().len(), usize::from(code == 0), "{screen}");
+    }
+
+    // a long text pushes its first lines out of the window
+    let text = std::fs::read_to_string(&file).expect("the profile");
+    std::fs::write(&file, format!("{text}{}", "# more\n".repeat(40))).expect("a profile");
+    let command = scene.command(&scene.workspace(), "./.box/profile.toml", &[]);
+    let screen = answered(command, "cloned", "\r", 1);
+    let note = "The text above has 46 lines, more than this window shows.";
+    assert!(screen.contains(note), "{screen}");
+}
+
+#[test]
+fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     let scene = Scene::new();
     let script = scene.workspace().join("release.sh");
     let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
@@ -1290,19 +1334,7 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     stopped_to_ask(&run(), question);
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
         assert_eq!(scene.runs(), before);
-        let (child, mut terminal) = spawn_at_terminal(command());
-        let mut screen = Vec::new();
-        let mut bytes = [0; 4096];
-        while !String::from_utf8_lossy(&screen).contains("Run `release` anyway?") {
-            let count = terminal.read(&mut bytes).expect("the question");
-            assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
-            screen.extend_from_slice(&bytes[..count]);
-        }
-        terminal.write_all(keys.as_bytes()).expect("an answer");
-        // A closed terminal can end with EIO.
-        let _ = terminal.read_to_end(&mut screen);
-        let screen = String::from_utf8_lossy(&screen);
-        assert_eq!(wait_for_output(child).status.code(), Some(code), "{screen}");
+        let screen = answered(command(), "release", keys, code);
         for text in ["\n  Check each file first. Run `release` anyway?", last] {
             assert!(screen.contains(text), "{screen}");
         }

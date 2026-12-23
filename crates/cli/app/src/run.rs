@@ -461,10 +461,19 @@ pub(crate) fn compile_run(
             .chain(policies.map(|file| (file, source.policy)))
             .map(|(file, text)| Used {
                 text,
+                by_path: source.by_path,
                 ..file.into()
             });
+        let imported = resolved.storage.hooks.iter().zip(&hooks);
+        let imported = imported.filter_map(|(row, imported)| {
+            Some(Used {
+                text: Some(imported.text.as_deref()?),
+                ..row.source.clone().into()
+            })
+        });
         shared.check(
-            read.chain(used)
+            read.chain(imported)
+                .chain(used)
                 .chain(sources.unread.into_iter().map(Used::from)),
         )?;
     }
@@ -524,6 +533,8 @@ pub struct Launcher {
     display: Display,
     banner: Option<bool>,
     terminal: bool,
+    /// Whether a person can answer a question.
+    asks: bool,
     /// What follows `--` on `box run`, which the agent gets after its own arguments.
     agent_arguments: Vec<OsString>,
 }
@@ -656,6 +667,7 @@ impl Launcher {
             display: Display::Direct,
             banner: None,
             terminal: false,
+            asks: false,
             agent_arguments: Vec::new(),
         }
     }
@@ -663,6 +675,12 @@ impl Launcher {
     /// Give the agent `arguments`, those after `--`, once the files that they name are checked.
     pub fn agent_arguments(mut self, arguments: &[OsString]) -> Self {
         self.agent_arguments = arguments.to_vec();
+        self
+    }
+
+    /// Ask about a profile file that runs by its path when `asks`, where a person can answer.
+    pub fn asks(mut self, asks: bool) -> Self {
+        self.asks = asks;
         self
     }
 
