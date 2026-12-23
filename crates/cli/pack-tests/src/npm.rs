@@ -132,30 +132,12 @@ fn npms_cache_is_in_its_own_storage_outside_the_project() {
         .tools(["npm"])
         .generate()
         .expect("a configuration");
-    let npm = tool(&generated, "npm");
-    let cache = npm["env"]["npm_config_cache"].as_str().expect("a cache");
+    let write = strings(&tool(&generated, "npm")["filesystem"]["write"]);
+    let cache = write
+        .iter()
+        .find(|path| path.ends_with("/tool/npm/cache"))
+        .expect("npm's cache");
     assert_in_tool_storage(&generated, &host, cache, "/tool/npm/cache");
-}
-
-#[test]
-fn npm_runs_its_scripts_with_sh_and_reads_it() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .tools(["npm"])
-        .generate()
-        .expect("a configuration");
-    let npm = tool(&generated, "npm");
-    assert_eq!(
-        npm["env"]["npm_config_script_shell"].as_str(),
-        Some("/bin/sh")
-    );
-    assert!(
-        strings(&npm["filesystem"]["read_file"]).contains(&script_shell()),
-        "{npm}"
-    );
 }
 
 #[test]
@@ -209,8 +191,8 @@ fn node_npm_and_pnpm_can_find_and_read_package_script_file_programs() {
 }
 
 #[test]
-/// Each pack that extends `@box/node` gets its script shell and the grant to read it, once.
-fn every_node_pack_runs_scripts_with_sh_as_a_tool_and_npx_as_an_mcp_launcher() {
+/// Each pack that extends `@box/node` gets the grant to read its script shell once.
+fn every_node_pack_reads_sh_once_as_a_tool_and_npx_as_an_mcp_launcher() {
     let host = FakeHost::new();
     let trees = Trees::new();
     let bin = trees.folder("launchers/bin");
@@ -252,11 +234,6 @@ fn every_node_pack_runs_scripts_with_sh_as_a_tool_and_npx_as_an_mcp_launcher() {
         .collect();
     processes.push(("the npx server".to_string(), &config["mcp"]["memory"]));
     for (label, process) in processes {
-        assert_eq!(
-            process["env"]["npm_config_script_shell"].as_str(),
-            Some("/bin/sh"),
-            "{label}: {process}"
-        );
         let read_file = strings(&process["filesystem"]["read_file"]);
         assert_eq!(
             read_file

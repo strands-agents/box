@@ -161,6 +161,7 @@ fn a_dnf_install_reads_named_folders_of_usr_and_npm_runs_the_node_its_line_names
     let trees = Trees::new();
     let bin = trees.dnf();
     let generated = trial(&host, &[&bin])
+        .search_path(text(&bin))
         .os("linux")
         .tools(["git", "npm"])
         .generate()
@@ -276,6 +277,7 @@ fn homebrew_support_follows_the_executable_and_needs_no_prefix_input() {
     let trees = Trees::new();
     let brew = trees.homebrew();
     let generated = trial(&host, &[&brew.join("bin")])
+        .search_path(text(&brew.join("bin")))
         .os("macos")
         .variable("HOMEBREW_PREFIX", "/irrelevant")
         .tools(["node"])

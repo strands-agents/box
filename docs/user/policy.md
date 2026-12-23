@@ -439,14 +439,18 @@ when { context.input.host == "host.box.internal" && context.input.port == 4259 }
 ```
 
 The gateway decides `net:connect` on the name, then on the address it dials, `ip4 = "127.0.0.1"`.
-So a forbid on loopback addresses also refuses the name. To keep it, exclude the name:
+So a forbid on loopback addresses also refuses the name. To keep it, exclude the name. `0.0.0.0` and
+`::` reach the loopback too, and `localhost` can resolve to `::1`, so the rule names each address:
 
 ```text
 @id("no_loopback")
 forbid (principal, action == Box::Action::"net:connect", resource)
 when {
-  context.input has ip4 && context.input.ip4 like "127.*" &&
-  context.input.host != "host.box.internal"
+  context.input.host != "host.box.internal" && (
+    (context.input has ip4 && (
+      context.input.ip4 like "127.*" || context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 && (
+      context.input.ip6 == "::1" || context.input.ip6 == "::")))
 };
 ```
 
@@ -916,6 +920,11 @@ below, and you need no clause per encoding.
 wrapped carries both fields, so `ip6 like "64:ff9b::*"` refuses every address routed through the
 well-known NAT64 translator, whatever IPv4 address each one carries. Use `ip6` when the route is
 what you care about and `ip4` when the endpoint is.
+
+**`host` matches one spelling of a destination**: the one that the client wrote, in lowercase and
+without a final dot. An address has many, and a name can resolve to it: `127.0.0.1`, `127.1` and
+`2130706433` are one address. So a `forbid` on `host == "127.0.0.1"` doesn't match the other two. To
+forbid an address, use `ip4` and `ip6`.
 
 **A dual-stack destination needs a clause per family.** A host that resolves to both an IPv4 and an
 IPv6 address raises one `net:connect` per pinned address, and each carries only the fields its own

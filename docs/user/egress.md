@@ -93,6 +93,28 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
+`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
+every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
+writes it when it puts the URL it received inside another URL. A credential made only of letters,
+digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway looks for one spelling. For any
+other, it looks for up to four, and keeps back the end of a streamed response, up to five times
+the credential's length instead of its length, until more bytes arrive or the response ends.
+A response that sends a short event and then waits, such as a server-sent event or a long poll,
+delivers the end of that event late, when the next bytes arrive.
+
+These are selected spellings, not every one a server can write. The gateway does not match a
+credential that a server:
+
+- encodes in only some places, or with a different set of bytes left as they are. For example,
+  Java's `URLEncoder` writes `~` as `%7E` and leaves `*` as it is, and JavaScript's
+  `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
+- writes some spaces as `%20` and others as `+`.
+- encodes three or more times, or encodes once more after writing a space as `+`.
+- decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
+  `&amp;`). This applies to every placement.
+
 ## Several credentials on one route
 
 An API that takes two keys on one request gets one route with a `credential` table. Each entry is
@@ -627,7 +649,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
