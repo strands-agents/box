@@ -2585,10 +2585,8 @@ fn imports_credential(
     let values = env
         .iter()
         .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)));
-    let names = env.keys().map(|name| ("", name.as_str()));
     transport_of(fields) == Ok("stdio")
         && (held_credential(values, sources, credentials).is_some()
-            || held_credential(names, sources, credentials).is_some()
             || sets_credential(fields, credentials).is_some())
 }
 
