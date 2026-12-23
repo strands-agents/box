@@ -62,14 +62,16 @@ the operator's home. These destinations are refused:
 | A path inside `box_dir` and outside `private/` | `is inside the box directory ... but outside its private tree` |
 | A path through a symbolic link in a folder that a `write` grant covers | `is a symbolic link on the path of` |
 | A path whose last name is a symbolic link | `is a symbolic link, and a file destination must name the file itself` |
-| A FIFO or another special file in a folder that a `write` grant covers | `is not a regular file, and it lies in a folder that the <table> process can write` |
+| A FIFO or another special file in a folder that a `write` grant covers | `is not a regular file, and it lies in a folder that the <table> write grant <path> covers` |
 
 **Name a destination outside every path a process may write.** Box compares each `file` destination
 with the `write` and `write_file` entries of `[agent]`, each `[tool.<name>]`, and each stdio
 `[mcp.<name>]`. A folder that the same table lists in `deny` or `deny_write` does not count, and
-neither does a record file that it lists in `deny`. A process can truncate or replace a file that
-one of its entries covers, so the box starts with a warning:
-`strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>, so that process can truncate or replace the records`.
+neither does a record file that it lists in `deny`. Name the real path in `deny`, because an entry
+does not have this effect when its path passes through a symbolic link that a process can change. A
+process can truncate or replace a file that one of its entries covers, so the box starts with a
+warning:
+`strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>; name a destination outside every write grant`.
 The default destination needs no such care, because it sits in the box's private tree, which no
 process can reach.
 
@@ -463,9 +465,9 @@ message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
 | ``a file destination must be absolute or begin with `~/` `` | A file destination is relative. |
 | ``carries a `..` component`` | A destination carries `..`. |
 | `is inside the box directory ... but outside its private tree` | A file destination sits where a process could truncate it. |
-| `is a symbolic link on the path of` | A file destination's path passes through a symbolic link that a process can change. |
+| `is a symbolic link on the path of` | A file destination's path passes through a symbolic link in a folder that a `write` grant covers. |
 | `is a symbolic link, and a file destination must name the file itself` | A file destination names a symbolic link, not a file. |
-| `is not a regular file, and it lies in a folder that the <table> process can write` | A file destination names a FIFO or another special file, in a folder that a process can write. |
+| `is not a regular file, and it lies in a folder that the <table> write grant <path> covers` | A file destination names a FIFO or another special file, in a folder that a `write` grant covers. |
 | ``a `<kind>` target sets `<key>` itself, so leave it out`` | A vendor kind names a key it sets. |
 | `` `<key>` does not apply to a `<kind>` target `` | A key belongs to another kind. |
 | ``a `cloudwatch_logs` target needs `log_group` and `log_stream` `` | A CloudWatch Logs target names no group or stream. |

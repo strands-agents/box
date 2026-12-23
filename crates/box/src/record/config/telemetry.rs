@@ -466,8 +466,8 @@ fn opened_declared_file(
         };
         if special {
             return Err(refused(format!(
-                "{path} is not a regular file, and it lies in a folder that the {table} process can \
-                 write through its write grant {}. If you made this file, move it outside every \
+                "{path} is not a regular file, and it lies in a folder that the {table} write grant \
+                 {} covers. If you made this file, move it outside every \
                  write grant and name it there. Otherwise, remove it",
                 grant.display()
             ))
@@ -1244,8 +1244,7 @@ mod tests {
                         special.display()
                     ),
                     format!(
-                        "in a folder that the [tool.writer] process can write through its write \
-                         grant {}",
+                        "in a folder that the [tool.writer] write grant {} covers",
                         root.display()
                     ),
                     "Otherwise, remove it".to_string(),

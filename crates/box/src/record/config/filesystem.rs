@@ -19,7 +19,9 @@ use crate::GrantRefusal;
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::process::{Filesystem, Grant};
 use crate::record::config::secret_source::{ProtectedPath, Spelled};
-use crate::record::layout::{lies_within, resolved_to_its_deepest_existing_ancestor};
+use crate::record::layout::{
+    lies_within, resolved_through_links, resolved_to_its_deepest_existing_ancestor,
+};
 
 /// One host path a process's own syscalls reach, with no policy decision in the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,6 +508,39 @@ pub(crate) fn write_grant_that_covers<'a>(
                     || grant.scope == Scope::File && lies_within(file, &grant.resolved))
         })
     })
+}
+
+/// The place that each path of `denied` closes, in the same order, or `None` when its symbolic links
+/// cannot be inspected or a process can change one, so that the path can name another place at the
+/// next start.
+///
+/// `tables` holds every process table of the box. An answer counts only for the table that states the
+/// path, and only for a check of links: the stored [`Refusal`] keeps its path as written.
+pub(crate) fn closed_paths(denied: &[PathBuf], tables: &[&DirectReach]) -> Vec<Option<PathBuf>> {
+    // Without the `deny` entries, so that two of them cannot vouch for each other. A `deny_write`
+    // entry is accepted only as a real path, so it counts.
+    let undenied: Vec<DirectReach> = tables
+        .iter()
+        .map(|reach| DirectReach {
+            command: None,
+            installation: None,
+            grants: reach.grants.clone(),
+            refusals: Vec::new(),
+            write_protections: reach.write_protections.clone(),
+            write_protection_identities: Vec::new(),
+        })
+        .collect();
+    let changes = |link: &PathBuf| {
+        let mut tables = undenied.iter();
+        tables.any(|reach| write_grant_that_changes(reach, link).is_some())
+    };
+    denied
+        .iter()
+        .map(|path| {
+            let (resolved, links) = resolved_through_links(path).ok()?;
+            (!links.iter().any(changes)).then_some(resolved)
+        })
+        .collect()
 }
 
 /// What the `write`, `write_file`, `deny`, and `deny_write` entries of `lists` let a process write,
@@ -1870,6 +1905,48 @@ mod tests {
                     "a file at {name} under {body:?}, {form}"
                 );
             }
+        }
+    }
+
+    /// **A `deny` path closes the place that it resolves to**, unless a process of any table can
+    /// change a link on it.
+    #[test]
+    fn a_denied_path_closes_its_real_place_when_no_process_can_change_its_links() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let home = &fixture.home;
+        for folder in ["scratch/kept", "scratch/fixed", "vendor/ways"] {
+            std::fs::create_dir(home.join(folder)).expect("a folder");
+        }
+        for (target, link) in [
+            (home.clone(), "alias"),
+            (home.join("scratch/kept"), "scratch/way"),
+            (home.join("scratch/kept"), "scratch/fixed/way"),
+            (home.join("scratch/kept"), "vendor/ways/kept"),
+            (home.join("loop"), "loop"),
+        ] {
+            symlink(target, home.join(link)).expect("a link");
+        }
+        let agent = "write = ['~/scratch']\ndeny_write = ['~/scratch/fixed']\n\
+                     deny = ['~/scratch', '~/vendor/ways']";
+        let tables =
+            [agent, "write = ['~/vendor/ways']"].map(|body| write_reach(&lists(body), home, &[]));
+        for (denied, closes) in [
+            ("scratch/kept", Some("scratch/kept")),
+            ("alias/scratch/kept", Some("scratch/kept")),
+            ("alias/scratch/absent", Some("scratch/absent")),
+            // The agent can change this link, and its own `deny` entries do not vouch for it.
+            ("scratch/way", None),
+            ("scratch/fixed/way", Some("scratch/kept")),
+            // The second table can change this one.
+            ("vendor/ways/kept", None),
+            ("loop", None),
+        ] {
+            assert_eq!(
+                closed_paths(&[home.join(denied)], &tables.each_ref()),
+                [closes.map(|path| home.join(path))],
+                "{denied}"
+            );
         }
     }
 

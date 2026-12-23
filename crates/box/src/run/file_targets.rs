@@ -4,8 +4,8 @@
 //! | Finding | Outcome |
 //! |---|---|
 //! | The destination itself is a symbolic link | Refusal |
-//! | A symbolic link on the path is in a folder that a write grant covers | Refusal: the process can change the link |
-//! | A write grant covers the file or its folder | `B0219` warning: the process can truncate or replace the records |
+//! | A symbolic link on the path is in a folder that a write grant covers | Refusal |
+//! | A write grant covers the file or its folder | `B0219` warning |
 //! | A write grant covers the folder of the file | The open refuses a file that is not a regular file |
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::filesystem::{
-    write_grant_that_changes, write_grant_that_covers, write_reach,
+    DirectReach, closed_paths, write_grant_that_changes, write_grant_that_covers, write_reach,
 };
 use crate::record::config::telemetry::file_destination;
 use crate::record::config::{AuthoritySource, Record};
@@ -59,7 +59,7 @@ pub(crate) fn judge(
         .filter_map(|source| source.path().parent().map(Path::to_path_buf))
         .collect();
     let tables = record.process_tables();
-    let reaches: Vec<_> = tables
+    let mut reaches: Vec<_> = tables
         .tables
         .iter()
         .map(|table| {
@@ -68,6 +68,7 @@ pub(crate) fn judge(
             (table.name.as_str(), reach)
         })
         .collect();
+    settle_denials(&mut reaches);
     for (label, destination) in targets {
         let refuse = |reason: String| -> BoxError {
             ConfigError::Telemetry {
@@ -95,8 +96,8 @@ pub(crate) fn judge(
             });
             if let Some((table, grant)) = writer {
                 return Err(refuse(format!(
-                    "{} is a symbolic link on the path of {}, and the {table} process can change it \
-                     through its write grant {}. {LINK_ADVICE}",
+                    "{} is a symbolic link on the path of {}, in a folder that the {table} write \
+                     grant {} covers. {LINK_ADVICE}",
                     link.display(),
                     destination.display(),
                     grant.resolved.display()
@@ -110,8 +111,8 @@ pub(crate) fn judge(
             ::diagnostics::diag!(
                 into output,
                 B0219,
-                "[telemetry.{label}] {} lies inside the {table} write grant {}, so that process \
-                 can truncate or replace the records; name a destination outside every write grant",
+                "[telemetry.{label}] {} lies inside the {table} write grant {}; name a destination \
+                 outside every write grant",
                 resolved.display(),
                 grant.resolved.display()
             )
@@ -132,4 +133,25 @@ pub(crate) fn judge(
         );
     }
     Ok(judged)
+}
+
+/// Put each `deny` path of `reaches` at the place that it closes, and take out each one that does not
+/// count.
+fn settle_denials(reaches: &mut [(&str, DirectReach)]) {
+    // The folders of the loaded sources pass through here too. They are canonical, so they stay.
+    let tables: Vec<&DirectReach> = reaches.iter().map(|(_, reach)| reach).collect();
+    let closed: Vec<_> = tables
+        .iter()
+        .map(|reach| {
+            let denied = reach.refusals.iter().map(|refusal| refusal.path.clone());
+            closed_paths(&denied.collect::<Vec<_>>(), &tables)
+        })
+        .collect();
+    for ((_, reach), closed) in reaches.iter_mut().zip(closed) {
+        let mut closed = closed.into_iter();
+        reach.refusals.retain_mut(|refusal| {
+            let place = closed.next().flatten();
+            place.map(|place| refusal.path = place).is_some()
+        });
+    }
 }

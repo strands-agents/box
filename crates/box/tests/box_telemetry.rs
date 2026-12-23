@@ -18,6 +18,7 @@
 //! | A refused grant leaves its record in a file target | `a_refused_grant_is_recorded_in_a_file_target` |
 //! | A special file in a writable folder refuses the run | `a_special_file_in_a_writable_folder_refuses_the_run` |
 //! | A special file outside every writable folder still receives the records | `a_special_file_outside_every_writable_folder_receives_the_records` |
+//! | A `deny` path counts when no process can change a link on it | `a_deny_path_counts_when_no_process_can_change_its_links` |
 //! | A file target outside every write grant is not warned | `a_file_target_outside_every_write_grant_is_not_warned` |
 //! | A link no grant reaches leads the records to its target | `a_link_outside_every_write_grant_leads_the_records_to_its_target` |
 //! | An OTLP target receives protobuf with the secret attached | `an_otlp_target_receives_the_records_with_the_secret_attached` |
@@ -1620,7 +1621,7 @@ fn a_link_in_a_writable_folder_on_a_file_targets_path_refuses_the_run() {
         );
         for part in [
             format!("{} is a symbolic link on the path of", link.display()),
-            format!("the {writer} process can change it"),
+            format!("in a folder that the {writer} write grant"),
             "If you made this link, name the file you intend by a path with no symbolic link. \
              Otherwise, remove the link"
                 .to_string(),
@@ -1694,6 +1695,61 @@ fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
     }
 }
 
+/// **A `deny` path closes its real folder or file for the check**, also through a linked parent, and
+/// does not count when the agent or a tool can change a link on it.
+#[test]
+fn a_deny_path_counts_when_no_process_can_change_its_links() {
+    needs_a_box!("a_deny_path_counts_when_no_process_can_change_its_links");
+    // Linux refuses a `write` grant with no `read` grant over the same tree.
+    let tool = "[tool.writer]\ncommand = [\"dd\"]\n[tool.writer.filesystem]\n\
+                read = [\"{workspace}/ways\"]\nwrite = [\"{workspace}/ways\"]\n";
+    // `alias` leads to the workspace, each `way` to `shared/kept`, and `out` to another folder.
+    for (destination, denied, counts) in [
+        ("out/records.jsonl", "{workspace}/shared/kept", true),
+        ("out/records.jsonl", "~/alias/shared/kept", true),
+        ("records.jsonl", "{workspace}/shared/kept", true),
+        ("records.jsonl", "~/alias/shared/kept", true),
+        ("records.jsonl", "~/alias/shared/kept/records.jsonl", true),
+        ("out/records.jsonl", "{workspace}/shared/way", false),
+        ("out/records.jsonl", "{workspace}/ways/way", false),
+        ("records.jsonl", "{workspace}/ways/way", false),
+    ] {
+        let target = file_target(&format!("{{workspace}}/shared/kept/{destination}"));
+        let body = format!("{target}{tool}");
+        let request = Request::with_config("telemetry-denied", READ_ONE_FILE, &body)
+            .agent_list("read", &["{workspace}/shared"])
+            .agent_list("write", &["{workspace}/shared"])
+            .agent_list("deny", &[denied]);
+        let (home, workspace) = (request.operator_home(), request.workspace());
+        let kept = workspace.join("shared/kept");
+        for folder in [&kept, &workspace.join("ways"), &home.join("elsewhere")] {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        std::fs::write(kept.join("records.jsonl"), "").expect("an empty record file");
+        for (to, link) in [
+            (&workspace, home.join("alias")),
+            (&kept, workspace.join("shared/way")),
+            (&kept, workspace.join("ways/way")),
+            (&home.join("elsewhere"), kept.join("out")),
+        ] {
+            std::os::unix::fs::symlink(to, link).expect("a link");
+        }
+
+        let (_configured, output) = request.attempt();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let case = format!("{destination} with {denied}: {stderr}");
+        let refused = !counts && destination.starts_with("out");
+        assert_eq!(output.status.success(), !refused, "{case}");
+        assert_eq!(
+            stderr.contains("out is a symbolic link on"),
+            refused,
+            "{case}"
+        );
+        assert_eq!(stderr.contains("B0219"), !counts && !refused, "{case}");
+    }
+}
+
 /// A FIFO at `path`, with its read end open, so no writer waits for a reader.
 fn fifo_with_a_reader(path: &std::path::Path) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -1743,7 +1799,7 @@ fn a_special_file_in_a_writable_folder_refuses_the_run() {
         for part in [
             "telemetry: error[T0103]:".to_string(),
             "shared/records is not a regular file".to_string(),
-            format!("in a folder that the {writer} process can write through its write grant"),
+            format!("in a folder that the {writer} write grant"),
             "If you made this file, move it outside every write grant and name it there. \
              Otherwise, remove it"
                 .to_string(),
@@ -1786,6 +1842,8 @@ fn a_special_file_outside_every_writable_folder_receives_the_records() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name} must start: {stderr}");
         assert_eq!(stderr.contains("B0219"), granted, "{name}: {stderr}");
+        let warned = stderr.contains("records; name a destination outside every write grant");
+        assert_eq!(warned, granted, "{name}: {stderr}");
         let mut records = String::new();
         reader
             .read_to_string(&mut records)
