@@ -95,16 +95,19 @@ route whose server accepts any password, use a long one that does not occur in o
 
 Box warns at open when a `basic_auth` password, the user name when the password is empty, or the
 whole credential when it has no `:`, is shorter than 16 characters. It counts characters, not
-bytes, and checks nothing else about the value. The route still opens. Each line prints once in a
+bytes, and checks nothing else about the value. The route still opens. The line names the
+destination, so a route with two destinations prints two lines. Each line prints once in a
 process, so an application that opens the same route again does not see it twice:
 
 ```
 strands-box: warning[B0602]: api.example.com sends a basic_auth password shorter than 16 characters. The route still opens. A random value of at least 16 characters is recommended.
 ```
 
-Only `basic_auth` is checked. A short secret with `header` or `query_param` placement, and a
-`credsd://` token that has an expiry, get no warning. The gateway replaces a route's secret
-wherever it appears in a response whatever the placement, so use a long random value for each.
+Only `basic_auth` is checked, on an egress route and on a
+[telemetry target](telemetry.md#the-credential). A short secret with `header` or `query_param`
+placement, and a `credsd://` token that has an expiry, get no warning. The gateway replaces a
+route's secret wherever it appears in a response whatever the placement, so use a long random
+value for each.
 
 ## Several credentials on one route
 

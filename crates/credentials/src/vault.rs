@@ -603,8 +603,8 @@ impl Vault {
     }
 
     /// Warn, once per line in this process, when a fixed `basic_auth` credential is short.
-    /// The route still opens. Other placements and rotating tokens are not checked.
     fn warn_on_short_password(&self, route: &RouteSpec, inject: &InjectMode, secret: &Secret) {
+        // Only `basic_auth` is checked, and the route opens either way.
         if !matches!(inject, InjectMode::BasicAuth) {
             return;
         }
@@ -2165,10 +2165,56 @@ mod tests {
         drain_captured_warnings();
         let _opened = Vault::open(
             VaultConfig::new(backend_with(Box::new(FixedSource("short"))), "t")
-                .route(opaque_route("header.example.com")),
+                .route(opaque_route("header.example.com"))
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("query.example.com").unwrap(),
+                    a_ref(),
+                    InjectMode::query_param("api_key").unwrap(),
+                )),
         )
         .unwrap();
         assert!(drain_captured_warnings().is_empty());
+    }
+
+    /// The short-credential lines opening one `basic_auth` credsd token route to `host` prints,
+    /// for a `fake-user:fake-pass-0123` token the daemon serves with `expires_at`.
+    fn basic_auth_token_open_warnings(name: &str, host: &str, expires_at: &str) -> Vec<String> {
+        drain_captured_warnings();
+        let socket = credsd_answering_once(
+            name,
+            token_reply(expires_at).replace("ghp_vault_example", "fake-user:fake-pass-0123"),
+        );
+        let _opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse(host).unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    InjectMode::basic_auth(),
+                )),
+        )
+        .expect("the token route opens");
+        let _ = std::fs::remove_file(&socket);
+        let mut warnings = drain_captured_warnings();
+        warnings.retain(|line| line.contains("basic_auth"));
+        warnings
+    }
+
+    /// A credsd token is measured when it has no expiry, and not when it has one.
+    #[test]
+    fn a_short_basic_auth_credsd_token_warns_only_without_an_expiry() {
+        assert_eq!(
+            basic_auth_token_open_warnings("short-fixed", "token-fixed.example.com", "null"),
+            [short_basic_auth_line("token-fixed.example.com", "password")]
+        );
+        assert!(
+            basic_auth_token_open_warnings(
+                "short-expiring",
+                "token-expiring.example.com",
+                r#""2099-01-01T00:00:00Z""#
+            )
+            .is_empty()
+        );
     }
 
     /// A route Box attaches by itself, with no placeholder, is measured the same way.
