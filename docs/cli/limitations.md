@@ -315,17 +315,37 @@ opens:
   header, the URL, or another setting of a remote server. The agent's copy of that server's
   settings loses each setting that holds the value, and a server whose URL holds it isn't in the
   copy. `box` also leaves out a remote server that takes its key from another variable with that
-  value. `box` finds the value as you wrote it, in percent-encoded form, such as `%2F` for `/` in a
-  URL, and in base64, such as the `user:password` of an `Authorization: Basic` header, a query
-  value, or one part of a dotted token. `box` finds the value in these forms only. It doesn't find
-  the value encoded twice, such as `%252F` or base64 inside base64, in hex or another encoding, in
-  base64 that is split over lines or joined to other text by a letter, a digit, `/`, `+`, `-`, or `_`, in JSON text
-  that a setting holds as a string, where `\/` stands for `/`, with `+` for a space, or split
-  across two settings or by a variable inside one setting, such as `ops_${TAIL}` in an argument. It doesn't read a number that isn't in quotes or the name of the server itself, and it doesn't
-  read a file that a setting names, such as an env file, so a value in that file stays where the
-  server can read it. So don't paste the value there in another form. `box` compares your whole
-  value as text, whatever its length, so a value of only a few characters is found in many
-  settings, and each of those servers is left out.
+  value.
+
+  `box` finds the value in these forms only:
+
+  - As you wrote it.
+  - In percent-encoded form, such as `%2F` for `/` in a URL.
+  - In base64, such as the `user:password` of an `Authorization: Basic` header, a query value, a
+    part of a URL path, or one part of a dotted token.
+  - In an `env` value, a `command`, or the key of a remote server after `box` fills in a variable,
+    such as `ops_${TAIL}` in a header.
+
+  `box` doesn't find the value in these forms:
+
+  - Encoded twice, such as `%252F` or base64 inside base64.
+  - In hex or another encoding.
+  - In base64 that is split over lines, or joined to other text by a letter, a digit, `+`, `-`,
+    or `_`.
+  - In JSON text that a setting holds as a string, where `\/` stands for `/`.
+  - With `+` for a space.
+  - Split across two settings.
+  - Split by a variable in an argument, such as `ops_${TAIL}`, because `box` doesn't fill in a
+    variable there.
+  - As a number that isn't in quotes.
+  - In the name of the server itself.
+  - In a file that a setting names, such as an env file. A value in that file stays where the
+    server can read it.
+
+  So don't paste the value there in another form. `box` compares your whole value as text,
+  whatever its length, so a value of only a few characters is found in many settings, and each of
+  those servers is left out.
+
   And a server that the box saved with such a setting
   before you listed the plugin keeps it. `box` reports the saved settings as different, except
   when no server is left to import into them. To drop the setting, follow the

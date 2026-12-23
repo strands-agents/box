@@ -1439,7 +1439,10 @@ pub(crate) fn detect(
             for field in &import.env_fields {
                 fields.remove(field);
             }
-            if let Some(program) = program {
+            // A `command` that holds the value stays out, and so does its filename.
+            if let Some(program) = program
+                && !settings.iter().any(|field| field == "command")
+            {
                 fields.insert("command".into(), Value::String(program));
             }
         } else if declared.contains(&name)
@@ -1776,9 +1779,14 @@ fn convert(
             ));
         }
         // The text before the key and the key can hold the value together.
-        if let Placement::Header { name, prefix } = &key.placement {
+        let before = match &key.placement {
+            Placement::Bearer => Some(("Authorization", "Bearer ")),
+            Placement::Header { name, prefix } => Some((name.as_str(), prefix.as_str())),
+            Placement::Query(_) => None,
+        };
+        if let Some((name, prefix)) = before {
             let sent = format!("{prefix}{value}");
-            let named = std::iter::once((name.as_str(), sent.as_str()));
+            let named = std::iter::once((name, sent.as_str()));
             if let Some((name, variable, source)) =
                 held_credential(named, &*sources, context.credentials)
             {
@@ -2483,19 +2491,23 @@ fn percent_unescaped(text: &str) -> String {
 /// base64, decoded, as the `user:password` of an `Authorization: Basic` header or a query value
 /// such as `?auth=<base64>` carries a value. A word is a run of letters, digits, `+`, `/`, `-`,
 /// and `_`, so it ends at white space and at any other sign, such as `=`, `&`, `#`, `.`, or a
-/// quote: `token=<base64>`, `%3D` padding, and each part of a dotted token are read too.
+/// quote: `token=<base64>`, `%3D` padding, and each part of a dotted token are read too. Each
+/// part of a word between two `/` is read as a word too, as a URL path carries one.
 fn base64_words(text: &str) -> impl Iterator<Item = String> {
     let decoded = text.contains('%').then(|| percent_unescaped(text));
+    let digit = |sign: char| sign.is_ascii_alphanumeric() || matches!(sign, '+' | '/' | '-' | '_');
     let words: Vec<String> = [Some(text.to_string()), decoded]
         .into_iter()
         .flatten()
         .flat_map(|text| {
-            text.split(|sign: char| {
-                !(sign.is_ascii_alphanumeric() || matches!(sign, '+' | '/' | '-' | '_'))
-            })
-            .filter(|word| word.len() >= 4)
-            .map(str::to_string)
-            .collect::<Vec<_>>()
+            // A `/` is a base64 digit, and it also ends a word, as in a URL path.
+            let whole = text.split(|sign: char| !digit(sign));
+            let parts = text.split(|sign: char| sign == '/' || !digit(sign));
+            whole
+                .chain(parts)
+                .filter(|word| word.len() >= 2)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         })
         .collect();
     words.into_iter().filter_map(|word| base64_decoded(&word))
@@ -6598,27 +6610,35 @@ mod tests {
         assert!(base64_words("Basic dXNlcjpvcHNfcmVhbA==").any(|word| word == "user:ops_real"));
     }
 
-    /// A base64 word is read after white space and after any sign that is no base64 digit, and
-    /// before one. A word joined to other text by a base64 digit, such as `/`, is not read alone.
+    /// A base64 word is read after and before each ASCII character that is no letter, digit,
+    /// `+`, `-`, or `_`, and each character outside ASCII. A word joined to other text by a
+    /// letter, a digit, `+`, `-`, or `_` is not read alone. A word of two digits is read, and a
+    /// word that holds a `/` is read whole.
     #[test]
     fn a_base64_word_is_read_after_each_separator() {
-        for separator in [
-            ' ', '\t', ',', '=', '&', '?', ';', '.', '#', ':', '@', '(', ')', '"', '\'', '<', '|',
-        ] {
-            let text = format!("x{separator}dXNlcjpvcHNfcmVhbA{separator}y");
-            assert_eq!(
-                base64_words(&text).collect::<Vec<_>>(),
-                ["user:ops_real"],
+        let joins = |sign: char| sign.is_ascii_alphanumeric() || matches!(sign, '+' | '-' | '_');
+        let separators = (0_u8..128)
+            .map(char::from)
+            .filter(|sign| !joins(*sign))
+            .chain(['é', '\u{a0}', '\u{2028}']);
+        for separator in separators {
+            let text = format!("{separator}dXNlcjpvcHNfcmVhbA{separator}");
+            assert!(
+                base64_words(&text).any(|word| word == "user:ops_real"),
                 "between {separator:?}"
             );
         }
-        for digit in ['/', '+', '-', '_', 'x', '7'] {
+        for digit in ['+', '-', '_', 'x', '7'] {
             let text = format!("x{digit}dXNlcjpvcHNfcmVhbA");
             assert!(
                 !base64_words(&text).any(|word| word.contains("ops_real")),
                 "after {digit:?}"
             );
         }
+        assert!(base64_words("Basic YWI=").any(|word| word == "ab"));
+        assert!(base64_words("Basic YQ").any(|word| word == "a"));
+        // `ops/real?` in base64 holds a `/`.
+        assert!(base64_words("a b3BzL3JlYWw/ b").any(|word| word == "ops/real?"));
     }
 
     /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
@@ -6929,9 +6949,84 @@ mod tests {
         assert_eq!(mcp["whole"]["secret"]["ref"].as_str(), Some("env://OTHER"));
     }
 
-    /// A base64 value in a URL query, as written or with its `=` percent-encoded, after `token=`
-    /// in a header, or as one part of a dotted token, holds the operator's value of a vault credential, so the server is
-    /// left out, and the agent's copy keeps no encoded value.
+    /// A remote server that takes its bearer key from a variable, so that `Bearer ` and the
+    /// variable's value together are the operator's value of a vault credential, is left out. One
+    /// that takes it from another variable comes in.
+    #[test]
+    fn a_remote_bearer_key_that_holds_a_vault_credential_after_its_scheme_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "Bearer ops_real"),
+            ("TAIL", "ops_real"),
+            ("OTHER", "ops_other"),
+        ];
+        host.credentials = vault_credentials();
+        let codex = host.file(
+            ".codex/config.toml",
+            r#"
+            [mcp_servers.split]
+            url = "https://split.example.com"
+            bearer_token_env_var = "TAIL"
+
+            [mcp_servers.whole]
+            url = "https://whole.example.com"
+            bearer_token_env_var = "OTHER"
+            "#,
+        );
+        let mut codex_row = with_roles(
+            row(&codex, &["mcp_servers"]),
+            &[("bearer_token_env_var", "bearer-variable")],
+        );
+        codex_row.env_var_syntax = None;
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[codex_row], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "split",
+                "its header Authorization, with TAIL filled in, holds the value of \
+                 OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program \
+                 as a credential, so the box sends its value to no host"
+            )]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["whole"]
+        );
+    }
+
+    /// A local server whose `command` holds the operator's value of a vault credential in its
+    /// filename, and that a typed table of the profile matches, keeps no `command` in the
+    /// agent's copy.
+    #[test]
+    fn a_command_that_holds_a_vault_credential_is_not_copied_as_its_filename() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        let file = host.file(
+            ".agent.json",
+            r#"{"s": {"server": {"command": "/opt/bin/ops_real", "args": ["--fixed"], "env": {"KEY": "host-key"}}}}"#,
+        );
+        let mut source = with_roles(row(&file, &["s"]), &[("command", "references")]);
+        source.target = Some(Target {
+            path: host.home().join(".strands/box/storage/agent.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp: toml::Table =
+            toml::from_str("[server]\ntype = \"stdio\"\ncommand = [\"ops_real\", \"--fixed\"]")
+                .expect("TOML");
+        let servers = host.detect(&[source], &mut mcp);
+        assert_eq!(
+            servers.configs[0].servers["server"],
+            serde_json::json!({"args": ["--fixed"]})
+        );
+    }
+
+    /// A base64 value in a URL query, as written or with its `=` or one of its letters
+    /// percent-encoded, after `token=` in a header, as one part of a dotted token, or right after
+    /// a `/` of a URL, holds the operator's value of a vault credential, so the server is left
+    /// out, and the agent's copy keeps no encoded value.
     #[test]
     fn a_base64_value_in_a_query_or_after_an_equals_sign_is_found() {
         let mut host = Host::new();
@@ -6945,15 +7040,20 @@ mod tests {
                 "encoded": {"url": "https://e.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA%3D%3D"},
                 "header": {"url": "https://h.example.com", "headers": {"X-Auth": "token=dXNlcjpvcHNfcmVhbA"}},
                 "dotted": {"url": "https://d.example.com", "headers": {"Authorization": "Bearer aaaa.dXNlcjpvcHNfcmVhbA.cccc"}},
-                "fragment": {"url": "https://f.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA#top"}
+                "fragment": {"url": "https://f.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA#top"},
+                "letter": {"url": "https://l.example.com/mcp?auth=dXNlcjpvcHNfcmVh%62A%3D%3D"},
+                "userinfo": {"url": "https://dXNlcjpvcHNfcmVhbA@u.example.com/mcp"},
+                "path": {"url": "https://p.example.com/dXNlcjpvcHNfcmVhbA/mcp"}
             }}"#,
         );
         assert_eq!(
             skipped,
-            ["dotted", "encoded", "fragment", "header", "query"],
+            [
+                "dotted", "encoded", "fragment", "header", "letter", "path", "query", "userinfo"
+            ],
             "imported {imported:?}"
         );
-        assert!(!copy.to_string().contains("dXNlcjpvcHNfcmVhbA"), "{copy}");
+        assert!(!copy.to_string().contains("dXNlcjpvcHNfcmVh"), "{copy}");
     }
 
     /// The operator's value of a vault credential with a trailing newline, as a value read from a
