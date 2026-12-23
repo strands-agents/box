@@ -1702,15 +1702,43 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
-/// A server can echo on any route of its host the secret it received on one. A request on another
-/// path or another port of a bound host attaches nothing, asks for an unencoded response, and its
-/// echo of the secret is redacted.
+/// The fixed credential the host-wide scrub tests bind.
+const ROUTE_VALUE: &str = "fake-route-value-0001";
+
+/// An upstream reply that returns [`ROUTE_VALUE`] in a header and in its body.
+const ROUTE_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer fake-route-value-0001\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"last\":\"Bearer fake-route-value-0001\"}";
+
+/// What the workload receives for [`ROUTE_ECHO_RESPONSE`] once each copy is replaced, with the
+/// chunked body joined.
+const ROUTE_ECHO_SCRUBBED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer [REDACTED]\r\ntransfer-encoding: chunked\r\n\r\n{\"last\":\"Bearer [REDACTED]\"}";
+
+/// What the workload receives when the gateway refuses a response.
+const RESPONSE_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 34\r\n\r\nresponse blocked by egress control";
+
+/// `reply` with its chunked body joined, as [`WorkloadClient::read_response`] returns one.
+fn with_chunks_joined(reply: &str) -> String {
+    let (head, mut rest) = reply.split_once("\r\n\r\n").expect("a complete head");
+    let mut body = String::new();
+    loop {
+        let (size, after) = rest.split_once("\r\n").expect("a chunk size line");
+        let size = usize::from_str_radix(size, 16).expect("a hex chunk size");
+        if size == 0 {
+            break;
+        }
+        body.push_str(&after[..size]);
+        rest = &after[size + 2..];
+    }
+    format!("{head}\r\n\r\n{body}")
+}
+
+/// A request on another path or another port of a host a route binds attaches nothing, asks for an
+/// unencoded response, and gets its response with each copy of the route's credential replaced.
 #[test]
 fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
     let host = "api.echo.test";
     // Another path of the bound port, then another port of the bound host.
     for (other_port, path) in [(false, "/last"), (true, "/v1/echo")] {
-        let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
+        let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
         let port = upstream.port();
         let pattern = if other_port {
             format!("{host}:{}", port.wrapping_add(1))
@@ -1718,7 +1746,7 @@ fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
             format!("{host}:{port}/v1/")
         };
         let pattern = DestinationPattern::parse(&pattern).unwrap();
-        let (store, _phantom) = opaque_store_for(pattern.clone(), "sk_live_REALSECRET");
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
         let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
         let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
 
@@ -1729,12 +1757,103 @@ fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
         let seen = upstream.last_request();
         assert_eq!(seen.header("authorization"), None, "{path}");
         assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
-        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-        assert!(
-            !response.contains("sk_live_REALSECRET") && response.contains("[REDACTED]"),
-            "the echo on another route must be redacted: {response:?}"
-        );
+        assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{path}");
     }
+}
+
+/// Under a wildcard route, a request to a sibling host on a path the route does not bind, and a
+/// request to the host the wildcard is written under, get the same treatment: nothing attached, an
+/// unencoded response asked for, and each copy of the route's credential replaced.
+#[test]
+fn an_echo_from_a_wildcard_sibling_or_the_wildcards_own_host_is_redacted() {
+    for host in ["sibling.wild.test", "wild.test"] {
+        let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
+        let port = upstream.port();
+        let pattern = DestinationPattern::parse(&format!("*.wild.test:{port}/v1/")).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", "/last", &[("Accept-Encoding", "gzip")], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        assert_eq!(seen.header("authorization"), None, "{host}");
+        assert_eq!(
+            seen.header("accept-encoding").as_deref(),
+            Some("identity"),
+            "{host}"
+        );
+        assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{host}");
+    }
+}
+
+/// [`ROUTE_ECHO_RESPONSE`] as the gateway delivers it untouched: the same fields and body, with
+/// `Connection: close` first.
+const ROUTE_ECHO_RESPONSE_AS_DELIVERED: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer fake-route-value-0001\r\nContent-Length: 39\r\n\r\n{\"last\":\"Bearer fake-route-value-0001\"}";
+
+/// A host no route names keeps its response and its own `Accept-Encoding`, byte for byte.
+#[test]
+fn an_echo_from_a_host_no_route_names_is_delivered_unchanged() {
+    let host = "api.unbound.test";
+    let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
+    let port = upstream.port();
+    let pattern = DestinationPattern::parse(&format!("api.echo.test:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/last", &[("Accept-Encoding", "gzip")], b"");
+    let response = client.read_response();
+
+    assert_eq!(
+        upstream.last_request().header("accept-encoding").as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(response.as_bytes(), ROUTE_ECHO_RESPONSE_AS_DELIVERED);
+}
+
+/// A plain `http://` request to another port of a host a route binds goes through the same
+/// response path: it asks for an unencoded response, and each copy of the credential is replaced.
+#[test]
+fn a_plain_http_echo_on_another_route_of_a_bound_host_is_redacted() {
+    let host = "api.plain-echo.test";
+    let origin = PlainOrigin::start_with_response(ROUTE_ECHO_RESPONSE);
+    let port = origin.port;
+    // The route binds the standard ports, so the origin's own port is another route of the host.
+    let pattern = DestinationPattern::parse(&format!("{host}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[host]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!(
+            "GET http://{host}:{port}/v1/last HTTP/1.1\r\nHost: {host}:{port}\r\n\
+             Accept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+        ),
+    );
+
+    let requests = origin.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let sent = requests[0].to_ascii_lowercase();
+    assert!(sent.contains("\r\naccept-encoding: identity\r\n"), "{sent}");
+    assert!(!sent.contains("accept-encoding: gzip"), "{sent}");
+    assert_eq!(with_chunks_joined(&reply), ROUTE_ECHO_SCRUBBED);
 }
 
 /// An encoded reply on another route of a bound host is refused, as on the bound route.
@@ -1744,7 +1863,7 @@ fn a_gzip_echo_on_another_route_of_a_bound_host_is_refused() {
     let upstream = TlsUpstream::start_with_response(host, GZIP_ECHO_RESPONSE);
     let port = upstream.port();
     let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
-    let (store, _phantom) = opaque_store_for(pattern.clone(), "sk_live_REALSECRET");
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
     let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
     let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
 
@@ -1752,10 +1871,7 @@ fn a_gzip_echo_on_another_route_of_a_bound_host_is_refused() {
     client.send_request("GET", "/last", &[], b"");
     let response = client.read_response();
 
-    assert!(
-        !response.starts_with("HTTP/1.1 200") && !response.contains("\u{1f}\u{8b}"),
-        "the encoded reply must be refused, not delivered: {response:?}"
-    );
+    assert_eq!(response, RESPONSE_REFUSAL);
 }
 
 /// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
@@ -2258,6 +2374,13 @@ struct PlainOrigin {
 
 impl PlainOrigin {
     fn start() -> Self {
+        Self::start_with_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+    }
+
+    /// An origin that answers each request with `response`.
+    fn start_with_response(response: &'static [u8]) -> Self {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2278,9 +2401,7 @@ impl PlainOrigin {
                     continue;
                 }
                 record.lock().unwrap().push(head);
-                let _ = reader.get_mut().write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                );
+                let _ = reader.get_mut().write_all(response);
             }
         });
         Self { port, seen }

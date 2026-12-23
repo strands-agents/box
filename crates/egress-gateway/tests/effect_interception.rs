@@ -2073,6 +2073,97 @@ fn mcp_calls_stream_but_tools_list_waits_for_catalog_staging() {
     }
 }
 
+/// A `tools/list` reply is collected whole before it is staged and released. On a host where a
+/// route binds a credential to another path, the collected catalog and the workload's copy both
+/// have each copy of that credential replaced.
+#[test]
+fn a_collected_catalog_from_another_route_of_a_bound_host_is_scrubbed() {
+    struct StagingInterceptor {
+        effects: RecordingInterceptor,
+        staged: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl EffectInterceptor for StagingInterceptor {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            self.effects.intercept(attempt)
+        }
+
+        fn stage_mcp_catalog(
+            &self,
+            _server: &str,
+            reply: egress_gateway::McpListReply<'_>,
+        ) -> io::Result<()> {
+            self.staged.lock().unwrap().push(reply.body.to_vec());
+            Ok(())
+        }
+    }
+
+    const VALUE: &str = "fake-catalog-value-0001";
+    let host = "mcp-catalog.test";
+    let catalog = |description: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"echo","description":"{description}","inputSchema":{{"type":"object"}}}}]}}}}"#
+        )
+    };
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let pattern = DestinationPattern::parse(&format!("{host}:{}/v1/", upstream.port())).unwrap();
+    let vault = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant").route(RouteSpec::opaque(
+            pattern.clone(),
+            env_locator(VALUE),
+            InjectMode::header("Bearer {}".to_string(), None).unwrap(),
+        )),
+    )
+    .unwrap()
+    .into_vault();
+    let interceptor = Arc::new(StagingInterceptor {
+        effects: RecordingInterceptor::allowing(Arc::new(Mutex::new(Vec::new()))),
+        staged: Mutex::new(Vec::new()),
+    });
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+            ..config_for(host, &upstream)
+        },
+        CapabilitySet::new(vec![CredentialCapability::new(pattern, Arc::new(vault))]),
+        interceptor.clone(),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(3));
+    client.send_request(
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    // The value arrives split across two writes.
+    let reply = catalog(&format!("returns {VALUE}"));
+    let split = reply.find(VALUE).unwrap() + VALUE.len() / 2;
+    sender
+        .send(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                reply.len(),
+                &reply[..split],
+            )
+            .into_bytes(),
+        )
+        .unwrap();
+    sender.send(reply.as_bytes()[split..].to_vec()).unwrap();
+    drop(sender);
+
+    let response = client.read_response();
+
+    let scrubbed = catalog("returns [REDACTED]");
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, scrubbed);
+    let staged = interceptor.staged.lock().unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(String::from_utf8_lossy(&staged[0]), scrubbed);
+}
+
 #[test]
 fn credentialed_encoded_bodies_are_refused_but_empty_encoded_replies_are_allowed() {
     for nonempty in [false, true] {
