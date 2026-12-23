@@ -58,8 +58,6 @@ pub fn cli_source() -> String {
         .expect("read src/command/cli.rs")
 }
 
-// `mcp_source` is gone: `config_source` spans the whole `config/` folder, so `McpEntry` is in it.
-
 /// The field names a struct declares, in source order.
 ///
 /// Takes only the field names, so a key named in a doc comment elsewhere in the file

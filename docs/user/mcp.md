@@ -35,6 +35,8 @@ The table's name, `fetch` or `github`, is the server name. Policy reads it as
 The stdio broker accepts MCP `2026-07-28` and the legacy versions `2024-11-05`,
 `2025-03-26`, `2025-06-18`, and `2025-11-25`. No configuration change is needed.
 Server frames with duplicate JSON object keys are refused for both protocol paths.
+Box also refuses a frame from a client to a stdio server when the frame holds a carriage return
+before its line end. A frame can end in a line feed, or in a carriage return and a line feed.
 
 A modern client sends its protocol version and capabilities with each request. It can list
 tools without an initialization handshake or a discovery request. A legacy client must complete
@@ -79,7 +81,7 @@ budgets and can satisfy response-based rules; they do not establish tool success
 | `type` | string | required | `"stdio"`. |
 | `command` | string array | required | Element 0 is a bare program name or an absolute executable path, and the rest are its arguments. The box places an alias named for the executable's filename in its `bin/`, on the agent's `PATH`. Arguments match exactly unless you enable [argument wildcards](#argument-wildcards). |
 | `workspace` | path | the agent's workspace | The server's initial working directory. |
-| `env` | table | empty | Variables the server receives. The server also receives `PATH` and `HOME` from the host OS's shell that runs `box run`, unless `env` sets them, and a placeholder for each credential that has one: in `NAME` for an `env://NAME` route, and in the `secret.env` variable for a route in a declared scheme. |
+| `env` | table | empty | Variables the server receives. The server also receives `PATH` and `HOME` from the host OS's shell that runs `box run`, unless `env` sets them, and a placeholder for each credential that has one: in `NAME` for an `env://NAME` route, and in each variable that the `env` of a credential names. |
 | `filesystem` | table | empty | The paths the server's own system calls reach. See [Filesystem](#filesystem). |
 | `network.contain_egress` | bool | `true` | How the server reaches the network. See [Network](#network). |
 
@@ -88,10 +90,10 @@ when policy permits `shell:spawn` for it. When an experimental tool grammar bind
 program, the grammar's action decides the start in place of `shell:spawn`, as for a
 [spawn in the Shell](shell.md#shellspawn). By default, the box runs the `command` and arguments from `box.toml`.
 
-Servers start on demand, so an unused server program can be missing when Box starts. When a
-command matches a declared server and its executable's filename matches an installed tool grammar's
-program name, starting that server requires the file identity and called name that Box bound at
-startup. A later executable cannot receive general `shell:spawn` permission instead. If Box reports
+Servers start on demand, so an unused server program can be missing when Box starts, unless a write
+grant covers the place where it would appear and no tool grammar has its name. When a command matches
+a declared server and its executable's filename matches an installed tool grammar's program name,
+starting that server requires the file identity and called name that Box bound at startup. A later executable cannot receive general `shell:spawn` permission instead. If Box reports
 `its tool grammar requires an approved program file`, it refuses that server's start and keeps running.
 
 If the program was missing or unreadable when Box started, make it readable and executable by
@@ -131,6 +133,17 @@ An invalid absolute target fails without falling back to `PATH`.
 The filename comes from the path as written. A symbolic link named `uvx` keeps that name even
 when its target is named `uv`.
 
+Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
+in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
+otherwise, because a process that can write the program, such as one in a project's `.venv` or
+`node_modules`, chooses what the server runs. See
+[configured command integrity](config.md#configured-command-integrity).
+
+Box checks only the first element of `command`. It doesn't check a script that a later element names,
+the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's `workspace`,
+which is the agent's workspace unless you set it. If the agent can write there, name the directory in
+`deny_write`, or give the server a `workspace` outside every write grant.
+
 Selecting a path adds no filesystem grants beyond the command's implicit executable grant and the
 runtime minimum. Declare the server's other files and directories in
 [`filesystem`](#filesystem), including any required [script interpreters on Linux](config.md#script-commands-on-linux).
@@ -167,6 +180,10 @@ server:
 The same rule applies when executable paths have the same filename. Two installations can share
 `bin/npx` when their arguments distinguish them. Different executable paths alone do not distinguish
 the commands the harness sends.
+
+The Playwright entry shows how the commands match. To load a page, its browser also needs the box's
+proxy URL from the server: see
+[clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
 
 If no declared command matches, the alias runs the next ordinary program on the agent's `PATH`.
 When `PATH` is absent or empty, the alias searches `/usr/bin:/bin` instead of the working directory.
@@ -349,7 +366,9 @@ to the server in both modes.
 | `destinations` | string array | required | Destinations for MCP identification and optional credential routing. Entries accept a host, `host:port`, or a host with a path prefix. A `*.` wildcard entry is refused, because MCP identification uses the explicit host; see [remote destination matching](#remote-destination-matching). |
 | `secret.ref` | string | none | The credential the gateway attaches to each request to the server: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the AWS default credential chain, `credsd://NAME` for a credential in the credentials daemon ([credential sources](egress.md#credential-sources)), or a reference in a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares. |
 | `secret.type` | string | `aws`, with a warning | For a `credsd://` reference only: `aws` signs each request with SigV4, and `token` attaches the credential's access token. See [Credential sources](egress.md#credential-sources). |
-| `secret.env` | string | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload. Required for a reference in a declared scheme. |
+| `secret.env` | string or string array | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload, or a list of variables that each hold it. Required for a reference in a declared scheme. |
+| `secret.required` | boolean | `true` | For `env://`, a declared scheme, and a credsd token: `false` sends a request that carries no placeholder on without this credential. See [A credential that some requests skip](egress.md#a-credential-that-some-requests-skip). |
+| `credential.<id>` | table | none | One credential of a server that takes several, such as an API key and an application key. Each takes the keys of `secret`, and the server uses `secret` or a `credential` table, never both. Catalog discovery attaches each one. See [Several credentials on one route](egress.md#several-credentials-on-one-route). |
 | `secret.header` | string | `Authorization` | The header the credential goes in. |
 | `secret.prefix` | string | `Bearer ` on `Authorization` | The text before the credential. |
 | `secret.placement` | string | `header` | `header`, `basic_auth`, or `query_param`. |
@@ -436,7 +455,39 @@ schema from a `box.toml` without that server. For a token, you can instead give 
 AWS has no such stand-in.
 
 `policy generate-schema` also runs the load checks of `box run` on each remote MCP server. A server
-whose `secret`, destinations, or name the loader rejects stops the whole run.
+whose `secret`, destinations, or name the loader rejects stops the whole run. These include the
+checks on a credential for `host.box.internal`: a destination with no port, or with a port that an
+`[[agent.ingress]]` entry uses as its `listen` port or its `workload_port`, stops the run before
+any server is contacted.
+
+`policy generate-schema` reaches a remote server at `/mcp` on its first destination. A server with
+no credential (no `secret` and no `credential` table) uses HTTPS with no port or port 443, and plain
+HTTP with port 80 or any other port, and follows redirects. Discovery maps `host.box.internal` to
+`127.0.0.1` only for a server with a credential. With no credential, it looks that name up as it
+does any other host, through a proxy from the environment when one is set, so the server is
+usually not reached; write it `127.0.0.1:<port>`.
+
+A server with a `secret` or a `credential` table gets its credential as `box run` sends it: over
+HTTPS on every port of a host that is not this machine, or over plain HTTP to `host.box.internal`,
+which discovery reaches at `127.0.0.1` and never through a proxy. Such a server at
+`127.0.0.1:<port>` or `localhost:<port>`, on any port other than 443, stops the run when the file
+loads, before a stdio server starts or a server is contacted, and the error names the server and
+says to write it `host.box.internal:<port>`. When such a server on a port other than 443 cannot be
+reached over HTTPS, the error says so.
+
+A request with a credential follows a redirect only when its status is 307 or 308 and it keeps the
+scheme, host, and port of the server's URL, such as a redirect from `/mcp` to `/mcp/`, and it
+follows at most ten of them for one request. The host is compared as the redirect writes it, so
+`mcp.example.com.` with a trailing dot is another host than `mcp.example.com`. Any other redirect
+stops the run: one to another scheme, host, or port, and one with any other status, such as 301,
+302, or 303, which would repeat the request as a `GET`. The error names the status and the host
+the redirect points at.
+
+When a server answers with an HTTP status that is not a success, the discovery error prints at most
+256 characters of the server's reply, and marks a longer reply with `...`. Where the reply repeats
+a credential header's value as discovery sent it, or the part of that value after its last space
+(the token of `Bearer <token>`), the error prints `[REDACTED]` in its place. A credential that the
+reply repeats in another form, such as Base64, is printed as the server sent it.
 
 When a server's `secret.ref` names a scheme that a
 [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares, `policy generate-schema`
@@ -452,7 +503,7 @@ stops the whole run, and the error names the server.
 |---|---|
 | A configuration error that names `[mcp.<name>]` | A key is unknown, a required key is missing, or the name or the program breaks a rule on this page. A `backends` key on a `type = "stdio"` table is an unknown field. |
 | `` `[mcp.<a>]` and `[mcp.<b>]` declare the same command "<command>" `` | Two tables declare the same exact command or wildcard pattern on one alias. Remove one, or change its arguments. |
-| A `secret` error (a scheme that no table declares, a declared scheme with no `secret.env`, two entries with one placeholder variable and different secrets, or a reference to a `pass-secret-env` variable) | A remote MCP server's `secret` follows the egress secret rules. See [Errors in the egress guide](./egress.md#errors-and-exit-codes). |
+| A `secret` or `credential` error (a scheme that no table declares, a declared scheme with no `secret.env`, two entries with one placeholder variable and different secrets, two credentials at one header, or a reference to a `pass-secret-env` variable) | A remote MCP server's credentials follow the egress secret rules. See [Errors in the egress guide](./egress.md#errors-and-exit-codes). |
 | `` `[mcp.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return `` | The program of a declared secret source returned no secret when the box started. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
 | `` `[mcp.<name>]` filesystem entry "<entry>" is refused: this grant reaches <path>, which the secret source `<scheme>` keeps from each workload `` | A stdio server's `filesystem` entry reaches a `reads` or `deny` path of a declared secret source. Remove the entry. See [what Box protects](config.md#what-box-protects). |
 | `` destination host "<host>" is not the spelling the gateway matches a connection against `` | A `type = "http"` destination has an empty label, a character other than an ASCII letter, a digit, `.`, `-`, or `_`, a label over 63 bytes, or a name over 253 bytes, or it ends in a number, such as `10.5`. Write an internationalized name in its punycode (`xn--`) form, and an IPv4 address as four decimal numbers, such as `10.0.0.5`. See [remote destination matching](#remote-destination-matching). |
@@ -464,7 +515,9 @@ stops the whole run, and the error names the server.
 | `modern MCP requests require ...` | The client omitted required protocol metadata. Update the client to one that sends the fields on every request. |
 | `Unsupported MCP protocol version` | The request names a modern version Box does not support. The error lists the supported version. |
 | `modern MCP requests cannot use a legacy handshake connection` | The client mixed the modern request protocol with a legacy handshake. Start a new connection using one protocol era. |
+| `an MCP frame with a carriage return or a line feed before its line end is refused` | A client sent a stdio server a frame that holds a carriage return before its line end. The client gets the JSON-RPC error `-32600`, and the frame does not reach the server. Send each message as one line that ends in a line feed, or in a carriage return and a line feed. |
 | `MCP input answers do not match a pending server request` | A retry changed its original parameters or request state, used a consumed or evicted continuation, or arrived on another connection. Restart the operation. |
+| `an MCP request id that is a number must be an integer of at most 2^53 - 1 in magnitude` | The client sent a message, or a stdio server sent a reply, whose ID is a number written with a fraction or an exponent, such as `3.0`, or is `-0`, or is an integer beyond 2^53 - 1. The `requestId` of a modern cancellation follows the same rule. Box closes the connection and stops the server. Use string IDs or smaller integers. |
 | `too many retained cancelled MCP requests; reconnect` | Box already retains 1,024 cancelled request IDs without replies. Cancelling another active request closes the connection and stops the server. Start a new connection. |
 | `too much retained cancelled MCP request data; reconnect` | A cancellation exceeds the 16 MiB limit for retained request IDs and method names. Box closes the connection and stops the server. Start a new connection. |
 | `failed to record MCP response: ...` | Box could not save the call's outcome. The connection stops. |
@@ -477,6 +530,7 @@ The harness gets these errors when it starts a server, and the box keeps running
 | `no MCP server declares "<command>"; servers on <program>: <name>, ...` | A command on that alias cannot expand, so Box cannot safely select ordinary fallback. Check the declaration named in the error. |
 | `` <name> (its `command` does not expand) `` in that list | The server's `command` holds a `${...}` name the box does not fill in. Use one of the three `OTEL_EXPORTER_OTLP_` names. |
 | ``no MCP server declares "<command>"; no `[mcp.<name>]` table in box.toml declares the program "<program>"`` | The harness ran a program that no `[mcp.<name>]` table names. |
+| `` MCP server "<name>" exited with status <n> during startup, before it answered initialize `` | The server started in its sandbox and stopped before it answered. On Linux, a server killed by a signal reports status 128 plus the signal number, such as 137 for `SIGKILL`; on macOS the message says which signal stopped it. The message can also say the server closed its output, stopped reading its input, or stopped while the agent was connected. See [when a server stops](#when-a-server-stops). |
 
 An ordinary fallback reports the program's own exit status. If no ordinary executable exists on
 the agent's visible `PATH`, the alias reports status 127. A missing grant can make a program
@@ -489,6 +543,30 @@ try an implicit shell for an unrecognized executable.
 Failures before the broker selects a route report status 125. After readiness, an incompatible
 protocol version or program identifier also reports 125. After readiness, a closed stream or read
 error ends the alias with status 0. Unrelated recognized frames are ignored.
+
+### When a server stops
+
+When a stdio server stops while the agent is connected, Box answers each request the agent was
+waiting on with a JSON-RPC error, code `-32000`, and then closes the connection. A server that
+stops during startup, before the agent asks anything, gets the agent's first request answered the
+same way. The error names the server, how it ended, and whether it stopped during startup. Box also prints one line on its own stderr, the first time that
+server stops in a run:
+
+```text
+strands-box: warning[B0404]: MCP server "<name>" exited with status 1 during startup, before it answered initialize. Box answers any request the agent was waiting on with this error. ...
+```
+
+Box discards a stdio server's stderr, so the server's own reason is not in Box's output. To read
+it:
+
+1. Run the server's command outside the box, in a terminal, with the same arguments.
+2. If the server works there, it most likely needs something its sandbox does not give it. Add a
+   file it reads to `[mcp.<name>.filesystem]`, or permit a connection it makes in policy. See
+   [filesystem](#filesystem) and [network](#network).
+3. Start a new run. Box starts the server again the next time the agent connects to it.
+
+Box treats a server that exits after the agent closes its input as the end of the session, so that
+exit is not a `B0404`.
 
 ### HTTP request and catalog errors
 

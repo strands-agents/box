@@ -5,6 +5,7 @@
 name = "@box/git"
 version = 1
 kind = "tool"
+extend = ["@box/git-denials"]
 
 [inputs.git.path]
 description = "The git program."

@@ -6,14 +6,15 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
-use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_value};
+use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_names, query_value};
 use crate::sources::{
     AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
     credsd_session_credentials,
 };
 use crate::vault::{OpaqueBinding, StripBinding};
 use crate::{
-    CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result, Vault, sign_request,
+    AwsSessionCredentials, CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result,
+    Vault, sign_request,
 };
 
 /// The header the `Header` / `BasicAuth` inject modes use when the mode carries no explicit name.
@@ -34,7 +35,8 @@ const STRIP_SIGNING_HEADERS: &[&str] = &[
 ];
 
 impl Vault {
-    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits.
+    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits,
+    /// which are empty when an `Optional` binding's request carries no placeholder.
     pub(crate) fn swap_phantom(
         &self,
         binding: &OpaqueBinding,
@@ -43,7 +45,8 @@ impl Vault {
     ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // Read the phantom the harness placed, wherever it placed it. A `Strict` route fails closed
         // on an absent or mismatched placeholder; an `Advisory` route warns and attaches anyway,
-        // for a workload the box cannot seed the placeholder into.
+        // for a workload the box cannot seed the placeholder into; an `Optional` route attaches
+        // nothing to a request without the placeholder, and fails closed on a mismatch.
         let observed = observe_phantom(req, binding.harness());
         let matches = observed
             .as_deref()
@@ -58,6 +61,13 @@ impl Vault {
                 "an unrecognised placeholder token"
             };
             match binding.phantom_check() {
+                // Only an empty location means "no placeholder"; a value there that holds no
+                // placeholder slot, such as `token <phantom>` for `Bearer {}`, is refused below.
+                PhantomCheck::Optional
+                    if observed.is_none() && !location_holds_a_value(req, binding.harness()) =>
+                {
+                    return Ok((Attachment::new(), None));
+                }
                 PhantomCheck::Strict if observed.is_none() => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "no phantom token found at the harness credential location; refusing to \
@@ -65,7 +75,7 @@ impl Vault {
                             .to_string(),
                     ));
                 }
-                PhantomCheck::Strict => {
+                PhantomCheck::Strict | PhantomCheck::Optional => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "observed phantom token does not match the destination's bound credential; \
                          refusing to attach a secret against an unrecognised placeholder"
@@ -105,7 +115,8 @@ impl Vault {
         config: &Locator,
         scope: Option<&(String, String)>,
         req: &Outbound<'_>,
-    ) -> Result<Attachment> {
+        paired: bool,
+    ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // An explicit route scope wins; else derive from the request host, never from the credential
         // (whose region is a non-secret hint). An underivable host with no explicit scope fails closed
         // rather than signing under a guessed scope.
@@ -160,7 +171,15 @@ impl Vault {
         for (name, value) in signed {
             attachment.set_header(name, value);
         }
-        Ok(attachment)
+        // The upstream can echo the injected token and key id, as S3 does in a signature error, so
+        // the response is scanned for the credentials this request was signed with.
+        let redactor = paired
+            .then(|| {
+                let (forms, error_forms) = signed_wire_forms(credentials);
+                crate::ResponseRedactor::from_forms(forms, error_forms)
+            })
+            .flatten();
+        Ok((attachment, redactor))
     }
 }
 
@@ -316,6 +335,234 @@ pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut 
     }
 }
 
+/// Whether the wire forms of a credential under `inject` are scanned together over the original
+/// bytes, so overlapping spellings are masked under one marker, rather than one after another.
+pub(crate) fn scans_forms_together(inject: &InjectMode) -> bool {
+    matches!(inject, InjectMode::QueryParam { .. })
+}
+
+/// One wire form of a credential, and how a response scrub compares it.
+pub(crate) struct Spelling {
+    pub(crate) text: Zeroizing<String>,
+    /// How many bytes after each `%` of `text` are hex digits that match in either letter case:
+    /// none for text compared as written, two for a percent-encoded form, and four for a form
+    /// encoded twice, where each `%` became `%25`.
+    pub(crate) hex_after_percent: usize,
+}
+
+impl Spelling {
+    /// The text and how many bytes after each `%` match in either case, as the masks take them.
+    pub(crate) fn parts(&self) -> (&str, usize) {
+        (self.text.as_str(), self.hex_after_percent)
+    }
+}
+
+/// Whether the `text.len()` bytes that `byte_at` reads are a copy of `text`, with the
+/// `hex_after_percent` bytes after each `%` of `text` matching in either letter case.
+pub(crate) fn is_spelled_by(
+    text: &[u8],
+    hex_after_percent: usize,
+    byte_at: impl Fn(usize) -> u8,
+) -> bool {
+    let mut hex_left = 0;
+    text.iter().enumerate().all(|(index, &want)| {
+        let got = byte_at(index);
+        let same = if hex_left > 0 {
+            got.eq_ignore_ascii_case(&want)
+        } else {
+            got == want
+        };
+        hex_left = if want == b'%' {
+            hex_after_percent
+        } else {
+            hex_left.saturating_sub(1)
+        };
+        same
+    })
+}
+
+/// List each spelling of `secret` under `inject`, in the order a response scrub scans them.
+pub(crate) fn spellings(inject: &InjectMode, secret: &str) -> Vec<Spelling> {
+    let literal = |text| Spelling {
+        text,
+        hex_after_percent: 0,
+    };
+    if !matches!(inject, InjectMode::QueryParam { .. }) {
+        return wire_forms(inject, secret)
+            .into_iter()
+            .map(|form| literal(form.text))
+            .collect();
+    }
+    // A query parameter value is sent percent-encoded per RFC 3986, so a server that repeats the
+    // request URL writes the encoded spelling, not the literal one. The request writes uppercase
+    // `%XX`; a server can also write any of those hex digits in lowercase. A server that rebuilds
+    // the query as an HTML form writes a space as `+` instead, and one that puts the URL it
+    // received inside another URL encodes it once more. A secret made only of unreserved bytes
+    // encodes to the literal alone.
+    let encoded = percent_encoded(secret, true);
+    let twice = percent_encoded(&encoded, true);
+    let mut spellings = vec![literal(Zeroizing::new(secret.to_owned()))];
+    for (text, hex_after_percent) in [(encoded, 2), (form_encoded(secret), 2), (twice, 4)] {
+        if !spellings.iter().any(|known| *known.text == *text) {
+            spellings.push(Spelling {
+                text,
+                hex_after_percent,
+            });
+        }
+    }
+    spellings
+}
+
+/// One wire form of a credential, and whether a response header name is searched for it.
+pub(crate) struct WireForm {
+    pub(crate) text: Zeroizing<String>,
+    /// False for the password of a `basic_auth` pair that has both parts, which can be one letter
+    /// that most header names hold; header values and bodies are still scanned for it.
+    pub(crate) in_names: bool,
+}
+
+impl WireForm {
+    fn new(text: &str, in_names: bool) -> Self {
+        Self {
+            text: Zeroizing::new(text.to_owned()),
+            in_names,
+        }
+    }
+}
+
+/// List each wire form of `secret` under `inject` that a response scrub compares as written, in
+/// the order it scans them. [`spellings`] adds the encoded forms of a `QueryParam` secret.
+pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<WireForm> {
+    let mut forms = Vec::with_capacity(3);
+    forms.push(WireForm::new(secret, true));
+    if matches!(inject, InjectMode::BasicAuth) {
+        forms.push(WireForm::new(&BASE64.encode(secret.as_bytes()), true));
+        // The password goes last: a short one can sit inside the base64 text, and redacting it
+        // first would break that match and leave the rest of the base64 readable. With an empty
+        // password the user name is the only secret part, so it takes that place. Only this form
+        // can be empty, since `Secret` refuses an empty value, and an empty one is not pushed.
+        // Header names are searched for this part when the other part is empty and it is the
+        // whole credential: the pair and its base64 value then hold `:` or `=`, which a header
+        // name cannot. They are not searched for a password beside a user name, which can be one
+        // letter.
+        if let Some((user, password)) = secret.split_once(':') {
+            let last = if password.is_empty() { user } else { password };
+            let in_names = user.is_empty() || password.is_empty();
+            if !last.is_empty() {
+                forms.push(WireForm::new(last, in_names));
+            }
+        }
+    }
+    forms
+}
+
+/// `value` percent-encoded as [`percent_encoded`] writes it, but with a space as `+`, as a server
+/// that rebuilds a query as an HTML form writes one.
+fn form_encoded(value: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for &byte in value.as_bytes() {
+        if byte == b' ' {
+            out.push('+');
+        } else if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            push_hex(&mut out, byte, true);
+        }
+    }
+    out
+}
+
+/// Whether the request holds any value where `location` reads the phantom, counting a query key
+/// under every spelling the gateway strips.
+fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
+    match location {
+        InjectMode::Header { header_name, .. } => header_value(
+            req.headers,
+            header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER),
+        )
+        .is_some(),
+        InjectMode::BasicAuth => header_value(req.headers, DEFAULT_CRED_HEADER).is_some(),
+        // A path is always there, so a path route never reads an absent placeholder.
+        InjectMode::UrlPath { .. } => true,
+        InjectMode::QueryParam { name, .. } => query_names(req.query, name),
+    }
+}
+
+/// The forms of signed credentials a response can carry: each value as text, then, for an error
+/// response only, its percent-encodings and the spaced hex bytes S3 echoes.
+///
+/// The session token, the secret access key, and the access key id are each scanned. S3 echoes
+/// the canonical request, which embeds the token, in a `SignatureDoesNotMatch` error, once as text
+/// and once as `<CanonicalRequestBytes>` hex.
+pub(crate) fn signed_wire_forms(
+    credentials: &AwsSessionCredentials,
+) -> (Vec<Zeroizing<String>>, Vec<Zeroizing<String>>) {
+    let values: Vec<&str> = credentials
+        .session_token
+        .iter()
+        .map(String::as_str)
+        .chain([
+            credentials.secret_access_key.as_str(),
+            credentials.access_key_id.as_str(),
+        ])
+        .filter(|value| !value.is_empty())
+        .collect();
+    let forms: Vec<Zeroizing<String>> = values
+        .iter()
+        .map(|value| Zeroizing::new((*value).to_owned()))
+        .collect();
+    let mut error_forms: Vec<Zeroizing<String>> = Vec::new();
+    for value in &values {
+        for upper in [true, false] {
+            for form in [percent_encoded(value, upper), spaced_hex(value, upper)] {
+                let seen = forms.iter().chain(&error_forms).any(|known| *known == form);
+                if !seen {
+                    error_forms.push(form);
+                }
+            }
+        }
+    }
+    (forms, error_forms)
+}
+
+/// Percent-encode every byte of `value` outside the RFC 3986 unreserved set.
+fn percent_encoded(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            push_hex(&mut out, byte, upper);
+        }
+    }
+    out
+}
+
+/// The bytes of `value` as two-digit hex separated by single spaces, as S3 writes them.
+fn spaced_hex(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for (index, &byte) in value.as_bytes().iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        push_hex(&mut out, byte, upper);
+    }
+    out
+}
+
+/// Append `byte` as two hex digits, without an intermediate allocation.
+fn push_hex(out: &mut String, byte: u8, upper: bool) {
+    let digits: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    out.push(char::from(digits[usize::from(byte >> 4)]));
+    out.push(char::from(digits[usize::from(byte & 0x0f)]));
+}
+
 /// Read the phantom the harness placed at `location`.
 fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizing<String>> {
     let observed = match location {
@@ -360,6 +607,18 @@ fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizin
 ///
 /// The two suffixes are disjoint — no host ends with both — so the order here carries no meaning.
 const AWS_HOST_SUFFIXES: [&str; 2] = [".amazonaws.com", ".api.aws"];
+
+/// Whether `host` is a signable AWS host that anyone can create and serve from their own backend.
+pub(crate) fn is_customer_created_host(host: &str) -> bool {
+    // An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
+    // `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance and derives a nonsense scope.
+    // Every other customer-created shape derives no scope, so `sign_aws` already refuses it.
+    // When `derive_service_region` learns a new shape, add it here if a customer can create a host
+    // of that shape and serve it themselves, and add it to
+    // `customer_created_aws_hosts_are_unsigned_or_refused`.
+    derive_service_region(host)
+        .is_some_and(|(service, region)| service == "execute-api" || region == "compute-1")
+}
 
 /// Derive `(service, region)` from an AWS endpoint host.
 pub(crate) fn derive_service_region(host: &str) -> Option<(String, String)> {
@@ -476,6 +735,133 @@ mod tests {
         (at_open, drain_captured_warnings())
     }
 
+    /// A `QueryParam` secret rides percent-encoded, so its spellings list the literal, then the
+    /// percent-encoded spelling, then that spelling encoded once more. An unreserved-only secret
+    /// needs no encoding and is listed once, never duplicated.
+    #[test]
+    fn query_param_wire_forms_include_percent_encoded_spellings() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let forms: Vec<String> = spellings(&inject, "q+secret/with=chars")
+            .iter()
+            .map(|form| form.text.to_string())
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "q+secret/with=chars",
+                "q%2Bsecret%2Fwith%3Dchars",
+                "q%252Bsecret%252Fwith%253Dchars",
+            ]
+        );
+
+        let forms: Vec<String> = spellings(&inject, "unreserved_9.~-value")
+            .iter()
+            .map(|form| form.text.to_string())
+            .collect();
+        assert_eq!(forms, ["unreserved_9.~-value"]);
+    }
+
+    /// A `QueryParam` secret holding a space is also listed with the space as `+`, after the `%20`
+    /// spelling; a literal `+` still encodes as `%2B`.
+    #[test]
+    fn query_param_wire_forms_include_a_space_written_as_plus() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let forms: Vec<String> = spellings(&inject, "a b+c/d")
+            .iter()
+            .map(|form| form.text.to_string())
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "a b+c/d",
+                "a%20b%2Bc%2Fd",
+                "a+b%2Bc%2Fd",
+                "a%2520b%252Bc%252Fd",
+            ]
+        );
+        // Without a space, the `+` spelling equals the `%20` one and is listed once.
+        let forms = spellings(&inject, "q+secret/with=chars");
+        assert_eq!(forms.len(), 3);
+    }
+
+    /// Each spelling says which of its bytes match in either letter case: none of the literal's,
+    /// the two hex digits after each `%` of an encoded spelling, and the four after each `%` of
+    /// the spelling encoded twice. Another placement's forms are all compared as written.
+    #[test]
+    fn query_param_spellings_say_which_hex_digits_match_in_either_case() {
+        let listed = |inject: &InjectMode, secret: &str| -> Vec<(String, usize)> {
+            spellings(inject, secret)
+                .iter()
+                .map(|spelling| (spelling.text.to_string(), spelling.hex_after_percent))
+                .collect()
+        };
+        let inject = InjectMode::query_param("api_key").unwrap();
+        assert_eq!(
+            listed(&inject, "a b/c"),
+            [
+                ("a b/c".to_string(), 0),
+                ("a%20b%2Fc".to_string(), 2),
+                ("a+b%2Fc".to_string(), 2),
+                ("a%2520b%252Fc".to_string(), 4),
+            ]
+        );
+        assert_eq!(
+            listed(&InjectMode::BasicAuth, "u:%2f"),
+            [
+                ("u:%2f".to_string(), 0),
+                ("dTolMmY=".to_string(), 0),
+                ("%2f".to_string(), 0),
+            ]
+        );
+    }
+
+    /// Every credential is scanned as text in any response, and as percent-encoded text and S3 hex
+    /// bytes in an error response, with a form that equals an earlier one listed once.
+    #[test]
+    fn signed_wire_forms_cover_each_credential_in_each_encoding() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "ASIAKEY".to_string(),
+            secret_access_key: "sec/ret".to_string(),
+            session_token: Some("tok+en=".to_string()),
+            region: None,
+        };
+        let (forms, error_forms) = signed_wire_forms(&credentials);
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        let error_forms: Vec<&str> = error_forms.iter().map(|form| form.as_str()).collect();
+
+        assert_eq!(forms, ["tok+en=", "sec/ret", "ASIAKEY"]);
+        assert_eq!(
+            error_forms,
+            [
+                "tok%2Ben%3D",
+                "74 6F 6B 2B 65 6E 3D",
+                "tok%2ben%3d",
+                "74 6f 6b 2b 65 6e 3d",
+                "sec%2Fret",
+                "73 65 63 2F 72 65 74",
+                "sec%2fret",
+                "73 65 63 2f 72 65 74",
+                // The key id needs no escape, so its percent-encoding is its text and is not listed.
+                "41 53 49 41 4B 45 59",
+                "41 53 49 41 4b 45 59",
+            ]
+        );
+    }
+
+    /// A long-lived key with no session token scans for the key pair alone.
+    #[test]
+    fn signed_wire_forms_without_a_session_token_cover_the_key_pair() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "AKIAKEY".to_string(),
+            secret_access_key: "secret".to_string(),
+            session_token: None,
+            region: None,
+        };
+        let (forms, _) = signed_wire_forms(&credentials);
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        assert_eq!(forms, ["secret", "AKIAKEY"]);
+    }
+
     /// End to end through `Vault::sign_aws`: a bare `aws://` warns once when the vault opens and
     /// never on a sign, and a scoped `aws://PROFILE` warns not at all. Hermetic because the injected
     /// provider resolves the credentials, so no SDK, worker, or `AWS_*` environment is reached.
@@ -496,7 +882,7 @@ mod tests {
         );
         assert!(signing.is_empty(), "a bare sign warns no more: {signing:?}");
 
-        let (at_open, signing) = sign_through_fake("*.amazonaws.com", "aws://prod", 1);
+        let (at_open, signing) = sign_through_fake("s3.us-west-2.amazonaws.com", "aws://prod", 1);
         assert!(
             at_open.is_empty() && signing.is_empty(),
             "a scoped profile emits no warning: {at_open:?} {signing:?}"
@@ -538,8 +924,8 @@ mod tests {
     /// do, print its warning once.
     #[test]
     fn a_destination_warns_once_across_vaults() {
-        let (first, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
-        let (second, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
+        let (first, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
+        let (second, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(
             second.is_empty(),
@@ -733,6 +1119,159 @@ mod tests {
         assert_eq!(
             derive_service_region("s3.us-east-1.amazonaws.com."),
             Some(("s3".to_string(), "us-east-1".to_string()))
+        );
+    }
+
+    /// Open a signed `aws://prod` vault over `pattern` with the fake provider, and return the
+    /// warnings emitted at open with the vault.
+    fn open_signed(pattern: &str) -> (Vec<String>, Vault) {
+        let _ = drain_captured_warnings();
+        let opened = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "tenant-a").route(RouteSpec::signed_aws(
+                DestinationPattern::parse(pattern).unwrap(),
+                Locator::parse_uri("aws://prod").unwrap(),
+            )),
+            Arc::new(FixedProvider),
+        )
+        .expect("the signed route opens");
+        (drain_captured_warnings(), opened.into_vault())
+    }
+
+    /// Ask `vault` for the edits of one GET to `host`, unpaired or paired with a response scrubber.
+    fn attach_to(vault: &Vault, host: &str, paired: bool) -> Result<Option<Attachment>> {
+        let url = format!("https://{host}/");
+        let req = Outbound {
+            destination: Destination {
+                host,
+                port: 443,
+                path: "/",
+            },
+            method: "GET",
+            url: &url,
+            query: "",
+            headers: &[],
+            body: b"",
+        };
+        if paired {
+            Ok(vault
+                .attach_with_redactor(req)?
+                .map(|(attachment, _)| attachment))
+        } else {
+            vault.attach_for(req)
+        }
+    }
+
+    /// Under a wildcard, an API Gateway or us-east-1 EC2 host is refused before signing, on both
+    /// attach paths, while an AWS service host under the same wildcard is still signed.
+    #[test]
+    fn a_wildcard_signed_route_refuses_an_api_gateway_host() {
+        for (pattern, gateway) in [
+            (
+                "*.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            (
+                "*.us-west-2.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            (
+                "*.execute-api.us-west-2.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            ("*.api.aws", "abc123.execute-api.us-west-2.api.aws"),
+            ("*", "abc123.execute-api.us-west-2.amazonaws.com"),
+            ("*.amazonaws.com", "ec2-203-0-113-7.compute-1.amazonaws.com"),
+            (
+                "*.compute-1.amazonaws.com",
+                "ec2-203-0-113-7.compute-1.amazonaws.com",
+            ),
+        ] {
+            let (_, vault) = open_signed(pattern);
+            for paired in [false, true] {
+                let error = attach_to(&vault, gateway, paired)
+                    .expect_err("an unnamed API Gateway host is not signed");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("anyone can create a host like it"),
+                    "{pattern} on {gateway}, paired {paired}: {error}"
+                );
+            }
+        }
+
+        let (_, vault) = open_signed("*.amazonaws.com");
+        let signed = attach_to(&vault, "s3.us-west-2.amazonaws.com", false)
+            .expect("an AWS service host under the wildcard is signed")
+            .expect("a credential is bound for this destination");
+        assert!(
+            signed
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the request is signed"
+        );
+    }
+
+    /// A route that names an API Gateway host exactly still signs for it.
+    #[test]
+    fn a_named_api_gateway_host_is_signed() {
+        let host = "abc123.execute-api.us-west-2.amazonaws.com";
+        let (_, vault) = open_signed(host);
+        let signed = attach_to(&vault, host, false)
+            .expect("a named API Gateway host is signed")
+            .expect("a credential is bound for this destination");
+        assert!(
+            signed
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the request is signed"
+        );
+    }
+
+    /// A wildcard signed route warns at open and names its destination, and an exact one does not.
+    #[test]
+    fn a_wildcard_signed_route_warns_at_open() {
+        let (warnings, _) = open_signed("*.eu-north-1.amazonaws.com");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("*.eu-north-1.amazonaws.com")
+                    && warning.contains("Name each host")),
+            "{warnings:?}"
+        );
+
+        let (warnings, _) = open_signed("s3.eu-north-1.amazonaws.com");
+        assert!(warnings.is_empty(), "an exact host warns not: {warnings:?}");
+    }
+
+    /// Each host shape a customer can create under an AWS suffix either derives no scope, so nothing
+    /// is signed for it, or is refused under a wildcard.
+    #[test]
+    fn customer_created_aws_hosts_are_unsigned_or_refused() {
+        for host in [
+            "abc123.execute-api.us-west-2.amazonaws.com",
+            "abc123.execute-api.us-west-2.api.aws",
+            "ec2-203-0-113-7.compute-1.amazonaws.com",
+            "attacker-bucket.s3.us-west-2.amazonaws.com",
+            "attacker-bucket.s3-website.us-west-2.amazonaws.com",
+            "my-alb-1234.us-west-2.elb.amazonaws.com",
+            "ec2-203-0-113-7.us-west-2.compute.amazonaws.com",
+            "abc123.appsync-api.us-west-2.amazonaws.com",
+            "search-domain-abc123.us-west-2.es.amazonaws.com",
+            "abc123-ats.iot.us-west-2.amazonaws.com",
+        ] {
+            assert!(
+                derive_service_region(host).is_none() || is_customer_created_host(host),
+                "{host} is signed under a wildcard"
+            );
+        }
+
+        // A legacy S3 bucket host derives a scope, but AWS ends its TLS session, so the bucket owner
+        // never reads the headers.
+        let legacy_bucket = "attacker-bucket.s3.amazonaws.com";
+        assert!(
+            derive_service_region(legacy_bucket).is_some()
+                && !is_customer_created_host(legacy_bucket),
+            "{legacy_bucket}"
         );
     }
 }

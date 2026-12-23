@@ -5,7 +5,7 @@ use std::sync::Arc;
 use credentials::{DestinationPattern, Inbound, Outbound, ResponseRedactor, Vault};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Outcome, RequestMode};
+use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
 /// The `accept-encoding` every credentialed request carries.
@@ -31,10 +31,27 @@ impl CredentialCapability {
         Self { pattern, store }
     }
 
+    #[cfg(feature = "tls-intercept")]
+    pub(super) fn restricts_path_on(&self, destination: &credentials::Destination<'_>) -> bool {
+        self.pattern.restricts_path_on(destination)
+            || (self.pattern.matches(destination) && self.store.restricts_path_on(destination))
+    }
+
     /// The destination pattern selecting which requests this capability governs — a
     /// `credentials::DestinationPattern`, so the proxy and the vault use the **same** matcher.
     pub(super) fn pattern(&self) -> &DestinationPattern {
         &self.pattern
+    }
+
+    /// Whether this capability signs `req` rather than swapping a placeholder, so it runs after
+    /// every other credential of its destination has attached.
+    pub(super) fn signs(&self, req: &InterceptedRequest) -> bool {
+        self.store.signs(&req.target.as_destination())
+    }
+
+    /// Whether `other` registers this capability's vault on this capability's pattern again.
+    pub(super) fn duplicates(&self, other: &Self) -> bool {
+        self.pattern == other.pattern && Arc::ptr_eq(&self.store, &other.store)
     }
 
     /// The request edits, retaining a redactor for any rotating credential attached.
@@ -68,11 +85,15 @@ impl CredentialCapability {
     /// The SigV4 edits for a re-routed request whose `Host` the gateway has already rewritten to the
     /// backend. `outbound` presents the BACKEND host and the forwarded path, so the backend vault's
     /// signed route (keyed on the backend host) matches and signs over exactly the bytes the backend
-    /// receives. A backend carrying no signing auth matches nothing and returns no edits. Used only
-    /// by the `tls-intercept` backend signature pass.
+    /// receives. A backend carrying no signing auth matches nothing and returns no edits. The edits
+    /// carry the scrubber for the backend's response, which can echo the signing credentials. Used
+    /// only by the `tls-intercept` backend signature pass.
     #[cfg(feature = "tls-intercept")]
-    pub(super) fn on_backend_request(&self, outbound: Outbound<'_>) -> Outcome {
-        Ok(self.edits_for(outbound, RequestMode::Unpaired)?.mutations)
+    pub(super) fn on_backend_request(
+        &self,
+        outbound: Outbound<'_>,
+    ) -> Result<RequestEdits, String> {
+        self.edits_for(outbound, RequestMode::Paired)
     }
 
     /// Convert the vault attachment into staged request edits.
@@ -140,21 +161,27 @@ impl CredentialCapability {
         }
     }
 
-    /// The scrub of `res`, the response to a request for `target`. Rewrites the body in place and
-    /// returns the header edits.
-    pub(super) fn on_response(&self, res: &mut InterceptedResponse, target: &Target) -> Outcome {
-        // Off-route → no edits, so another destination's credential cannot emit a scrub that
-        // collides with the governing one's under a shared store.
-        if !self.pattern.matches(&target.as_destination()) {
-            return Ok(Vec::new());
+    /// The scrubber for the fixed secret this credential attaches for `target`, when it matches.
+    pub(super) fn response_redactor(&self, target: &Target) -> Option<ResponseRedactor> {
+        let destination = target.as_destination();
+        if !self.pattern.matches(&destination) {
+            return None;
         }
-        // The request's destination resolves the same binding whose secret to scan for — an
-        // upstream must not be able to echo the injected secret back to the workload.
-        let headers: Vec<(String, String)> = res
-            .headers
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
+        self.store.response_redactor(destination)
+    }
+
+    /// The body scrub of `res`, the response to a request for `target`, rewritten in place, or why
+    /// it must not reach the workload. The set masks headers across all its credentials at once.
+    pub(super) fn on_response(
+        &self,
+        res: &mut InterceptedResponse,
+        target: &Target,
+    ) -> std::result::Result<(), String> {
+        // Off-route → no scrub, so another destination's credential under a shared store cannot
+        // rewrite the governing one's response.
+        if !self.pattern.matches(&target.as_destination()) {
+            return Ok(());
+        }
         if !res.body.is_empty()
             && let Some(encoding) = content_encoding(&res.headers)
         {
@@ -163,33 +190,32 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
+        // The request's destination resolves the same binding whose secret to scan for. Headers are
+        // the set's to mask, so none are copied here.
         let inbound = Inbound {
             destination: target.as_destination(),
-            headers: &headers,
+            headers: &[],
             body: &res.body,
         };
 
-        let Some(redactions) = self.store.redact_leaks(inbound) else {
-            return Ok(Vec::new());
-        };
-
-        // The body is rewritten in place (the interceptor owns the response bytes); header redactions
-        // ride on mutations, as they always have.
-        let scrubbed = redactions.body().map(<[u8]>::to_vec);
-        // These values are non-secret by construction — a redaction is what remains *after* the
-        // secret was removed. The wrap is to satisfy `SetHeader`'s type, not to protect these bytes.
-        let mutations: Vec<Mutation> = redactions
-            .set_headers()
-            .map(|(name, value)| Mutation::SetHeader {
-                name: name.to_string(),
-                value: Zeroizing::new(value.to_string()),
-            })
-            .collect();
-        if let Some(scrubbed) = scrubbed {
+        if let Some(scrubbed) = self
+            .store
+            .redact_leaks(inbound)
+            .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
+        {
             res.body = scrubbed;
         }
-        Ok(mutations)
+        Ok(())
     }
+}
+
+/// Whether `mutation` is the `accept-encoding: identity` edit every attachment carries.
+pub(super) fn forces_identity(mutation: &Mutation) -> bool {
+    matches!(
+        mutation,
+        Mutation::SetHeader { name, value }
+            if name.eq_ignore_ascii_case("accept-encoding") && value.as_str() == IDENTITY_ENCODING
+    )
 }
 
 /// The request headers to sign over: every header except `accept-encoding` and `content-length`,
@@ -234,14 +260,19 @@ impl Drop for SigningHeaders {
     }
 }
 
-/// The response's `Content-Encoding` when it names any coding other than `identity`.
+/// The first `Content-Encoding` value, over every repeated header, naming a non-`identity` coding.
 pub(super) fn content_encoding(headers: &crate::boundary::HeaderMap) -> Option<&str> {
-    let value = headers.get("content-encoding")?;
-    value
-        .split(',')
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value)
+        .find(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+        })
         .map(str::trim)
-        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
-        .then(|| value.trim())
 }
 
 #[cfg(test)]
@@ -576,18 +607,49 @@ pub(super) mod tests {
     #[test]
     fn an_encoded_response_body_is_refused() {
         let (capability, _) = header_capability("api.github.com", "real-secret");
-        for coding in ["gzip", "GZIP", "br", "deflate", "identity, gzip"] {
+        for codings in [
+            &["gzip"][..],
+            &["GZIP"],
+            &["br"],
+            &["deflate"],
+            &["identity, gzip"],
+            &["identity", "gzip"],
+            &["", "gzip"],
+            &["gzip", "identity"],
+        ] {
             let mut headers = HeaderMap::new();
-            headers.append("Content-Encoding", coding);
+            for coding in codings {
+                headers.append("Content-Encoding", *coding);
+            }
             let mut res = InterceptedResponse::http(200, headers, vec![0x1f, 0x8b, 0x08, 0x00]);
 
             let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
 
             assert!(
                 outcome.is_err(),
-                "Content-Encoding {coding} must be refused"
+                "Content-Encoding {codings:?} must be refused"
             );
         }
+    }
+
+    /// Repeated `identity` or empty codings name nothing the scrub cannot read.
+    #[test]
+    fn repeated_identity_codings_are_delivered() {
+        let (capability, _) = header_capability("api.github.com", "real-secret");
+        let mut headers = HeaderMap::new();
+        headers.append("Content-Encoding", "identity");
+        headers.append("Content-Encoding", "");
+        let mut res =
+            InterceptedResponse::http(200, headers, b"{\"echo\":\"real-secret\"}".to_vec());
+
+        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+
+        assert!(outcome.is_ok());
+        let body = String::from_utf8(res.body.clone()).unwrap();
+        assert!(
+            !body.contains("real-secret"),
+            "the body is scrubbed: {body}"
+        );
     }
 
     /// An `identity` coding, or an empty body, carries nothing the scrub cannot read.
@@ -616,21 +678,29 @@ pub(super) mod tests {
         );
     }
 
-    /// A leaked secret in a header value is redacted through a mutation.
+    /// A matching credential hands the set a scrubber for its secret; an off-route one hands none.
     #[test]
-    fn a_leaked_secret_is_redacted_from_a_response_header() {
+    fn a_matching_credential_gives_a_header_scrubber() {
         let (capability, _) = header_capability("api.github.com", "real-secret");
-        let mut headers = HeaderMap::new();
-        headers.append("X-Echo", "real-secret");
-        let mut res = InterceptedResponse::http(200, headers, Vec::new());
 
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+        let redactor = capability
+            .response_redactor(&Target::new("api.github.com", 443))
+            .expect("the route has a fixed secret");
 
-        assert!(outcome.unwrap().iter().any(|m| matches!(
-            m,
-            Mutation::SetHeader { name, value }
-                if name == "X-Echo" && value.contains("[REDACTED]")
-        )));
+        assert_eq!(
+            redactor.redact_header("echo real-secret").as_deref(),
+            Some("echo [REDACTED]")
+        );
+        // The vault holds a secret for the target, but the capability's own pattern does not match.
+        let narrower = CredentialCapability::new(
+            DestinationPattern::parse("api.stripe.com").unwrap(),
+            Arc::clone(&capability.store),
+        );
+        assert!(
+            narrower
+                .response_redactor(&Target::new("api.github.com", 443))
+                .is_none()
+        );
     }
 
     /// A clean response is left alone.
@@ -640,7 +710,7 @@ pub(super) mod tests {
         let mut res = InterceptedResponse::http(200, HeaderMap::new(), b"{\"ok\":true}".to_vec());
 
         let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
-        assert_eq!(outcome, Ok(Vec::new()));
+        assert_eq!(outcome, Ok(()));
         assert_eq!(res.body, b"{\"ok\":true}");
     }
 }

@@ -1,4 +1,5 @@
-//! A rule's path and host literals are judged at load against the spelling a decision reads.
+//! A rule's path, host, and resource uri literals are judged at load against the spelling a decision
+//! reads.
 
 use std::path::PathBuf;
 
@@ -1351,4 +1352,148 @@ fn a_permit_over_the_root_is_silenced_by_leaving_the_home_out_on_purpose() {
         plain.warnings(),
         [PolicyWarning::PatternAboveHome { .. }]
     ));
+}
+
+const CALL_ALL: &str =
+    r#"permit(principal == Box::Agent::"self", action == Box::Action::"mcp:call", resource);"#;
+
+fn reads_resource(engine: &PolicyEngine, uri: &str) -> bool {
+    engine
+        .decide(
+            &GovernedBox::assigned("spelling"),
+            &Principal::agent(),
+            &Request::McpCall {
+                server: "alpha",
+                method: "resources/read",
+                tool: None,
+                prompt: None,
+                uri: Some(uri),
+                arguments: None,
+            },
+        )
+        .0
+        .is_allow()
+}
+
+/// A decision reads the canonical resource uri only, so every other spelling of it is a rule that
+/// never fires.
+#[test]
+fn a_non_canonical_uri_literal_is_refused_and_its_canonical_form_forbids_the_read() {
+    let home = Home::new();
+    for (name, literal) in [
+        ("no-authority", "file:/data/secret.txt"),
+        ("cased-scheme", "FILE:///data/secret.txt"),
+        ("localhost", "file://localhost/data/secret.txt"),
+        ("dot-segment", "file:///data/./secret.txt"),
+        ("unreserved-escape", "file:///data/%73ecret.txt"),
+        ("fragment", "file:///data/secret.txt#top"),
+    ] {
+        let inert = format!(
+            r#"{CALL_ALL}
+            @id("no_secret")
+            forbid(principal, action == Box::Action::"mcp:call", resource)
+            when {{ context.input has uri && context.input.uri == "{literal}" }};"#
+        );
+        let reason = refusal(home.open(name, &inert));
+        assert!(reason.contains("rule @id(\"no_secret\")"), "{reason}");
+        assert!(
+            reason.contains("write \"file:///data/secret.txt\""),
+            "{literal}: {reason}"
+        );
+    }
+    let default_port = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri == "https://example.com:443/docs" }};"#
+    );
+    let reason = refusal(home.open("default-port", &default_port));
+    assert!(
+        reason.contains("write \"https://example.com/docs\""),
+        "{reason}"
+    );
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri == "file:///data/secret.txt" }};"#
+    );
+    let engine = home
+        .open("canonical-uri", &control)
+        .expect("the canonical spelling loads");
+    assert!(
+        !reads_resource(&engine, "file:///data/secret.txt"),
+        "the spelling the judge names must be the spelling that denies"
+    );
+    assert!(reads_resource(&engine, "file:///data/notes.txt"));
+}
+
+#[test]
+fn a_uri_pattern_no_canonical_uri_starts_with_is_refused_and_its_canonical_form_forbids_the_read() {
+    let home = Home::new();
+    let inert = format!(
+        r#"{CALL_ALL}
+        @id("no_data")
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:/data/*" }};"#
+    );
+    let reason = refusal(home.open("no-authority-pattern", &inert));
+    assert!(reason.contains("rule @id(\"no_data\")"), "{reason}");
+    assert!(reason.contains("write \"file:///data/*\""), "{reason}");
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/*" }};"#
+    );
+    let engine = home
+        .open("canonical-pattern", &control)
+        .expect("the canonical pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/secret.txt"));
+    assert!(reads_resource(&engine, "file:///demo/notes.txt"));
+}
+
+/// The gateway reads no uri that holds a space, so a pattern that spells one matches no read and
+/// the `%20` spelling is the one that denies.
+#[test]
+fn a_uri_pattern_that_holds_a_space_is_refused_and_its_escaped_form_forbids_the_read() {
+    let home = Home::new();
+    let inert = format!(
+        r#"{CALL_ALL}
+        @id("no_notes")
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/my notes/*" }};"#
+    );
+    let reason = refusal(home.open("spaced-pattern", &inert));
+    assert!(reason.contains("rule @id(\"no_notes\")"), "{reason}");
+    assert!(reason.contains("no resource read can match"), "{reason}");
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/my%20notes/*" }};"#
+    );
+    let engine = home
+        .open("escaped-pattern", &control)
+        .expect("the escaped pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
+    assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
+
+    let any_host = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file://*/data/my notes/plan.txt" }};"#
+    );
+    let reason = refusal(home.open("spaced-after-wildcard", &any_host));
+    assert!(reason.contains("no resource read can match"), "{reason}");
+
+    let escaped_any_host = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file://*/data/my%20notes/plan.txt" }};"#
+    );
+    let engine = home
+        .open("escaped-after-wildcard", &escaped_any_host)
+        .expect("the escaped pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
+    assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
 }

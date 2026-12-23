@@ -9,7 +9,7 @@ fn request() -> Args {
         config: "/containment-unit-absent-config".into(),
         config_fd: None,
         config_sha256: [0; 32],
-        target_env_json: "{}".into(),
+        target_environment: TargetEnvironmentSource::Argument("{}".into()),
         setup_status_fd: None,
         relay_control_fd: None,
         launch_gate_fd: None,
@@ -194,10 +194,10 @@ fn launch_gate_refuses_a_closed_peer_and_a_failed_write_timeout() {
 fn execution_enters_the_explicit_working_directory_before_attempting_exec() {
     in_child("exec ", || {
         let directory = tempfile::tempdir().unwrap();
-        let mut args = request();
-        args.target_env_json = serde_json::json!({"PWD": directory.path()}).to_string();
+        let args = request();
+        let environment = serde_json::json!({"PWD": directory.path()}).to_string();
         assert_eq!(
-            exec_command(&args, &SetupStatus::arm(None).unwrap()),
+            exec_command(&args, &environment, &SetupStatus::arm(None).unwrap()),
             ExitCode::from(4)
         );
         assert_eq!(std::env::current_dir().unwrap(), directory.path());

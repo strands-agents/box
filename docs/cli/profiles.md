@@ -250,6 +250,12 @@ must read the other folder, run `box` from a folder that holds both projects ins
 can then change everything in it. `box` won't let the agent write `~/.strands/box` or any folder above it,
 such as your home directory.
 
+Name the narrowest folder that does the job. A grant on a folder reaches every file in it, and a
+program's folder in your home often holds the login it saved as well as the files you meant to
+share. The packs you use refuse the agent the files they know about, but only you know what else
+a folder holds
+([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)).
+
 ### Protect a folder the agent runs from
 
 When the agent runs a program from your project, such as a Python `.venv`, the agent could replace
@@ -294,6 +300,24 @@ To give one process the folder, leave it out of `[filesystem]` and put `deny` on
 processes' own tables. On Linux the folder must exist, so add `optional = true` for a profile you
 run in many projects. On macOS, a process with `file-watching = true` can still see the names of
 files there ([File watching on macOS](limitations.md#file-watching-on-macos)).
+
+## Cap the box's processes and memory
+
+On Linux, a profile can cap what everything in the box uses together, so a fork bomb or a runaway
+build stops at the cap instead of slowing your machine:
+
+```toml
+[limits]
+workload.processes = 4096
+workload.memory = "8G"
+workload.cpu = 4
+```
+
+Here the agent, its tools, and its MCP servers share 4096 processes and threads, 8 GiB of memory,
+and four CPUs. Past the process cap a new process fails to start; past the memory cap Linux stops a
+process in the box, and the box says so. In a container, leave the caps out and cap the container
+with its platform's own limits, such as Docker's `--pids-limit` and `--memory`. On macOS `box`
+leaves them out and says so. [Workload caps](profiles-reference.md#workload-caps) lists the keys.
 
 ## MCP servers
 

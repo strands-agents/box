@@ -2,7 +2,7 @@
 
 use zeroize::Zeroizing;
 
-use crate::{Destination, Secret};
+use crate::{Destination, InjectMode, Secret};
 
 /// An outbound request, as much of it as the vault needs to decide what to attach.
 #[derive(Debug, Clone, Copy)]
@@ -190,15 +190,38 @@ pub struct Redactions {
 }
 
 impl Redactions {
-    /// Scan `res` for `secret` and return the redactions needed, or `None` if it did not leak.
-    pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret) -> Option<Self> {
-        let secret = secret.as_str();
-        let body = redact_in_bytes(res.body, secret.as_bytes());
+    /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
+    pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
+        let forms = crate::legs::spellings(inject, secret.as_str());
+        // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
+        // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
+        // and a form shorter than the marker can grow that copy and free its first allocation.
+        let mut body: Option<Zeroizing<Vec<u8>>> = None;
+        if crate::legs::scans_forms_together(inject) {
+            // Spellings that overlap are masked together against the original bytes, as in a header.
+            body = mask_in_bytes(
+                res.body,
+                forms
+                    .iter()
+                    .map(|form| (form.text.as_bytes(), form.hex_after_percent)),
+            )
+            .map(Zeroizing::new);
+        } else {
+            for form in &forms {
+                let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+                if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
+                    body = Some(Zeroizing::new(redacted));
+                }
+            }
+        }
+        let body = body.map(|mut body| std::mem::take(&mut *body));
         let set_headers: Vec<(String, String)> = res
             .headers
             .iter()
-            .filter(|(_, value)| value.contains(secret))
-            .map(|(name, value)| (name.clone(), value.replace(secret, REDACTION)))
+            .filter_map(|(name, value)| {
+                let redacted = mask_in_str(value, forms.iter().map(|form| form.parts()))?;
+                Some((name.clone(), redacted))
+            })
             .collect();
 
         (body.is_some() || !set_headers.is_empty()).then_some(Self { body, set_headers })
@@ -215,6 +238,61 @@ impl Redactions {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
+}
+
+/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
+/// against the original text, returning `None` when none appears. Each form comes with how many
+/// bytes after each of its `%` match in either letter case.
+pub(crate) fn mask_in_str<'a>(
+    value: &str,
+    forms: impl IntoIterator<Item = (&'a str, usize)>,
+) -> Option<String> {
+    // A form is whole characters and only its ASCII hex digits match in either case, so each
+    // covered stretch is whole characters too.
+    let forms = forms.into_iter().map(|(form, hex)| (form.as_bytes(), hex));
+    mask_in_bytes(value.as_bytes(), forms)
+        .map(|masked| String::from_utf8_lossy(&masked).into_owned())
+}
+
+/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
+/// against the original bytes, returning `None` when none appears.
+pub(crate) fn mask_in_bytes<'a>(
+    value: &[u8],
+    forms: impl IntoIterator<Item = (&'a [u8], usize)>,
+) -> Option<Vec<u8>> {
+    // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of
+    // one form all count.
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for (form, hex_after_percent) in forms.into_iter().filter(|(form, _)| !form.is_empty()) {
+        covered.extend(
+            value
+                .windows(form.len())
+                .enumerate()
+                .filter(|(_, window)| {
+                    crate::legs::is_spelled_by(form, hex_after_percent, |index| window[index])
+                })
+                .map(|(start, _)| (start, start + form.len())),
+        );
+    }
+    if covered.is_empty() {
+        return None;
+    }
+    covered.sort_unstable();
+    let mut masked = Vec::with_capacity(value.len());
+    let mut written = 0;
+    let mut covered = covered.into_iter().peekable();
+    while let Some((start, mut end)) = covered.next() {
+        // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the body
+        // scrub writes them.
+        while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
+            end = end.max(next_end);
+        }
+        masked.extend_from_slice(&value[written..start]);
+        masked.extend_from_slice(REDACTION.as_bytes());
+        written = end;
+    }
+    masked.extend_from_slice(&value[written..]);
+    Some(masked)
 }
 
 /// Replace every occurrence of `needle` in `haystack` with the redaction marker, returning
@@ -255,6 +333,47 @@ pub(crate) fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Whether any parameter of `query` names `name` once its key is decoded, with or without a value.
+pub(crate) fn query_names(query: &str, name: &str) -> bool {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .any(|pair| decode_query_key(pair.split_once('=').map_or(pair, |(key, _)| key)) == name)
+}
+
+/// Decode one query-string key: `+` becomes a space and `%XX` its byte, in either case.
+pub fn decode_query_key(key: &str) -> String {
+    let bytes = key.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| Some((hex_digit(hex[0])? << 4) | hex_digit(hex[1])?));
+        match (bytes[i], escaped) {
+            (_, Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b'+', None) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (byte, None) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The value of one hex digit, either case.
+fn hex_digit(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
+}
+
 /// Look up a header value case-insensitively, matching HTTP semantics.
 pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -286,6 +405,11 @@ mod tests {
             .expect("the scan fixtures are usable values")
     }
 
+    /// A placement whose only wire form is the literal secret.
+    fn bearer() -> InjectMode {
+        InjectMode::header("Bearer {}", None).unwrap()
+    }
+
     /// The secret-bearing accessors vend the wiped wrapper, so the default copy carries the wipe.
     #[test]
     fn the_secret_bearing_accessors_vend_the_wrapper_not_a_bare_str() {
@@ -311,9 +435,12 @@ mod tests {
 
     #[test]
     fn scan_finds_the_secret_in_the_body() {
-        let redactions =
-            Redactions::scan(&inbound(&[], b"{\"echo\":\"sk_live\"}"), &secret("sk_live"))
-                .expect("the secret leaked");
+        let redactions = Redactions::scan(
+            &inbound(&[], b"{\"echo\":\"sk_live\"}"),
+            &secret("sk_live"),
+            &bearer(),
+        )
+        .expect("the secret leaked");
         let body = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
         assert!(!body.contains("sk_live"));
         assert!(body.contains("[REDACTED]"));
@@ -322,30 +449,89 @@ mod tests {
     #[test]
     fn scan_finds_the_secret_in_a_header() {
         let headers = vec![("X-Echo".to_string(), "sk_live".to_string())];
-        let redactions = Redactions::scan(&inbound(&headers, b""), &secret("sk_live"))
+        let redactions = Redactions::scan(&inbound(&headers, b""), &secret("sk_live"), &bearer())
             .expect("the secret leaked");
         assert!(redactions.body().is_none());
         let set: Vec<(&str, &str)> = redactions.set_headers().collect();
         assert_eq!(set, [("X-Echo", "[REDACTED]")]);
     }
 
+    /// A `QueryParam` secret echoed back percent-encoded in a URL is redacted from both a header
+    /// and the body, while a literal echo of the same query-param secret still matches.
     #[test]
-    fn scan_returns_none_when_nothing_leaked() {
-        assert!(Redactions::scan(&inbound(&[], b"{\"ok\":true}"), &secret("sk_live")).is_none());
+    fn scan_redacts_a_percent_encoded_query_param_secret() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret("q+secret/with=chars");
+        let encoded = "q%2Bsecret%2Fwith%3Dchars";
+        let headers = vec![(
+            "Location".to_string(),
+            format!("https://api.example.com/cb?api_key={encoded}"),
+        )];
+        let body = format!("{{\"url\":\"https://api.example.com/cb?api_key={encoded}\"}}");
+        let redactions = Redactions::scan(&inbound(&headers, body.as_bytes()), &secret, &inject)
+            .expect("the encoded secret leaked");
+        let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+        assert_eq!(
+            set,
+            [("Location", "https://api.example.com/cb?api_key=[REDACTED]")]
+        );
+        let scrubbed = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
+        assert_eq!(
+            scrubbed,
+            "{\"url\":\"https://api.example.com/cb?api_key=[REDACTED]\"}"
+        );
+
+        let literal =
+            Redactions::scan(&inbound(&[], b"echo q+secret/with=chars"), &secret, &inject)
+                .expect("the literal secret leaked");
+        assert_eq!(
+            String::from_utf8(literal.body().unwrap().to_vec()).unwrap(),
+            "echo [REDACTED]"
+        );
     }
 
-    // `scan_refuses_an_empty_secret` was deleted with the guard it pinned. It asserted that an
-    // empty secret disables a route's leak-back scan — locally correct, but it made C1's compounding
-    // half a *tested guarantee* rather than a signal that an empty secret should never have reached a
-    // binding. `scan` now takes a `Secret`, so the case it covered cannot be constructed
-    // (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
+    /// A `QueryParam` secret repeated with both hex cases in one value, or encoded once more, is
+    /// replaced in a header and in the body of a response scanned whole.
+    #[test]
+    fn scan_redacts_a_query_param_secret_in_mixed_hex_case_or_encoded_twice() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret("q+s/x=1");
+        for echoed in ["q%2bs%2Fx%3d1", "q%252Bs%252fx%253D1"] {
+            let headers = vec![("Location".to_string(), format!("/cb?api_key={echoed}"))];
+            let body = format!("{{\"url\":\"/cb?api_key={echoed}\"}}");
+            let redactions =
+                Redactions::scan(&inbound(&headers, body.as_bytes()), &secret, &inject).unwrap();
+            let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+            assert_eq!(set, [("Location", "/cb?api_key=[REDACTED]")], "{echoed}");
+            assert_eq!(
+                String::from_utf8(redactions.body().unwrap().to_vec()).unwrap(),
+                "{\"url\":\"/cb?api_key=[REDACTED]\"}",
+                "{echoed}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_returns_none_when_nothing_leaked() {
+        assert!(
+            Redactions::scan(
+                &inbound(&[], b"{\"ok\":true}"),
+                &secret("sk_live"),
+                &bearer()
+            )
+            .is_none()
+        );
+    }
 
     /// Every occurrence is redacted, not only the first.
     #[test]
     fn scan_redacts_every_occurrence() {
-        let redactions =
-            Redactions::scan(&inbound(&[], b"a sk_live b sk_live c"), &secret("sk_live"))
-                .expect("the secret leaked twice");
+        let redactions = Redactions::scan(
+            &inbound(&[], b"a sk_live b sk_live c"),
+            &secret("sk_live"),
+            &bearer(),
+        )
+        .expect("the secret leaked twice");
         let body = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
         assert_eq!(body, "a [REDACTED] b [REDACTED] c");
     }
@@ -405,6 +591,70 @@ mod tests {
     fn query_value_reads_the_named_parameter() {
         assert_eq!(query_value("a=1&api_key=k&b=2", "api_key"), Some("k"));
         assert_eq!(query_value("a=1", "missing"), None);
+    }
+
+    /// Every spelling the gateway's strip treats as `name` counts as naming it.
+    #[test]
+    fn query_names_matches_every_spelling_of_the_key() {
+        for query in [
+            "api_key=x",
+            "a=1&api%5Fkey=x",
+            "api%5fkey=x",
+            "%61pi_key",
+            "api_key",
+        ] {
+            assert!(query_names(query, "api_key"), "{query}");
+        }
+        assert!(query_names("api+key=x", "api key"));
+        for query in [
+            "",
+            "a=1",
+            "api_keys=x",
+            "xapi_key=x",
+            "api%5Gkey=x",
+            "v=api_key",
+        ] {
+            assert!(!query_names(query, "api_key"), "{query}");
+        }
+    }
+
+    /// Every form is found in the original value, so overlapping secrets leave no fragment, while
+    /// matches that only touch keep a marker each.
+    #[test]
+    fn mask_in_str_masks_each_covered_stretch_once() {
+        for (value, forms, expected) in [
+            // Staggered overlap: chaining would leave `abc` or `xyz` behind.
+            (
+                "x abc123xyz y",
+                &["abc123", "123xyz"][..],
+                Some("x [REDACTED] y"),
+            ),
+            (
+                "x abc123xyz y",
+                &["123xyz", "abc123"][..],
+                Some("x [REDACTED] y"),
+            ),
+            // Nested, in both orders.
+            ("red-blue", &["red", "red-blue"][..], Some("[REDACTED]")),
+            ("red-blue", &["red-blue", "red"][..], Some("[REDACTED]")),
+            // Overlapping copies of one form.
+            ("aaa", &["aa"][..], Some("[REDACTED]")),
+            // Touching matches, and a form that appears twice.
+            ("abcdef", &["abc", "def"][..], Some("[REDACTED][REDACTED]")),
+            ("k=s;k=s", &["s"][..], Some("k=[REDACTED];k=[REDACTED]")),
+            // A marker-like form is matched against the original, never against a marker.
+            ("u:RED", &["u:RED", "RED"][..], Some("[REDACTED]")),
+            // Multibyte text around a match keeps its characters.
+            ("é-tok-é", &["tok"][..], Some("é-[REDACTED]-é")),
+            ("ééé", &["éé"][..], Some("[REDACTED]")),
+            ("clean", &["secret", ""][..], None),
+        ] {
+            assert_eq!(
+                mask_in_str(value, forms.iter().map(|form| (*form, 0))).as_deref(),
+                expected,
+                "{value} {forms:?}"
+            );
+        }
     }
 
     #[test]

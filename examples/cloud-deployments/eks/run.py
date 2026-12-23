@@ -140,6 +140,10 @@ def main():
     if args.render:
         print(json.dumps(job, indent=2))
         return 0
+    return run_job(args, job)
+
+
+def run_job(args, job, evidence_root=Path('evidence'), before_create=None):
     kubectl = ['kubectl'] + (['--context', args.context] if args.context else [])
     kubectl += ['--namespace', args.namespace]
     def call(*parts, data=None, required=True, timeout=None):
@@ -162,9 +166,12 @@ def main():
     preview = json.loads(preview_result.stdout)
     require_sandbox_settings(preview.get('spec', {}).get('template', {}).get('spec', {}),
                              'the server dry-run Job; no Job was created')
-    created = json.loads(call('create', '-f', '-', '-o', 'json', data=json.dumps(job)).stdout)
+    if before_create is not None:
+        before_create()
+    timeout = COMMAND_TIMEOUT_SECONDS if job['metadata'].get('name') else None
+    created = json.loads(call('create', '-f', '-', '-o', 'json', data=json.dumps(job), timeout=timeout).stdout)
     name = created['metadata']['name']
-    dest = Path('evidence') / name
+    dest = evidence_root / name
     dest.mkdir(parents=True, exist_ok=False)
     (dest / 'submitted-job.json').write_text(json.dumps(created, indent=2))
     print('Created ' + name, file=sys.stderr, flush=True)

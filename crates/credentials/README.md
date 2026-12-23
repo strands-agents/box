@@ -69,20 +69,41 @@ signed route the call is accepted and changes nothing, because there is no injec
 |---|---|
 | `attach_with_redactor(req)` | The request edits and the optional response scrubber for this exchange. Returns `Ok(None)` if no route matches. |
 | `attach_for(req)` | The request edits alone. Refuses routes with rotating tokens. |
-| `redact_leaks(res)` | Edits for literal echoes of a fixed secret in a complete response. |
+| `redact_leaks(res)` | Edits for echoes of a fixed secret in a complete response. |
 | `response_redactor(destination)` | An owned scrubber for a fixed secret in a streamed response. |
 
-Use `attach_with_redactor` for expiring tokens. Keep the returned scrubber with the request
-until its response completes. Looking up the destination again cannot identify which token
-an earlier request sent. Neither destination-based response method handles rotating tokens.
+Use `attach_with_redactor` for expiring tokens and for signed AWS routes. Keep the returned
+scrubber with the request until its response completes. Looking up the destination again cannot
+identify which token an earlier request sent, or which credentials signed it. Neither
+destination-based response method handles rotating tokens or signed routes.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
-`[REDACTED]`. Use `redact_header()` for each header value and `push()` for each body chunk. Each
-`push()` returns bytes ready for delivery and retains a trailing window of up to one less than the
-credential's byte length, including any possible secret prefix. At clean completion, call `finish()`
-to release the tail; on failure, drop the scrubber. Matches can cross chunk boundaries. A small event
-can wait for more bytes or clean completion. Retained state depends on the credential size, not the
-total response size.
+`[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
+and `InjectMode::QueryParam` they also search for
+[the other forms of the credential](../../docs/user/egress.md#placement).
+A signed route's scrubber searches for the session token, the secret access key, and the access
+key id it signed with, and also for some forms only in an error response: their percent-encodings
+and the space-separated hex bytes S3 echoes. Call `for_status(status)` with the response status
+before the first header or body chunk; it keeps those forms from status 400 up, drops them below,
+and returns `None` when no form is left.
+Use `redact_header()` for each header value and `push()` for each body chunk.
+`redact_header_all()` masks a header value for several scrubbers at once.
+`finds_in_header_name()` tells whether a header name holds a form of any of several scrubbers,
+ignoring ASCII case, so the caller can refuse a response it cannot mask. Pass it the scrubbers the
+response is scanned with, before `for_status()`: a name is searched for the error-only forms on
+every status. For `basic_auth` it skips the password of a pair whose user name is not empty, which
+can be one letter, and the user name of a pair that has a password. For `query_param` it searches
+for every spelling the values and the body are scanned for.
+Header masking finds
+every form in the original value and writes one marker over each stretch the forms cover, so
+overlapping forms leave no fragment. Each body form scans the previous form's output, so overlapping
+forms in a body can leave part of one, except under `InjectMode::QueryParam`, whose forms are
+masked together in a body as in a header.
+Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
+the byte length of each form it searches for, including any possible secret prefix. At clean
+completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross
+chunk boundaries. A small event can wait for more bytes or clean completion. Retained state depends
+on the credential size, not the total response size.
 
 Both request methods select the binding, check the phantom and sign AWS requests. They refuse
 ambiguous opaque bindings, missing or incorrect phantoms on strict routes, and signed requests
@@ -108,7 +129,7 @@ through one. See [Declared secret sources](#declared-secret-sources).
 | `env://NAME` | A process environment variable. A nine-name denylist refuses `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `AWS_CREDENTIAL_EXPIRATION`, `AWS_PROFILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `LD_PRELOAD`, and `LD_LIBRARY_PATH`, case-insensitively. | soft when the variable is unset |
 | `file:///path` | File contents, trailing newline stripped. | soft when the file is missing or unreadable |
 | `op://vault/item/field` | The authenticated 1Password CLI. | hard: `op read` returns one exit code for missing, locked, and signed-out, so there is no "absent" signal to trust |
-| `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, credential_process, assume-role, or web identity). Not a single secret, so `Backend::resolve` rejects it. | hard |
+| `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, assume-role, or web identity) and Box's own `credential_process` runner. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `aws://` (no profile) | Structured AWS session credentials from the AWS SDK default credential provider chain (the host's ambient identity), driven on a worker thread and cached. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `SCHEME://NAME` or `SCHEME://NAME#FIELD`, for a declared `SCHEME` | The stdout of the declared program, or one string field of it. Only `Backend::declared` resolves it. | hard: a program cannot signal "absent" |
 | `credsd://credential` on `RouteSpec::signed_aws` | Structured AWS session credentials from one `credential/get` of that credential to the credsd daemon, on each request. Not a single secret, so `Backend::resolve` rejects it. | hard |
@@ -178,10 +199,15 @@ crate does not protect the program's files; the caller owns that.
 `open` returns an error naming the destination for a route whose locator is `cmd://` or
 `oauth2://`, and the message says which references to use instead. `cmd://` has no
 request-time capture path wired; `oauth2://` has no token-exchange lifecycle wired. The check
-runs before any dispatch, so no branch can claim a route first and leave the field unread. It
-previously loaded and registered a binding nothing dispatched, so the request went upstream
-with no credential. One refused route aborts the whole open, so the vault never comes up with
+runs before any dispatch, so no branch can claim a route first and leave the field unread.
+One refused route aborts the whole open, so the vault never comes up with
 the other routes bound and this one silently missing.
+
+A signed AWS route whose destination is a wildcard opens with a warning, because it signs for
+every AWS host under it. At request time it refuses to sign for an API Gateway host, or a us-east-1
+EC2 name, that it matches only by the wildcard: anyone can create one, and it delivers the signing
+headers to a server its owner picks. A route that names such a host exactly signs for it. `attach_for` and
+`attach_with_redactor` both make the check.
 
 An OAuth2 *config block* is refused a step earlier: no `RouteSpec` constructor accepts one, so
 it cannot be expressed here at all. The `oauth2://` locator refusal at `open` covers what a
@@ -249,8 +275,11 @@ empty or not an RFC 7230 token. `query_param` refuses a name that is empty or ca
 outside ASCII alphanumerics and `-._~!$'*+`. That rule is deliberately stricter than the header
 rule: `&`, `%`, and `#` are legal RFC 7230 token bytes, and each is a URL metacharacter. `&`
 separates query parameters, `%` begins a percent-escape, and `#` begins the fragment. Only
-`basic_auth` is infallible, because it carries no operator-supplied value. Each refused shape
-used to open a vault cleanly and then fail every request to that destination.
+`basic_auth` is infallible, because it carries no operator-supplied value.
+
+`decode_query_key` decodes one query-string key, `+` as a space and `%XX` as its byte. An optional
+`query_param` credential counts its key under every spelling this decodes, and the gateway strips
+each such spelling before it appends the credential, so both read one key the same way.
 
 **Nothing here vends plaintext.** The resolved secret is a private field; the request path
 returns *edits*. `Backend::resolve` is the one public door that yields a string, for a caller

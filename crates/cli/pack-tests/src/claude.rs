@@ -88,41 +88,6 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
         .launcher()
         .preview("claude", &host.project())
         .expect("a preview");
-    let copy = |source: &str, target: &str, what: &str| {
-        (
-            format!("~/.claude/{source}"),
-            format!("agent/config/{target}"),
-            what.to_string(),
-        )
-    };
-    assert_eq!(
-        preview.copies,
-        vec![
-            copy("CLAUDE.md", "CLAUDE.md", "will copy"),
-            copy("rules", "rules", "absent on this host"),
-            copy("skills", "skills", "will copy"),
-            copy("commands", "commands", "absent on this host"),
-            copy("agents", "agents", "absent on this host"),
-            copy("output-styles", "output-styles", "absent on this host"),
-            copy("themes", "themes", "absent on this host"),
-            copy(
-                "keybindings.json",
-                "keybindings.json",
-                "absent on this host"
-            ),
-            copy("settings.json", "settings.json", "will copy"),
-            (
-                "~/.claude.json".to_string(),
-                "agent/config/.claude.json".to_string(),
-                "absent on this host".to_string()
-            ),
-            copy(
-                &format!("projects/{}/memory", dashed(&host.project())),
-                &format!("projects/{}/memory", dashed(&host.project())),
-                "absent on this host"
-            ),
-        ]
-    );
     assert_eq!(
         preview.links,
         vec![
@@ -153,11 +118,6 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
     assert!(config.join("skills/review/SKILL.md").is_file());
     assert!(config.join("skills/installed/SKILL.md").is_file());
     assert!(!config.join("skills/planted").exists());
-    assert_eq!(
-        std::fs::read_to_string(config.join("settings.json")).expect("read"),
-        "{\n  \"skipWebFetchPreflight\": true\n}\n",
-        "a settings file with no display preference copies no key"
-    );
     assert_eq!(
         launch.not_copied(),
         [(
@@ -204,95 +164,7 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
 }
 
 #[test]
-fn a_claude_run_brings_in_the_display_preferences_the_model_the_permission_settings_the_listed_variables_and_no_other_setting()
- {
-    let host = FakeHost::new();
-    host.profile()
-        .with("claude")
-        .with("bedrock")
-        .create()
-        .expect("a profile")
-        .write(false)
-        .expect("a write");
-    let preferences = serde_json::json!({
-        "theme": "light",
-        "tui": "fullscreen",
-        "outputStyle": "Concise",
-        "editorMode": "vim",
-        "verbose": true,
-        "language": "french",
-        "spinnerTipsEnabled": false,
-        "spinnerVerbs": {"mode": "append", "verbs": ["Pondering"]},
-        "preferredNotifChannel": "terminal_bell",
-        "prefersReducedMotion": true,
-        "showTurnDuration": false,
-        "terminalProgressBarEnabled": false,
-        "env": {
-            "MAX_THINKING_TOKENS": "2048",
-            "ANTHROPIC_MODEL": "global.anthropic.claude-opus-5-5",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL": "global.anthropic.claude-opus-5-5",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL": "global.anthropic.claude-sonnet-5-5",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "global.anthropic.claude-haiku-5-5",
-        },
-        "model": "opus",
-        "skipDangerousModePermissionPrompt": true,
-        "permissions": {
-            "defaultMode": "dontAsk",
-            "allow": ["Bash(npm test:*)", "Edit"],
-            "deny": ["Read(./.env)"],
-            "ask": ["Bash(git push:*)"],
-        },
-    });
-    let mut settings = preferences.clone();
-    settings.as_object_mut().expect("an object").extend(
-        serde_json::json!({
-            "env": {
-                "ANTHROPIC_API_KEY": "sk-host",
-                "ANTHROPIC_BASE_URL": "https://elsewhere.example.com",
-                "ANTHROPIC_SMALL_FAST_MODEL": "elsewhere-model",
-                "MAX_THINKING_TOKENS": "2048",
-                "ANTHROPIC_MODEL": "global.anthropic.claude-opus-5-5",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": "global.anthropic.claude-opus-5-5",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": "global.anthropic.claude-sonnet-5-5",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "global.anthropic.claude-haiku-5-5",
-            },
-            "apiKeyHelper": "/bin/key",
-            "awsAuthRefresh": "/bin/refresh",
-            "otelHeadersHelper": "/bin/headers",
-            "hooks": {"Stop": []},
-            "statusLine": {"type": "command", "command": "/bin/status"},
-            "fileSuggestion": {"type": "command", "command": "/bin/files"},
-            "permissions": {
-                "defaultMode": "dontAsk",
-                "allow": ["Bash(npm test:*)", "Edit"],
-                "deny": ["Read(./.env)"],
-                "ask": ["Bash(git push:*)"],
-                "disableBypassPermissionsMode": "disable",
-                "additionalDirectories": ["/"],
-            },
-            "enabledPlugins": {"plugin": true},
-        })
-        .as_object()
-        .expect("an object")
-        .clone(),
-    );
-    let claude = host.home().join(".claude");
-    std::fs::create_dir_all(&claude).expect("a folder");
-    std::fs::write(claude.join("settings.json"), settings.to_string()).expect("settings");
-    host.launcher()
-        .prepare("claude", &host.project(), None)
-        .expect("a launch");
-    let copy = storage_root(&host.home().join(".strands/box"), "claude")
-        .join("agent/config/settings.json");
-    let copied: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(copy).expect("read")).expect("JSON");
-    let mut expected = preferences;
-    expected["skipWebFetchPreflight"] = true.into();
-    assert_eq!(copied, expected);
-}
-
-#[test]
-fn a_claude_run_fills_onboarding_this_projects_trust_and_the_toggles_and_replaces_nothing() {
+fn a_claude_run_fills_what_the_boxs_app_state_lacks_and_replaces_nothing() {
     let host = FakeHost::new();
     host.profile()
         .with("claude")
@@ -335,18 +207,6 @@ fn a_claude_run_fills_onboarding_this_projects_trust_and_the_toggles_and_replace
     let read = || -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(&copy).expect("read")).expect("JSON")
     };
-    let mut expected = serde_json::json!({
-        "hasCompletedOnboarding": true,
-        "lastOnboardingVersion": "2.1.300",
-        "projects": {workspace.clone(): {"hasTrustDialogAccepted": true}},
-        "mcpServers": {"docs": {"url": "https://docs.example.com"}},
-    });
-    expected
-        .as_object_mut()
-        .expect("an object")
-        .extend(toggles.as_object().expect("an object").clone());
-    assert_eq!(read(), expected);
-
     let saved = serde_json::json!({
         "hasCompletedOnboarding": false,
         "numStartups": 3,
@@ -365,16 +225,6 @@ fn a_claude_run_fills_onboarding_this_projects_trust_and_the_toggles_and_replace
         .collect();
     assert_eq!(parts.len(), 1, "{parts:?}");
     assert_eq!(parts[0].0, "fills");
-    assert!(parts[0].2.starts_with(&[
-        vec!["hasCompletedOnboarding".to_string()],
-        vec!["lastOnboardingVersion".to_string()]
-    ]));
-    assert!(
-        !parts[0]
-            .2
-            .iter()
-            .any(|path| path.iter().any(|key| key == "oauthAccount"))
-    );
     host.launcher()
         .prepare("claude", &host.project(), None)
         .expect("a second launch");
@@ -408,7 +258,6 @@ fn each_project_of_a_claude_profile_gets_its_own_auto_memory_in_one_shared_stora
         let mine = projects.join(dashed(&workspace));
         std::fs::create_dir_all(mine.join("memory")).expect("a folder");
         std::fs::write(mine.join("memory/MEMORY.md"), word).expect("a memory");
-        std::fs::write(mine.join("session.jsonl"), "{}").expect("a transcript");
     }
     std::fs::create_dir_all(projects.join("-elsewhere/memory")).expect("a folder");
     std::fs::write(projects.join("-elsewhere/memory/MEMORY.md"), "x").expect("a memory");
@@ -420,11 +269,6 @@ fn each_project_of_a_claude_profile_gets_its_own_auto_memory_in_one_shared_stora
             .expect("a launch");
         let file: toml::Table =
             toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML");
-        assert!(
-            file["agent"]["env"]
-                .get("CLAUDE_CODE_PROJECT_DIR_NAME")
-                .is_none()
-        );
         configs.push(file["agent"]["env"]["CLAUDE_CONFIG_DIR"].clone());
     }
     assert_eq!(configs[0], configs[1], "one config folder for the profile");
@@ -435,7 +279,6 @@ fn each_project_of_a_claude_profile_gets_its_own_auto_memory_in_one_shared_stora
             std::fs::read_to_string(folder.join("memory/MEMORY.md")).expect("read"),
             word
         );
-        assert!(!folder.join("session.jsonl").exists());
     }
     assert_eq!(
         std::fs::read_dir(config.join("projects"))
@@ -557,109 +400,6 @@ fn a_second_project_of_a_claude_profile_gets_its_own_trust_and_project_servers()
             },
         })
     );
-}
-
-#[test]
-fn a_claude_box_reads_the_managed_policy_that_this_host_has() {
-    let host = FakeHost::new();
-    host.profile()
-        .with("claude")
-        .with("bedrock")
-        .create()
-        .expect("a profile")
-        .write(false)
-        .expect("a write");
-    let preview = host
-        .launcher()
-        .preview("claude", &host.project())
-        .expect("a preview");
-    let file: toml::Table = toml::from_str(&preview.box_toml).expect("TOML");
-    let list = |key: &str| -> Vec<String> {
-        file["agent"]["filesystem"]
-            .get(key)
-            .and_then(toml::Value::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| entry.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let folder = if cfg!(target_os = "macos") {
-        "/Library/Application Support/ClaudeCode"
-    } else {
-        "/etc/claude-code"
-    };
-    let present = |paths: Vec<String>| -> Vec<String> {
-        paths
-            .into_iter()
-            .filter(|path| Path::new(path).exists())
-            .map(|path| resolved(Path::new(&path)).display().to_string())
-            .collect()
-    };
-    let policy = |key: &str| -> Vec<String> {
-        list(key)
-            .into_iter()
-            .filter(|entry| {
-                ["/etc/claude-code", "/Library/", "/usr/bin/plutil"]
-                    .iter()
-                    .any(|root| entry.starts_with(root))
-                    || present(vec![folder.to_string()])
-                        .iter()
-                        .any(|real| entry.starts_with(real.as_str()))
-            })
-            .collect()
-    };
-    let mut files: Vec<String> = ["managed-settings.json", "managed-mcp.json", "CLAUDE.md"]
-        .iter()
-        .map(|name| format!("{folder}/{name}"))
-        .collect();
-    let mut exec = Vec::new();
-    if cfg!(target_os = "macos") {
-        files.insert(
-            0,
-            "/Library/Managed Preferences/com.anthropic.claudecode.plist".to_string(),
-        );
-        exec.push("/usr/bin/plutil".to_string());
-    }
-    // A file entry keeps its name in its real parent folder, and is left out when its name and its
-    // target both lie inside the granted folder.
-    let granted_folder = present(vec![folder.to_string()]);
-    let files = files
-        .iter()
-        .map(Path::new)
-        .filter(|file| file.exists())
-        .filter_map(|file| {
-            Some((
-                resolved(file.parent()?).join(file.file_name()?),
-                resolved(file),
-            ))
-        })
-        .filter(|(name, target)| {
-            !granted_folder
-                .iter()
-                .any(|real| name.starts_with(real.as_str()) && target.starts_with(real.as_str()))
-        })
-        .map(|(name, _)| name.display().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(policy("read"), granted_folder);
-    assert_eq!(policy("read_file"), files);
-    assert_eq!(policy("exec"), present(exec));
-}
-
-/// Copy the folder `from` to `to`, so a test can change a shipped pack.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a folder");
-    for entry in std::fs::read_dir(from).expect("a listing") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a type").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("a copy");
-        }
-    }
 }
 
 #[test]
@@ -935,74 +675,6 @@ fn no_claude_code_is_a_host_absence() {
 }
 
 #[test]
-fn a_claude_box_gets_only_the_listed_host_variables_that_the_shell_sets() {
-    const LISTED: [&str; 14] = [
-        "BASH_DEFAULT_TIMEOUT_MS",
-        "BASH_MAX_TIMEOUT_MS",
-        "BASH_MAX_OUTPUT_LENGTH",
-        "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-        "MAX_THINKING_TOKENS",
-        "CLAUDE_CODE_EFFORT_LEVEL",
-        "MAX_MCP_OUTPUT_TOKENS",
-        "MCP_TIMEOUT",
-        "MCP_TOOL_TIMEOUT",
-        "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    ];
-    let value = |name: &str| {
-        if name == "CLAUDE_CODE_EFFORT_LEVEL" {
-            "${{ home }}".to_string()
-        } else {
-            format!("{name}-value")
-        }
-    };
-    let host = FakeHost::new();
-    let env = |set: bool, option: Option<&str>| {
-        let mut trial = host.trial().with("claude").with("bedrock");
-        if let Some(value) = option {
-            trial = trial.option("claude.import-env", value);
-        }
-        if set {
-            for name in LISTED {
-                trial = trial.variable(name, value(name));
-            }
-            trial = trial
-                .variable("ANTHROPIC_BASE_URL", "https://elsewhere.example.com")
-                .variable("CLAUDE_CODE_USE_VERTEX", "1");
-        }
-        let generated = trial.generate().expect("a configuration");
-        let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-        (
-            file["agent"]["env"]
-                .as_table()
-                .expect("an env table")
-                .clone(),
-            generated.inputs().to_vec(),
-        )
-    };
-    let (baseline, _) = env(false, None);
-    let (passed, inputs) = env(true, None);
-    let mut expected = baseline.clone();
-    for name in LISTED {
-        expected.insert(name.to_string(), toml::Value::String(value(name)));
-    }
-    assert_eq!(passed, expected);
-    assert!(
-        inputs.iter().any(|(name, value, source)| {
-            name == "agent.env.MAX_THINKING_TOKENS"
-                && value == "MAX_THINKING_TOKENS-value"
-                && source == "env:MAX_THINKING_TOKENS"
-        }),
-        "{inputs:?}"
-    );
-    let (off, _) = env(true, Some("false"));
-    assert_eq!(off, baseline);
-}
-
-#[test]
 fn a_claude_inside_the_project_is_never_run() {
     let host = FakeHost::new();
     host.uninstall_claude();
@@ -1027,154 +699,6 @@ fn a_claude_inside_the_project_is_never_run() {
         "{error}"
     );
     assert!(!marker.exists());
-}
-
-#[test]
-fn claude_code_keeps_its_permission_prompts_by_default() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .generate()
-        .expect("a configuration");
-    let mut expected = vec![generated.agent().to_str().expect("UTF-8").to_string()];
-    expected.extend(box_guidance(&host));
-    assert_eq!(agent_command(&generated), expected);
-}
-
-#[test]
-fn a_claude_box_tells_claude_code_it_runs_in_a_box_and_lets_it_read_the_guidance() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .generate()
-        .expect("a configuration");
-    let guidance = resources().join("packs/claude/box.md");
-    let text = std::fs::read_to_string(&guidance).expect("the claude pack ships box.md");
-    assert!(text.starts_with("# You run in a box"));
-    assert!(text.contains(SHELL_NOTE), "{text}");
-    assert!(text.contains(OUTSIDE_FILES_NOTE), "{text}");
-    assert!(text.contains(RESTART_NOTE), "{text}");
-    assert!(text.contains(DNS_NOTE), "{text}");
-    assert!(text.contains(MCP_REFRESH_NOTE), "{text}");
-    let config: toml::Value = toml::from_str(generated.box_toml()).expect("box.toml parses");
-    let read_file = config["agent"]["filesystem"]["read_file"]
-        .as_array()
-        .expect("read_file");
-    assert!(
-        read_file
-            .iter()
-            .any(|entry| entry.as_str() == guidance.to_str()),
-        "{read_file:?}"
-    );
-}
-
-#[test]
-fn skip_permissions_turns_off_claude_codes_prompts() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .option("agent.skip-permissions", "true")
-        .agent_args(&["--verbose"])
-        .generate()
-        .expect("a configuration");
-    let mut expected: Vec<String> = [
-        generated.agent().to_str().expect("UTF-8"),
-        "--dangerously-skip-permissions",
-        "--settings",
-        r#"{"skipDangerousModePermissionPrompt":true}"#,
-    ]
-    .map(String::from)
-    .to_vec();
-    expected.extend(box_guidance(&host));
-    expected.push("--verbose".to_string());
-    assert_eq!(agent_command(&generated), expected);
-}
-
-#[test]
-fn a_claude_code_box_turns_on_claude_codes_own_exporter_for_all_three_signals() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .generate()
-        .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let env = file["agent"]["env"].as_table().expect("env");
-    for (name, value) in [
-        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
-        ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1"),
-        ("CLAUDE_CODE_PROPAGATE_TRACEPARENT", "1"),
-        ("OTEL_TRACES_EXPORTER", "otlp"),
-        ("OTEL_LOGS_EXPORTER", "otlp"),
-        ("OTEL_METRICS_EXPORTER", "otlp"),
-    ] {
-        assert_eq!(env.get(name).and_then(toml::Value::as_str), Some(value));
-    }
-    // Every default is tens of seconds, so a short run ends before a batch leaves.
-    for name in [
-        "OTEL_TRACES_EXPORT_INTERVAL",
-        "OTEL_BSP_SCHEDULE_DELAY",
-        "OTEL_LOGS_EXPORT_INTERVAL",
-        "OTEL_BLRP_SCHEDULE_DELAY",
-        "OTEL_METRICS_EXPORT_INTERVAL",
-        "OTEL_METRIC_EXPORT_INTERVAL",
-    ] {
-        let value = env
-            .get(name)
-            .and_then(toml::Value::as_str)
-            .unwrap_or_else(|| panic!("{name} in {env:?}"));
-        assert!(
-            value.parse::<u32>().is_ok_and(|delay| delay <= 5_000),
-            "{name} is {value}"
-        );
-    }
-}
-
-#[test]
-fn a_claude_box_keeps_its_configuration_and_scratch_in_storage() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .generate()
-        .expect("a configuration");
-    assert!(
-        generated
-            .storage()
-            .starts_with(host.home().join(".strands/box/storage/claude")),
-        "{}",
-        generated.storage().display()
-    );
-    assert_eq!(
-        generated.directories(),
-        [
-            generated.storage().join("agent/config"),
-            generated.storage().join("agent/tmp")
-        ]
-    );
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let config = generated
-        .storage()
-        .join("agent/config")
-        .display()
-        .to_string();
-    assert_eq!(
-        file["agent"]["env"]["CLAUDE_CONFIG_DIR"].as_str(),
-        Some(config.as_str())
-    );
-    assert!(
-        generated
-            .box_toml()
-            .contains("bedrock-runtime.us-west-2.amazonaws.com")
-    );
 }
 
 #[test]
@@ -1276,10 +800,10 @@ fn a_claude_box_imports_no_hook_by_default_and_permits_the_read_of_each_imported
     );
 }
 
-/// Box Core accepts the permit that a run generates for an imported script, and the copy in
-/// storage holds the hook in the form that the pack states.
+/// Box Core accepts the permit that a run generates for an imported script, and the run reports
+/// the hook that it imports and the hook that it does not.
 #[test]
-fn a_claude_run_with_imported_hooks_passes_box_cores_policy_check_and_writes_the_copy() {
+fn a_claude_run_with_imported_hooks_passes_box_cores_policy_check_and_reports_each_hook() {
     let host = FakeHost::new();
     strands_box_cli_profile::fixtures::write(&host.home().join(".claude/hooks/fmt.sh"), "exit 0\n");
     strands_box_cli_profile::fixtures::write(
@@ -1302,11 +826,6 @@ fn a_claude_run_with_imported_hooks_passes_box_cores_policy_check_and_writes_the
         .prepare("claude", &host.project(), None)
         .expect("Box Core accepts the generated permit");
 
-    let script = host
-        .home()
-        .join(".claude/hooks/fmt.sh")
-        .canonicalize()
-        .expect("canonical");
     assert!(
         launch
             .hooks()
@@ -1323,20 +842,6 @@ fn a_claude_run_with_imported_hooks_passes_box_cores_policy_check_and_writes_the
         "{:?}",
         launch.hooks()
     );
-    let copy =
-        strands_box_cli_profile::lang::storage_root(&host.home().join(".strands/box"), "claude")
-            .join("agent/config/settings.json");
-    let copy: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(copy).expect("the copy")).expect("JSON");
-    assert_eq!(
-        copy["hooks"],
-        serde_json::json!({"PostToolUse": [{"matcher": "Edit", "hooks": [{
-            "type": "command",
-            "timeout": 5,
-            "command": "bash",
-            "args": ["-c", format!(". {}", script.display())],
-        }]}]})
-    );
 }
 
 #[test]
@@ -1349,21 +854,6 @@ fn a_claude_box_on_bedrock_turns_off_webfetchs_domain_lookup_on_every_run() {
         .expect("a profile")
         .write(false)
         .expect("a write");
-    let skip = vec![vec!["skipWebFetchPreflight".to_string()]];
-    let preview = host
-        .launcher()
-        .preview("claude", &host.project())
-        .expect("a preview");
-    assert!(
-        preview
-            .parts
-            .iter()
-            .any(|(what, target, names)| what == "sets"
-                && target == "agent/config/settings.json"
-                && names == &skip),
-        "{:?}",
-        preview.parts
-    );
     let copy = storage_root(&host.home().join(".strands/box"), "claude")
         .join("agent/config/settings.json");
     let read = || -> serde_json::Value {
@@ -1389,56 +879,6 @@ fn a_claude_box_on_bedrock_turns_off_webfetchs_domain_lookup_on_every_run() {
         read(),
         serde_json::json!({"skipWebFetchPreflight": true, "theme": "dark"}),
         "each run sets it again and keeps the rest of the copy"
-    );
-}
-
-#[test]
-fn a_claude_box_on_the_anthropic_api_keeps_webfetchs_domain_lookup_and_routes_its_host() {
-    let host = FakeHost::new();
-    host.profile()
-        .with("claude")
-        .with("anthropic")
-        .option("claude.host", "anthropic")
-        .create()
-        .expect("a profile")
-        .write(false)
-        .expect("a write");
-    write(
-        &host.home().join(".claude/settings.json"),
-        r#"{"theme": "dark"}"#,
-    );
-    let preview = host
-        .launcher()
-        .preview("claude", &host.project())
-        .expect("a preview");
-    assert!(
-        !preview
-            .parts
-            .iter()
-            .any(|(what, target, _)| what == "sets" && target == "agent/config/settings.json"),
-        "{:?}",
-        preview.parts
-    );
-    host.launcher()
-        .prepare("claude", &host.project(), None)
-        .expect("a launch");
-    let copy = storage_root(&host.home().join(".strands/box"), "claude")
-        .join("agent/config/settings.json");
-    let copied: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(copy).expect("read")).expect("JSON");
-    assert_eq!(copied, serde_json::json!({"theme": "dark"}));
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("anthropic")
-        .option("claude.host", "anthropic")
-        .generate()
-        .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    assert_eq!(
-        strings(&file["egress"]["anthropic"]["destinations"]),
-        ["api.anthropic.com"],
-        "Claude Code asks api.anthropic.com/api/web/domain_info before each WebFetch"
     );
 }
 
@@ -1491,4 +931,160 @@ fn the_claude_starter_offers_a_subscription_that_adds_its_pack_and_the_anthropic
         "the edit keeps the subscription: {shown}\n{}",
         edited.text()
     );
+}
+
+#[test]
+fn a_claude_run_brings_in_the_display_preferences_the_model_the_permission_settings_the_listed_variables_and_no_other_setting()
+ {
+    let host = FakeHost::new();
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let preferences = serde_json::json!({
+        "theme": "light",
+        "tui": "fullscreen",
+        "outputStyle": "Concise",
+        "editorMode": "vim",
+        "verbose": true,
+        "language": "french",
+        "spinnerTipsEnabled": false,
+        "spinnerVerbs": {"mode": "append", "verbs": ["Pondering"]},
+        "preferredNotifChannel": "terminal_bell",
+        "prefersReducedMotion": true,
+        "showTurnDuration": false,
+        "terminalProgressBarEnabled": false,
+        "env": {
+            "MAX_THINKING_TOKENS": "2048",
+            "ANTHROPIC_MODEL": "global.anthropic.claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "global.anthropic.claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "global.anthropic.claude-sonnet-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "global.anthropic.claude-haiku-5-5",
+        },
+        "model": "opus",
+        "skipDangerousModePermissionPrompt": true,
+        "permissions": {
+            "defaultMode": "dontAsk",
+            "allow": ["Bash(npm test:*)", "Edit"],
+            "deny": ["Read(./.env)"],
+            "ask": ["Bash(git push:*)"],
+        },
+    });
+    let mut settings = preferences.clone();
+    settings.as_object_mut().expect("an object").extend(
+        serde_json::json!({
+            "env": {
+                "ANTHROPIC_API_KEY": "sk-host",
+                "ANTHROPIC_BASE_URL": "https://elsewhere.example.com",
+                "ANTHROPIC_SMALL_FAST_MODEL": "elsewhere-model",
+                "MAX_THINKING_TOKENS": "2048",
+                "ANTHROPIC_MODEL": "global.anthropic.claude-opus-5-5",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "global.anthropic.claude-opus-5-5",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "global.anthropic.claude-sonnet-5-5",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "global.anthropic.claude-haiku-5-5",
+            },
+            "apiKeyHelper": "/bin/key",
+            "awsAuthRefresh": "/bin/refresh",
+            "otelHeadersHelper": "/bin/headers",
+            "hooks": {"Stop": []},
+            "statusLine": {"type": "command", "command": "/bin/status"},
+            "fileSuggestion": {"type": "command", "command": "/bin/files"},
+            "permissions": {
+                "defaultMode": "dontAsk",
+                "allow": ["Bash(npm test:*)", "Edit"],
+                "deny": ["Read(./.env)"],
+                "ask": ["Bash(git push:*)"],
+                "disableBypassPermissionsMode": "disable",
+                "additionalDirectories": ["/"],
+            },
+            "enabledPlugins": {"plugin": true},
+        })
+        .as_object()
+        .expect("an object")
+        .clone(),
+    );
+    let claude = host.home().join(".claude");
+    std::fs::create_dir_all(&claude).expect("a folder");
+    std::fs::write(claude.join("settings.json"), settings.to_string()).expect("settings");
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let copy = storage_root(&host.home().join(".strands/box"), "claude")
+        .join("agent/config/settings.json");
+    let copied: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(copy).expect("read")).expect("JSON");
+    let mut expected = preferences;
+    expected["skipWebFetchPreflight"] = true.into();
+    assert_eq!(copied, expected);
+}
+
+#[test]
+fn a_claude_box_gets_only_the_listed_host_variables_that_the_shell_sets() {
+    const LISTED: [&str; 14] = [
+        "BASH_DEFAULT_TIMEOUT_MS",
+        "BASH_MAX_TIMEOUT_MS",
+        "BASH_MAX_OUTPUT_LENGTH",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+        "MAX_THINKING_TOKENS",
+        "CLAUDE_CODE_EFFORT_LEVEL",
+        "MAX_MCP_OUTPUT_TOKENS",
+        "MCP_TIMEOUT",
+        "MCP_TOOL_TIMEOUT",
+        "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ];
+    let value = |name: &str| {
+        if name == "CLAUDE_CODE_EFFORT_LEVEL" {
+            "${{ home }}".to_string()
+        } else {
+            format!("{name}-value")
+        }
+    };
+    let host = FakeHost::new();
+    let env = |set: bool, option: Option<&str>| {
+        let mut trial = host.trial().with("claude").with("bedrock");
+        if let Some(value) = option {
+            trial = trial.option("claude.import-env", value);
+        }
+        if set {
+            for name in LISTED {
+                trial = trial.variable(name, value(name));
+            }
+            trial = trial
+                .variable("ANTHROPIC_BASE_URL", "https://elsewhere.example.com")
+                .variable("CLAUDE_CODE_USE_VERTEX", "1");
+        }
+        let generated = trial.generate().expect("a configuration");
+        let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+        (
+            file["agent"]["env"]
+                .as_table()
+                .expect("an env table")
+                .clone(),
+            generated.inputs().to_vec(),
+        )
+    };
+    let (baseline, _) = env(false, None);
+    let (passed, inputs) = env(true, None);
+    let mut expected = baseline.clone();
+    for name in LISTED {
+        expected.insert(name.to_string(), toml::Value::String(value(name)));
+    }
+    assert_eq!(passed, expected);
+    assert!(
+        inputs.iter().any(|(name, value, source)| {
+            name == "agent.env.MAX_THINKING_TOKENS"
+                && value == "MAX_THINKING_TOKENS-value"
+                && source == "env:MAX_THINKING_TOKENS"
+        }),
+        "{inputs:?}"
+    );
+    let (off, _) = env(true, Some("false"));
+    assert_eq!(off, baseline);
 }

@@ -127,6 +127,10 @@ server. It attempts to run ordinary `npx` inside the agent's sandbox. Add the de
 to the harness entry to select the MCP server. The same applies to every `stdio` server whose
 `command` has arguments.
 
+The Playwright entry shows how the settings match. To load a page, its browser also needs the box's
+proxy URL from the server: see
+[clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
+
 For an `http` server, use a URL whose hostname or IP address appears in that server's `destinations`
 in `box.toml`. An unmatched host does not select that server's MCP rules, even if it reaches the
 same application. The URL must also satisfy network and HTTP policy.
@@ -158,6 +162,21 @@ per-tool actions and their argument types:
 `/tmp/schema/actions.cedarschema` holds one `namespace` per server, one `action` per tool, and the
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
+
+A string with `format: date` or `format: date-time` is a `datetime`, and one with
+`format: duration` is a `duration`, so a rule compares it with `datetime("…")` or `duration("…")`,
+as in `context.input.since < datetime("2024-01-01")`. Box reads an RFC 3339 date or date-time,
+including an offset such as `+00:00` and more than three fractional digits. It does not read a
+date-time with no offset, which a server may read in its own time zone, or a leap second (`:60`).
+A date alone reads as midnight UTC, even for a `date-time` argument. A server that accepts a date
+there and reads it as midnight in its own zone acts on a different instant. Box reads an ISO 8601
+duration such as `PT1H30M` or `P2W`, with a day as 24 hours, but not one with years or months,
+whose length varies. Both drop digits past the millisecond, so `2024-01-01T00:00:00.0001Z` reads
+as `datetime("2024-01-01")`: compare with `<` or `>=` at a boundary. A value that is not one is
+refused with `internal_fault`. If the argument's union also allows a plain string, the value fills
+that member instead, so a rule that must also hold for such values has to guard that member too.
+Per-tool history holds the same Cedar value, for an argument and for a field of the tool's
+`structuredContent`.
 
 An object argument exposes its declared properties to policy. If its schema allows extra fields
 (`additionalProperties` is absent, `true`, or a schema), those fields reach the server but are absent

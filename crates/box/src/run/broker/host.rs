@@ -189,7 +189,10 @@ impl BrokerHost {
             .map_err(|source| ShellError::Serve { source })?
             .with_commands(commands)
             .with_installation(installation)
-            .with_upstream_trust(crate::run::contain::boundary::upstream_trust()),
+            .with_upstream_trust(crate::run::contain::boundary::upstream_trust())
+            .with_search_path(&crate::run::contain::boundary::search_path(
+                &record.process_tables(),
+            )),
         );
         // The declared MCP servers, from the same record.
         let declared_mcp = Arc::new(record.mcp.clone());
@@ -1744,10 +1747,11 @@ fn describe_peer(peer: Option<i32>) -> String {
         .unwrap_or_default()
 }
 
-/// Report one client's outcome.
+/// Report one client's outcome, except a stopped MCP server, which its exchange reported.
 fn report_client_result(result: Result<io::Result<()>, JoinError>) {
     match result {
         Ok(Ok(())) => {}
+        Ok(Err(error)) if crate::run::broker::mcp::is_server_stop(&error) => {}
         Ok(Err(error)) => ::diagnostics::diag!(B1101, "broker rejected client: {error}"),
         Err(error) => ::diagnostics::diag!(B1102, "broker client task failed: {error}"),
     }

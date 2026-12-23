@@ -18,6 +18,8 @@ use crate::run::telemetry::{DecisionRecorder, EffectiveDecision, ObservationCapt
 pub(super) struct MontyPep<'p> {
     pub(super) policy: ScriptPolicyInterceptor<'p>,
     pub(super) recorder: Arc<DecisionRecorder>,
+    /// Scan entries this script may still examine, across all of its scans.
+    pub(super) scan_budget: std::sync::atomic::AtomicUsize,
 }
 
 impl<'p> MontyPep<'p> {
@@ -41,8 +43,8 @@ impl<'p> MontyPep<'p> {
         ScriptRefusal,
     > {
         let mut judged = RenameDestination::Unbound;
-        let (source, destination, permit) = self.policy.admit_rename(call, |destination| {
-            judged = match reach.approve_mutation(destination, dst_spelled) {
+        let (source, destination, permit) = self.policy.admit_rename(call, |_| {
+            judged = match reach.approve_mutation(&named_path(reach, dst_spelled), dst_spelled) {
                 Ok(approved) => RenameDestination::bound_at(&approved),
                 // The floor refuses this destination after admission, so nothing is read there.
                 Err(_) => RenameDestination::Unbound,
@@ -59,12 +61,17 @@ pub(super) fn admit_and_perform(
     mut call: OsFunctionCall,
     reach: &Reach,
 ) -> Result<ExtFunctionResult, MontyException> {
-    // The spelling the script used, kept before anything rewrites it. Every refusal below
-    // names this rather than the path the box derived from it, because telling a caller about
+    // Keep the script's spelling for error messages and reach checks.
     let spelled = call
         .fs_primary_path()
         .map(str::to_string)
         .unwrap_or_else(|| call.name().to_string());
+
+    // One decision on a scan's root cannot bound the subtree it returns, so the box walks the tree
+    // itself and admits each listing and each entry as the script's own `listdir` and `stat` would be.
+    if let OsFunctionCall::Scan(args) = &call {
+        return super::scan::serve(interceptor, args, reach);
+    }
 
     // A rename authorizes two endpoints, so keep both authored spellings before rooting — each
     // refusal must name the endpoint the script actually wrote, not the box's derived path.
@@ -74,8 +81,7 @@ pub(super) fn admit_and_perform(
         None
     };
 
-    // The script's working directory, applied **before** admission so policy judges the path
-    // the effect will touch. Monty has no working directory of its own, and the script
+    // Monty has no working directory of its own. Resolve relative paths before admission.
     let authored = call.clone();
     root_paths(&mut call, reach);
     let subject = monty_decision_subject(&call, &interceptor.policy);
@@ -120,7 +126,7 @@ pub(super) fn admit_and_perform(
         }
     };
 
-    let Some(admitted) = permit.path() else {
+    if permit.path().is_none() {
         // No path, no filesystem effect: `os.urandom` is answered from the host's entropy, and a
         // clock read, which the VM answers itself under the default `OsPolicy`, from the system
         // clock in UTC; any other no-path call fails closed.
@@ -148,14 +154,14 @@ pub(super) fn admit_and_perform(
         };
         record(permit, FsResult::Completed);
         return Ok(ExtFunctionResult::Return(answer));
-    };
+    }
 
-    // The path policy judged must be the path the effect uses. `ScriptPolicyInterceptor`
-    // resolves **lexically** and never touches the filesystem; its own docs say symlink
+    // Check the script's path against its allowed roots before accessing the host file.
+    let named = named_path(reach, &spelled);
     let approved = match if mutates_authority(&call) {
-        reach.approve_mutation(admitted, &spelled)
+        reach.approve_mutation(&named, &spelled)
     } else {
-        reach.approve(admitted, &spelled)
+        reach.approve(&named, &spelled)
     } {
         Ok(approved) => approved,
         Err(refused) => {
@@ -211,12 +217,15 @@ fn mutates_authority(call: &OsFunctionCall) -> bool {
         | OsFunctionCall::IsSymlink(_)
         | OsFunctionCall::Iterdir(_)
         | OsFunctionCall::Resolve(_)
-        | OsFunctionCall::Absolute(_) => false,
+        | OsFunctionCall::Absolute(_)
+        | OsFunctionCall::Scan(_) => false,
         OsFunctionCall::Open(args) => !matches!(args.mode, monty_types::FileMode::Read(_)),
         OsFunctionCall::WriteText(_)
         | OsFunctionCall::AppendText(_)
         | OsFunctionCall::WriteBytes(_)
         | OsFunctionCall::AppendBytes(_)
+        | OsFunctionCall::WriteBytesAt(_)
+        | OsFunctionCall::CreateExclusive(_)
         | OsFunctionCall::Mkdir(_)
         | OsFunctionCall::Unlink(_)
         | OsFunctionCall::Rmdir(_)
@@ -230,7 +239,10 @@ fn mutates_authority(call: &OsFunctionCall) -> bool {
         | OsFunctionCall::Sleep(_)
         | OsFunctionCall::SystemSleep(_)
         | OsFunctionCall::AsyncSleep(_)
-        | OsFunctionCall::AsyncSystemSleep(_) => false,
+        | OsFunctionCall::AsyncSystemSleep(_)
+        | OsFunctionCall::Import(_)
+        | OsFunctionCall::ImportStubs(_)
+        | OsFunctionCall::GetTypeHints(_) => false,
     }
 }
 
@@ -266,6 +278,7 @@ fn monty_decision_subject(
         OsFunctionCall::WriteBytes(args) | OsFunctionCall::AppendBytes(args) => {
             subject(&args.path, r#"Box::Action::"fs:write""#)
         }
+        OsFunctionCall::WriteBytesAt(args) => subject(&args.path, r#"Box::Action::"fs:write""#),
         OsFunctionCall::Open(args) => subject(
             &args.path,
             match args.mode {
@@ -281,6 +294,11 @@ fn monty_decision_subject(
         }
         OsFunctionCall::Rename(args) => subject(&args.dst, r#"Box::Action::"fs:move""#),
         OsFunctionCall::Mkdir(_)
+        | OsFunctionCall::Scan(_)
+        | OsFunctionCall::CreateExclusive(_)
+        | OsFunctionCall::Import(_)
+        | OsFunctionCall::ImportStubs(_)
+        | OsFunctionCall::GetTypeHints(_)
         | OsFunctionCall::Getenv(_)
         | OsFunctionCall::GetEnviron
         | OsFunctionCall::DateToday
@@ -320,10 +338,17 @@ fn respell(
     }
 }
 
-/// Rewrite every path this call carries as an absolute name.
+/// Resolve an authored path in the interpreter namespace before translating the home mount.
+fn named_path(reach: &Reach, spelled: &str) -> std::path::PathBuf {
+    let absolute = reach.absolute(spelled);
+    strands_shell::vfs::normalize(absolute.to_str().expect("UTF-8 interpreter path")).into()
+}
+
+/// Give policy the startup identity for each named path in the call.
 fn root_paths(call: &mut OsFunctionCall, reach: &Reach) {
     let rooted = |path: &MontyPath| {
-        MontyPath::new(reach.absolute(path.as_str()).to_string_lossy().into_owned())
+        let named = named_path(reach, path.as_str());
+        MontyPath::new(reach.host_identity(&named).to_string_lossy().into_owned())
     };
     match call {
         OsFunctionCall::Exists(path)
@@ -344,16 +369,22 @@ fn root_paths(call: &mut OsFunctionCall, reach: &Reach) {
         OsFunctionCall::WriteBytes(args) | OsFunctionCall::AppendBytes(args) => {
             args.path = rooted(&args.path);
         }
+        OsFunctionCall::WriteBytesAt(args) => args.path = rooted(&args.path),
         OsFunctionCall::Open(args) => args.path = rooted(&args.path),
+        OsFunctionCall::CreateExclusive(args) => args.path = rooted(&args.path),
         OsFunctionCall::Mkdir(args) => args.path = rooted(&args.path),
+        OsFunctionCall::Scan(args) => args.path = rooted(&args.path),
         // Both endpoints, because both are judged and both are acted on.
         OsFunctionCall::Rename(args) => {
             args.src = rooted(&args.src);
             args.dst = rooted(&args.dst);
         }
-        // No path to root. An environment read is refused at admission, and a clock read, entropy,
-        // and a sleep touch no file.
-        OsFunctionCall::Getenv(_)
+        // No path to root. An environment read and a host module are refused at admission, and a
+        // clock read, entropy, and a sleep touch no file.
+        OsFunctionCall::Import(_)
+        | OsFunctionCall::ImportStubs(_)
+        | OsFunctionCall::GetTypeHints(_)
+        | OsFunctionCall::Getenv(_)
         | OsFunctionCall::GetEnviron
         | OsFunctionCall::DateToday
         | OsFunctionCall::DateTimeNow(_)
@@ -498,6 +529,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
             Err(error) => (FsResult::Failed, io_exception(&error).into()),
         },
         OsFunctionCall::WriteBytes(args) => put(&held, WRITE_FLAGS, &args.data),
+        OsFunctionCall::WriteBytesAt(args) => put_at(&held, args.offset, &args.data),
         OsFunctionCall::AppendText(args) => put(&held, APPEND_FLAGS, args.data.as_bytes()),
         OsFunctionCall::AppendBytes(args) => put(&held, APPEND_FLAGS, &args.data),
         // Enumeration returns entry NAMES only — never a resolved host path.
@@ -641,6 +673,42 @@ fn put(held: &HeldPath, flags: libc::c_int, data: &[u8]) -> (FsResult, ExtFuncti
     }
 }
 
+/// Overwrite `data` at `offset` in the existing leaf, as a binary file handle's write does.
+///
+/// **No create, no truncate, and no gap.** The handle's `open` already created or emptied the
+/// file, so a missing leaf is a failure, and an offset past the end is refused before any byte
+/// is written, so one sandbox byte cannot grow a host file by the whole offset. Outcomes follow
+/// [`put`]: a refusal before writing is `Failed`, and a failed write is `Indeterminate`.
+fn put_at(held: &HeldPath, offset: u64, data: &[u8]) -> (FsResult, ExtFunctionResult) {
+    use std::os::unix::fs::FileExt as _;
+
+    let file = match held.open(libc::O_WRONLY) {
+        Ok(file) => file,
+        Err(error) => return (FsResult::Failed, io_exception(&error).into()),
+    };
+    match file.metadata() {
+        Ok(metadata) if offset <= metadata.len() => {}
+        Ok(_) => {
+            return (
+                FsResult::Failed,
+                io_exception(&io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "writing past the end of a file is not supported",
+                ))
+                .into(),
+            );
+        }
+        Err(error) => return (FsResult::Failed, io_exception(&error).into()),
+    }
+    match file.write_all_at(data, offset) {
+        Ok(()) => (
+            FsResult::Completed,
+            ExtFunctionResult::Return(MontyObject::int(data.len().try_into().unwrap_or(i64::MAX))),
+        ),
+        Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
+    }
+}
+
 /// Admit and perform a rename, whose two endpoints are authorized and floored separately.
 ///
 /// `Rename` does not classify in `admit` (its two identities need separate decisions), so it is
@@ -684,7 +752,7 @@ fn perform_rename(
         }
     };
 
-    let approved_src = match reach.approve_mutation(source.as_path(), src_spelled) {
+    let approved_src = match reach.approve_mutation(&named_path(reach, src_spelled), src_spelled) {
         Ok(approved) => approved,
         Err(refused) => {
             interceptor
@@ -704,7 +772,7 @@ fn perform_rename(
             ));
         }
     };
-    let approved_dst = match reach.approve_mutation(destination.as_path(), dst_spelled) {
+    let approved_dst = match reach.approve_mutation(&named_path(reach, dst_spelled), dst_spelled) {
         Ok(approved) => approved,
         Err(refused) => {
             interceptor
@@ -795,6 +863,7 @@ mod tests {
 
     use monty_types::{
         GetenvArgs, MkdirCallArgs, PathBytesDataArgs, PathStringDataArgs, RenameCallArgs,
+        WriteBytesAtArgs,
     };
     use policy::{Decision, DecisionObserver, GovernedBox, Policy, PolicyEngine, Principal};
 
@@ -809,6 +878,49 @@ mod tests {
             .canonicalize()
             .expect("the root resolves")
             .join("home")
+    }
+
+    #[test]
+    fn monty_uses_the_recorded_home_for_relative_and_absolute_names() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let home = root.join("actual");
+        let visible = root.join("visible");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&home, &visible).unwrap();
+        std::fs::write(home.join("notes"), "sample").unwrap();
+        let reach = Reach::over(&visible, Some(&home), None).unwrap();
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("fixture.dw"),
+            text: r#"permit(principal, action == Box::Action::"fs:read", resource)
+                     when { context.input.path == "~/notes" };
+                     permit(principal, action == Box::Action::"fs:move", resource)
+                     when { context.input.path == "~/notes" || context.input.path == "~/archive" };"#
+                .into(),
+        }]);
+        let mut pep = interceptor(&policy);
+        pep.policy = pep.policy.reporting_under(&home);
+        for path in [
+            PathBuf::from("notes"),
+            visible.join("notes"),
+            home.join("notes"),
+        ] {
+            let call = OsFunctionCall::ReadText(MontyPath::new(path.to_str().unwrap().to_owned()));
+            let value = admit_and_perform(&pep, call, &reach).expect("the policy permits notes");
+            assert!(matches!(returned(value), Ok(MontyNode::String(text)) if text == "sample"));
+        }
+
+        let rename = OsFunctionCall::Rename(RenameCallArgs {
+            src: MontyPath::new("notes".to_owned()),
+            dst: MontyPath::new(visible.join("archive").to_str().unwrap().to_owned()),
+        });
+        let value = admit_and_perform(&pep, rename, &reach).expect("the policy permits the move");
+        assert!(matches!(returned(value), Ok(MontyNode::None)));
+        assert!(!home.join("notes").exists());
+        assert_eq!(
+            std::fs::read_to_string(home.join("archive")).unwrap(),
+            "sample"
+        );
     }
 
     /// A relative spelling means the same file it means in the Shell.
@@ -833,6 +945,13 @@ mod tests {
         assert_eq!(
             write.fs_primary_path(),
             Some(home.join("out.txt").to_str().expect("UTF-8"))
+        );
+
+        let mut positional = write_bytes_at("out.bin", 0, b"x");
+        root_paths(&mut positional, &reach);
+        assert_eq!(
+            positional.fs_primary_path(),
+            Some(home.join("out.bin").to_str().expect("UTF-8"))
         );
 
         // Both endpoints, because both are judged and both are acted on.
@@ -901,6 +1020,7 @@ mod tests {
                 GovernedBox::assigned("codex"),
             ),
             recorder: Arc::clone(&recorder),
+            scan_budget: super::super::scan::MAX_SCAN_ENTRIES.into(),
         };
 
         let refusal = admit_and_perform(
@@ -1206,6 +1326,7 @@ mod tests {
                 GovernedBox::assigned("codex"),
             ),
             recorder: DecisionRecorder::discarding(),
+            scan_budget: super::super::scan::MAX_SCAN_ENTRIES.into(),
         }
     }
 
@@ -1220,6 +1341,7 @@ mod tests {
                     GovernedBox::assigned("codex"),
                 ),
                 recorder: Arc::clone(&recorder),
+                scan_budget: super::super::scan::MAX_SCAN_ENTRIES.into(),
             },
             recorder,
         )
@@ -1390,6 +1512,143 @@ mod tests {
         assert_eq!(
             std::fs::read(home(&root).join("out.bin")).expect("the file was written"),
             vec![9, 9, 9, 9]
+        );
+    }
+
+    fn write_bytes_at(name: &str, offset: u64, data: &[u8]) -> OsFunctionCall {
+        OsFunctionCall::WriteBytesAt(WriteBytesAtArgs {
+            path: MontyPath::new(name.to_string()),
+            offset,
+            data: data.to_vec(),
+        })
+    }
+
+    /// A binary handle's write overwrites bytes at its cursor and reports the count.
+    #[test]
+    fn write_bytes_at_overwrites_in_place_and_reports_the_count() {
+        let (root, reach) = fixture();
+        std::fs::write(home(&root).join("out.bin"), b"abcdef").expect("a file");
+        let policy = permissive();
+
+        let result = admit_and_perform(
+            &interceptor(&policy),
+            write_bytes_at("out.bin", 2, b"XY"),
+            &reach,
+        )
+        .expect("a permitted positional write is performed");
+
+        assert!(matches!(returned(result), Ok(MontyNode::Int(2))));
+        assert_eq!(
+            std::fs::read(home(&root).join("out.bin")).expect("the file is readable"),
+            b"abXYef"
+        );
+    }
+
+    /// A write at an offset past the end is refused, so one byte cannot grow a file by the offset.
+    #[test]
+    fn write_bytes_at_refuses_a_gap_past_the_end() {
+        let (root, reach) = fixture();
+        std::fs::write(home(&root).join("out.bin"), b"ab").expect("a file");
+        let policy = permissive();
+
+        let result = admit_and_perform(
+            &interceptor(&policy),
+            write_bytes_at("out.bin", 5, b"Z"),
+            &reach,
+        )
+        .expect("the write is admitted and attempted");
+
+        assert!(
+            matches!(
+                returned(result),
+                Err(ExtFunctionResult::Error(ref error)) if error.exc_type() == ExcType::OSError
+            ),
+            "a gap past the end is refused"
+        );
+        assert_eq!(
+            std::fs::read(home(&root).join("out.bin")).expect("the file is readable"),
+            b"ab"
+        );
+    }
+
+    /// A positional write does not create the file it names: its `open` already did.
+    #[test]
+    fn write_bytes_at_does_not_create_a_missing_file() {
+        let (root, reach) = fixture();
+        let policy = permissive();
+
+        let result = admit_and_perform(
+            &interceptor(&policy),
+            write_bytes_at("absent.bin", 0, b"Z"),
+            &reach,
+        )
+        .expect("the write is admitted and attempted");
+
+        assert!(
+            matches!(returned(result), Err(ExtFunctionResult::Error(_))),
+            "a missing file is not created"
+        );
+
+        assert!(!home(&root).join("absent.bin").exists());
+    }
+
+    /// A positional write is an `fs:write`, so a `forbid` on writes refuses it.
+    #[test]
+    fn write_bytes_at_is_judged_as_a_write() {
+        let (root, reach) = fixture();
+        std::fs::write(home(&root).join("out.bin"), b"abcdef").expect("a file");
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("<test>"),
+            text: r#"permit(principal, action, resource);
+                     @id("no-writes")
+                     forbid(principal, action == Box::Action::"fs:write", resource);"#
+                .to_string(),
+        }]);
+
+        let refusal = admit_and_perform(
+            &interceptor(&policy),
+            write_bytes_at("out.bin", 0, b"XY"),
+            &reach,
+        )
+        .expect_err("a forbidden write is refused");
+
+        assert_eq!(refusal.exc_type(), ExcType::PermissionError);
+        assert!(
+            refusal.message().unwrap_or_default().contains("no-writes"),
+            "the write rule refused it: {refusal:?}"
+        );
+        assert_eq!(
+            std::fs::read(home(&root).join("out.bin")).expect("the file is readable"),
+            b"abcdef"
+        );
+    }
+
+    /// A positional write meets the mutation floor: host trust stays readable and is not changed.
+    #[test]
+    fn write_bytes_at_cannot_change_what_the_floor_protects_from_mutation() {
+        let (root, reach) = fixture();
+        let trust = home(&root).join("roots.pem");
+        std::fs::write(&trust, b"trusted").expect("a trust file");
+        let reach = reach.with_upstream_trust(std::slice::from_ref(&trust));
+        let policy = permissive();
+
+        admit_and_perform(
+            &interceptor(&policy),
+            OsFunctionCall::ReadBytes(MontyPath::new("roots.pem".to_string())),
+            &reach,
+        )
+        .expect("a read of host trust stays reachable");
+        let refusal = admit_and_perform(
+            &interceptor(&policy),
+            write_bytes_at("roots.pem", 0, b"forged!"),
+            &reach,
+        )
+        .expect_err("the floor refuses a change to host trust");
+
+        assert_eq!(refusal.exc_type(), ExcType::PermissionError);
+        assert_eq!(
+            std::fs::read(&trust).expect("the file is readable"),
+            b"trusted"
         );
     }
 

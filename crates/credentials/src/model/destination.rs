@@ -144,6 +144,11 @@ impl DestinationPattern {
         matches!(self.host, HostPattern::Any)
     }
 
+    /// Whether this pattern's host half names exactly one host, with no `*`.
+    pub(crate) fn names_one_host(&self) -> bool {
+        matches!(self.host, HostPattern::Exact(_))
+    }
+
     /// The pattern as the operator wrote it — the round-trip of [`parse`](Self::parse).
     pub fn as_written(&self) -> String {
         let mut out = match &self.host {
@@ -250,6 +255,15 @@ impl DestinationPattern {
             }
         };
         host_ok && self.port_matches(port)
+    }
+
+    /// Whether this pattern covers the host and port of `dest` and only some of its paths.
+    pub fn restricts_path_on(&self, dest: &Destination<'_>) -> bool {
+        let all_paths = match &self.path {
+            PathPattern::Prefix(prefix) => prefix.is_empty() || prefix == "/",
+            PathPattern::Suffix(suffix) => suffix.is_empty(),
+        };
+        !all_paths && self.host_matches(dest.host, dest.port)
     }
 
     /// Exact port comparison; an unset pattern port matches only the standard web defaults.

@@ -72,10 +72,4 @@ with = "kiro"
 options = ["kiro.sign-in=api-key", "agent.skip-permissions=true"]
 needs = ["kiro-cli"]
 args = ["--list-sessions"]
-expect = { verdict = "red", denies = [
-    "net:connect kiro-management.us-iso-east-1.c2s.ic.gov:443",
-    "net:connect kiro-management.us-isob-east-1.sc2s.sgov.gov:443",
-    "net:connect kiro-management.us-isof-east-1.csp.hci.ic.gov:443",
-    "net:connect kiro-management.us-isof-south-1.csp.hci.ic.gov:443",
-] }
-note = "The check gets a stand-in key, which Kiro's us-east-1 service refuses, so Kiro CLI 3.4.0 tries its other regions. On macOS the box refuses its four US government isolated-region hosts, and the sessions still list."
+note = "The check gets a stand-in key, which Kiro's us-east-1 service refuses, so Kiro CLI 3.4.0 tries its other regions, including four US government isolated-region hosts. Those hosts do not resolve, so the box records each as a failed connect, not a deny, and the sessions still list."

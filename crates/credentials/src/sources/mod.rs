@@ -9,6 +9,7 @@ use crate::{CredentialError, Locator, Result, Secret};
 mod aws;
 mod aws_chain;
 mod command;
+mod credential_process;
 mod credsd;
 mod env;
 mod file;

@@ -20,12 +20,44 @@ server:
 
 | Variable | Value |
 |---|---|
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://127.0.0.1:<gateway port>` |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://box:<token>@127.0.0.1:<gateway port>` |
 | `NO_PROXY`, `no_proxy` | `127.0.0.1,localhost` |
 | `NODE_USE_ENV_PROXY` | `1` |
 
 `NODE_USE_ENV_PROXY` makes Node read the proxy variables. An operator can't set or override any of
 these names. `box.toml` rejects them in an `env` table.
+
+The gateway listens on a loopback port, and any process on the surrounding OS can connect to that
+port. So each `box run` draws a token of 64 hexadecimal characters from the operating system's
+random source. It puts the token in the proxy URL as the password. The common clients that read
+the proxy variables send the user and the password as `Proxy-Authorization: Basic`, and the gateway
+serves only a caller that presents them. It answers any other caller with `407` and
+`Proxy-Authenticate: Basic realm="strands-box"`. It decides this on the request line and that
+header alone, before any policy decision. It opens no connection and reads no request body. A
+caller that presents other credentials leaves one denial in the decision log, for the destination
+it named. A caller that presents none leaves no record: `git` and .NET's `HttpClient` send the
+credentials only after that challenge, so a record there would show a denial for a command that
+succeeds. A process outside the box that tries the port with no credentials is refused the same
+way, and also leaves no record. Chromium can't answer the challenge from the proxy variables,
+because it ignores the user and the password in them. See [clients that ignore the proxy
+credentials](../user/egress.md#clients-that-ignore-the-proxy-credentials) for what such a client
+needs.
+
+The token separates the processes of the box from a process outside it that finds the port. It
+doesn't separate the gateway-routed processes inside the box, which all hold it
+([the box is the credential boundary](./decisions.md#the-box-is-the-credential-boundary)). A process
+that can read the environment of a process of the box, or the arguments of the box's launcher, can
+read the token. On Linux, the launcher keeps those arguments for the whole run, and by default
+every local user can read them. So on Linux the token doesn't separate the box from another local
+user. It does separate the box from a process that reaches the port and can't read those arguments,
+such as a process in another container that shares the network namespace where the gateway listens.
+On macOS, the launcher holds those arguments at each start of a process of the box, until it starts
+the program. Another local user who lists the processes in that time can read the token. So on
+macOS too, the token doesn't separate the box from a local user who watches the process list.
+A server that gets the proxy URL as an argument holds the token in its arguments for as long as it
+runs, and another local user can read the arguments of a process.
+The check refuses a caller and permits nothing: policy still decides each request of a caller that
+passes.
 
 Each `box run` creates a new certificate authority in memory and writes only its certificate to
 `<box_dir>/trust/cert.pem`. Six variables point each common runtime at that file: `SSL_CERT_FILE`,
@@ -99,7 +131,10 @@ flowchart TD
    there, so the gateway never looks up a refused host.
 2. The gateway resolves the host once and pins the addresses it gets. It connects only to those
    addresses, so a DNS answer that changes later can't redirect the connection. An empty answer or a
-   resolver error fails the request.
+   resolver error fails the request with a 502. Policy permitted the host, so the failure is the
+   outcome of that permit: the history gets a `net:connect` response with no address and
+   `output.connected` false, and the decision record stays the permit, as for an address that
+   refuses the dial.
 3. Before it dials each pinned address, in order, the gateway decides `net:connect` again, with the
    address. A deny stops the request. The first permitted address that answers is the one the
    gateway uses, and it decides no later address.
@@ -148,6 +183,15 @@ Policy decides `http:request` for every request except a WebSocket handshake, wh
 the body size, and whether the request came inside a `CONNECT`. The gateway puts the path in one
 canonical form first. It decodes percent-escapes only for unreserved characters, leaving `%2F`
 encoded. It removes `.` and `..` segments and omits the query from the policy path.
+
+For a canonical path that servers split in more than one way, such as one with `//`, `%2F`, `%5C`,
+or `;`, the gateway checks whether credential selection, access to this destination, or a later
+history rule that reads the recorded path depends on the path. It returns HTTP 403 before credential
+edits if any of them requires a single interpretation. The policy check does not record a request.
+At admission, Box checks the installed policy again in case it changed during preparation,
+then records the usual decision. Host-wide access can preserve these forms. In log-only mode, only
+credential selection refuses such a path: Box lets the request through where policy depends on the
+path, and records the denial that an enforced policy makes.
 
 The forwarded request retains its query, including an explicitly empty `?`. This applies to plain
 HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `/report` remains
@@ -240,7 +284,12 @@ HTTP MCP `tools/list` keeps bounded capture for each page and the existing schem
 The gateway attaches the actual request's source identity and identifier to each captured page.
 The policy hook matches the response and keeps its catalog separate from other addresses and MCP
 sessions. See [separate HTTP catalog sources](mcp-discovery.md#separate-http-catalog-sources).
-The default 16 MiB cap still applies to requests and these catalog responses.
+The default 16 MiB cap still applies to these catalog responses, and to every request body the
+gateway reads whole. A `Content-Length` request body over the cap streams to the upstream instead,
+after policy judges its declared length, when nothing before the upstream reads it: no credential
+route matches the destination (a SigV4 route hashes the payload), no backend re-routes it, and it
+is not an MCP server's frame. A chunked body over the cap is refused, because its length is unknown
+when policy judges it.
 
 For an HTTP MCP `tools/call`, the gateway asks the server for an uncompressed reply, and copies the
 reply as it streams, after redaction, so policy history sees the bytes the workload saw. It hands the copy to the request's reply observer

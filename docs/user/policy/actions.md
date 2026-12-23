@@ -84,10 +84,10 @@ A rule spells an operation with the action's own prefix, as `Box::FsReadOperatio
 A value outside the action's set refuses to load. A value with another action's prefix loads, and
 the rule matches no request. Use the prefix from the action's row in the table.
 
-What `path` holds depends on the caller. From Strands Shell, `path` is the target with every
-symlink resolved. From Monty, `path` has `.` and `..` resolved and keeps a symlink as the script
-spelled it. Monty decides a path that goes through a symlink on that spelling and then refuses it,
-whatever the verdict.
+Strands Shell resolves symlinks before it reports the target in `path`. Monty, the hosted Python
+interpreter, removes `.` and `..` from the path. If the agent's configured home is a symlink,
+Monty uses the home directory Box resolved at startup. For other symlinks, policy sees the name
+the script used, and Monty refuses the file operation even if the rule permits it.
 
 A rename is three or four decisions: `fs:read` and `fs:move` on the source, `fs:move` on the
 destination, and `fs:delete` on the destination when it exists (`remove_dir` for a directory,
@@ -111,7 +111,7 @@ Each outbound call is two decisions, both of which must permit.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `host` | String | The destination host. |
+| `host` | String | The destination host as the client wrote it, in lowercase and without a final dot. To forbid an address, [use `ip4` and `ip6`](../policy.md#which-field-matches-what). |
 | `port` | Long | The destination port. |
 | `ip4?` | String | The IPv4 address the gateway connects to, as a dotted quad, such as `"203.0.113.7"`. Present for an IPv4 destination, and for an IPv6 destination that carries an IPv4 address in a wrapping Box recognises. |
 | `ip6?` | String | The IPv6 address the gateway connects to, as text, compressed and in lowercase, such as `"64:ff9b::cb00:7107"`. Present for every IPv6 destination, and absent for an IPv4 one. |
@@ -129,14 +129,15 @@ with `expected ipaddr but saw String`.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `host` | String | The destination host. |
+| `host` | String | The destination host, spelled as in `net:connect`. |
 | `port` | Long | The destination port. |
 | `method` | String | `GET`, `POST`, and so on. |
 | `path` | String | The URL path in canonical form, without the query. |
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
 
-A rule on `path` has caveats for repeated slashes and `%2F`.
+Where a decision depends on `path`, Box refuses a path that servers split in more than one way, such
+as one with `//`, `%2F`, or `;`.
 [Forbid one URL path on a host](../policy.md#forbid-one-url-path-on-a-host) lists them.
 
 `host.box.internal` is your machine's loopback, decided as `ip4 = "127.0.0.1"`; see
@@ -296,7 +297,7 @@ Each other action also carries one field for each of its options and operands, n
 
 | The option or operand | Type |
 |---|---|
-| An option with no `value` | Bool |
+| An option with no `value`, or with `value = "boolean"` | Bool |
 | An option with one value, or an operand `<name>` | String, and optional |
 | A `repeated` option, an option with `value = "many"`, or an operand `<name>...` | Set of String |
 
@@ -315,7 +316,7 @@ A `when temporal { … }` clause reads recorded events. The box records three ev
 | `A::error` | The operation did not happen | `requestId` and the `input` fields |
 
 `requestId` is a nonempty string that identifies one policy request within this box's history.
-Its recorded response or error carries the same identifier. Separate requests receive separate identifiers, even when their inputs are identical.
+Its recorded response or error carries the same identifier. A Shell write that writes a file records two responses under one identifier, `descriptor_issued` when it opens and how it ended when it closes, so a pairing on `requestId` matches it twice. Separate requests receive separate identifiers, even when their inputs are identical.
 Bind the same variable to `requestId` in two predicates to require events from the same request.
 Treat the identifier's spelling as opaque.
 Older events that lack this field remain in history, but cannot match a predicate that requires it.
@@ -331,27 +332,41 @@ calls as indeterminate outcomes. Each outcome uses the original call's request I
 
 To cap how many times the agent tries an action, count `A::request`, which also counts denied
 attempts. Use `A::response` when a later rule needs a recorded outcome. Partial or indeterminate
-outcomes also count; an MCP response does not establish tool success.
+outcomes also count; an MCP response does not establish tool success, and a `net:connect` response
+does not establish that the socket opened.
 
 What each caller records as a response:
 
 | Action | Response recorded | `output` |
 |---|---|---|
 | `fs:*` | When the operation ends. A `test -e`, `test -L`, or `test -r` in the Shell, or an `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, or `Path.is_symlink()` in Python, that got an answer is a response even when the answer is "no": for example, a missing file in an existing folder. A check of a path inside the reachable paths that can't be resolved, such as one under a missing folder or under a folder the operating system won't let Box search, is also a response, although the reachable paths check refuses it. This holds only when the path has no `.` or `..` component, crosses no symbolic link, and isn't in Box's own state. Any other check that Box itself refuses is an error: the reach floor refuses it, or a guard refuses it because a path changed during the check. | `result`, spelled `Box::FsResponseResult::"<value>"`: `completed`, `descriptor_issued`, or `indeterminate` |
-| `net:connect` | When the connect attempt ends | none |
+| `net:connect` | When the connect attempt ends, whether the socket opened or not. A permitted host that the gateway can't resolve records a response with no `ip4` or `ip6`, and its decision is the permit, not a denial | `connected`, a Bool: `false` only when the connect definitely failed, for example because the destination refused it or the host didn't resolve. `true` when the socket opened or may have opened. |
 | `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received |
 | `shell:exec`, `shell:spawn` | When the command ends | `status`: the exit status. When a signal ends the command, `status` is `128` plus the signal number. |
 | A tool grammar action, `Tool::<name>::Action::"<action>"` | When a program the Shell started ends | `status`, as on `shell:spawn` |
 | `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: when the call completes or ends indeterminately over stdio, or when the upstream response completes, fails, or reaches its deadline over HTTP | none |
 | A per-tool action, `<server>::Action::"<tool>"` | Beside each `mcp:call::response` for a `tools/call` that the per-tool action decided and allowed. Its `input` is the call's arguments, as its `::request` recorded them | `reply`, a string: `result`, `tool_error`, or `protocol_error` for the server's answer; `cancelled`; or `indeterminate` when the connection ended, when the reply only accepted an MCP task or asked for input (`resultType` other than `complete`), or when Box couldn't read an http reply in full (over 16 MiB, compressed, or cut off). `structured`, when the tool declares an `outputSchema` and the reply is a `result`: the reply's `structuredContent`, keeping only the fields the `outputSchema` declares, converted like `input`. An optional field that doesn't match its declared type is left out. Box records no `structured` when a required field doesn't match |
 
-In the Shell, a content write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it
-opens the file, and nothing when it finishes. A time change from `touch` records `completed`.
+In the Shell, a write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it opens its
+file, so a rule about a write to a path sees it before the write ends. When the file closes, the
+write records a second response: `completed` when every byte landed, or `indeterminate` when the
+write failed partway. A rule that counts content writes names
+`output.result: Box::FsResponseResult::"completed"`, so it counts each write once. Any `>`
+redirect onto a file records `completed`, even when it writes no bytes; a write to a device such as
+`/dev/null` records only its `descriptor_issued`. An append that writes nothing, such as
+the open by which `touch` creates a file, records only its `descriptor_issued`, and so does an open
+to read. A read-write open (`<>`) of a file outside every
+host folder records `descriptor_issued` too, and nothing when it closes. A time change from
+`touch` records `completed`.
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 
 An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
 `::error`. The load refuses a `when temporal` clause that names one, because it could never match.
+A connect outcome is always a response too, so Box never records `net:connect::error`, and the load
+refuses a clause that names it. A rule that counts `net:connect::response` counts every connect,
+including one that failed. Name `::response{ output.connected: true }` to read only a socket that
+opened, and `::response{ output.connected: false }` to read only a connect that failed.
 A `tools/call` to a tool that no per-tool action declares records only `mcp:call::response`.
 
 Each temporal operator carries a window of at most `24h`. A temporal predicate names exactly one
