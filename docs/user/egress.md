@@ -95,10 +95,10 @@ route whose server accepts any password, use a long one that does not occur in o
 
 With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
 because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
-`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, a space matches as
-`%20` or as `+`, and the form matches when it is encoded once more (`%2B` as `%252B`), as a server
+`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
+every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
 writes it when it puts the URL it received inside another URL. A credential made only of letters,
-digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway still looks for one spelling. For any
+digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway looks for one spelling. For any
 other, it looks for up to four, and keeps back the end of a streamed response, up to five times
 the credential's length instead of its length, until more bytes arrive or the response ends.
 
@@ -108,6 +108,7 @@ credential that a server:
 - encodes in only some places, or with a different set of bytes left as they are. For example,
   Java's `URLEncoder` writes `~` as `%7E` and leaves `*` as it is, and JavaScript's
   `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
+- writes some spaces as `%20` and others as `+`.
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.

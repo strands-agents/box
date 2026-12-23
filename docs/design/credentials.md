@@ -250,7 +250,7 @@ flowchart TD
    `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
    gateway replaces [each form the user page lists](../user/egress.md#placement). With
    `query_param`, it also replaces the percent-encoded form the request carried, with each hex
-   digit in either case, with a space as `%20` or `+`, and encoded once more. A credsd token
+   digit in either case, with every space as `%20` or every space as `+`, and encoded once more. A credsd token
    route is scanned the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key
    the request was signed with, which it keeps with the request until the response completes. In a
