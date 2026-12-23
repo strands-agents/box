@@ -2856,9 +2856,6 @@ fn stdio(
         options,
         held,
     } = local_env(fields, roles, expanded, &*sources, context)?;
-    if let Some(reason) = holds_credential(&env, &*sources, context.credentials) {
-        return Err(reason);
-    }
     if let Some(reason) = sets_credential(fields, context.credentials) {
         return Err(reason);
     }
