@@ -345,6 +345,20 @@ token is refused without asking the daemon. Box counts time on both the system c
 that a clock change can't move, and treats a token as expired when either clock says so. Once a
 route has an expiry, each replacement must include a valid future expiry.
 
+The gateway replaces the token with `[REDACTED]` in a response from the route's destinations. It
+also replaces each earlier token of the route, until 30 seconds past the expiry the daemon gave for
+that token on both clocks. This includes a response to a request that carried no placeholder on a
+route with `secret.required = false`, and a response that was still arriving when Box read a new
+token. For each token it looks for, the gateway keeps back the end of a streamed response until
+more bytes arrive or the response ends: the token's length less one byte, or up to five times its
+length with `query_param`. A long event stream is delayed by that much for each token. Box keeps
+every earlier token for its 30 seconds, and warns once with `B0602` when it keeps more than four
+for one credential, which happens only with tokens that live a few seconds.
+
+The gateway does not look for an earlier token after its 30 seconds. A server whose clock is more
+than 30 seconds behind the daemon's, or one that accepts a token past the expiry the daemon gave,
+can return that token unreplaced.
+
 This route sends a GitHub token from credsd to `github.com` for Git over HTTPS.
 
 ```toml

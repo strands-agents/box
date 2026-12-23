@@ -161,10 +161,14 @@ it expires, and only then refuses the request. Box waits longer after each faile
 to 10 seconds, so a failing daemon is not called on every request. Each response is
 scrubbed with the token its request carried, even after another request has refreshed it, and with
 each token Box replaced or let expire, until both the monotonic and the wall clock pass 30 seconds
-after that token's expiry, because the issuer can still accept it. Box keeps at most four replaced
-tokens. A response that is still arriving when Box reads a new token is scrubbed for the new one
-from its next chunk, and keeps scanning for each token added that way until it completes, so a
-response that stays open across many reads scans for more tokens. A response to a request that
+after that token's expiry, because the issuer can still accept it. Box drops none of them before
+that, and warns once for a credential, with `B0602`, when it keeps more than four. A response that
+is still arriving when Box reads a new token is scrubbed for the new one from its next chunk. At
+that read it also stops scanning for each token that is past its 30 seconds, except the token its
+own request carried, so a response that stays open scans for the tokens Box still keeps and not for
+every token it ever held. Each token scanned for holds back the end of a streamed response, by the
+token's length less one byte, or up to five times its length on a `query_param` route, until more
+bytes arrive or the response ends. A response to a request that
 carried no placeholder for an optional token route is scrubbed for the same tokens. Two
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
@@ -458,6 +462,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
 | A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
+| A copy of a credsd token is redacted from a response of its route while Box holds it, and until 30 seconds past the expiry the daemon gave for it | A token returned later than that: by an issuer whose clock is more than 30 seconds behind the daemon's, or by one that accepts a token past the expiry the daemon gave. A response from a destination outside the token's route. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
