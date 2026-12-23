@@ -24,17 +24,10 @@ pub struct ResponseRedactor {
 impl ResponseRedactor {
     /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next.
     pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
-        let forms = crate::legs::wire_forms(inject, secret.as_str());
-        // A `basic_auth` password or user name alone can be one letter, which most header names
-        // hold, so names are searched only for the whole pair and its base64 value.
-        let part_alone = matches!(inject, InjectMode::BasicAuth) && forms.len() == 3;
-        let mut nodes = Self::unlink(
-            Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form"),
-        );
-        if part_alone && let Some(last) = nodes.last_mut() {
-            last.in_names = false;
-        }
-        Self::link(nodes).expect("a credential always has its literal form")
+        let nodes = crate::legs::wire_forms(inject, secret.as_str())
+            .into_iter()
+            .map(|form| Self::for_form(form.text, false, form.in_names, None));
+        Self::link(nodes.collect()).expect("a credential always has its literal form")
     }
 
     /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
@@ -47,7 +40,7 @@ impl ResponseRedactor {
             .map(|form| (form, false))
             .chain(error_forms.into_iter().map(|form| (form, true)))
             .filter(|(form, _)| !form.is_empty())
-            .map(|(form, error_only)| Self::for_form(form, error_only, None));
+            .map(|(form, error_only)| Self::for_form(form, error_only, true, None));
         Self::link(tagged.collect())
     }
 
@@ -92,7 +85,12 @@ impl ResponseRedactor {
         })
     }
 
-    fn for_form(secret: Zeroizing<String>, error_only: bool, next: Option<Box<Self>>) -> Self {
+    fn for_form(
+        secret: Zeroizing<String>,
+        error_only: bool,
+        in_names: bool,
+        next: Option<Box<Self>>,
+    ) -> Self {
         let needle = secret.as_bytes();
         let mut fallback = Zeroizing::new(vec![0; needle.len()]);
         for index in 1..needle.len() {
@@ -111,7 +109,7 @@ impl ResponseRedactor {
             fallback,
             matched: 0,
             error_only,
-            in_names: true,
+            in_names,
             next,
         }
     }
@@ -128,20 +126,19 @@ impl ResponseRedactor {
     }
 
     /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
-    /// ASCII case as header names do; a `basic_auth` password or user name alone is not searched.
+    /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not a
+    /// `basic_auth` password or user name alone.
     pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
-        // Compare in place, so no case-folded copy of a secret is made.
+        // Compare in place, so no case-folded copy of a credential is made. A form is never empty.
         let mut name_forms = redactors.iter().flat_map(|redactor| {
             std::iter::successors(Some(redactor), |node| node.next.as_deref())
                 .filter(|node| node.in_names)
                 .map(|node| node.secret.as_str())
         });
         name_forms.any(|form| {
-            !form.is_empty()
-                && name
-                    .as_bytes()
-                    .windows(form.len())
-                    .any(|window| window.eq_ignore_ascii_case(form.as_bytes()))
+            name.as_bytes()
+                .windows(form.len())
+                .any(|window| window.eq_ignore_ascii_case(form.as_bytes()))
         })
     }
 
@@ -553,16 +550,35 @@ mod tests {
                 "{name}"
             );
         }
-        // `bGl2ZS1rZXktMDEyMzQ1Njc4OTpY` is the base64 value of the pair.
-        assert!(ResponseRedactor::finds_in_header_name(
-            &redactors,
-            "x-bgl2zs1rzxktmdeymzq1njc4otpy"
-        ));
+        // The whole pair, and `bGl2ZS1rZXktMDEyMzQ1Njc4OTpY`, its base64 value.
+        for name in ["LIVE-KEY-0123456789:x", "x-bgl2zs1rzxktmdeymzq1njc4otpy"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
         // The value scrub still masks the password alone.
         assert_eq!(
             ResponseRedactor::redact_header_all(&redactors, "X").as_deref(),
             Some("[REDACTED]")
         );
+    }
+
+    /// A name is searched for the error-only forms whatever the status, so the search runs on the
+    /// scrubber before `for_status` drops them.
+    #[test]
+    fn a_header_name_is_searched_for_the_error_only_forms_too() {
+        let redactors =
+            [ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap()];
+        for name in ["x-text", "x-HEXED"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors, "x-hexe"
+        ));
     }
 
     #[test]

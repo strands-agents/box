@@ -335,20 +335,38 @@ pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut 
     }
 }
 
+/// One wire form of a credential, and whether a response header name is searched for it.
+pub(crate) struct WireForm {
+    pub(crate) text: Zeroizing<String>,
+    /// False for a form that can be one letter, which most header names hold; header values and
+    /// bodies are still scanned for it.
+    pub(crate) in_names: bool,
+}
+
+impl WireForm {
+    fn new(text: &str, in_names: bool) -> Self {
+        Self {
+            text: Zeroizing::new(text.to_owned()),
+            in_names,
+        }
+    }
+}
+
 /// List each wire form of `secret` under `inject`, in the order a response scrub scans them.
-pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<String>> {
+pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<WireForm> {
     let mut forms = Vec::with_capacity(3);
-    forms.push(Zeroizing::new(secret.to_owned()));
+    forms.push(WireForm::new(secret, true));
     if matches!(inject, InjectMode::BasicAuth) {
-        forms.push(Zeroizing::new(BASE64.encode(secret.as_bytes())));
+        forms.push(WireForm::new(&BASE64.encode(secret.as_bytes()), true));
         // The password goes last: a short one can sit inside the base64 text, and redacting it
         // first would break that match and leave the rest of the base64 readable. With an empty
         // password the user name is the only secret part, so it takes that place. Only this form
         // can be empty, since `Secret` refuses an empty value, and an empty one is not pushed.
+        // It can be one letter, so header names are not searched for it.
         if let Some((user, password)) = secret.split_once(':') {
             let last = if password.is_empty() { user } else { password };
             if !last.is_empty() {
-                forms.push(Zeroizing::new(last.to_owned()));
+                forms.push(WireForm::new(last, false));
             }
         }
     }

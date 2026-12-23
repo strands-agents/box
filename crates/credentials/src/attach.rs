@@ -199,7 +199,7 @@ impl Redactions {
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
         for form in &forms {
             let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-            if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
+            if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
                 body = Some(Zeroizing::new(redacted));
             }
         }
@@ -208,7 +208,7 @@ impl Redactions {
             .headers
             .iter()
             .filter_map(|(name, value)| {
-                let redacted = mask_in_str(value, forms.iter().map(|form| form.as_str()))?;
+                let redacted = mask_in_str(value, forms.iter().map(|form| form.text.as_str()))?;
                 Some((name.clone(), redacted))
             })
             .collect();
