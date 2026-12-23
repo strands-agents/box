@@ -80,7 +80,9 @@ another compiler on macOS, set those names in `[tool.cargo.env]` in your profile
 ## Limitations
 
 The agent can write `.cargo/config.toml` in your project, and `cargo` on your machine runs what it
-says. Check that file before you run `cargo` outside the box.
+says. Check that file before you run `cargo` outside the box. The agent can write `target` too, and
+`cargo` on your machine can run what was built there without building it again, so delete the
+`target` folder first if you don't trust the run.
 
 A `build.rs` or a proc macro can change cargo's `CARGO_HOME` in storage, and every project of the
 profile then builds with what it changed. The agent cannot run a program that `cargo install` puts
