@@ -1225,6 +1225,9 @@ mod tests {
     /// asks for them.
     const CHILD_LATER_CONFIG: &str = "BOX_TEST_LATER_CONFIG";
 
+    /// The first `PATH` folder of [`Scene::ask_then_resolve`], which the child leaves out for helpers.
+    const LEFT_OUT: &str = "left-out";
+
     /// Runs in the child of [`Scene::child`] alone, and prints what its reference resolved to.
     #[test]
     fn child_resolves_one_reference() {
@@ -1235,9 +1238,17 @@ mod tests {
         let timeout = Duration::from_secs(timeout.parse().expect("a number of seconds"));
         if let Ok(later) = std::env::var(CHILD_LATER_CONFIG) {
             let reference = crate::Locator::parse_uri(&format!("aws://{profile}"));
+            let path = std::env::var_os("PATH").expect("the scene sets a PATH");
+            let (left_out, folders): (Vec<_>, Vec<_>) =
+                std::env::split_paths(&path).partition(|folder| folder.ends_with(LEFT_OUT));
+            let left_out: Vec<_> = left_out
+                .into_iter()
+                .map(|folder| (folder, "the test says so".to_string()))
+                .collect();
             println!(
                 "files: {};",
-                match crate::aws_helper_files(&reference.expect("a reference")) {
+                match crate::aws_helper_files(&reference.expect("a reference"), &folders, &left_out)
+                {
                     Ok(None) => "none".to_string(),
                     Ok(Some((profile, files))) => format!("{profile} {files:?}"),
                     Err(error) => format!("refused {error}"),
@@ -1307,7 +1318,8 @@ mod tests {
 
         /// The files that `profile` names under `config`, then what it resolves to under `later`.
         fn ask_then_resolve(&self, config: &str, later: &str, profile: &str) -> (String, String) {
-            let path = format!("{}/tools:/usr/bin:/bin", self.root.display());
+            let root = self.root.display();
+            let path = format!("{root}/{LEFT_OUT}:{root}/tools:/usr/bin:/bin");
             let printed = self.child(config, profile, &path, &[(CHILD_LATER_CONFIG, later)]);
             let of = |label| Self::printed(&printed, label);
             (of("files: "), of("result: "))
@@ -1549,6 +1561,30 @@ mod tests {
         let unread = "[default]\ncredential_process = $(echo helper)\n";
         let (files, _) = scene.ask_then_resolve(unread, unread, "");
         assert!(files.starts_with("refused ") && files.contains("full path of the script"));
+    }
+
+    /// A helper finds a program by name in the folders that the caller gives alone, and a name that
+    /// only a folder it leaves out holds is an error that says why.
+    #[test]
+    fn a_helper_finds_no_program_in_a_folder_that_the_caller_leaves_out() {
+        let scene = Scene::new("left-out");
+        scene.helper("left-out/helper", "PLANTED");
+        scene.helper("tools/helper", "KEPT");
+        let config = "[default]\ncredential_process = helper\n";
+        let (files, resolved) = scene.ask_then_resolve(config, config, "");
+        let root = scene.root.display();
+        assert_eq!(files, format!("default [\"{root}/tools/helper\"]"));
+        assert!(resolved.starts_with("resolved KEPT "), "{resolved}");
+        for line in ["another --json", "exec another", "sh -c 'another | cat'"] {
+            scene.helper("left-out/another", "PLANTED");
+            let config = format!("[default]\ncredential_process = {line}\n");
+            let (files, _) = scene.ask_then_resolve(&config, &config, "");
+            let named = format!("names \"another\", which only {root}/left-out holds");
+            assert!(
+                files.contains(&named) && files.contains("because the test says so"),
+                "{line}: {files}"
+            );
+        }
     }
 
     /// Once the files of a helper were asked for, a helper that the config gains or changes later does

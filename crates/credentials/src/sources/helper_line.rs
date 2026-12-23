@@ -4,6 +4,7 @@
 //! |---|---|
 //! | Split the line into words, with quotes and variables read | [`words`] |
 //! | Find the file that each word can name | [`named_files`] |
+//! | Find a name that the search path holds only in a folder that is left out | [`found_only_in`] |
 
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
@@ -15,18 +16,10 @@ use std::str::Chars;
 /// A word that is no program, such as `--profile`, adds a file only when a folder of `search_path`
 /// holds that name.
 pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let is_full_path = |word: &&String| word.starts_with('/') || word.starts_with("~/");
-    let mut named = words(line)?;
-    // `sh -c` reads such a word as a line of its own
-    let nested = named
-        .iter()
-        .filter(|word| word.contains(char::is_whitespace));
-    let nested: Vec<String> = nested.filter_map(|line| words(line)).flatten().collect();
-    named.retain(|word| is_full_path(&word) || !word.contains(char::is_whitespace));
-    named.extend(nested);
+    let named = nested_words(line)?;
     let mut files = Vec::new();
     // `--config=/a/file` and `NAME=/a/file` name a file after the `=`, which a full path can hold too
-    let full_paths = named.iter().filter(is_full_path);
+    let full_paths = named.iter().filter(|word| is_full_path(word));
     let parts = named.iter().flat_map(|word| word.split('='));
     for name in full_paths.map(String::as_str).chain(parts) {
         if let Some(below) = name.strip_prefix("~/") {
@@ -43,6 +36,40 @@ pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<Pat
     files.sort();
     files.dedup();
     Some(files)
+}
+
+/// The first word of `line` that names a file in no folder of `search_path`, and in one of `left_out`,
+/// with that folder and the reason beside it.
+pub(super) fn found_only_in<'a>(
+    line: &str,
+    search_path: &[PathBuf],
+    left_out: &'a [(PathBuf, String)],
+) -> Option<(String, &'a (PathBuf, String))> {
+    let holds = |folder: &Path, name: &str| folder.join(name).is_file();
+    nested_words(line)?
+        .into_iter()
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .filter(|name| !search_path.iter().any(|folder| holds(folder, name)))
+        .find_map(|name| {
+            let found = left_out.iter().find(|(folder, _)| holds(folder, &name))?;
+            Some((name, found))
+        })
+}
+
+/// The [`words`] of `line`, with those of each word that `sh -c` reads as a line of its own.
+fn nested_words(line: &str) -> Option<Vec<String>> {
+    let mut named = words(line)?;
+    let nested = named
+        .iter()
+        .filter(|word| word.contains(char::is_whitespace));
+    let nested: Vec<String> = nested.filter_map(|line| words(line)).flatten().collect();
+    named.retain(|word| is_full_path(word) || !word.contains(char::is_whitespace));
+    named.extend(nested);
+    Some(named)
+}
+
+fn is_full_path(word: &str) -> bool {
+    word.starts_with('/') || word.starts_with("~/")
 }
 
 /// The words of the shell line `line`, or `None` when it holds a command substitution, a `${…}` form

@@ -579,7 +579,7 @@ async fn hosted(
         .ok_or(ConfigError::EmptyWorkload)?;
     let home = agent_home(&agent)?;
     let mut commands = ConfiguredCommands::load(&locked.record)?;
-    commands.add_aws_helpers(&locked.aws_helpers);
+    commands.add_aws_helpers(&locked.aws_helpers)?;
     let commands = Arc::new(commands);
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
@@ -791,17 +791,17 @@ struct SettledTools {
     left_out: Result<Vec<crate::run::commands::LeftOut>, BoxError>,
 }
 
-/// The tools that one run of `stored` keeps, and the secret sources that `check` gives for the
-/// record with those tools alone.
-fn settle_tools(
+/// The tools that one run of `stored` keeps, and what `check` gives for the record with those tools
+/// alone.
+fn settle_tools<T>(
     stored: &Record,
-    check: impl FnOnce(&Record) -> Result<SecretSources, BoxError>,
-) -> Result<(SettledTools, SecretSources), BoxError> {
+    check: impl FnOnce(&Record) -> Result<T, BoxError>,
+) -> Result<(SettledTools, T), BoxError> {
     let mut record = stored.clone();
     // A refusal of this choice removes no tool, so the check then judges each table as written.
     let left_out = crate::run::commands::leave_out_absent(&mut record);
-    let secrets = check(&record)?;
-    Ok((SettledTools { record, left_out }, secrets))
+    let checked = check(&record)?;
+    Ok((SettledTools { record, left_out }, checked))
 }
 
 /// Lock the box directory of `contract`, check its secret sources, commit its record, and on its
@@ -828,8 +828,6 @@ fn prepare_contract(
     let request = contract.into_request(&root)?;
     let existed = root.is_configured();
     request.verify_sources()?;
-    // Before the first secret is read, so no helper starts before its files are judged.
-    let aws_helpers = AwsHelpers::read(&request.record)?;
     // The one check of the declared sources: each program file, each table that lets a workload
     // go around a source, and one line for each source. Only the value that it returns reads a
     // secret, and only through its two read steps: it gives no backend to this module. It starts
@@ -837,15 +835,18 @@ fn prepare_contract(
     // refusal stores nothing in a new box directory, as a refusal of the configuration does. The
     // tools that this run leaves out are chosen first, once, so the check judges each table that
     // this run starts and no other. The `left out` lines and a refusal of that choice come after
-    // the record is stored.
-    let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
-        SecretSources::check(
-            record,
-            &aws_helpers,
-            &request.sources,
-            ::diagnostics::stderr(),
-        )
-    })?;
+    // the record is stored. The AWS helpers come first, so none starts before its files are judged.
+    let (SettledTools { record, left_out }, (aws_helpers, secrets)) =
+        settle_tools(&request.record, |record| {
+            let aws_helpers = AwsHelpers::read(record, &request.sources)?;
+            let secrets = SecretSources::check(
+                record,
+                &aws_helpers,
+                &request.sources,
+                ::diagnostics::stderr(),
+            )?;
+            Ok((aws_helpers, secrets))
+        })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
     let operator = crate::record::config::policy_operator()?;

@@ -417,13 +417,22 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 - The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
   with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
   `./bin/helper` or `--config ./helper.toml` is not found.
-- The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
-  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
-  full path.
-- No process of the box can write a file that the `credential_process` line names, or a link on the way
-  to one: the helper, and a script, a settings file, or another file in its arguments. When a write
-  grant reaches one, `box run` stops before the helper runs. To keep the grant, list an existing folder
-  that holds the file in `deny_write` of the same table. The Shell and Monty can't change such a file
+- The helper, and each program that it starts by name, comes from the folders in the `PATH` of
+  `box run`, or from `/usr/bin:/bin` when none is left. Box decides when it starts which folders the
+  helper gets. It leaves out each entry that:
+  - is not a full path,
+  - doesn't exist, or
+  - a process of the box can write: a write grant of any table lies in the folder, holds it, or holds a
+    link on the way to it. `deny_write` and `deny` don't change that.
+- So when the project's `.venv` is active and the agent can write the project, the box starts, and the
+  helper comes from the next folder that has it. When only a folder that a process can write has it,
+  `box run` stops, and the message names that folder. The Shell and Monty can't change a folder that is
+  left, whatever policy permits.
+- No process of the box can write a file that the `credential_process` line names: the helper, and a
+  script, a settings file, or another file in its arguments. The same holds for the interpreter in the
+  `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
+  write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
+  keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
   either, whatever policy permits.
 - Box follows `source_profile` from the profile that `aws://` names to the helper that runs. It reads
   quotes, `~/`, `$NAME`, and `${NAME}` in the line as the shell does. When the line holds a command
@@ -431,13 +440,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   tell which files it names, and `box run` stops. Put such a line in a script, and write the full path
   of the script in the profile.
 - Box doesn't check a folder that the line names, or a file that only the helper itself knows, such as
-  a module that it loads. Keep those where no process of the box can write too.
-- When the profile names a helper, no process of the box can write a folder on that `PATH`. When a write
-  grant reaches one, such as the `.venv/bin` of an active virtual environment in the project, `box run`
-  stops before the helper runs. To keep the grant, list all of `.venv` in
-  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
-  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
-  folder on that `PATH` either, whatever policy permits.
+  a module that it loads or a program that it starts through a link. It also doesn't know what another
+  box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
   box again. Until then, a request keeps the last credentials that are still valid, or fails.
@@ -665,7 +669,8 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
-| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. The folder must exist when the box starts, and no process of the box can have a write grant there. |
+| `the credential_process of profile "<profile>" names "<name>", which only <folder> holds` | A process of the box can write that folder, so Box leaves it out of the `PATH` of the helper. Install the helper in another folder of `PATH`, or remove the write grant that the message names. |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |

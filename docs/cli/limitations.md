@@ -65,7 +65,7 @@ native filesystem policy will change.
 `~/.local/bin` and its own install folders, and its own rules keep the box's shell out of them.
 But it doesn't check the rules in your policy. A rule that permits writes across your home lets
 the shell change the rest of it, such as an agent's settings, with no warning. That includes another
-folder on your `PATH`, unless the box signs with `aws://` or starts an MCP server. Keep write rules
+folder on your `PATH`, unless the box starts an MCP server. Keep write rules
 to the folders the agent needs, or add a `forbid` beside a broad
 one ([Keep write rules narrow](policies.md#keep-write-rules-narrow)).
 

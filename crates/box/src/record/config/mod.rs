@@ -50,7 +50,6 @@ use policy::{Policy, PolicyEngine, ToolGrammars};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
-use crate::run::aws_helpers::AwsHelpers;
 use crate::run::contain::boundary::RuntimeReach;
 
 #[cfg(test)]
@@ -211,9 +210,6 @@ pub(crate) struct ProcessTables {
     pub(crate) policy: Option<PathBuf>,
     /// Whether the configuration declares a stdio MCP server.
     pub(crate) declares_stdio_mcp: bool,
-    /// Each table whose AWS profile can name a `credential_process` helper: each table that names an
-    /// `aws://` secret, until [`knowing_aws_helpers`](Self::knowing_aws_helpers) leaves out the others.
-    pub(crate) aws_tables: Vec<String>,
     /// Each path that a secret source of the configuration keeps from each workload.
     pub(crate) source_paths: Vec<ProtectedPath>,
 }
@@ -225,7 +221,6 @@ impl ProcessTables {
         contained_mcp: &'a BTreeMap<String, ContainedMcp>,
         policy: Option<PathBuf>,
         declares_stdio_mcp: bool,
-        aws_tables: Vec<String>,
         secret_source: &BTreeMap<String, SecretSourceEntry>,
     ) -> Self {
         let agent = agent
@@ -249,15 +244,8 @@ impl ProcessTables {
                 .collect(),
             policy,
             declares_stdio_mcp,
-            aws_tables,
             source_paths: secret_source::protected_paths(secret_source),
         }
-    }
-
-    /// These tables, where only a table of `helpers` finds a `credential_process` helper on `PATH`.
-    pub(crate) fn knowing_aws_helpers(mut self, helpers: &AwsHelpers) -> Self {
-        self.aws_tables = helpers.iter().map(|helper| helper.table.clone()).collect();
-        self
     }
 }
 
@@ -274,8 +262,6 @@ pub(crate) fn read_secret_sources(
         &contained,
         file.policy_path(path),
         !contained.is_empty(),
-        // schema discovery refuses an `aws://` secret
-        Vec::new(),
         &file.secret_source,
     );
     Ok((file.secret_source, tables))
@@ -1555,10 +1541,6 @@ impl Record {
             &self.contained_mcp,
             self.policy.clone(),
             self.declares_stdio_mcp(),
-            self.aws_references()
-                .into_iter()
-                .map(|(table, _)| table)
-                .collect(),
             &self.secret_source,
         )
     }
@@ -5022,7 +5004,10 @@ env = {}
              auth.ref = \"aws://\"\nauth.aws.service = \"sts\"\nauth.aws.region = \"us-east-1\"\n";
         const TARGET: &str = "[telemetry.t]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
              log_group = \"g\"\nlog_stream = \"s\"\n";
-        let signs = |body: &str| pinned_record(body).process_tables().aws_tables;
+        let signs = |body: &str| -> Vec<String> {
+            let references = pinned_record(body).aws_references().into_iter();
+            references.map(|(table, _)| table).collect()
+        };
         for (body, table) in [
             (format!("{ROUTE}secret.ref = \"aws://\"\n"), "[egress.r]"),
             (format!("{ROUTE}[[egress{BACKEND}"), "[egress.r]"),

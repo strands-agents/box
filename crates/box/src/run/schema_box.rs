@@ -51,7 +51,7 @@ impl SchemaBox {
         let mut record = request.record;
         leave_out_absent(&mut record)?;
         let mut commands = ConfiguredCommands::load(&record)?;
-        commands.add_aws_helpers(&AwsHelpers::read(&record)?);
+        commands.add_aws_helpers(&AwsHelpers::read(&record, &request.sources)?)?;
         let approved = ApprovedReach::judge_with(&record, &request.sources, Arc::new(commands))?;
         if let Some(declared) = &declared {
             refuse_box_state(&approved, declared)?;

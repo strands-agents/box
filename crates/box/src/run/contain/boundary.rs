@@ -88,9 +88,7 @@ impl ApprovedReach {
             std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?);
         // The tables that the early check of a secret source program judges, so no table reaches
         // one judgement and not the other.
-        let judged = stored
-            .process_tables()
-            .knowing_aws_helpers(commands.aws_helpers());
+        let judged = stored.process_tables();
         let mut hosted_mount_roots = Vec::new();
         let tables = judged
             .tables
@@ -207,26 +205,14 @@ pub(crate) fn judge_lists(
     Ok(filesystem::direct_grants(&spec.filesystem, &context)?)
 }
 
-/// The operator's `PATH`, when the configuration of `tables` finds a program there: a stdio MCP
-/// server's, or a `credential_process` helper's, which runs outside containment.
+/// The operator's `PATH`, when the configuration of `tables` finds the program of a stdio MCP server
+/// there.
 pub(crate) fn search_path(tables: &ProcessTables) -> SearchPath {
-    let mut programs = Vec::new();
-    if tables.declares_stdio_mcp {
-        programs.push("the program of an MCP server".to_string());
-    }
-    if !tables.aws_tables.is_empty() {
-        programs.push(format!(
-            "the `credential_process` helper of an AWS profile that {} uses",
-            tables.aws_tables.join(", ")
-        ));
-    }
-    if programs.is_empty() {
+    if !tables.declares_stdio_mcp {
         return SearchPath::default();
     }
-    SearchPath {
-        programs: programs.join(", and "),
-        ..places_of(&std::env::var_os("PATH").unwrap_or_default())
-    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    places_of(std::env::split_paths(&path).filter(|entry| entry.is_absolute()))
 }
 
 /// The host trust the egress gateway reads this run, judged once for every table and interpreter.
@@ -388,10 +374,10 @@ pub(crate) struct Boundary {
     ingress: Vec<(std::net::SocketAddr, u16)>,
 }
 
-/// The places that decide which program a bare name finds in the absolute directories of `path`.
-fn places_of(path: &OsStr) -> SearchPath {
+/// The places that decide which program a bare name finds in the full paths `folders`.
+pub(crate) fn places_of(folders: impl IntoIterator<Item = PathBuf>) -> SearchPath {
     let mut places = SearchPath::default();
-    for entry in std::env::split_paths(path).filter(|entry| entry.is_absolute()) {
+    for entry in folders {
         let (end, way) = crate::record::layout::end_and_way(&entry);
         places.directories.push(end);
         places.names.extend(way);
@@ -5663,9 +5649,8 @@ write = ["/Users/example/box-demo/aws-tmp"]
                 "tools/bin",
             ),
         ] {
-            let path = format!("relative:{}", root.join(entry).display());
             let expected: Vec<_> = names.iter().map(|name| root.join(name)).collect();
-            let mut places = places_of(OsStr::new(&path));
+            let mut places = places_of([root.join(entry)]);
             // a link loop repeats its link
             places.names.dedup();
             assert_eq!(places.names, expected, "{entry}");

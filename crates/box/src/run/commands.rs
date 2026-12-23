@@ -32,6 +32,8 @@ pub(crate) struct ConfiguredCommands {
     /// The program of each stdio `[mcp.<name>]` table, and the files of each AWS helper.
     on_demand: Vec<OnDemand>,
     aws_helpers: AwsHelpers,
+    /// Each file of an AWS helper that has more than one name.
+    linked_helper_files: Vec<ConfiguredCommand>,
 }
 
 /// What starts on demand, so a run does not pin its file.
@@ -182,14 +184,29 @@ impl ConfiguredCommands {
             sources,
             on_demand,
             aws_helpers: AwsHelpers::default(),
+            linked_helper_files: Vec::new(),
         })
     }
 
-    /// Protect each file that a helper of `helpers` names too.
-    pub(crate) fn add_aws_helpers(&mut self, helpers: &AwsHelpers) {
-        let started = helpers.iter().map(OnDemand::aws_helper);
-        self.on_demand.extend(started);
+    /// Protect each file of `helpers` too, under each of its names.
+    pub(crate) fn add_aws_helpers(&mut self, helpers: &AwsHelpers) -> Result<(), BoxError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        for helper in helpers.iter() {
+            self.on_demand.push(OnDemand::aws_helper(helper));
+            for file in &helper.files {
+                let Ok(path) = file.canonicalize() else {
+                    continue;
+                };
+                if path.metadata().is_ok_and(|metadata| metadata.nlink() > 1) {
+                    let table = helper.table.clone();
+                    let file = ConfiguredCommand::open(table, path.clone(), path, Vec::new())?;
+                    self.linked_helper_files.push(file);
+                }
+            }
+        }
         self.aws_helpers = helpers.clone();
+        Ok(())
     }
 
     pub(crate) fn aws_helpers(&self) -> &AwsHelpers {
@@ -241,9 +258,9 @@ impl ConfiguredCommands {
         self.sources.get(scheme)
     }
 
-    /// Whether this value holds the program of a secret source.
-    pub(crate) fn has_sources(&self) -> bool {
-        !self.sources.is_empty()
+    /// Whether this value holds a program that runs outside every sandbox.
+    pub(crate) fn run_outside(&self) -> bool {
+        !self.sources.is_empty() || self.aws_helpers.iter().next().is_some()
     }
 
     /// Each program that no write grant may hold: of a tool, and of a secret source.
@@ -400,13 +417,17 @@ impl ConfiguredCommands {
                     .into());
                 }
             }
-            // `deny_write` and `deny` keep what starts on demand, and no tool or source
             let kept = kept_trees(&reach.refusals, &reach.write_protections);
             for started in &self.on_demand {
+                // `deny_write` and `deny` keep only what runs in a sandbox
+                let kept = match started.starter {
+                    Starter::Server { .. } => kept.as_slice(),
+                    Starter::AwsHelper { .. } => &[],
+                };
                 let changes = |place: &&PathBuf| match grant.scope {
                     // by identity, because the file can be a second name of the program
                     Scope::File => lies_within(place, &grant.resolved),
-                    Scope::Root | Scope::Dir => grant.can_replace(place, &kept),
+                    Scope::Root | Scope::Dir => grant.can_replace(place, kept),
                 };
                 let Some(place) = started.places.iter().find(changes) else {
                     continue;
@@ -455,6 +476,8 @@ impl ConfiguredCommands {
     fn mutable_aliases(&self, target: &Path) -> Vec<(u64, u64)> {
         let directory = std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir());
         self.protected()
+            .map(Arc::as_ref)
+            .chain(&self.linked_helper_files)
             .filter(|command| {
                 command.needs_alias_scan && (!directory || !command.every_name_beside(target))
             })
@@ -507,8 +530,8 @@ impl Starter {
             Self::AwsHelper { table, profile } => format!(
                 "this write grant can change a file that the `credential_process` helper of AWS \
                  profile {profile:?} names, at {place}, and {table} runs that helper outside every \
-                 sandbox. Keep each file that the helper names, and each link on the way to it, \
-                 outside every process's write grants{or_keep}"
+                 sandbox. Keep each file that the helper names, each interpreter in a `#!` line, \
+                 and each link on the way to one, outside every process's write grants"
             ),
         }
     }
@@ -534,7 +557,27 @@ impl ConfiguredCommand {
         search_path: &std::ffi::OsStr,
     ) -> Result<Self, BoxError> {
         let resolved = super::contain::executable::resolve(program, search_path)?;
-        let path = resolved.granted_path().to_path_buf();
+        let invoked = resolved.invoked().to_path_buf();
+        let mut routes = vec![invoked.clone()];
+        let authored = Path::new(program);
+        if authored.is_absolute() && !routes.iter().any(|route| route == authored) {
+            routes.push(authored.to_path_buf());
+        }
+        Self::open(
+            table,
+            resolved.granted_path().to_path_buf(),
+            invoked,
+            routes,
+        )
+    }
+
+    /// Open and check the regular file at `path`, which each of `routes` leads to.
+    fn open(
+        table: String,
+        path: PathBuf,
+        invoked: PathBuf,
+        routes: Vec<PathBuf>,
+    ) -> Result<Self, BoxError> {
         let opened = open_without_following(&path)
             .map_err(|error| refusal(&table, &path, &format!("cannot be opened: {error}")))?;
         let metadata = opened
@@ -556,12 +599,6 @@ impl ConfiguredCommand {
                     loaded.links
                 ),
             ));
-        }
-        let invoked = resolved.invoked().to_path_buf();
-        let mut routes = vec![invoked.clone()];
-        let authored = Path::new(program);
-        if authored.is_absolute() && !routes.iter().any(|route| route == authored) {
-            routes.push(authored.to_path_buf());
         }
         let command = Self {
             table,

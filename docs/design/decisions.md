@@ -2790,8 +2790,9 @@ residual now covers a named profile as well as the bare form. The bare form also
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
 the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
 operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
-`credential_process` line names, and over a folder on the operator's `PATH`, where a bare name finds that
-program. It starts no helper that the configuration gained after the box started.
+`credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
+that no process of the box can write. Box starts no helper that the configuration gained after the box
+started.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom

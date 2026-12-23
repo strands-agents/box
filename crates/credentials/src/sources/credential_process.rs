@@ -2,12 +2,12 @@
 //!
 //! | Step | Owner |
 //! |---|---|
-//! | Name the files of a profile's helper, which the caller keeps from every workload | [`aws_helper_files`] |
+//! | Name the files of a profile's helper, and keep the folders where it finds programs | [`aws_helper_files`] |
 //! | Put a Box provider where the SDK would run a profile's helper | [`profile_provider`] |
 //! | Run the helper under `/bin/sh` from `/`, with its time and output bounded | [`Helper::credentials`] |
 //! | Read the credentials that the helper printed | [`read`] |
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::aws::AwsSource;
 use super::command::{Bounds, ChildVariable, FIXED_PATH, STDOUT_LIMIT, run};
-use super::helper_line::named_files;
+use super::helper_line::{found_only_in, named_files};
 use crate::{CredentialError, Locator};
 
 /// The shell that reads a `credential_process` value, as every AWS SDK has one read it.
@@ -43,24 +43,29 @@ const READ_FIRST: [&str; 8] = [
     "login_session",
 ];
 
-/// Each profile and `credential_process` line that [`aws_helper_files`] answered for, or `None`
-/// before its first call, when every helper may run.
-static ANSWERED: Mutex<Option<BTreeSet<(String, String)>>> = Mutex::new(None);
+/// The `PATH` of each helper that [`aws_helper_files`] answered for, by its profile and its line, or
+/// `None` before the first call, when every helper may run with the operator's own.
+static ANSWERED: Mutex<Option<BTreeMap<(String, String), OsString>>> = Mutex::new(None);
 
 /// The AWS profile whose `credential_process` helper gives the `aws://` reference its credentials,
 /// with each file that the helper's line names, or `None` when no helper does.
 ///
-/// From the first call on, this process runs a helper only when a call answered for it, so a helper
-/// that the AWS configuration gains later does not start.
-pub fn aws_helper_files(reference: &Locator) -> crate::Result<Option<(String, Vec<PathBuf>)>> {
+/// The helper finds a program by name in `folders` alone, and an error about a name that only a folder
+/// of `left_out` holds gives the reason beside that folder. From the first call on, this process runs
+/// a helper only when a call answered for it, so a helper that the AWS configuration gains later does
+/// not start.
+pub fn aws_helper_files(
+    reference: &Locator,
+    folders: &[PathBuf],
+    left_out: &[(PathBuf, String)],
+) -> crate::Result<Option<(String, Vec<PathBuf>)>> {
     let profile = AwsSource::parse_profile(reference)?;
     let mut answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
     let answered = answered.get_or_insert_default();
     let Some((profile, line)) = read_helper(profile.as_deref())? else {
         return Ok(None);
     };
-    let folders: Vec<_> = std::env::split_paths(&search_path()).collect();
-    let files = named_files(&line, &folders).ok_or_else(|| {
+    let files = named_files(&line, folders).ok_or_else(|| {
         CredentialError::Credential(format!(
             "Box can't tell which files the credential_process of profile {profile:?} runs, \
              because its line holds a command substitution, a file pattern such as `*` or \
@@ -68,7 +73,15 @@ pub fn aws_helper_files(reference: &Locator) -> crate::Result<Option<(String, Ve
              path of the script there"
         ))
     })?;
-    answered.insert((profile.clone(), line));
+    if let Some((name, (folder, reason))) = found_only_in(&line, folders, left_out) {
+        return Err(CredentialError::Credential(format!(
+            "the credential_process of profile {profile:?} names {name:?}, which only {} holds. Box \
+             leaves that folder out of the `PATH` of the helper, because {reason}. Install {name:?} \
+             in a folder of `PATH` that no process of the box can write",
+            folder.display()
+        )));
+    }
+    answered.insert((profile.clone(), line), joined(folders));
     Ok(Some((profile, files)))
 }
 
@@ -191,11 +204,16 @@ struct Helper {
 }
 
 impl Helper {
-    /// Whether no caller asked for the files of helpers, or one was answered for this helper.
-    fn may_run(&self) -> bool {
+    /// The `PATH` that this helper runs with, or `None` when callers asked for the files of helpers
+    /// and not for the ones of this helper.
+    fn search_path(&self) -> Option<OsString> {
         let answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(answered) = answered.as_ref() else {
+            let own = std::env::var_os("PATH").unwrap_or_default();
+            return Some(joined(&std::env::split_paths(&own).collect::<Vec<_>>()));
+        };
         let this = (self.profile.clone(), self.command.clone());
-        answered.as_ref().is_none_or(|all| all.contains(&this))
+        answered.get(&this).cloned()
     }
 
     /// Run the helper and read its credentials.
@@ -206,16 +224,16 @@ impl Helper {
                 self.profile
             ))
         };
-        if !self.may_run() {
-            return Err(refusal(
+        let search_path = self.search_path().ok_or_else(|| {
+            refusal(
                 "is not the one that the AWS configuration held when the box started, so it does \
                  not run. Start the box again"
                     .to_string(),
-            ));
-        }
+            )
+        })?;
         let environment: Vec<_> = std::env::vars_os()
             .filter(|(name, _)| name != "PATH")
-            .chain([("PATH".into(), search_path())])
+            .chain([("PATH".into(), search_path)])
             .map(|(name, value)| ChildVariable {
                 name,
                 value,
@@ -254,12 +272,11 @@ impl ProvideCredentials for Helper {
     }
 }
 
-/// The full paths in the operator's `PATH`, or the system's folders when it holds none.
+/// The `PATH` of the full paths in `folders`, or of the system's folders when it holds none.
 ///
 /// The helper starts in `/`, where a relative entry would name another folder.
-fn search_path() -> OsString {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::join_paths(std::env::split_paths(&path).filter(|folder| folder.is_absolute()))
+fn joined(folders: &[PathBuf]) -> OsString {
+    std::env::join_paths(folders.iter().filter(|folder| folder.is_absolute()))
         .ok()
         .filter(|folders| !folders.is_empty())
         .unwrap_or_else(|| FIXED_PATH.into())

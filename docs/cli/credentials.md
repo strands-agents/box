@@ -67,9 +67,9 @@ relative path doesn't find it. It has 5 seconds, so sign in before you start the
 `credential_process`, start the box again.
 
 When the profile has a `credential_process`, a box doesn't start if it can write a file that this line
-names or a folder on your `PATH`, because Box runs that program outside the box. The usual case is a
-shell where the project's `.venv` is active. Run `deactivate` first, or list the folder in
-[`[filesystem] deny_write`](profiles.md#protect-a-folder-the-agent-runs-from).
+names, because Box runs that program outside the box. When the line holds a name and no path, Box looks
+for the program only in the folders on your `PATH` that the box can't write. So the `.venv/bin` of a
+project with an active virtual environment is passed over.
 
 ## The credentials daemon
 

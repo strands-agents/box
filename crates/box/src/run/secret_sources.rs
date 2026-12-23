@@ -105,7 +105,7 @@ impl SecretSources {
     ) -> Result<Self, BoxError> {
         let entries = &record.secret_source;
         let declared = DeclaredSources::check(entries)?;
-        let tables = record.process_tables().knowing_aws_helpers(aws_helpers);
+        let tables = record.process_tables();
         Self::checked(
             entries,
             declared,
@@ -166,7 +166,7 @@ impl SecretSources {
         }
         let mut sources = Self::open(entries, declared)?;
         sources.skipped = skipped;
-        sources.commands.add_aws_helpers(aws_helpers);
+        sources.commands.add_aws_helpers(aws_helpers)?;
         sources.refuse_exposure(tables, protected_sources)?;
         sources
             .disclose(disclosure)
@@ -232,15 +232,15 @@ impl SecretSources {
 
     /// Refuse each process table in `tables` that lets a workload go around a source, so that
     /// no source program starts in that configuration: a grant that reaches a path that a
-    /// source protects, and a write grant that can change the program of a source, a file that the
-    /// `credential_process` of an AWS profile names, or which program a name in it finds.
+    /// source protects, and a write grant that can change the program of a source or a file of an AWS
+    /// `credential_process` helper.
     fn refuse_exposure(
         &self,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
     ) -> Result<(), BoxError> {
         // Nothing to judge a table against: no source program, and no AWS helper.
-        if !self.commands.has_sources() && tables.aws_tables.is_empty() {
+        if !self.commands.run_outside() {
             return Ok(());
         }
         for table in &tables.tables {
