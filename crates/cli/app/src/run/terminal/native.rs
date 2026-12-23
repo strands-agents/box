@@ -3,7 +3,8 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 /// The mouse modes an agent can turn on, which the activity view replaces while it is open.
 const MOUSE_MODES: [u16; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
 
-/// The agent's output state that `box` needs before it writes its own bytes between the agent's.
+/// What `box` follows in the agent's output: the state it needs before it writes its own bytes
+/// there, and whether the agent wrote the clipboard.
 #[derive(Default)]
 pub(super) struct OutputState {
     sequence: Sequence,
@@ -13,6 +14,7 @@ pub(super) struct OutputState {
     cursor_hidden: bool,
     synchronized: bool,
     mouse: [bool; MOUSE_MODES.len()],
+    clipboard_written: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -46,6 +48,11 @@ impl OutputState {
     /// Whether the agent asked for SGR mouse reports, the only form the host sends after the view.
     pub(super) fn sgr_mouse(&self) -> bool {
         self.mouse[..4].iter().any(|on| *on) && self.mouse[5]
+    }
+
+    /// Whether the agent sent text for the clipboard, which the host can refuse.
+    pub(super) fn clipboard_written(&self) -> bool {
+        self.clipboard_written
     }
 
     pub(super) fn alternate(&self) -> Option<u16> {
@@ -90,7 +97,11 @@ impl OutputState {
                     self.parameters.clear();
                     Sequence::Csi
                 }
-                b']' | b'P' | b'X' | b'^' | b'_' => Sequence::String,
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    self.parameters.clear();
+                    self.parameters.push(byte);
+                    Sequence::String
+                }
                 b'c' => {
                     self.reset();
                     Sequence::Ground
@@ -121,7 +132,13 @@ impl OutputState {
             Sequence::String => match byte {
                 0x07 | 0x18 | 0x1a => Sequence::Ground,
                 0x1b => Sequence::StringEscape,
-                _ => Sequence::String,
+                _ => {
+                    if self.parameters.len() < 64 {
+                        self.parameters.push(byte);
+                        self.clipboard_written |= writes_clipboard(&self.parameters);
+                    }
+                    Sequence::String
+                }
             },
             Sequence::StringEscape => match byte {
                 b'\\' => Sequence::Ground,
@@ -165,6 +182,15 @@ impl OutputState {
         self.synchronized = false;
         self.mouse = Default::default();
     }
+}
+
+/// Whether `string`, which can lack its end, holds text for the clipboard: OSC 52, where `?` asks to
+/// read it.
+fn writes_clipboard(string: &[u8]) -> bool {
+    string
+        .strip_prefix(b"]52;")
+        .and_then(|rest| rest.splitn(2, |&byte| byte == b';').nth(1))
+        .is_some_and(|text| !text.is_empty() && !text.starts_with(b"?"))
 }
 
 #[derive(Default)]
@@ -335,6 +361,30 @@ mod tests {
                 .unwrap()
                 .ends_with("\x1b[?1016l\x1b[?25h")
         );
+    }
+
+    #[test]
+    fn output_state_sees_a_clipboard_write_split_anywhere_and_no_other_string() {
+        for (bytes, written) in [
+            // a reset and a new title come after this one
+            (b"\x1b]52;c;aGk=\x07\x1bc\x1b]0;title\x07".as_slice(), true),
+            (b"\x1b]52;;aGk=\x1b\\", true),
+            // the cancel byte of `restore_screen` can end this one
+            (b"\x1b]52;c;aGk=", true),
+            (b"\x1b]52;c;?\x07", false),
+            (b"\x1b]52;c;?\x1b[c", false),
+            (b"\x1b]52;c;\x07", false),
+            (b"\x1b]0;52;c;aGk=\x07", false),
+            (b"\x1bP52;c;aGk=\x1b\\", false),
+        ] {
+            for split in 0..bytes.len() {
+                let mut state = OutputState::default();
+                state.process(b"\x1b[?25l");
+                state.process(&bytes[..split]);
+                state.process(&bytes[split..]);
+                assert_eq!(state.clipboard_written(), written, "{bytes:?} at {split}");
+            }
+        }
     }
 
     #[test]

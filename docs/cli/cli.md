@@ -63,6 +63,14 @@ box: run b-5b8e3d70c92f14ab ended
   explain  box explain B0102
 ```
 
+If the agent wrote to your clipboard, a line above the summary says so
+([The agent writes to your terminal](limitations.md#the-agent-writes-to-your-terminal)):
+
+```text
+box: recent log output
+  box: the agent changed your clipboard, so look at it before you paste
+```
+
 Box Core's startup disclosure, which names every grant the box gives the agent and its tools, is in
 the [log](files.md#profile-storage-and-runs). The messages are the other Box lines in the log that
 the summary didn't show. The `explain` line appears when an error it showed has a code, and names

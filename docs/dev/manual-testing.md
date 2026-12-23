@@ -209,7 +209,9 @@ key and `box runs history` shows no `policy off` row.
 Repeat the clicks and keyboard checks with `NO_COLOR=1`. The copy notice remains readable without
 color. Select agent text with the terminal's own selection and scroll back with its own scrollback.
 After exit, check that the shell accepts input and has its default cursor style and mouse behavior.
-A successful run shows no startup logs. Then set `[key-bindings] activity-view = "ctrl+g"` in
+A successful run shows no startup logs. When you copied text with the agent's own copy command, the
+lines after the run say that the agent changed your clipboard; copying a path from the view does not
+cause that line. Then set `[key-bindings] activity-view = "ctrl+g"` in
 `config.toml` and check that **Ctrl+G** opens and closes the view, that the view says
 `Ctrl+G close`, and that **Ctrl+]** reaches the agent.
 

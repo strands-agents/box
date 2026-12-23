@@ -667,7 +667,7 @@ fn relay(
                 if finishing {
                     termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
                     terminal.active = false;
-                    return Ok(());
+                    break;
                 }
                 if let Some(open) = view.take() {
                     close_view(terminal, &mut output, master, open, &mut nudge)?;
@@ -691,7 +691,7 @@ fn relay(
                 diagnostics.message(
                     "box: terminal output stayed blocked; final screen was not fully written\n",
                 );
-                return Ok(());
+                break;
             }
         }
         let held = view.as_ref().map_or(0, |open| open.held.len());
@@ -863,6 +863,11 @@ fn relay(
             pending_input.write(master)?;
         }
     }
+    if terminal.output_state.clipboard_written() {
+        diagnostics
+            .message("box: the agent changed your clipboard, so look at it before you paste\n");
+    }
+    Ok(())
 }
 
 /// Whether the activity view may open now: between the agent's escape sequences and characters,
@@ -1545,9 +1550,9 @@ mod tests {
         child: File,
         screen: vt100::Parser,
         output: Vec<u8>,
-        relay: Option<std::thread::JoinHandle<io::Result<()>>>,
+        relay: Option<std::thread::JoinHandle<io::Result<String>>>,
         _core: File,
-        _host_lifetime: File,
+        host_lifetime: File,
         _scene: super::super::policy::tests::Scene,
         installs: mpsc::Receiver<String>,
     }
@@ -1590,6 +1595,7 @@ mod tests {
                     "test",
                     worker,
                 )
+                .map(|()| diagnostics.preview())
             });
             let mut session = Self {
                 host,
@@ -1598,7 +1604,7 @@ mod tests {
                 output: Vec::new(),
                 relay: Some(relay),
                 _core: File::from(write),
-                _host_lifetime: host_lifetime,
+                host_lifetime,
                 _scene: scene,
                 installs,
             };
@@ -1674,7 +1680,8 @@ mod tests {
             terminal_size(self.child.as_raw_fd()).unwrap()
         }
 
-        fn finish(mut self) -> (vt100::Parser, Vec<u8>) {
+        /// End the run: the last screen, the bytes the host got, and the log lines in the report.
+        fn finish(mut self) -> (vt100::Parser, Vec<u8>, String) {
             let relay = self.relay.take().unwrap();
             drop(std::mem::replace(
                 &mut self.child,
@@ -1690,11 +1697,12 @@ mod tests {
                 assert!(Instant::now() < deadline, "the relay did not finish");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            relay.join().unwrap().unwrap();
+            let report = relay.join().unwrap().unwrap();
             self.read_host();
             (
                 std::mem::replace(&mut self.screen, vt100::Parser::new(1, 1, 0)),
                 std::mem::take(&mut self.output),
+                report,
             )
         }
     }
@@ -1730,8 +1738,55 @@ mod tests {
         assert!(after.starts_with(&before[..before.len() - 8]), "{after:?}");
         session.type_keys(b"typed");
         assert_eq!(session.agent_input(5), b"typed");
-        let (screen, _) = session.finish();
+        let (screen, ..) = session.finish();
         assert!(!screen.screen().alternate_screen());
+    }
+
+    /// **The report after the run says that the agent wrote the clipboard**, also when the user's
+    /// terminal stays blocked, and stays quiet about a path that the user copies from the view.
+    #[test]
+    fn the_report_names_a_clipboard_write_by_the_agent_only() {
+        let line = "  box: the agent changed your clipboard, so look at it before you paste\n";
+        let write = b"\x1b]52;c;aGVsbG8=\x07";
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(write).unwrap();
+        let (_, output, report) = session.finish();
+        assert!(position(&output, write).is_some(), "passed on unchanged");
+        assert!(report.contains(line), "{report}");
+
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        // the host terminal stops taking output
+        termios::tcflow(&session.host_lifetime, termios::FlowArg::TCOOFF).unwrap();
+        session
+            .child
+            .write_all(&[write.as_slice(), &[b'x'; 8 * 1024]].concat())
+            .unwrap();
+        let (.., report) = session.finish();
+        assert!(
+            report.contains("terminal output stayed blocked"),
+            "{report}"
+        );
+        assert!(report.contains(line), "{report}");
+
+        let mut session = Session::start(|initial| {
+            BannerWorker::spawn(initial, |request| {
+                let label = match request.copied {
+                    Some(_) => "COPIED",
+                    None => "CONFIG",
+                };
+                Ok(BannerFrame {
+                    files: vec![(Rect::new(0, 2, 9, 1), "/p/profile.toml".into())],
+                    ..frame(request, label.into())
+                })
+            })
+        });
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("CONFIG"));
+        session.type_keys(b"\x1b[<0;2;2M");
+        session.wait(|screen| screen.contents().contains("COPIED"));
+        let (_, output, report) = session.finish();
+        assert!(position(&output, b"\x1b]52;c;").is_some());
+        assert_eq!(report, "");
     }
 
     #[test]
@@ -1930,7 +1985,7 @@ mod tests {
         let mut session = Session::start(|_| Err(io::Error::other("spawn refused")));
         session.type_keys(b"\x1d\x1cx");
         assert_eq!(session.agent_input(3), b"\x1d\x1cx");
-        let (_, output) = session.finish();
+        let (_, output, _) = session.finish();
         assert!(position(&output, b"\x1b[?1049h").is_none());
     }
 

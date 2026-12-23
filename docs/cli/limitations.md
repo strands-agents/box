@@ -115,6 +115,11 @@ terminal does with that output. It can set the tab title, send a notification, s
 text differs from where it goes, and put text on your clipboard (OSC 52). What it puts on the
 clipboard can hold a command, so read a copied command before you paste it into a shell.
 
+When the agent wrote to your clipboard, `box` says so after the run. It doesn't when input or output is
+redirected, including stderr, or when `TERM=dumb`. It can't tell whether you asked for that copy, such
+as with the agent's own copy command, or whether your terminal refused it. And an agent that wants to
+hide a write can, so a run without that line proves nothing.
+
 Your terminal decides whether a program can also read your clipboard this way. Many terminals
 refuse or ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask,
 when you run an agent: a clipboard read sends what you last copied, such as a password, to the
