@@ -180,6 +180,9 @@ So every request to such a host is treated the same way, whether or not it match
 - The gateway refuses a compressed response that has a body, with
   `response blocked by egress control`. A server that sends compressed files whatever the request
   asks for is refused on every path and port of that host.
+- A response with a body reaches the workload without the server's `Content-Length`: with
+  `Transfer-Encoding: chunked` for an HTTP/1.1 request, and ended by the close of the connection
+  for an HTTP/1.0 request.
 - A streamed response holds back its last bytes until more bytes or the end of the response
   arrive: one byte fewer than the credential's length, for each credential the host is scanned
   for, and for each of its forms under `basic_auth`. A stream that sends one short event and then

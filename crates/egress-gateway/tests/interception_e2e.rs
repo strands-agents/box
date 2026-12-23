@@ -1856,6 +1856,42 @@ fn a_plain_http_echo_on_another_route_of_a_bound_host_is_redacted() {
     assert_eq!(with_chunks_joined(&reply), ROUTE_ECHO_SCRUBBED);
 }
 
+/// What an HTTP/1.0 workload receives for [`ROUTE_ECHO_RESPONSE`] once each copy is replaced: no
+/// `Content-Length` and no chunk framing, with the body ended by the close of the connection.
+const ROUTE_ECHO_SCRUBBED_HTTP_1_0: &str = "HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer [REDACTED]\r\n\r\n{\"last\":\"Bearer [REDACTED]\"}";
+
+/// The same plain `http://` request sent as HTTP/1.0 gets the replaced body with no chunk framing.
+#[test]
+fn a_plain_http_1_0_echo_on_another_route_of_a_bound_host_ends_with_the_connection() {
+    let host = "api.plain-echo-1-0.test";
+    let origin = PlainOrigin::start_with_response(ROUTE_ECHO_RESPONSE);
+    let port = origin.port;
+    let pattern = DestinationPattern::parse(&format!("{host}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[host]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!("GET http://{host}:{port}/v1/last HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"),
+    );
+
+    assert_eq!(origin.requests().len(), 1);
+    assert_eq!(reply, ROUTE_ECHO_SCRUBBED_HTTP_1_0);
+}
+
 /// An encoded reply on another route of a bound host is refused, as on the bound route.
 #[test]
 fn a_gzip_echo_on_another_route_of_a_bound_host_is_refused() {
