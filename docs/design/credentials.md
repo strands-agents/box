@@ -164,8 +164,9 @@ each token Box replaced or let expire, for 30 seconds past that token's expiry, 
 can still accept it. [Credential sources](../user/egress.md#credential-sources) on the user page
 states how long each token is replaced, which responses that covers, and how much of a streamed
 response is held back. Every placement but `basic_auth` finds all of a route's tokens in one scan
-of the original bytes, so the held tail is as long as the longest form and a token that starts
-with another is replaced whole; `basic_auth` keeps one pass for each form of each token. Two
+of the original bytes, so the held tail is the longest form's length less one byte and a token
+that starts with another is replaced whole; `basic_auth` keeps one pass for each form of each
+token. Two
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 
