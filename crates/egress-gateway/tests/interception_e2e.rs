@@ -1785,12 +1785,12 @@ fn a_header_name_with_part_of_a_credential_is_delivered() {
 fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
     let _env = harness::AwsEnvGuard::set(
         ECHO_KEY_ID,
-        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "fake/secret+access-key-0123456789",
         Some(ECHO_TOKEN),
     );
     // `ECHO_TOKEN` percent-encoded: the text form holds `/`, `+` and `=`, which a name cannot.
     let encoded_token = "FwoGZXIvYXdzEExampleSession%2FToken%2BValue%3D%3D";
-    let encoded_secret_key = "wJalrXUtnFEMI%2FK7MDENG%2BbPxRfiCYEXAMPLEKEY";
+    let encoded_secret_key = "fake%2Fsecret%2Baccess-key-0123456789";
     for (status, name) in [
         ("200 OK", "x-asiaechoexample".to_string()),
         ("200 OK", format!("x-{encoded_token}")),
