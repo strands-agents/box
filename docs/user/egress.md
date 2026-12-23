@@ -173,7 +173,11 @@ every response from a host that a route's `destinations` name, on any port and a
 only for the response to a request that carried the credential. Under a wildcard entry such as
 `*.example.com`, that is every subdomain and `example.com` itself.
 
-So every request to such a host is treated the same way, whether or not it matches a route:
+So every request to such a host is treated the same way, whether or not it matches a route. No
+setting keeps one port or path of the host out of this; a route that names a narrower host keeps
+the other hosts out.
+
+For each such request:
 
 - The gateway sets `Accept-Encoding: identity` on the request, so that it can read the response. A
   request whose own signature covers `Accept-Encoding` can then fail at the server.
