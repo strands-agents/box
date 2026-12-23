@@ -413,7 +413,8 @@ pub(crate) fn spellings(inject: &InjectMode, secret: &str) -> Vec<Spelling> {
     spellings
 }
 
-/// List each wire form of `secret` under `inject`, in the order a response scrub scans them.
+/// List each wire form of `secret` under `inject` that a response scrub compares as written, in
+/// the order it scans them. [`spellings`] adds the encoded forms of a `QueryParam` secret.
 pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<String>> {
     let mut forms = Vec::with_capacity(3);
     forms.push(Zeroizing::new(secret.to_owned()));
@@ -429,19 +430,12 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
                 forms.push(Zeroizing::new(last.to_owned()));
             }
         }
-    } else if matches!(inject, InjectMode::QueryParam { .. }) {
-        // The literal is already listed; see `spellings` for the encoded forms that follow it.
-        forms.extend(
-            spellings(inject, secret)
-                .into_iter()
-                .skip(1)
-                .map(|spelling| spelling.text),
-        );
     }
     forms
 }
 
-/// `value` as `application/x-www-form-urlencoded` writes it: percent-encoded, with a space as `+`.
+/// `value` percent-encoded as [`percent_encoded`] writes it, but with a space as `+`, as a server
+/// that rebuilds a query as an HTML form writes one.
 fn form_encoded(value: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
     for &byte in value.as_bytes() {
@@ -719,15 +713,15 @@ mod tests {
         (at_open, drain_captured_warnings())
     }
 
-    /// A `QueryParam` secret rides percent-encoded, so its wire forms list the literal, then the
+    /// A `QueryParam` secret rides percent-encoded, so its spellings list the literal, then the
     /// percent-encoded spelling, then that spelling encoded once more. An unreserved-only secret
     /// needs no encoding and is listed once, never duplicated.
     #[test]
     fn query_param_wire_forms_include_percent_encoded_spellings() {
         let inject = InjectMode::query_param("api_key").unwrap();
-        let forms: Vec<String> = wire_forms(&inject, "q+secret/with=chars")
+        let forms: Vec<String> = spellings(&inject, "q+secret/with=chars")
             .iter()
-            .map(|form| form.to_string())
+            .map(|form| form.text.to_string())
             .collect();
         assert_eq!(
             forms,
@@ -738,9 +732,9 @@ mod tests {
             ]
         );
 
-        let forms: Vec<String> = wire_forms(&inject, "unreserved_9.~-value")
+        let forms: Vec<String> = spellings(&inject, "unreserved_9.~-value")
             .iter()
-            .map(|form| form.to_string())
+            .map(|form| form.text.to_string())
             .collect();
         assert_eq!(forms, ["unreserved_9.~-value"]);
     }
@@ -750,9 +744,9 @@ mod tests {
     #[test]
     fn query_param_wire_forms_include_a_space_written_as_plus() {
         let inject = InjectMode::query_param("api_key").unwrap();
-        let forms: Vec<String> = wire_forms(&inject, "a b+c/d")
+        let forms: Vec<String> = spellings(&inject, "a b+c/d")
             .iter()
-            .map(|form| form.to_string())
+            .map(|form| form.text.to_string())
             .collect();
         assert_eq!(
             forms,
@@ -764,7 +758,7 @@ mod tests {
             ]
         );
         // Without a space, the `+` spelling equals the `%20` one and is listed once.
-        let forms = wire_forms(&inject, "q+secret/with=chars");
+        let forms = spellings(&inject, "q+secret/with=chars");
         assert_eq!(forms.len(), 3);
     }
 

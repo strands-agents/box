@@ -1,4 +1,4 @@
-//! Incremental response redaction with credential-sized retained state.
+//! Incremental response redaction with retained state bounded by the credential's size.
 
 use std::fmt;
 
@@ -8,7 +8,8 @@ use crate::attach::{REDACTION, mask_in_str};
 use crate::legs::Spelling;
 use crate::{InjectMode, Secret};
 
-/// An owned response scrubber that retains a credential-sized tail between body chunks.
+/// An owned response scrubber that retains a tail between body chunks, as long as the longest
+/// form it searches for less one byte.
 pub struct ResponseRedactor {
     secret: Zeroizing<String>,
     fallback: Zeroizing<Vec<usize>>,
@@ -723,7 +724,8 @@ mod tests {
     }
 
     /// Only the hex digits of a `QueryParam` secret's encoded spelling match in either case: text
-    /// that differs from the credential in the case of any other letter is left as it is.
+    /// that differs from the credential in the case of any other letter is left as it is, and so
+    /// is a spelling the user page lists as not matched.
     #[test]
     fn text_that_differs_from_a_query_param_secret_outside_its_hex_digits_is_kept() {
         for (value, body) in [
@@ -737,6 +739,10 @@ mod tests {
             ("50%ab", "echo 50%AB end"),
             // Encoded twice, the letters after `%25XX` are not either.
             ("a/bc", "echo a%252FBC end"),
+            // Encoded in only some places: the gateway encodes `\u{e9}` too.
+            ("\u{e9}/", "echo \u{e9}%2f end"),
+            // Some spaces as `%20` and others as `+`: no listed spelling mixes the two.
+            ("a b c", "echo a+b%20c end"),
         ] {
             assert_query_param_scrub(value, body, body);
         }
@@ -746,6 +752,7 @@ mod tests {
             "echo 50%25ab, 50%ab end",
             "echo [REDACTED], [REDACTED] end",
         );
+        assert_query_param_scrub("%", "a%25b%2525c", "a[REDACTED]b[REDACTED]c");
     }
 
     /// A `QueryParam` secret that a server encodes once more, as it does when it puts the URL it
@@ -759,6 +766,8 @@ mod tests {
         ] {
             assert_query_param_scrub("q+s/x y", body, "next=%2Fcb%3Fapi_key%3D[REDACTED] end");
         }
+        // Two copies side by side keep a marker each.
+        assert_query_param_scrub("a/", "a%2Fa%2f", "[REDACTED][REDACTED]");
         // Two copies of one spelling that share a byte, with and without an encoded spelling.
         assert_query_param_scrub("aba", "x ababa y", "x [REDACTED] y");
         assert_query_param_scrub("a a", "x a+a+a y", "x [REDACTED] y");
@@ -768,8 +777,9 @@ mod tests {
         assert_query_param_scrub("a/a", "a%2Fa a%252Fa end", "[REDACTED] [REDACTED] end");
     }
 
-    /// A `QueryParam` secret made only of unreserved bytes has no encoded spelling, so its
-    /// scrubber releases each chunk exactly as another placement's does.
+    /// A `QueryParam` secret made only of unreserved bytes has no encoded spelling, so for a body
+    /// where no two copies of it share a byte its scrubber releases each chunk exactly as another
+    /// placement's does.
     #[test]
     fn a_query_param_secret_of_unreserved_bytes_is_scrubbed_as_a_header_secret_is() {
         let value = "plain-key_1.2~3";
