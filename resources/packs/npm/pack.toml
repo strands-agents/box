@@ -15,6 +15,8 @@ search = [{ env = "PATH" }]
 [run]
 command = ["${{ inputs.npm.path }}"]
 installation = ["npm", "homebrew"]
+# npm package scripts use these programs to prepare and clean project files.
+helpers = ["mkdir", "rm", "cp", "mv", "touch"]
 hosts = ["registry.npmjs.org"]
 
 [env]
