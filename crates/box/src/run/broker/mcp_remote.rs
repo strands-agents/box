@@ -30,6 +30,9 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// A pagination bound, so a server that always returns a cursor cannot loop forever.
 const MAX_PAGES: usize = 100;
 
+/// The most characters of a server's reply a discovery error prints.
+const REPLY_LIMIT: usize = 256;
+
 /// List a remote MCP server's tools over Streamable HTTP.
 ///
 /// `auth` is each `(header, value)` attached to every request, resolved by the caller from the
@@ -236,7 +239,7 @@ async fn reply(response: reqwest::Response) -> io::Result<Value> {
     if !status.is_success() {
         return Err(invalid(format!(
             "MCP server returned HTTP {status}{redirect}: {}",
-            body.trim()
+            bounded(&body)
         )));
     }
     if event_stream {
@@ -258,6 +261,15 @@ async fn reply(response: reqwest::Response) -> io::Result<Value> {
         return Ok(json!({}));
     }
     serde_json::from_str(&body).map_err(other)
+}
+
+/// `body` trimmed, then cut to [`REPLY_LIMIT`] characters and marked with `...` when cut.
+fn bounded(body: &str) -> String {
+    let body = body.trim();
+    match body.char_indices().nth(REPLY_LIMIT) {
+        Some((end, _)) => format!("{}...", &body[..end]),
+        None => body.to_string(),
+    }
 }
 
 fn other<E: std::fmt::Display>(error: E) -> io::Error {

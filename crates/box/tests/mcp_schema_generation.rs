@@ -1172,6 +1172,34 @@ fn generate_schema_refuses_an_ipv6_remote_mcp_destination_before_discovery() {
     }
 }
 
+/// **A failed discovery prints at most 256 characters of the server's reply**: a longer reply is
+/// cut there and marked with `...`, and a reply of 256 characters is printed whole.
+#[test]
+fn generate_schema_cuts_a_long_remote_mcp_reply_in_its_error() {
+    for (letters, printed) in [
+        (254, format!("\"{}\"\n", "é".repeat(254))),
+        (300, format!("\"{}...\n", "é".repeat(255))),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let destination = listener.local_addr().expect("an address").to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept initialize");
+            read_http_json(&stream);
+            let body = Value::String("é".repeat(letters));
+            write_http_json(&mut stream, "503 Service Unavailable", Some(&body), false);
+        });
+        let (success, stderr) = generate_schema_with_a_remote_keyed_by(&destination, "");
+        assert!(!success, "{stderr}");
+        assert!(
+            stderr.ends_with(&format!(
+                "cannot discover MCP server \"remote\": MCP server returned HTTP 503 Service \
+                 Unavailable: {printed}"
+            )),
+            "{letters}: {stderr}"
+        );
+    }
+}
+
 /// **A remote MCP server with no key follows a redirect**: a server on a custom port that answers
 /// with a redirect is reached at the URL it names.
 #[test]
