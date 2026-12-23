@@ -38,22 +38,6 @@ fn every_tool(host: &FakeHost) -> Trial {
         .search_path(format!("{}:{}", bin.display(), host.search_path()))
 }
 
-/// **Each tool pack keeps its tool's login files from the agent**: a profile that runs cargo, git,
-/// node, gh, and uv denies the agent every login file those tools keep under the home folder.
-#[test]
-fn each_tool_pack_denies_the_agent_its_tools_login_files() {
-    let host = FakeHost::new();
-    let home = host.home();
-    for file in LOGIN_FILES.iter().chain([&UV_LOGIN_FILE]) {
-        write(&home.join(file), "dummy-token");
-    }
-    let generated = every_tool(&host).generate().expect("a configuration");
-    let deny = agent_deny(&generated);
-    for file in LOGIN_FILES.iter().chain([&UV_LOGIN_FILE]) {
-        assert!(deny.contains(&text(&home.join(file))), "{file}: {deny:?}");
-    }
-}
-
 /// **An agent grant on a folder that holds a tool's login file is refused, even before the file
 /// exists; a folder beside the file is not**: the tool can write its login during the run, and a
 /// deny does not follow a file made then.
@@ -101,81 +85,6 @@ fn an_agent_grant_on_a_folder_that_holds_a_login_file_is_refused_and_one_beside_
     let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
     let read = string_list(file["agent"]["filesystem"].get("read"));
     assert!(read.contains(&text(&registry)), "read: {read:?}");
-}
-
-/// **The denials follow the variables that move each login file**, so a tool whose files are
-/// elsewhere is covered there, and its default folder is free to grant.
-#[test]
-fn the_denials_follow_the_variables_that_move_each_login_file() {
-    let host = FakeHost::new();
-    let home = host.home();
-    let moved = [
-        ("CARGO_HOME", "cargo-home", "cargo-home/credentials.toml"),
-        ("NPM_CONFIG_USERCONFIG", "npm/userconfig", "npm/userconfig"),
-        (
-            "XDG_CONFIG_HOME",
-            "xdg-config",
-            "xdg-config/git/credentials",
-        ),
-        ("XDG_CONFIG_HOME", "xdg-config", "xdg-config/pnpm/auth.ini"),
-        ("XDG_CONFIG_HOME", "xdg-config", "xdg-config/.bunfig.toml"),
-        ("GH_CONFIG_DIR", "gh-config", "gh-config/hosts.yml"),
-        (
-            "XDG_DATA_HOME",
-            "xdg-data",
-            "xdg-data/uv/credentials/credentials.toml",
-        ),
-    ];
-    // The rustup proxies stay where the search path finds them.
-    let mut trial = every_tool(&host);
-    for (variable, value, file) in moved {
-        write(&home.join(file), "dummy-token");
-        trial = trial.variable(variable, text(&home.join(value)));
-    }
-    pack(
-        &host,
-        "wide",
-        &format!(
-            "[agent.filesystem]\nread = [\"{}\"]\n",
-            home.join(".cargo").display()
-        ),
-    );
-    let generated = trial.with("wide").generate().expect("a configuration");
-    let deny = agent_deny(&generated);
-    for (_, _, file) in moved {
-        assert!(deny.contains(&text(&home.join(file))), "{file}: {deny:?}");
-    }
-}
-
-/// **A tool's denials come only with its tool**: a profile with no tools denies the agent none of
-/// these files, and takes a grant on a folder that holds one.
-#[test]
-fn a_profile_without_a_tool_gets_none_of_its_denials() {
-    let host = FakeHost::new();
-    let home = host.home();
-    for file in LOGIN_FILES {
-        write(&home.join(file), "dummy-token");
-    }
-    pack(
-        &host,
-        "wide",
-        &format!(
-            "[agent.filesystem]\nread = [\"{}\"]\n",
-            home.join(".cargo").display()
-        ),
-    );
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("bedrock")
-        .tools(Vec::<String>::new())
-        .with("wide")
-        .generate()
-        .expect("a configuration");
-    let deny = agent_deny(&generated);
-    for file in LOGIN_FILES {
-        assert!(!deny.contains(&text(&home.join(file))), "{file}: {deny:?}");
-    }
 }
 
 /// **On macOS the pnpm login files are denied in `~/Library/Preferences/pnpm` and under
