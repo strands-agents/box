@@ -2616,6 +2616,87 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
         .expect("a profile in this workspace's own .box is protected by it");
 }
 
+/// **A box of another profile cannot change a recorded profile file** or its policy files, though a
+/// write grant of the agent, a tool, or a server holds them, and the grant keeps the rest. A `.box`
+/// folder closes to writes, and any other file is denied alone. Reads need no such entry.
+#[test]
+fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
+    let host = FakeHost::new();
+    let record = |folder: &str, name: &str| {
+        let file = profile_file(&host, folder, Some(name));
+        let folder = file.parent().expect("a folder").to_path_buf();
+        let text = std::fs::read_to_string(&file).expect("a profile file");
+        std::fs::write(&file, format!("policies = [\"rules/team.dw\"]\n{text}")).expect("a list");
+        std::fs::create_dir_all(folder.join("rules")).expect("a policy folder");
+        std::fs::write(folder.join("rules/team.dw"), "").expect("a policy file");
+        let storage = host.home().join(".strands/box/storage").join(name);
+        std::fs::create_dir_all(&storage).expect("a storage folder");
+        std::fs::write(storage.join(".profile-source"), argument(&file) + "\n").expect("a record");
+        folder
+    };
+    let boxed = record("work/site/.box", "site");
+    let loose = record("work/weather/agent", "weather");
+    for index in 0..20 {
+        record(&format!("others/{index}"), &format!("other{index}"));
+    }
+    std::fs::create_dir_all(host.home().join("free")).expect("a folder");
+    let named = host.home().join(".strands/box/profiles/wide");
+    std::fs::create_dir_all(&named).expect("a profile folder");
+    let preview = |write: &str| {
+        let grants = format!("filesystem = {{ read = [\"~/work\", \"~/free\"], {write} }}");
+        let command = "command = [\"/usr/bin/true\"]";
+        std::fs::write(
+            named.join("profile.toml"),
+            format!(
+                "packs = [\"@box/base\"]\n[agent]\n{command}\n{grants}\n\
+                 [tool.t]\n{command}\n{grants}\n[mcp.s]\ntype = \"stdio\"\n{command}\n{grants}\n"
+            ),
+        )
+        .expect("a named profile");
+        host.launcher().preview("wide", &host.project())
+    };
+    let own = host.project().join(".box");
+    let files = |folder: &Path| [folder.join("profile.toml"), folder.join("rules/team.dw")];
+    for (write, denied, read_only) in [
+        ("~/work", &files(&loose)[..], Some(&boxed)),
+        ("~/work/site/.box/rules", &files(&boxed)[1..], None),
+        ("~/free", &[], None),
+    ] {
+        let preview = preview(&format!("write = [{write:?}]")).expect("the grant is kept");
+        let config: toml::Table = toml::from_str(&preview.box_toml).expect("box.toml");
+        let paths = |paths: &mut dyn Iterator<Item = &PathBuf>| {
+            toml::Value::Array(paths.map(|path| argument(path).into()).collect())
+        };
+        for process in [&config["agent"], &config["tool"]["t"], &config["mcp"]["s"]] {
+            let lists = &process["filesystem"];
+            let expected = paths(&mut std::iter::once(&own).chain(denied));
+            assert_eq!(lists["deny"], expected, "{write}: {}", preview.box_toml);
+            let expected = read_only.map(|folder| paths(&mut std::iter::once(folder)));
+            assert_eq!(
+                lists.get("deny_write"),
+                expected.as_ref(),
+                "{write}: {process}"
+            );
+        }
+        for file in files(&boxed).iter().chain(&files(&loose)) {
+            let file = file.strip_prefix(host.home()).expect("a file in the home");
+            let named = format!("context.input.path == \"~/{}\"", file.display());
+            for id in [
+                "profile_file_write",
+                "profile_file_delete",
+                "profile_file_move",
+            ] {
+                let id = format!("@id({id:?})");
+                let mut rules = preview.policy.lines().filter(|line| line.starts_with(&id));
+                assert!(rules.any(|rule| rule.contains(&named)), "{id} {named}");
+            }
+        }
+    }
+    let error = preview("write_file = [\"~/work/weather/agent/profile.toml\"]")
+        .expect_err("a grant on the file alone");
+    assert!(matches!(error, Error::WriteOverProtected { .. }), "{error}");
+}
+
 /// **`${{ profile.file }}` names the profile's own file**: the file a path named, whatever its
 /// name, or `profile.toml` in a named profile's folder.
 #[test]

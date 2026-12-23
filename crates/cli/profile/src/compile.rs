@@ -34,7 +34,8 @@ pub struct Run<'a> {
     pub home: &'a Path,
     /// The box home first, then `~/.strands/box` when it is another folder.
     pub box_homes: &'a [PathBuf],
-    /// Files outside every box home that a later run reads again: a profile file and its policies.
+    /// Files outside every box home that a later run reads again: the profile file and its policies,
+    /// then those of each other profile that ran by its path.
     pub trusted: &'a [PathBuf],
     pub protected: &'a [PathBuf],
     /// `box`'s resources directory, which `box profile create` and later runs read.
@@ -168,8 +169,21 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     let access = profile.project_access();
     let deny = utf8(&run.workspace.join(PROJECT_CONFIGURATION))?;
     let resolve = |entry: &str| (run.resolve)(&expand_home(run.home, Path::new(entry)));
-    let everywhere = std::mem::take(&mut profile.filesystem.deny_write);
+    let mut everywhere = std::mem::take(&mut profile.filesystem.deny_write);
     refuse_file_protections("[filesystem] deny_write", &everywhere, &resolve)?;
+    for folder in run.trusted.iter().filter_map(|file| configuration_of(file)) {
+        everywhere.push(utf8(folder)?);
+    }
+    // `deny_write` takes only a folder, so any other trusted file under `writes` is denied
+    let denied_files = |writes: &[PathBuf]| -> Result<Vec<String>, Error> {
+        let mut files = run.trusted.to_vec();
+        files.retain(|file| {
+            let folder = configuration_of(file);
+            let mut holders = writes.iter().filter(|write| within(file, write));
+            holders.any(|write| !folder.is_some_and(|folder| within(folder, write)))
+        });
+        files.iter().map(|file| utf8(file)).collect()
+    };
     let denied_everywhere = std::mem::take(&mut profile.filesystem.deny);
     for process in profile.processes_mut() {
         for entry in &everywhere {
@@ -221,7 +235,12 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .deny_write
         .retain(|entry| writes.iter().any(|write| within(&resolve(entry), write)));
     for process in profile.processes_mut() {
-        add(&mut process.filesystem.deny, &deny);
+        let lists = &mut process.filesystem;
+        add(&mut lists.deny, &deny);
+        let writes: Vec<PathBuf> = lists.write.iter().map(|entry| resolve(entry)).collect();
+        for file in denied_files(&writes)? {
+            add(&mut lists.deny, &file);
+        }
     }
     for (name, tool) in &mut profile.tool {
         drop_covered_files(&mut tool.filesystem, run.home, &resolve);
@@ -339,7 +358,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
                 .chain(denied_everywhere.iter().cloned())
                 .collect()
         };
-        for entry in denied {
+        for entry in denied.into_iter().chain(denied_files(&writes)?) {
             if !list
                 .iter()
                 .any(|item| item.as_str() == Some(entry.as_str()))
@@ -808,11 +827,11 @@ fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
         }
     }
     let exactly = |paths: &[String]| {
-        paths
+        let terms = paths
             .iter()
             .map(|path| format!("context.input.path == {}", literal(path)))
-            .collect::<Vec<_>>()
-            .join(" || ")
+            .collect::<Vec<_>>();
+        any_of(&terms)
     };
     rules.gap();
     for (action, verb) in [
@@ -840,6 +859,12 @@ fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
             ),
         );
     }
+}
+
+/// The `.box` folder that holds `file`, if one does.
+fn configuration_of(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .find(|folder| folder.ends_with(PROJECT_CONFIGURATION))
 }
 
 /// The strings of the list `value`, if it is one.
@@ -1439,6 +1464,7 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             if let Some(protected) = protected
                 .iter()
                 .find(|protected| within(protected, &grant) || within(&grant, protected))
+                .or_else(|| run.trusted.iter().find(|file| **file == grant))
             {
                 return Err(Error::WriteOverProtected {
                     grant,
@@ -1743,8 +1769,8 @@ fn refuse_file_protections(
 }
 
 /// The `@description` of each rule that a `deny_write` folder writes.
-const DENY_WRITE_DESCRIPTION: &str =
-    "A deny_write entry in the profile or a pack keeps this folder read-only.";
+const DENY_WRITE_DESCRIPTION: &str = "This folder is read-only: it holds a profile file, or a \
+                                      deny_write entry in the profile or a pack names it.";
 
 /// The `@description` of each rule that a profile's `[filesystem] deny` writes.
 const DENY_DESCRIPTION: &str = "The profile's [filesystem] deny keeps this path out of the box.";

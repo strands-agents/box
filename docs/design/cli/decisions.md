@@ -438,6 +438,10 @@ that reaches the file or a policy file, a file with a second hard link, another 
 other write, and a project that holds a recorded profile file outside its own `.box`. The compiled
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
+A box of another profile gets the same forbids. Its write grant above a recorded file, such as
+`~/projects`, stays, and each process that holds the grant cannot change the file: the file's `.box`
+folder goes in `deny_write`, and a file outside a `.box` folder goes in `deny`, because Box Core takes
+only a folder in `deny_write`. A grant on the file alone is refused.
 
 **Rejected.** A `--profile` flag: the positional argument already names the profile. The file name
 or a hash of the path as the name: many projects use `profile.toml`, so a file name collides, and a
@@ -446,7 +450,10 @@ hash changes when the project moves, which leaves its storage behind. Reusing th
 not one profile.
 
 **Cost.** Two clones of one project need two names. A moved profile file is refused until its old
-storage is removed. The editing guide is not refreshed for a profile file.
+storage is removed. The editing guide is not refreshed for a profile file. A box whose write grant
+holds a profile file outside a `.box` folder cannot read that file, and starts no tool or local MCP
+server once an editor has replaced it. A box that started before the first run of a profile file does
+not protect that file.
 
 <a id="the-binary-owns-the-profile-editing-guide"></a>
 ### The release owns the standalone profile editing guide

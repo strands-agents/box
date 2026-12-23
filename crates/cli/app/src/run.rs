@@ -204,26 +204,52 @@ fn profile_file_protections(
     Ok(protected)
 }
 
+/// Each profile file that an earlier run loaded by its path and that still exists, in name order.
+fn recorded_profiles(box_home: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(box_home.join("storage"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)).ok())
+        .map(|owner| PathBuf::from(owner.trim_end()))
+        .filter(|file| file.exists())
+        .collect();
+    files.sort();
+    files
+}
+
+/// `own`, then each recorded profile file with its policy files, outside the `.box` of `workspace`.
+fn trusted_files(own: &[PathBuf], box_home: &Path, workspace: &Path) -> Vec<PathBuf> {
+    let mut trusted = own.to_vec();
+    for file in recorded_profiles(box_home) {
+        let policies = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| Profile::parse(&text, &file, crate::VERSION).ok())
+            .and_then(|profile| profile.policy_files().ok());
+        for path in std::iter::once(file).chain(policies.unwrap_or_default()) {
+            if !trusted.contains(&path) && !path.starts_with(workspace.join(PROJECT_CONFIGURATION))
+            {
+                trusted.push(path);
+            }
+        }
+    }
+    trusted
+}
+
 /// Refuse `workspace` when it holds a profile file that an earlier run loaded, outside its `.box`,
 /// because the agent of a box here could change it before that profile's next run.
 fn refuse_workspace_holding_profiles(box_home: &Path, workspace: &Path) -> Result<(), Error> {
-    let Ok(entries) = std::fs::read_dir(box_home.join("storage")) else {
-        return Ok(());
-    };
     let protected = workspace.join(PROJECT_CONFIGURATION);
-    for entry in entries.flatten() {
-        let Ok(owner) = std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)) else {
-            continue;
-        };
-        let profile = PathBuf::from(owner.trim_end());
-        if profile.starts_with(workspace) && !profile.starts_with(&protected) && profile.exists() {
-            return Err(Error::WorkspaceHoldsProfile {
-                workspace: workspace.to_path_buf(),
-                profile,
-            });
-        }
+    let held = recorded_profiles(box_home)
+        .into_iter()
+        .find(|profile| profile.starts_with(workspace) && !profile.starts_with(&protected));
+    match held {
+        Some(profile) => Err(Error::WorkspaceHoldsProfile {
+            workspace: workspace.to_path_buf(),
+            profile,
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Refuse a profile or policy file that another name or another user can change: a file with a
@@ -425,6 +451,7 @@ pub(crate) fn compile_run(
     let mut protected = protected(host, settings.install, extra_protected);
     protected.extend(resources.clone());
     let box_homes = host.box_homes();
+    let trusted = trusted_files(source.trusted, &host.box_home, workspace);
     let compiled = compile(&Run {
         profile: &resolved,
         policy: Some(&resolved.policy),
@@ -433,7 +460,7 @@ pub(crate) fn compile_run(
         instance,
         home: &host.home,
         box_homes: &box_homes,
-        trusted: source.trusted,
+        trusted: &trusted,
         protected: &protected,
         resources: resources.as_deref(),
         search_path: &host.search_path,
