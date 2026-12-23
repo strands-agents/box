@@ -63,17 +63,19 @@ the operator's home. These destinations are refused:
 | A path through a symbolic link in a folder that a `write` grant covers | `is a symbolic link on the path of` |
 | A path whose last name is a symbolic link | `is a symbolic link, and a file destination must name the file itself` |
 
-**Name a destination outside every path a process may write.** Box compares each `file`
-destination with the `write` grants of `[agent]`, each `[tool.<name>]`, and each stdio
-`[mcp.<name>]`. A destination inside one of them is a file that process can truncate or replace, so
-the box starts with a warning:
+**Name a destination outside every path a process may write.** Box compares each `file` destination
+with the `write` and `write_file` entries of `[agent]`, each `[tool.<name>]`, and each stdio
+`[mcp.<name>]`. A folder that the same table lists in `deny` or `deny_write` does not count, and
+neither does a record file that it lists in `deny`. A process can truncate or replace a file that
+one of its entries covers, so the box starts with a warning:
 `strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>, so that process can truncate or replace the records`.
+The default destination needs no such care, because it sits in the box's private tree, which no
+process can reach.
 
 Box refuses a destination whose path passes through a symbolic link in a folder that a `write` grant
 covers, because that process can change the link. If you made the link, name the file you intend by a
 path with no symbolic link. Otherwise, remove the link. Box follows each other link on the path when
-the box starts. The default destination needs no such care, because it sits in the box's private
-tree, which no process can reach.
+the box starts.
 
 Declare one target per file. Two boxes that append to one file can tear a line.
 

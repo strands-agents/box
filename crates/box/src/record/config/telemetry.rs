@@ -441,29 +441,36 @@ pub(crate) fn file_destination(entry: &TelemetryEntry, home: Option<&Path>) -> O
     expanded.is_absolute().then_some(expanded)
 }
 
-/// The declared file at `resolved`, the path its links resolved to when the run judged it, opened
-/// to append with no link followed.
-fn opened_declared_file(resolved: &Path) -> Result<std::fs::File, String> {
-    crate::record::layout::open_to_append_through_no_link(resolved).map_err(|source| {
-        format!(
-            "{} could not be opened with no symbolic link followed on its path: {source}",
-            resolved.display()
-        )
-    })
+/// The file of the target `name` at `judged`, the path that the run checked, opened to append with
+/// no link followed.
+fn opened_declared_file(
+    name: &str,
+    judged: &Path,
+    box_directory: &Path,
+) -> Result<std::fs::File, BoxError> {
+    refuse_a_workload_reachable_destination(&judged.to_string_lossy(), box_directory)
+        .map_err(|reason| refuse(name, reason))?;
+    let opened = crate::record::layout::open_to_append_through_no_link(judged);
+    Ok(opened.map_err(|source| telemetry::TelemetryError::Config {
+        reason: format!(
+            "`[telemetry.{name}]`: {} could not be opened: {source}. Box follows no symbolic link \
+             here",
+            judged.display()
+        ),
+    })?)
 }
 
-/// One declared target as the collector's own value, with a `file` target's file opened at
-/// `resolved` when it is given.
+/// One declared target as the collector's own value, with the file of a `file` target when the run
+/// opened it.
 fn target_for(
     entry: &TelemetryEntry,
     home: Option<&Path>,
     box_directory: &Path,
     secret: Option<TargetSecret>,
-    resolved: Option<&Path>,
+    opened: Option<std::fs::File>,
 ) -> Result<Target, String> {
     // `~/…` is expanded here and nowhere else, so one answer decides which file a relative-looking
     // destination names. Absolute after this, which is what the collector requires of a file target.
-    let mut opened = None;
     let destination = match entry.kind {
         TelemetryKind::File => {
             let expanded = expanded_home_path(entry.destination.trim(), home).ok_or_else(|| {
@@ -471,10 +478,9 @@ fn target_for(
                  resolve"
                     .to_string()
             })?;
-            refuse_a_workload_reachable_destination(&expanded, box_directory)?;
-            // A path that is not absolute has no judged path, and the collector refuses it.
-            if let Some(resolved) = resolved {
-                opened = Some(opened_declared_file(resolved)?);
+            // An opened file was checked at the path that Box opened.
+            if opened.is_none() {
+                refuse_a_workload_reachable_destination(&expanded, box_directory)?;
             }
             expanded
         }
@@ -877,14 +883,19 @@ pub(crate) fn config_for(
 
     for (name, entry) in entries {
         let entry = &expanded(entry).map_err(|reason| refuse(name, reason))?;
-        let mut target = target_for(
-            entry,
-            layout.operator_home(),
-            layout.root(),
-            None,
-            file_targets.get(name).map(PathBuf::as_path),
-        )
-        .map_err(|reason| refuse(name, reason))?;
+        let opened = if entry.kind == TelemetryKind::File {
+            let judged = file_targets.get(name).ok_or_else(|| {
+                refuse(
+                    name,
+                    "the run checked no path for this file, so Box does not open it".to_string(),
+                )
+            })?;
+            Some(opened_declared_file(name, judged, layout.root())?)
+        } else {
+            None
+        };
+        let mut target = target_for(entry, layout.operator_home(), layout.root(), None, opened)
+            .map_err(|reason| refuse(name, reason))?;
         if let Some(secret) = &entry.secret {
             let (vault, presented) =
                 resolved_secret(name, entry.destination.trim(), secret, sources, backend)?;
@@ -1086,6 +1097,67 @@ pub(crate) fn names_tool_calls(telemetry: &BTreeMap<String, TelemetryEntry>) -> 
 mod tests {
     use super::*;
     use crate::record::config::secret_source::tests::declared;
+
+    /// The collector request of one `file` target written as `written` and judged at `judged`.
+    fn request_for_a_judged_file(
+        layout: &crate::record::layout::BoxRoot,
+        written: &Path,
+        judged: &Path,
+    ) -> Result<TelemetryConfig, BoxError> {
+        let table = format!("kind = \"file\"\ndestination = {written:?}\n");
+        let entry: TelemetryEntry = toml::from_str(&table).expect("the target parses");
+        config_for(
+            "demo",
+            &BTreeMap::from([("decisions".to_string(), entry)]),
+            &BTreeMap::from([("decisions".to_string(), judged.to_path_buf())]),
+            layout,
+            &declared(),
+            &credentials::Backend::local(),
+        )
+    }
+
+    /// **Box opens the path that the run judged**, and not the path as written.
+    #[test]
+    fn a_file_target_opens_at_the_judged_path() {
+        let home = tempfile::tempdir().expect("a home");
+        let root = home.path().canonicalize().expect("the home resolves");
+        let layout = crate::record::layout::testing::box_root(&root, "judged");
+        let written = root.join("written/records.jsonl");
+        let judged = root.join("judged/records.jsonl");
+
+        request_for_a_judged_file(&layout, &written, &judged).expect("the file opens");
+
+        assert!(judged.is_file(), "the file must be at the judged path");
+        assert!(!written.exists(), "no file may be at the written path");
+    }
+
+    /// **A judged path keeps the rule for the box directory**, and a file that cannot be opened is
+    /// a `T0103` refusal that names the target and the cause.
+    #[test]
+    fn a_judged_path_that_cannot_hold_records_is_refused() {
+        let home = tempfile::tempdir().expect("a home");
+        let root = home.path().canonicalize().expect("the home resolves");
+        let layout = crate::record::layout::testing::box_root(&root, "judged");
+        let written = root.join("written/records.jsonl");
+
+        let inside = layout.root().join("trust/records.jsonl");
+        let refusal = request_for_a_judged_file(&layout, &written, &inside)
+            .expect_err("a path in the box directory must be refused");
+        assert!(refusal.to_string().contains("outside its private tree"));
+        assert!(!inside.exists(), "a refusal must open no file");
+
+        std::fs::write(root.join("plain"), "").expect("a file where a folder must be");
+        let refusal = request_for_a_judged_file(&layout, &written, &root.join("plain/r.jsonl"))
+            .expect_err("a file is no folder");
+        assert_eq!(refusal.code(), diagnostics::Code::T0103.into());
+        let text = refusal.to_string();
+        for part in [
+            "`[telemetry.decisions]`",
+            "plain/r.jsonl could not be opened: Not a directory",
+        ] {
+            assert!(text.contains(part), "{part:?} is missing: {text}");
+        }
+    }
 
     /// **A destination inside the box directory but outside `private/` is refused**, because a
     /// process a spec grants reach there could truncate the record of its own denials.

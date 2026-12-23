@@ -14,6 +14,8 @@
 //! | A link on a file target's path, in a writable folder, refuses the run | `a_link_in_a_writable_folder_on_a_file_targets_path_refuses_the_run` |
 //! | A file target that names a link refuses the run | `a_file_target_that_names_a_link_refuses_the_run` |
 //! | A file target inside a write grant is warned | `a_file_target_inside_a_write_grant_is_warned_at_startup` |
+//! | A grant can name the folder Box makes for the records | `a_grant_on_the_folder_of_a_new_file_target_starts` |
+//! | A refused grant leaves its record in a file target | `a_refused_grant_is_recorded_in_a_file_target` |
 //! | A file target outside every write grant is not warned | `a_file_target_outside_every_write_grant_is_not_warned` |
 //! | A link no grant reaches leads the records to its target | `a_link_outside_every_write_grant_leads_the_records_to_its_target` |
 //! | An OTLP target receives protobuf with the secret attached | `an_otlp_target_receives_the_records_with_the_secret_attached` |
@@ -1569,50 +1571,69 @@ fn file_target(destination: &str) -> String {
     format!("[telemetry.decisions]\nkind = \"file\"\ndestination = \"{destination}\"\n")
 }
 
-/// **A symbolic link on a file target's path, in a folder the agent can write, refuses the run.**
+/// **A symbolic link on a file target's path, in a folder that a process can write, refuses the
+/// run**, whether that process is the agent or a tool.
 ///
 /// The refusal names the link and what to do about it, and not the place that the link leads to. No
 /// file appears in that place.
 #[test]
 fn a_link_in_a_writable_folder_on_a_file_targets_path_refuses_the_run() {
-    let request = Request::with_config(
-        "telemetry-linked-folder",
-        READ_ONE_FILE,
-        &file_target("{workspace}/shared/out/records.jsonl"),
-    )
-    .agent_list("write", &["{workspace}/shared"]);
-    let elsewhere = request.operator_home().join("elsewhere");
-    std::fs::create_dir_all(&elsewhere).expect("the folder the link names");
-    std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
-    std::os::unix::fs::symlink(&elsewhere, request.workspace().join("shared/out"))
-        .expect("shared/out -> elsewhere");
-    // The refusal spells the link in its real folder, which differs from this path on macOS.
-    let link = request.workspace().join("shared").canonicalize();
-    let link = link.expect("the folder resolves").join("out");
-
-    let (_configured, output) = request.attempt();
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "a link the agent can change must refuse the run: {stderr}"
-    );
-    for part in [
-        format!("{} is a symbolic link on the path of", link.display()),
-        "If you made this link, name the file you intend by a path with no symbolic link. \
-         Otherwise, remove the link"
-            .to_string(),
+    // Linux refuses a `write` grant with no `read` grant over the same tree.
+    let tool = "[tool.writer]\ncommand = [\"dd\"]\n[tool.writer.filesystem]\n\
+                read = [\"{workspace}/shared\"]\nwrite = [\"{workspace}/shared\"]\n";
+    for (name, writer) in [
+        ("telemetry-link-agent", "[agent]"),
+        ("telemetry-link-tool", "[tool.writer]"),
     ] {
-        assert!(stderr.contains(&part), "{part:?} is missing: {stderr}");
+        let target = file_target("{workspace}/shared/out/records.jsonl");
+        let request = if writer == "[agent]" {
+            Request::with_config(name, READ_ONE_FILE, &target)
+                .agent_list("read", &["{workspace}/shared"])
+                .agent_list("write", &["{workspace}/shared"])
+        } else {
+            Request::with_config(name, READ_ONE_FILE, &format!("{target}{tool}"))
+        };
+        let elsewhere = request.operator_home().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("the folder the link names");
+        std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
+        std::os::unix::fs::symlink(&elsewhere, request.workspace().join("shared/out"))
+            .expect("shared/out -> elsewhere");
+        // The refusal spells the link in its real folder, which differs from this path on macOS.
+        let link = request.workspace().join("shared").canonicalize();
+        let link = link.expect("the folder resolves").join("out");
+
+        let (configured, output) = request.attempt();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "a link that {writer} can change must refuse the run: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_dir(configured.root())
+                .expect("the box directory lists")
+                .count(),
+            0,
+            "the refused run stores nothing"
+        );
+        for part in [
+            format!("{} is a symbolic link on the path of", link.display()),
+            format!("the {writer} process can change it"),
+            "If you made this link, name the file you intend by a path with no symbolic link. \
+             Otherwise, remove the link"
+                .to_string(),
+        ] {
+            assert!(stderr.contains(&part), "{part:?} is missing: {stderr}");
+        }
+        assert!(
+            !stderr.contains("/elsewhere"),
+            "the refusal must not offer the place that the link leads to: {stderr}"
+        );
+        assert!(
+            !elsewhere.join("records.jsonl").exists(),
+            "no record file may appear where the link points"
+        );
     }
-    assert!(
-        !stderr.contains("/elsewhere"),
-        "the refusal must not offer the place that the link leads to: {stderr}"
-    );
-    assert!(
-        !elsewhere.join("records.jsonl").exists(),
-        "no record file may appear where the link points"
-    );
 }
 
 /// **A file target whose last name is a symbolic link refuses the run**, even in a folder that no
@@ -1654,6 +1675,8 @@ fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
         READ_ONE_FILE,
         &file_target("{workspace}/shared/logs/records.jsonl"),
     )
+    // Linux refuses a `write` grant with no `read` grant over the same tree.
+    .agent_list("read", &["{workspace}/shared"])
     .agent_list("write", &["{workspace}/shared"]);
     std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
 
@@ -1664,9 +1687,58 @@ fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
         stderr.contains("warning[B0219]: [telemetry.decisions]"),
         "a destination the agent can write must be warned: {stderr}"
     );
+    if fixture::namespace_launcher_is_usable() {
+        assert!(output.status.success(), "the run must start: {stderr}");
+    }
+}
+
+/// **A grant can name the folder that Box makes for the records**, so the first run starts and warns.
+#[test]
+fn a_grant_on_the_folder_of_a_new_file_target_starts() {
+    needs_a_box!("a_grant_on_the_folder_of_a_new_file_target_starts");
+    let request = Request::with_config(
+        "telemetry-new-folder",
+        READ_ONE_FILE,
+        &file_target("{workspace}/logs/records.jsonl"),
+    )
+    // Linux refuses a `write` grant with no `read` grant over the same tree.
+    .agent_list("read", &["{workspace}/logs"])
+    .agent_list("write", &["{workspace}/logs"]);
+
+    let (_configured, output) = request.attempt();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the run must start: {stderr}");
     assert!(
-        !stderr.contains("is a symbolic link on the path of"),
-        "a path with no link must not be refused: {stderr}"
+        stderr.contains("warning[B0219]: [telemetry.decisions]"),
+        "a destination the agent can write must be warned: {stderr}"
+    );
+}
+
+/// **A filesystem entry that Box refuses still leaves its record in a file target.**
+#[test]
+fn a_refused_grant_is_recorded_in_a_file_target() {
+    needs_a_box!("a_refused_grant_is_recorded_in_a_file_target");
+    let request = Request::with_config(
+        "telemetry-refused-grant",
+        READ_ONE_FILE,
+        &file_target("{workspace}/logs/records.jsonl"),
+    )
+    .agent_list("read", &["{workspace}/absent"]);
+    let records = request.workspace().join("logs/records.jsonl");
+
+    let (_configured, output) = request.attempt();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an absent grant must refuse the run: {stderr}"
+    );
+    assert!(stderr.contains("is not there"), "{stderr}");
+    let records = std::fs::read_to_string(&records).unwrap_or_default();
+    assert!(
+        records.contains("box_stopped"),
+        "the refused run must leave its stop record: {records:?}"
     );
 }
 
@@ -1680,12 +1752,17 @@ fn a_file_target_outside_every_write_grant_is_not_warned() {
         READ_ONE_FILE,
         &file_target("{workspace}/records/records.jsonl"),
     )
+    // Linux refuses a `write` grant with no `read` grant over the same tree.
+    .agent_list("read", &["{workspace}/shared"])
     .agent_list("write", &["{workspace}/shared"]);
     std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
 
     let (_configured, output) = request.attempt();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
+    if fixture::namespace_launcher_is_usable() {
+        assert!(output.status.success(), "the run must start: {stderr}");
+    }
     assert!(!stderr.contains("B0219"), "{stderr}");
 }
 

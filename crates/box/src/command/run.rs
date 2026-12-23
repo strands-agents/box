@@ -840,7 +840,8 @@ fn prepare_contract(
     // On the tables this run starts, before the record is stored, so a refusal stores nothing.
     let file_targets = crate::run::file_targets::judge(
         &record,
-        root.operator_home(),
+        root.operator_home()
+            .ok_or(crate::error::LayoutError::NoOperatorHome)?,
         &request.sources,
         ::diagnostics::stderr(),
     )?;

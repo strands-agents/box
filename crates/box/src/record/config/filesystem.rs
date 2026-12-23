@@ -463,6 +463,118 @@ pub(crate) fn require_judged_identities(
     Ok(())
 }
 
+/// The write entry of `reach` that lets its process replace `link`, spelled as the resolved folder
+/// that holds it and its own name.
+pub(crate) fn write_grant_that_changes<'a>(
+    reach: &'a DirectReach,
+    link: &Path,
+) -> Option<&'a DirectGrant> {
+    // A change to a link needs a write to its folder. A `write_file` entry gives none.
+    let folder = link.parent()?;
+    // A denied or write-protected tree stays in place inside a write grant, with each folder above
+    // it. The folder is resolved, so a tree that holds it by name is not reached through a link.
+    let kept = reach
+        .refusals
+        .iter()
+        .filter(|refusal| refusal.scope == Scope::Root)
+        .map(|refusal| &refusal.path)
+        .chain(&reach.write_protections)
+        .any(|tree| folder.starts_with(tree));
+    if kept {
+        return None;
+    }
+    reach.grants.iter().find(|grant| {
+        grant.operation == Operation::Write
+            && grant.scope == Scope::Root
+            && lies_within(folder, &grant.resolved)
+    })
+}
+
+/// The write entry of `reach` that lets its process write or replace the file at the resolved path
+/// `file`.
+pub(crate) fn write_grant_that_covers<'a>(
+    reach: &'a DirectReach,
+    file: &Path,
+) -> Option<&'a DirectGrant> {
+    if reach.refusals.iter().any(|refusal| refusal.path == file) {
+        return None;
+    }
+    write_grant_that_changes(reach, file).or_else(|| {
+        reach.grants.iter().find(|grant| {
+            grant.operation == Operation::Write
+                && (grant.resolved == file
+                    || grant.scope == Scope::File && lies_within(file, &grant.resolved))
+        })
+    })
+}
+
+/// What the `write`, `write_file`, `deny`, and `deny_write` entries of `lists` let a process write,
+/// with an absent entry at the path that it will have and no refusal of an entry.
+///
+/// [`direct_grants`] refuses an entry that cannot be granted. A step that comes before it uses this
+/// value to answer [`write_grant_that_changes`] and [`write_grant_that_covers`], and for no grant.
+pub(crate) fn write_reach(
+    lists: &Filesystem,
+    operator_home: &Path,
+    authority_directories: &[PathBuf],
+) -> DirectReach {
+    let is_file = |path: &Path| std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir());
+    let mut reach = DirectReach {
+        command: None,
+        installation: None,
+        grants: Vec::new(),
+        refusals: Vec::new(),
+        write_protections: Vec::new(),
+        write_protection_identities: Vec::new(),
+    };
+    let refusal = |path: PathBuf, scope| Refusal {
+        path,
+        scope,
+        judged: None,
+    };
+    for (kind, entry) in lists.entries() {
+        let authored = entry.display().to_string();
+        let lexical = if entry.is_absolute() {
+            entry.to_path_buf()
+        } else if let Some(path) = under_home(&authored, operator_home) {
+            path
+        } else {
+            continue;
+        };
+        match kind {
+            Grant::Deny if is_file(&lexical) => reach.refusals.push(refusal(lexical, Scope::File)),
+            Grant::Deny => reach.refusals.push(refusal(lexical, Scope::Root)),
+            Grant::DenyWrite => reach.write_protections.push(lexical),
+            Grant::Write | Grant::WriteFile => {
+                let resolved = resolved_to_its_deepest_existing_ancestor(&lexical);
+                let file = kind == Grant::WriteFile || is_file(&resolved);
+                reach.grants.push(DirectGrant {
+                    kind,
+                    authored,
+                    lexical,
+                    resolved,
+                    operation: Operation::Write,
+                    scope: if file { Scope::File } else { Scope::Root },
+                    credential_store: false,
+                    access: "",
+                });
+            }
+            _ => {}
+        }
+    }
+    // `direct_grants` subtracts these from each tree that strictly holds one.
+    for directory in authority_directories {
+        if reach.grants.iter().any(|grant| {
+            grant.scope == Scope::Root
+                && directory != &grant.resolved
+                && directory.starts_with(&grant.resolved)
+        }) {
+            reach.refusals.push(refusal(directory.clone(), Scope::Root));
+        }
+    }
+    reach
+}
+
 /// One path that a secret source protects, with what it names.
 type SourcePath<'a> = (&'a ProtectedPath, Spelled);
 
@@ -1695,6 +1807,104 @@ mod tests {
                 "{tree}: {refusal}"
             );
         }
+    }
+
+    /// **A `write` tree covers each name in it, except in a `deny` or `deny_write` tree**, and a
+    /// `write_file` entry covers its file and no other name in the folder.
+    #[test]
+    fn a_write_entry_covers_the_names_that_its_process_can_replace() {
+        let fixture = Fixture::new();
+        let home = &fixture.home;
+        std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
+        std::fs::write(home.join("scratch/kept.md"), "").expect("a file in the write tree");
+        let tree = "read = ['~/scratch']\nwrite = ['~/scratch']\n";
+        let with = |entry: &str| format!("{tree}{entry}");
+        let file = "read_file = ['~/notes/api.md']\nwrite_file = ['~/notes/api.md']";
+        // Each row: the lists, the name, whether a link there can change, and whether the process
+        // can write or replace a file there.
+        for (body, name, changes, covers) in [
+            (tree.to_string(), "scratch/a", true, true),
+            (tree.to_string(), "scratch/new/a", true, true),
+            (tree.to_string(), "notes/a", false, false),
+            (
+                with("deny_write = ['~/scratch/kept']"),
+                "scratch/kept/a",
+                false,
+                false,
+            ),
+            (
+                with("deny_write = ['~/scratch/kept']"),
+                "scratch/a",
+                true,
+                true,
+            ),
+            (
+                with("deny = ['~/scratch/kept']"),
+                "scratch/kept/a",
+                false,
+                false,
+            ),
+            (
+                with("deny = ['~/scratch/kept.md']"),
+                "scratch/kept.md",
+                true,
+                false,
+            ),
+            (file.to_string(), "notes/api.md", false, true),
+            (file.to_string(), "notes/other.md", false, false),
+        ] {
+            let path = home.join(name);
+            // Both forms of the lists give one answer for entries that a box grants.
+            for (form, reach) in [
+                ("granted", fixture.reach(&fixture.context(), &body)),
+                ("early", write_reach(&lists(&body), home, &[])),
+            ] {
+                assert_eq!(
+                    write_grant_that_changes(&reach, &path).is_some(),
+                    changes,
+                    "a link at {name} under {body:?}, {form}"
+                );
+                assert_eq!(
+                    write_grant_that_covers(&reach, &path).is_some(),
+                    covers,
+                    "a file at {name} under {body:?}, {form}"
+                );
+            }
+        }
+    }
+
+    /// **The early form takes an entry that is not there at the path that it will have**, and an
+    /// entry that a box refuses hides no other entry.
+    #[test]
+    fn an_early_write_reach_counts_an_entry_that_is_not_there_yet() {
+        let fixture = Fixture::new();
+        let home = &fixture.home;
+        let covers = |body: &str, authority: &[PathBuf], name: &str| {
+            let reach = write_reach(&lists(body), home, authority);
+            write_grant_that_covers(&reach, &home.join(name)).is_some()
+        };
+        for (body, name, covered) in [
+            ("write = ['~/scratch/new']", "scratch/new/a", true),
+            ("write = ['~/scratch/new']", "scratch/a", false),
+            ("write_file = ['~/scratch/new.md']", "scratch/new.md", true),
+            (
+                "write = ['~/scratch']\ndeny_write = ['~/scratch/new']",
+                "scratch/new/a",
+                false,
+            ),
+            (
+                "read = ['relative']\nwrite = ['relative', '~/absent', '~/scratch']",
+                "scratch/a",
+                true,
+            ),
+        ] {
+            assert_eq!(covers(body, &[], name), covered, "{name} under {body:?}");
+        }
+        // The folder of the loaded policy stays closed inside a write tree that holds it.
+        let authority = [home.join("project/.strands-box")];
+        let project = "write = ['~/project']";
+        assert!(!covers(project, &authority, "project/.strands-box/a"));
+        assert!(covers(project, &authority, "project/a"));
     }
 
     /// **`write` no longer implies `read`**, so naming one path in both is how read-write is stated,

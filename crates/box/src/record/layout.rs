@@ -1705,6 +1705,14 @@ fn open_relative_parent(
     ))
 }
 
+/// The access that a walk needs to a folder: search alone, because it lists no names.
+#[cfg(target_os = "linux")]
+const SEARCH_FOLDER: libc::c_int = libc::O_PATH;
+#[cfg(target_vendor = "apple")]
+const SEARCH_FOLDER: libc::c_int = libc::O_SEARCH;
+#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+const SEARCH_FOLDER: libc::c_int = libc::O_RDONLY;
+
 /// Open the absolute `path` to append, creating each missing folder, and refuse a symbolic link
 /// at every step.
 #[cfg(unix)]
@@ -1714,7 +1722,7 @@ pub(crate) fn open_to_append_through_no_link(path: &Path) -> std::io::Result<std
     })?;
     let mut parent = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .custom_flags(SEARCH_FOLDER | libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open("/")?;
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
@@ -1738,18 +1746,21 @@ pub(crate) fn open_to_append_through_no_link(path: &Path) -> std::io::Result<std
                 0o666,
             );
         }
-        // SAFETY: name is one valid component and mkdirat uses the retained parent.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } == -1 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error);
+        let flags = SEARCH_FOLDER | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        parent = match open_child_name(&parent, name.as_c_str(), flags) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // SAFETY: name is one valid component and mkdirat uses the retained parent.
+                if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } == -1 {
+                    let error = std::io::Error::last_os_error();
+                    // Another process can create the folder first, and the next open judges it.
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                }
+                open_child_name(&parent, name.as_c_str(), flags)?
             }
-        }
-        parent = open_child_name(
-            &parent,
-            name.as_c_str(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )?;
+            opened => opened?,
+        };
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -6651,6 +6662,28 @@ mod append_through_no_link_tests {
             std::fs::read_to_string(&target).expect("the linked file reads"),
             "kept\n"
         );
+    }
+
+    #[test]
+    fn a_folder_that_permits_search_and_not_read_is_passed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid only reads the process identity. Root passes every permission check.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path().canonicalize().expect("the scratch resolves");
+        let gate = root.join("gate");
+        std::fs::create_dir_all(gate.join("logs")).expect("the folders");
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o311))
+            .expect("search and write, no read");
+
+        let opened = open_to_append_through_no_link(&gate.join("logs/records.jsonl"));
+
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o700))
+            .expect("the scratch can be removed");
+        opened.expect("a folder needs only search permission to be passed");
     }
 
     #[test]
