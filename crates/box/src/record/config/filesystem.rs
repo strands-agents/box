@@ -204,25 +204,6 @@ pub(crate) struct SearchPath {
     pub(crate) directories: Vec<PathBuf>,
 }
 
-impl DirectReach {
-    /// Each real directory that the process cannot change, whatever `write` tree holds it. A `deny`
-    /// entry can also name a link, whose folder the process may still replace, so it keeps nothing.
-    fn kept(&self) -> Vec<&Path> {
-        let is_real = |refusal: &&Refusal| {
-            refusal
-                .path
-                .canonicalize()
-                .is_ok_and(|real| real == refusal.path)
-        };
-        let denied = self.refusals.iter().filter(is_real);
-        denied
-            .map(|refusal| &refusal.path)
-            .chain(&self.write_protections)
-            .map(PathBuf::as_path)
-            .collect()
-    }
-}
-
 /// What the paths in one spec are judged against.
 ///
 /// The Box's own state is not named here: `boundary` refuses a grant that reaches or encloses the
@@ -330,6 +311,8 @@ pub(crate) fn direct_grants(
     }
     require_no_grant_is_wholly_refused(&grants, &refusals, context)?;
     require_nothing_sensitive_stays_reachable(&grants, &refusals, context)?;
+    let kept = kept_trees(&refusals, &write_protections);
+    require_no_writable_search_directory(&grants, &kept, context)?;
     require_supported_grants(&grants, context)?;
     let access: Vec<_> = grants
         .iter()
@@ -354,16 +337,31 @@ pub(crate) fn direct_grants(
             ));
         }
     }
-    let reach = DirectReach {
+    Ok(DirectReach {
         grants,
         refusals,
         write_protections,
         write_protection_identities,
         command: None,
         installation: None,
+    })
+}
+
+/// Each real directory that a process cannot change, whatever `write` tree holds it. A `deny` entry
+/// can also name a link, whose folder the process may still replace, so it keeps nothing.
+fn kept_trees<'a>(refusals: &'a [Refusal], write_protections: &'a [PathBuf]) -> Vec<&'a Path> {
+    let is_real = |refusal: &&Refusal| {
+        refusal
+            .path
+            .canonicalize()
+            .is_ok_and(|real| real == refusal.path)
     };
-    require_no_writable_search_directory(&reach, context)?;
-    Ok(reach)
+    let denied = refusals.iter().filter(is_real);
+    denied
+        .map(|refusal| &refusal.path)
+        .chain(write_protections)
+        .map(PathBuf::as_path)
+        .collect()
 }
 
 fn covers(outer: &DirectGrant, inner: &DirectGrant) -> bool {
@@ -644,14 +642,14 @@ fn denial(entry: &Path, context: &FilesystemContext<'_>) -> Result<Refusal, Conf
 
 /// Refuse a write grant that can change which program a bare name finds on the search path.
 fn require_no_writable_search_directory(
-    reach: &DirectReach,
+    grants: &[DirectGrant],
+    kept: &[&Path],
     context: &FilesystemContext<'_>,
 ) -> Result<(), ConfigError> {
-    let kept = reach.kept();
     let SearchPath { names, directories } = &context.search_path;
-    for grant in &reach.grants {
-        let replaced = names.iter().find(|name| grant.can_replace(name, &kept));
-        let filled = || directories.iter().find(|held| grant.can_fill(held, &kept));
+    for grant in grants {
+        let replaced = names.iter().find(|name| grant.can_replace(name, kept));
+        let filled = || directories.iter().find(|held| grant.can_fill(held, kept));
         let Some(place) = replaced.or_else(filled) else {
             continue;
         };
@@ -2502,7 +2500,7 @@ mod tests {
         refused(&direct, &[("write_file", "scratch/tools/bin/helper")], &bin);
         fixture.reach(
             &direct,
-            &lists(&[("write_file", "scratch/tools/bin/data/notes")]),
+            &lists(&["read_file", "write_file"].map(|list| (list, "scratch/tools/bin/data/notes"))),
         );
 
         // a link can lead elsewhere later, whatever keeps the directory that it leads to now
@@ -2541,7 +2539,10 @@ mod tests {
         std::fs::create_dir_all(&left).expect("a folder that the path leaves");
         let parent = context(&[&left], &home.join("elsewhere"));
         refused(&parent, &[("write", "scratch/project")], &left);
-        fixture.reach(&parent, &lists(&[("write", "scratch/project/left")]));
+        fixture.reach(
+            &parent,
+            &lists(&["read", "write"].map(|list| (list, "scratch/project/left"))),
+        );
     }
 
     /// **A link hop swapped after the spawn check is refused, not granted.** The check and the
