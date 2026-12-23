@@ -2,7 +2,7 @@ use crate::{ContextBuilder, Pack, RunContext};
 use serde_json::{Value, json};
 
 fn builder() -> ContextBuilder {
-    ContextBuilder::new("1.2.3").unwrap()
+    ContextBuilder::new("1.2.3", "4.5.6", None).unwrap()
 }
 
 fn snapshot(builder: ContextBuilder) -> Value {
@@ -41,13 +41,16 @@ fn context_contains_normalized_metadata_and_explicit_unknowns() {
             ("x86_64", "x86_64"),
             ("arm", "other"),
         ] {
-            let context = RunContext::new("9.8.7", os, Some("14.5".to_owned()), arch).unwrap();
+            let context =
+                RunContext::new("9.8.7", "4.5.6", None, os, Some("14.5".to_owned()), arch).unwrap();
             assert_eq!(context, context.clone());
             let value = serde_json::to_value(context).unwrap();
             assert_eq!(
                 value,
                 json!({
                     "box_version": "9.8.7",
+                    "core_version": "4.5.6",
+                    "core_commit": null,
                     "os_family": family,
                     "os_version": "14.5",
                     "build_arch": target,
@@ -64,9 +67,12 @@ fn context_contains_normalized_metadata_and_explicit_unknowns() {
 }
 
 #[test]
-fn version_is_normalized_and_bounded_by_the_schema() {
+fn versions_are_normalized_and_bounded_by_the_schema() {
     for valid in ["0.0.0", "1.2.3", "9999.9999.9999"] {
-        assert!(ContextBuilder::new(valid).is_ok());
+        for (box_version, core_version) in [(valid, "4.5.6"), ("1.2.3", valid)] {
+            let context = ContextBuilder::new(box_version, core_version, None).unwrap();
+            assert!(validator().is_valid(&snapshot(context)));
+        }
     }
     for invalid in [
         "",
@@ -82,7 +88,66 @@ fn version_is_normalized_and_bounded_by_the_schema() {
         "1.2.+3",
         "1.2.3\n",
     ] {
-        assert!(ContextBuilder::new(invalid).is_err(), "{invalid:?}");
+        assert!(
+            ContextBuilder::new(invalid, "4.5.6", None).is_err(),
+            "{invalid:?}"
+        );
+        assert!(
+            ContextBuilder::new("1.2.3", invalid, None).is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn core_commit_is_a_full_source_commit_or_unknown() {
+    for commit in [None, Some("0123456789abcdef0123456789abcdef01234567")] {
+        let context = ContextBuilder::new("1.2.3", "4.5.6", commit).unwrap();
+        let value = snapshot(context);
+        assert_eq!(value["core_commit"], json!(commit));
+        assert!(validator().is_valid(&value));
+    }
+    for invalid in [
+        "",
+        "01234567",
+        "0123456789ABCDEF0123456789ABCDEF01234567",
+        "g123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef012345678",
+        "0123456789abcdef0123456789abcdef01234567\n",
+    ] {
+        assert!(ContextBuilder::new("1.2.3", "4.5.6", Some(invalid)).is_err());
+    }
+}
+
+#[test]
+fn receiver_schema_accepts_missing_core_fields_and_rejects_malformed_values() {
+    let schema = validator();
+    let current = snapshot(builder());
+    for fields in [
+        &["core_version"][..],
+        &["core_commit"][..],
+        &["core_version", "core_commit"][..],
+    ] {
+        let mut older = current.clone();
+        for &field in fields {
+            assert!(older.as_object_mut().unwrap().remove(field).is_some());
+        }
+        assert!(schema.is_valid(&older), "{older}");
+    }
+    for (field, malformed) in [
+        ("core_version", json!(null)),
+        ("core_version", json!("01.2.3")),
+        ("core_version", json!("1.2.10000")),
+        ("core_commit", json!("abc")),
+        (
+            "core_commit",
+            json!("ABCDEF0123456789ABCDEF0123456789ABCDEF01"),
+        ),
+        ("core_commit", json!(42)),
+    ] {
+        let mut invalid = current.clone();
+        invalid[field] = malformed;
+        assert!(!schema.is_valid(&invalid), "{invalid}");
     }
 }
 

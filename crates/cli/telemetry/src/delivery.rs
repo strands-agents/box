@@ -250,7 +250,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),
-            ContextBuilder::new("1.2.3").unwrap().finish(),
+            ContextBuilder::new("1.2.3", "4.5.6", None)
+                .unwrap()
+                .finish(),
             Instant::now(),
             std::time::SystemTime::now(),
         )
