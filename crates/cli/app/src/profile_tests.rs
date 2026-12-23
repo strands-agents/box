@@ -5952,8 +5952,8 @@ mod on_the_host {
             .expect("a preview");
         assert_eq!(
             preview.pack_list(),
-            "@box/claude 1, @box/base 1, @box/anthropic 1, @box/cargo 1, @box/git 1, @box/node 1, \
-             @box/npm 1"
+            "@box/claude 1, @box/base 1, @box/anthropic 1, @box/cargo 1, @box/cargo-denials 1, \
+             @box/git 1, @box/git-denials 1, @box/node 1, @box/node-denials 1, @box/npm 1"
         );
     }
 
@@ -15322,6 +15322,10 @@ fn the_shipped_bunx_pack_checks_its_node_helper_through_resolution() {
         scene.share_raw(
             "node",
             include_str!("../../../../resources/packs/node/pack.toml"),
+        );
+        scene.share_raw(
+            "node-denials",
+            include_str!("../../../../resources/packs/node-denials/pack.toml"),
         );
         crate::test_support::binary(&bin.join("bunx"));
         let node = if writable {

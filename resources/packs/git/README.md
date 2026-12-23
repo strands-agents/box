@@ -9,6 +9,30 @@ instead. A remote such as `git@github.com:owner/repo.git` or
 `ssh://git@github.com/owner/repo.git` works as `https://github.com/owner/repo.git`. Your
 project's `.git/config` doesn't change.
 
+## Files the agent can't reach
+
+The pack brings `@box/git-denials` with it, and so do `@box/gh` and `@box/go`, which build on
+`@box/git`. It refuses the agent the two files where git's `store` helper keeps each login as
+plain text ([git-credential-store](https://git-scm.com/docs/git-credential-store#FILES)):
+
+- `~/.git-credentials`
+- `git/credentials` in `XDG_CONFIG_HOME`, or in `~/.config`
+
+A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
+when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
+any listed file in that folder is absent, which is the usual case. When every one of them exists,
+the grant loads and the programs in the box still can't reach those files. Grant the subfolder
+the agent needs instead.
+
+The entries are on the agent, and on the local MCP servers that `box` declares from the agent's
+settings. They aren't on a tool, and `box` doesn't check your project folder against them. If
+you run `box` in a folder that holds one of these files, a file that appears during the run is
+the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
+
+The entries don't decide the box's shell or Python, which follow your policy. A rule there that
+permits reading the folder also permits reading these files, so keep such a rule to the subfolder
+too, or add a `forbid` for the file.
+
 ## Homebrew
 
 On a Mac, `@box/git` reads Homebrew's `Cellar` and `opt` folders, where git finds its own commands

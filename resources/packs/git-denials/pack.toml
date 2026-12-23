@@ -1,0 +1,19 @@
+# What the agent may not read or change while git is one of its tools. @box/git extends this
+# pack, and so each pack that extends @box/git gets these entries too: @box/gh and @box/go.
+[pack]
+name = "@box/git-denials"
+version = 1
+kind = "support"
+
+[inputs.xdg.config_home]
+description = "The folder that holds each program's settings folder: XDG_CONFIG_HOME, or ~/.config."
+from = "env:XDG_CONFIG_HOME"
+default = "${{ home }}/.config"
+
+[agent.filesystem]
+deny = [
+    # The two files where git's `store` helper keeps each login as plain text
+    # (https://git-scm.com/docs/git-credential-store#FILES).
+    { path = "${{ home }}/.git-credentials", optional = true },
+    { path = "${{ inputs.xdg.config_home }}/git/credentials", optional = true },
+]

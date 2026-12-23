@@ -1,0 +1,18 @@
+# What the agent may not read or change while uv is one of its tools. @box/uv and @box/uvx extend
+# this pack, so a profile that names either gets these entries too.
+[pack]
+name = "@box/uv-denials"
+version = 1
+kind = "support"
+
+[inputs.xdg.data_home]
+description = "The folder that holds each program's data folder: XDG_DATA_HOME, or ~/.local/share."
+from = "env:XDG_DATA_HOME"
+default = "${{ home }}/.local/share"
+
+[agent.filesystem]
+deny = [
+    # Where `uv auth login` keeps each login as plain text
+    # (https://docs.astral.sh/uv/concepts/authentication/http/#the-uv-credentials-store).
+    { path = "${{ inputs.xdg.data_home }}/uv/credentials/credentials.toml", optional = true },
+]

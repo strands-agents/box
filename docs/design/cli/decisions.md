@@ -31,6 +31,7 @@ pull request that changes what an entry says fixes that entry.
   - [Installation support is shared without exposing tools](#installation-support-does-not-expose-agent-tools)
   - [Installation layouts are host discovery in code, and a tool names the ones that apply](#an-installation-pack-names-a-layout)
   - [Every pack is trusted like the operator's own profile](#every-profile-in-the-chain-is-trusted)
+  - [A tool pack brings the agent's denials for its tool, and `box` checks an operator's grant only against the lists it is given](#a-tool-pack-brings-the-agents-denials-for-its-tool)
   - [A collection adds names under its own scope, and never replaces a name that another place gives](#a-collection-adds-scoped-names)
   - [Only a profile lists a plugin, and only the profile names a reference that a plugin reads](#only-a-profile-lists-a-plugin)
   - [`box` knows no provider and no agent, so the packs say what the report and the search need](#box-knows-no-provider)
@@ -558,6 +559,36 @@ untrusted pack declares, first. [profile-language.md](profile-language.md#not-bu
 `~/.strands/box/external/`, gives it the operator's trust, and `box` does not warn. A change to a
 collection, such as a `git pull` of the team's repository, reaches each profile that lists its
 packs on the next run.
+
+<a id="a-tool-pack-brings-the-agents-denials-for-its-tool"></a>
+### A tool pack brings the agent's denials for its tool, and `box` checks an operator's grant only against the lists it is given
+
+The author of a tool pack knows which files the tool keeps private, such as a saved login. The
+pack extends a support pack that lists them in `[agent.filesystem] deny`, so each profile that
+uses the tool refuses them to the agent, and a run stops on an agent grant over a folder that
+holds one, as for any optional `deny` entry.
+`@box/cargo` extends `@box/cargo-denials`, and a community pack does the same for its own tool.
+`box` and Box Core keep no list of every program's private files. A grant that the operator adds
+in a profile is checked against Box Core's own list and the `deny` entries of the packs in use,
+and beyond those the operator answers for it.
+
+**Rejected.** A row in Box Core's list for each toolchain: the list grows with every tool, no one
+can say when it is complete, and it refuses a folder to an operator who does not use that tool. A
+check of each profile grant against a list of known folders, or a note at startup for a broad
+one: either covers some folders and not others, so a run that passes reads as checked when it is
+not. A new pack table for these paths: `[agent.filesystem] deny` in a support pack already says
+it. A pack entry in the profile-wide `[filesystem] deny`: that list closes a folder to every
+process, the tool that owns the file included, and is the operator's choice
+([profile-wide lists](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)).
+
+**Cost.** A tool with no pack, or a pack that lists nothing, leaves its files to the operator. The
+entries are on the agent and on each detected stdio MCP server, which takes the agent's `deny`
+list, so a broad grant in a `[tool.<name>]` table or an authored `[mcp.<name>]` table passes.
+The workspace grant is not checked, so a project folder that holds a listed file gets no refusal.
+The refusal names the profile and not the pack that brought the entry. A profile whose agent
+already reads a folder that holds a listed file, such as `~/.config/gh` or `~/.local/share`, stops until the operator
+names a narrower folder. The entries do not bind the Shell or Monty: `box` writes no forbid for an
+`[agent.filesystem] deny` entry, so the operator's policy decides those two.
 
 <a id="a-collection-adds-scoped-names"></a>
 ### A collection adds names under its own scope, and never replaces a name that another place gives
