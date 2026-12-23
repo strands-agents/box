@@ -368,8 +368,9 @@ For a server that needs such names, permit the host and the method instead.
 Box checks each `path` literal when the policy loads. A rule on `http:request` or
 `websocket:connect` that compares `path` with a spelling other than the normalized one, such as
 `"/catalog/./drafts"`, equals no request path. It loads with a warning that names the spelling to
-write. For a literal that can be no request path, such as one that does not start with `/`, the
-warning gives the reason instead:
+write. The warning gives a reason and names no spelling for a literal that can be no request path,
+such as one that does not start with `/`, and for a literal whose normalized form holds one of the
+forms above that servers split in more than one way:
 
 ```text
 policy: warning[P0105]: rule @id("no_drafts") compares context.input.path with "/catalog/./drafts", which no request path equals: a decision reads a request path in its canonical spelling; write "/catalog/drafts"

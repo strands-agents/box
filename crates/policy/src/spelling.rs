@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
 use egress_gateway::{
-    canonicalize_request_path, canonicalize_resource_uri, is_bindable_host, normalize_host,
+    HttpPathContext, canonicalize_request_path, canonicalize_resource_uri, is_bindable_host,
+    normalize_host,
 };
 use serde_json::Value;
 
@@ -887,9 +888,18 @@ fn request_path_advice(literal: &str) -> Option<String> {
     }
     match canonicalize_request_path(literal) {
         Ok(canonical) if canonical == literal => None,
-        Ok(canonical) => Some(format!(
-            "a decision reads a request path in its canonical spelling; write \"{canonical}\""
-        )),
+        // The gateway refuses a request with such a path where access depends on the path, so the
+        // canonical form is no spelling to write.
+        Ok(canonical) => Some(match HttpPathContext::ambiguous_spelling(&canonical) {
+            Some(form) => format!(
+                "a decision reads a request path in its canonical spelling, and that spelling \
+                 holds {form}; the gateway refuses a request with such a path where access \
+                 depends on the path"
+            ),
+            None => format!(
+                "a decision reads a request path in its canonical spelling; write \"{canonical}\""
+            ),
+        }),
         Err(reason) => Some(reason),
     }
 }
@@ -2344,12 +2354,38 @@ mod tests {
                 ("/v1/./admin", "/v1/admin"),
                 ("/v1/users/../admin", "/v1/admin"),
                 ("/v1/%61dmin", "/v1/admin"),
-                ("/v1/admin%2fexport", "/v1/admin%2Fexport"),
+                ("/v1/My%20File%2emd", "/v1/My%20File.md"),
                 ("", "/"),
             ] {
                 let text = request_path_warning(action, literal);
                 assert!(
                     text.ends_with(&format!("write \"{canonical}\"")),
+                    "{action} {literal:?}: {text}"
+                );
+            }
+        }
+    }
+
+    /// The gateway refuses a request whose path servers split in more than one way where access
+    /// depends on the path, so the warning does not tell the operator to write such a path.
+    #[test]
+    fn a_request_path_literal_whose_canonical_form_servers_split_differently_names_no_spelling() {
+        for action in ["http:request", "websocket:connect"] {
+            for (literal, form) in [
+                ("/v1/admin%2fexport", "an encoded separator"),
+                ("/v1/./labels//blue", "a repeated slash"),
+                ("/v1/%61dmin;x", "a `;`"),
+                ("/v1/./..drafts", "a segment that starts with `..`"),
+                ("/v1/./labels%C0%AFblue", "an escape that is not UTF-8"),
+            ] {
+                let text = request_path_warning(action, literal);
+                assert!(
+                    text.contains(&format!("and that spelling holds {form}"))
+                        && text.ends_with(
+                            "the gateway refuses a request with such a path where access depends \
+                             on the path"
+                        )
+                        && !text.contains("write \""),
                     "{action} {literal:?}: {text}"
                 );
             }
@@ -2405,7 +2441,8 @@ mod tests {
         }
     }
 
-    /// A spelling the warning tells the operator to write is one the load accepts.
+    /// A spelling the warning tells the operator to write is one the load accepts and the gateway
+    /// reads one way.
     #[test]
     fn the_spelling_a_request_path_warning_names_has_no_warning_itself() {
         for literal in [
@@ -2414,6 +2451,8 @@ mod tests {
             "/v1/users/../admin",
             "/v1/%61dmin",
             "/v1/admin%2fexport",
+            "/v1/./labels//blue",
+            "/v1/%61dmin;x",
             "/../..",
             "%61dmin",
             "v1/../admin",
@@ -2424,6 +2463,11 @@ mod tests {
                 continue;
             };
             let named = named.strip_suffix('"').expect("the spelling is quoted");
+            assert_eq!(
+                HttpPathContext::ambiguous_spelling(named),
+                None,
+                "{literal:?} names {named:?}"
+            );
             let policies = parsed(&format!(
                 r#"forbid(principal, action == Box::Action::"http:request", resource)
                 when {{ context.input.path == "{named}" }};"#
