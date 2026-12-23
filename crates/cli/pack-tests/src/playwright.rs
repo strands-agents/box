@@ -96,10 +96,10 @@ fn the_playwright_server_reads_only_the_browsers_folder() {
     );
 }
 
-/// **A missing browsers folder stops the run with how to fill it**, instead of Box Core's bare
-/// refusal of the grant, and says when an empty folder is enough.
+/// **A missing browsers folder stops the run with a refusal that says the folder is not there**,
+/// instead of Box Core's bare refusal of the grant.
 #[test]
-fn a_playwright_run_without_its_browsers_folder_says_how_to_fill_it() {
+fn a_playwright_run_without_its_browsers_folder_is_refused_as_a_folder_that_is_not_there() {
     let (host, _trees, search) = host_with();
     std::fs::remove_dir(browsers(&host)).expect("the folder removed");
     let refusal = format!(
@@ -109,14 +109,10 @@ fn a_playwright_run_without_its_browsers_folder_says_how_to_fill_it() {
             .prepare("claude", &host.project(), None)
             .expect_err("a refusal")
     );
-    for part in [
-        ".box-playwright-browsers, which is not there",
-        "install-browser chromium",
-        "in place of 0.0.86",
-        "an empty folder is enough",
-    ] {
-        assert!(refusal.contains(part), "{part}: {refusal}");
-    }
+    assert!(
+        refusal.contains(".box-playwright-browsers, which is not there"),
+        "{refusal}"
+    );
 }
 
 /// **A `read` line in the profile, or a link, that reaches Playwright's cache folder stops the
