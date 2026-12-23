@@ -243,18 +243,11 @@ flowchart TD
    runs each of them.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
    gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed. Unless the
-   request is signed, the gateway also removes `Range`, `If-Range`, `Request-Range`, and
-   `x-ms-range`, so the server answers with the whole response and step 5 scans it as one body. A
-   signed request keeps them, because the signature covers the headers as they arrive and S3
-   ranged reads need them; a route with a header credential beside a signer removes them before
-   it signs.
+   request is only signed, the gateway also [asks for the whole response](../user/egress.md#ranged-requests-on-a-credential-route).
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
-   It also refuses a partial response to a request it sent without range fields: one with status
-   `206`, a `Content-Range` field, or a `multipart/byteranges` media type. The response to a signed
-   request is scanned in the parts the server sends. The [user page](../user/egress.md#ranged-requests-on-a-credential-route)
-   lists what this costs and what it does not cover.
+   Unless the request is only signed, it also refuses [a response that is a range of bytes](../user/egress.md#ranged-requests-on-a-credential-route).
    For an `env://` route, it replaces each copy of the real secret in the headers and the body with
    `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
    gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token

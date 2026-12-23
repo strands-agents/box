@@ -96,13 +96,14 @@ route whose server accepts any password, use a long one that does not occur in o
 ## Ranged requests on a credential route
 
 The gateway scans a response on a credential route as one whole body. So on these routes it asks
-the server for the whole response, and it refuses a response that is only a part.
+the server for the whole response, and it refuses a response that is only a range of its bytes.
 
 | Request | What the gateway does |
 |---|---|
 | A route matches it, and it gets a credential or an [optional credential skips it](#a-credential-that-some-requests-skip) | Removes the `Range`, `If-Range`, `Request-Range`, and `x-ms-range` headers before the request leaves. The server then answers `200` with the whole response. |
-| The same request, when the server still answers with a part | Refuses the response with `response blocked by egress control`. A response is a part when its status is `206`, when it has a `Content-Range` header, or when its `Content-Type` is `multipart/byteranges`. This applies whether or not the request carried one of the four headers. The request has already reached the server. |
-| Only an `aws://` route signs it | Keeps all four headers and delivers a partial response, so S3 ranged reads work. The signature covers the headers, so the gateway can't remove one. |
+| The same request, when the server still answers with a range of bytes | Refuses the response with `response blocked by egress control`. A response is a range of bytes when a `Content-Range` header gives its range in `bytes`, when its `Content-Type` is `multipart/byteranges`, or when its status is `206` and it has no `Content-Range` header. This applies whether or not the request carried one of the four headers. The request has already reached the server. |
+| The same request, when the response has a `Content-Range` in another unit or with no unit, such as `items 0-24/319` or `0-24/*` | Delivers the response, with status `200` or `206`. The gateway takes such a range to count rows of a listing, not bytes, and scans the body as one. |
+| Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
 | An `aws://` route signs it and another credential of the route goes on it | Removes the four headers before it signs, and refuses a partial response. |
 | A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
 | A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
@@ -127,17 +128,21 @@ What this costs on a credential route:
   object, can't resume. An interrupted download starts again.
 - On a route with a header credential beside an `aws://` signer, an S3 ranged read gets the whole
   object.
+- An API that pages a listing with a `Range` header, such as `Range: 0-24` with
+  `Range-Unit: items`, returns the whole listing, up to the server's own limit. Page with the
+  API's query parameters instead, such as `limit` and `offset`.
 
 A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
 that an API redirects a download to.
 
 What this does not cover:
 
-- A request that only an `aws://` route signs. Its response is scanned in the parts the server
-  sends.
+- A request that only an `aws://` route signs. The gateway scans each response to it as it
+  arrives, one part at a time.
 - A server that returns part of a resource chosen by a query or body parameter, or by a header
-  other than the four above, and marks the response in none of the three ways above. The gateway
-  can't tell that response from a whole one.
+  other than the four above, and marks the response in none of the three ways above. That
+  includes a response whose `Content-Range` names a unit other than `bytes`, or no unit. The
+  gateway can't tell that response from a whole one.
 
 ## Several credentials on one route
 
