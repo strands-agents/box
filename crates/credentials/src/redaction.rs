@@ -127,7 +127,7 @@ impl ResponseRedactor {
 
     /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
     /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
-    /// password of a `basic_auth` pair that has a user name.
+    /// password of a `basic_auth` pair whose user name is not empty.
     pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
         // Compare in place, so no case-folded copy of a credential is made. An empty form is
         // skipped: it would match every name, and `windows` refuses a width of zero.
@@ -570,6 +570,35 @@ mod tests {
     fn a_header_name_is_searched_for_a_basic_auth_user_name_with_an_empty_password() {
         let redactors = [ResponseRedactor::new(
             &secret("fake-key-0123456789:"),
+            &InjectMode::basic_auth(),
+        )];
+        for name in [
+            "fake-key-0123456789",
+            "x-fake-key-0123456789",
+            "X-FAKE-KEY-0123456789-echo",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-key-012345678", "x-request-id"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// With an empty user name the password is the whole credential, as for `:<key>`.
+    #[test]
+    fn a_header_name_is_searched_for_a_basic_auth_password_with_an_empty_user_name() {
+        let redactors = [ResponseRedactor::new(
+            &secret(":fake-key-0123456789"),
             &InjectMode::basic_auth(),
         )];
         for name in [

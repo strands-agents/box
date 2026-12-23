@@ -338,8 +338,8 @@ pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut 
 /// One wire form of a credential, and whether a response header name is searched for it.
 pub(crate) struct WireForm {
     pub(crate) text: Zeroizing<String>,
-    /// False for one part of a `basic_auth` pair that has both parts, which can be one letter that
-    /// most header names hold; header values and bodies are still scanned for it.
+    /// False for the password of a `basic_auth` pair that has both parts, which can be one letter
+    /// that most header names hold; header values and bodies are still scanned for it.
     pub(crate) in_names: bool,
 }
 
@@ -362,15 +362,13 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<WireForm> {
         // first would break that match and leave the rest of the base64 readable. With an empty
         // password the user name is the only secret part, so it takes that place. Only this form
         // can be empty, since `Secret` refuses an empty value, and an empty one is not pushed.
-        // Header names are searched for the user name when it is the whole credential: the pair
-        // and its base64 value then hold `:` or `=`, which a header name cannot. They are not
-        // searched for a password beside a user name, which can be one letter.
+        // Header names are searched for this part when the other part is empty and it is the
+        // whole credential: the pair and its base64 value then hold `:` or `=`, which a header
+        // name cannot. They are not searched for a password beside a user name, which can be one
+        // letter.
         if let Some((user, password)) = secret.split_once(':') {
-            let (last, in_names) = if password.is_empty() {
-                (user, true)
-            } else {
-                (password, false)
-            };
+            let last = if password.is_empty() { user } else { password };
+            let in_names = user.is_empty() || password.is_empty();
             if !last.is_empty() {
                 forms.push(WireForm::new(last, in_names));
             }

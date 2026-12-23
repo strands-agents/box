@@ -1086,7 +1086,20 @@ mod tests {
         /// name holds all but its last character.
         #[test]
         fn header_names_are_checked_for_a_basic_auth_user_name_with_an_empty_password() {
-            let set = basic_auth_set("fake-api-key-012345678:");
+            assert_a_name_with_the_whole_key_is_refused("fake-api-key-012345678:");
+        }
+
+        /// A `basic_auth` route stored as `:<key>`, with an empty user name, does the same.
+        #[test]
+        fn header_names_are_checked_for_a_basic_auth_password_with_an_empty_user_name() {
+            assert_a_name_with_the_whole_key_is_refused(":fake-api-key-012345678");
+        }
+
+        /// On both response paths, a `basic_auth` route storing `pair` delivers a reply whose
+        /// header name holds `fake-api-key-01234567` and refuses one whose header name holds
+        /// `fake-api-key-012345678`.
+        fn assert_a_name_with_the_whole_key_is_refused(pair: &str) {
+            let set = basic_auth_set(pair);
             let target = Target::new("api.example.com", 443);
             let mut headers = HeaderMap::new();
             headers.append("x-fake-api-key-01234567", "1");

@@ -111,6 +111,7 @@ forms:
 |---|---|
 | `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
 | `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
+| `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
 | Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
 | Any other | The credential as stored. |
 
@@ -126,8 +127,8 @@ A response that splits a credential across two header names, or across a name an
 delivered.
 
 A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
-response on its route with such a name is refused. That includes a short user name stored as
-`<key>:`. The gateway does not warn about a short credential at startup. Use a longer one.
+response on its route with such a name is refused. That includes a short key stored as `<key>:`
+or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
 
 ## Several credentials on one route
 
