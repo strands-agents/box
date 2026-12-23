@@ -2455,8 +2455,8 @@ fn percent_unescaped(text: &str) -> String {
 /// Each word of `text`, and of `text` with each `%XX` read as its byte, that is standard or URL-safe
 /// base64, decoded, as the `user:password` of an `Authorization: Basic` header or a query value
 /// such as `?auth=<base64>` carries a value. Words split at white space and at `,`, `=`, `&`, `?`,
-/// and `;`, so `token=<base64>` and `%3D` padding are read too. A word that does not decode yields
-/// nothing.
+/// `;`, and `.`, so `token=<base64>`, `%3D` padding, and each part of a dotted token are read too.
+/// A word that does not decode yields nothing.
 fn base64_words(text: &str) -> impl Iterator<Item = String> {
     let decoded = text.contains('%').then(|| percent_unescaped(text));
     let words: Vec<String> = [Some(text.to_string()), decoded]
@@ -2464,7 +2464,7 @@ fn base64_words(text: &str) -> impl Iterator<Item = String> {
         .flatten()
         .flat_map(|text| {
             text.split(|separator: char| {
-                separator.is_whitespace() || [',', '=', '&', '?', ';'].contains(&separator)
+                separator.is_whitespace() || [',', '=', '&', '?', ';', '.'].contains(&separator)
             })
             .filter(|word| word.len() >= 4)
             .map(str::to_string)
@@ -6546,11 +6546,11 @@ mod tests {
         assert!(base64_words("Basic dXNlcjpvcHNfcmVhbA==").any(|word| word == "user:ops_real"));
     }
 
-    /// A base64 word is read after white space and after each of `,`, `=`, `&`, `?`, and `;`, and
-    /// not after another sign, such as `:`.
+    /// A base64 word is read after white space and after each of `,`, `=`, `&`, `?`, `;`, and `.`,
+    /// and not after another sign, such as `:`.
     #[test]
     fn a_base64_word_is_read_after_each_separator() {
-        for separator in [' ', '\t', ',', '=', '&', '?', ';'] {
+        for separator in [' ', '\t', ',', '=', '&', '?', ';', '.'] {
             let text = format!("x{separator}dXNlcjpvcHNfcmVhbA");
             assert_eq!(
                 base64_words(&text).collect::<Vec<_>>(),
@@ -6834,8 +6834,8 @@ mod tests {
         )
     }
 
-    /// A base64 value in a URL query, as written or with its `=` percent-encoded, or after
-    /// `token=` in a header, holds the operator's value of a vault credential, so the server is
+    /// A base64 value in a URL query, as written or with its `=` percent-encoded, after `token=`
+    /// in a header, or as one part of a dotted token, holds the operator's value of a vault credential, so the server is
     /// left out, and the agent's copy keeps no encoded value.
     #[test]
     fn a_base64_value_in_a_query_or_after_an_equals_sign_is_found() {
@@ -6848,12 +6848,13 @@ mod tests {
             r#"{"s": {
                 "query": {"url": "https://q.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA=="},
                 "encoded": {"url": "https://e.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA%3D%3D"},
-                "header": {"url": "https://h.example.com", "headers": {"X-Auth": "token=dXNlcjpvcHNfcmVhbA"}}
+                "header": {"url": "https://h.example.com", "headers": {"X-Auth": "token=dXNlcjpvcHNfcmVhbA"}},
+                "dotted": {"url": "https://d.example.com", "headers": {"Authorization": "Bearer aaaa.dXNlcjpvcHNfcmVhbA.cccc"}}
             }}"#,
         );
         assert_eq!(
             skipped,
-            ["encoded", "header", "query"],
+            ["dotted", "encoded", "header", "query"],
             "imported {imported:?}"
         );
         assert!(!copy.to_string().contains("dXNlcjpvcHNfcmVhbA"), "{copy}");
