@@ -538,6 +538,23 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_request_keeps_its_content_encoding_when_connection_names_it() {
+        let head = b"POST /x HTTP/1.1\r\nHost: h\r\nConnection: close, Content-Encoding, X-Hop\r\nContent-Encoding: gzip\r\nX-Hop: 1\r\nContent-Length: 2\r\n\r\n";
+        let parsed = block_on(read_request(head, Full::new(Bytes::from_static(b"ok")), 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.streamed.as_ref().map(|body| body.len), Some(2));
+        assert_eq!(
+            parsed.headers.iter().collect::<Vec<_>>(),
+            [
+                ("Host", "h"),
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", "2")
+            ]
+        );
+    }
+
+    #[test]
     fn nonempty_chunked_trailers_are_rejected() {
         let body = Full::new(Bytes::from_static(b"ok")).with_trailers(async {
             let mut trailers = hyper::HeaderMap::new();
