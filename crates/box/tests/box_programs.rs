@@ -479,12 +479,14 @@ fn a_host_binary_past_the_output_limit_fails_and_the_next_command_runs() {
     let (text, errors) = (stdout(&output), stderr(&output));
     let failure = errors.lines().last().unwrap_or_default();
     assert!(
-        failure.ends_with("[status=126]"),
+        failure.ends_with("[status=153]"),
         "a program past the limit must fail its command: stdout={text:?}, stderr={failure:?}"
     );
     assert!(
-        errors.contains("stdout exceeded the 67108864-byte limit, so Box ended the program"),
-        "the message must name the limit: {errors}"
+        errors.contains(
+            "strands-shell: probe: stdout exceeded the 64 MiB limit, so Box ended the program\n"
+        ),
+        "the message must name the program, the stream, and the limit: {errors}"
     );
     assert_eq!(
         text.trim_start(),

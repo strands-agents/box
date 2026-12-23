@@ -280,7 +280,7 @@ impl ProcessGroup {
             }),
             Err(error) => {
                 // A stream can fail while the program still runs.
-                let _ = self.stop().await;
+                self.stop().await.map_err(std::io::Error::other)?;
                 Err(error)
             }
         }
@@ -396,17 +396,15 @@ async fn drain(
     Ok(bytes)
 }
 
-/// Everything a piped stream still holds, or an error that names `limit` when it holds more.
+/// Everything a piped stream still holds, or a `FileTooLarge` error of `name` past `limit` bytes.
 async fn drain_within(
     stream: Option<impl tokio::io::AsyncRead + Unpin>,
     limit: usize,
-    name: &str,
+    name: &'static str,
 ) -> std::io::Result<Vec<u8>> {
     let bytes = drain(stream, limit + 1).await?;
     if bytes.len() > limit {
-        return Err(std::io::Error::other(format!(
-            "{name} exceeded the {limit}-byte limit, so Box ended the program"
-        )));
+        return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, name));
     }
     Ok(bytes)
 }
@@ -966,7 +964,15 @@ impl LeafBox {
         let termination_result = group.release().await;
         let setup_result = trampoline.setup_failure();
 
-        let output = output.map_err(|source| SuperviseError::Wait { source })?;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let program = boundary.argument_zero().unwrap_or(boundary.executable());
+                let ended = past_output_limit(error, program)?;
+                termination_result?;
+                return Ok(ended);
+            }
+        };
         termination_result?;
         // A setup failure outranks the status: a refused apply is the trampoline's, not the binary's.
         // Its message names what was refused, so the failure carries it out of the captured stream.
@@ -1205,6 +1211,27 @@ pub(super) fn contained_exit_code(
         }
     }
     Ok(exit_code(status))
+}
+
+/// The result of a program that Box ended at the output limit; any other error stays an error.
+fn past_output_limit(
+    error: std::io::Error,
+    program: &std::path::Path,
+) -> Result<CapturedLeaf, BoxError> {
+    if error.kind() != std::io::ErrorKind::FileTooLarge {
+        return Err(SuperviseError::Wait { source: error }.into());
+    }
+    let name = program.file_name().map_or(program, std::path::Path::new);
+    let message = format!(
+        "strands-shell: {}: {error} exceeded the {} MiB limit, so Box ended the program\n",
+        name.display(),
+        OUTPUT_LIMIT / (1024 * 1024),
+    );
+    Ok(CapturedLeaf {
+        status: 128 + libc::SIGXFSZ,
+        stdout: Vec::new(),
+        stderr: message.into_bytes(),
+    })
 }
 
 /// A process's exit code, or `128 + signal` when it died from one.
@@ -2008,12 +2035,43 @@ mod tests {
             assert!(!process_exists(pids[0]), "the program is reaped first");
             // Checked while `group` is held, so its drop is not what ended them.
             assert!(processes_exit(&pids).await, "all children stop: {pids:?}");
-            assert_eq!(
-                error.to_string(),
-                format!("{stream} exceeded the 4096-byte limit, so Box ended the program")
-            );
+            assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+            assert_eq!(error.to_string(), stream);
             drop(group);
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_past_the_limit_is_not_the_limit_error() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "while :; do echo more; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        // Not a valid process id, so every group signal fails before `kill`.
+        group.leader = u32::MAX;
+        let error = tokio::time::timeout(Duration::from_secs(5), group.wait_with_output(4096))
+            .await
+            .expect("the wait is bounded")
+            .expect_err("a failed stop is an error");
+        assert_ne!(error.kind(), std::io::ErrorKind::FileTooLarge, "{error}");
+    }
+
+    #[test]
+    fn only_an_error_of_the_output_limit_becomes_a_status() {
+        use std::io::{Error, ErrorKind};
+        let program = std::path::Path::new("/bin/tool");
+        let ended = past_output_limit(Error::new(ErrorKind::FileTooLarge, "stderr"), program)
+            .unwrap_or_else(|error| panic!("the limit is not an error: {error}"));
+        assert_eq!(ended.status, 153);
+        assert!(ended.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&ended.stderr),
+            "strands-shell: tool: stderr exceeded the 64 MiB limit, so Box ended the program\n"
+        );
+        assert!(past_output_limit(Error::other("read failed"), program).is_err());
     }
 
     #[tokio::test]

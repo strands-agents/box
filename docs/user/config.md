@@ -238,7 +238,7 @@ Box keeps at most 64 MiB (67108864 bytes) of a tool program's stdout and 64 MiB 
 counted on its own. Programs that run at once, such as the stages of a pipeline, each hold up to
 this much. A tool program is one that the Shell starts under a `[tool.<name>]` table or an `exec`
 entry. Past either limit, Box ends the program, returns none of its output, and fails the command
-with status `126` and a [message that names the limit](shell.md#exit-statuses). The box keeps
+with status `153` and a [message that names the limit](shell.md#exit-statuses). The box keeps
 running. No key changes these limits, and they still apply when `shell.max_output` is `0`. To
 produce more output, have the tool write the file itself, with its own output option, instead of
 through a pipe or `>`. The tool's `write` list must cover that file. For a pipe between two tools,
