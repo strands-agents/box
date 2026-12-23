@@ -288,7 +288,6 @@ impl Profile {
             )));
         }
         policy_references(&table).map_err(|reason| invalid(Refusal::at(reason, &["policies"])))?;
-        lang::read_banner(&table).map_err(invalid)?;
         declared_name(&table).map_err(|reason| invalid(Refusal::at(reason, &["profile"])))?;
         lang::check_syntax(&table).map_err(|reason| invalid(reason.into()))?;
         Ok(Self {
@@ -329,11 +328,6 @@ impl Profile {
             .into_iter()
             .map(str::to_string)
             .collect()
-    }
-
-    /// The profile's `[banner] enabled`, or `None` when it sets none.
-    pub fn banner(&self) -> Option<bool> {
-        lang::read_banner(&self.table).ok().flatten()
     }
 
     /// The real path of each file in `policies`.

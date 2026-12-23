@@ -8,8 +8,6 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::history::{ActivityEntry, ActivityView, HISTORY_LIMIT, Operation};
 
-pub(super) const BANNER_ROWS: u16 = 8;
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PolicyStatus {
     pub(super) enabled: bool,
@@ -69,10 +67,10 @@ pub(super) struct Banner {
     pub(super) box_file: String,
     pub(super) policy_file: String,
     pub(super) copied: Option<(String, Instant)>,
-    /// The agent's last clipboard write.
-    pub(super) clipboard: Option<ClipboardWrite>,
     /// The `box runs history` commands for this run, which the full view offers to copy.
     pub(super) history: Option<HistoryCommands>,
+    /// The label of the key that closes the view, as `[key-bindings]` sets it.
+    pub(super) view_key: String,
     blocked: u64,
     total: u64,
     denials: VecDeque<Arc<Operation>>,
@@ -85,11 +83,10 @@ pub(super) struct Heading {
     pub(super) line: String,
     pub(super) policy: Range<usize>,
     pub(super) reload: Range<usize>,
-    pub(super) minimize: Range<usize>,
+    pub(super) close: Range<usize>,
     pub(super) activity: Range<usize>,
     pub(super) message: Range<usize>,
     pub(super) policy_notice: bool,
-    pub(super) clipboard: Range<usize>,
 }
 
 impl Banner {
@@ -112,8 +109,10 @@ impl Banner {
             box_file: box_file.into(),
             policy_file: policy_file.into(),
             copied: None,
-            clipboard: None,
             history: None,
+            view_key: crate::key_bindings::KeyBindings::default()
+                .activity_view
+                .to_string(),
             blocked: 0,
             total: 0,
             denials: VecDeque::new(),
@@ -242,7 +241,7 @@ impl Banner {
 
     pub(super) fn recent_denial(&self) -> Option<&Operation> {
         self.denial_at
-            .filter(|at| is_fresh(*at))
+            .filter(|at| at.elapsed() < Duration::from_secs(5))
             .and_then(|_| self.denials.back().map(Arc::as_ref))
     }
 
@@ -250,62 +249,38 @@ impl Banner {
         &self,
         columns: usize,
         activity_start: Option<usize>,
-        minimized: bool,
+        rows: &str,
     ) -> Heading {
-        let mut identity = if self.policy.enabled {
+        let identity = if self.policy.enabled {
             "● box"
         } else {
             "○ box"
-        }
-        .to_owned();
-        // Beside a denial, not in its place: the agent can cause both at once.
-        let clipboard = if self.clipboard.is_some_and(ClipboardWrite::shows) {
-            let start = display_width(&identity) + 3;
-            identity.push_str(" • CLIPBOARD CHANGED");
-            start..display_width(&identity).min(columns)
-        } else {
-            0..0
         };
-        let identity = identity.as_str();
-        // Its room goes to the notices while this one shows.
-        let profile = if clipboard.is_empty() {
-            format!(" • {}", self.profile)
-        } else {
-            String::new()
-        };
+        let profile = format!(" • {}", self.profile);
         let policy_notice = self
             .policy
             .changed_at
-            .is_some_and(|at| !self.policy.enabled || is_fresh(at));
-        let message = policy_notice
-            .then(|| {
-                match (self.policy.enabled, self.policy.failed) {
-                    (true, false) if self.policy.pending => " UPDATE READY • Ctrl+Alt+R reload ",
-                    (true, true) if self.policy.pending => " RELOAD FAILED • Ctrl+Alt+R retry ",
-                    (false, _) if self.policy.pending => " POLICY OFF (update ready) ",
-                    (true, false) if self.policy.reloaded => " POLICY RELOADED ",
-                    (true, false) => " POLICY ON ",
-                    (false, false) => " POLICY OFF ",
-                    (true, true) => " POLICY ON (update failed) ",
-                    (false, true) => " POLICY OFF (update failed) ",
-                }
-                .to_owned()
-            })
-            .or_else(|| {
-                self.recent_denial().filter(|_| minimized).map(|operation| {
-                    format!(
-                        "BLOCKED {} {} ({})",
-                        operation.action, operation.resource, operation.reason
-                    )
-                })
-            });
+            .is_some_and(|at| !self.policy.enabled || at.elapsed() < Duration::from_secs(5));
+        let message = policy_notice.then(|| {
+            match (self.policy.enabled, self.policy.failed) {
+                (true, false) if self.policy.pending => " UPDATE READY • Ctrl+Alt+R reload ",
+                (true, true) if self.policy.pending => " RELOAD FAILED • Ctrl+Alt+R retry ",
+                (false, _) if self.policy.pending => " POLICY OFF (update ready) ",
+                (true, false) if self.policy.reloaded => " POLICY RELOADED ",
+                (true, false) => " POLICY ON ",
+                (false, false) => " POLICY OFF ",
+                (true, true) => " POLICY ON (update failed) ",
+                (false, true) => " POLICY OFF (update failed) ",
+            }
+            .to_owned()
+        });
         let message_width = message.as_deref().map_or(0, display_width);
         let policy_width = if policy_notice { 3 + message_width } else { 0 };
         let notice_width =
             policy_notice.then(|| display_width(identity) + display_width(&profile) + policy_width);
         let title = self.activity.title();
         let compact_activity = format!("{title} • {} denied", self.blocked);
-        let minimum_controls = display_width(r" Ctrl+\ • Ctrl+] ");
+        let minimum_controls = display_width(&format!(r" Ctrl+\ • {} ", self.view_key));
         let reload_hint = if self.policy.pending && self.policy.enabled && !policy_notice {
             fit(
                 "Ctrl+Alt+R to reload policy",
@@ -322,36 +297,29 @@ impl Banner {
         let policy_space = display_width(identity)
             + if self.policy.pending {
                 policy_width
-            } else if clipboard.is_empty() {
-                display_width(" •  POLICY OFF ")
             } else {
-                // No room for a notice that does not show, so the activity title keeps its place.
-                policy_width.min(display_width(" •  POLICY OFF "))
+                display_width(" •  POLICY OFF ")
             };
         let activity_start = activity_start.filter(|start| {
             policy_space <= start.saturating_sub(2)
                 && (hint_width == 0
                     || start + display_width(title) + hint_width + minimum_controls + 2 <= columns)
         });
-        let count = if minimized || (policy_notice && activity_start.is_none()) {
+        let count = if policy_notice && activity_start.is_none() {
             format!(" • {}", self.count())
         } else {
             String::new()
         };
-        let size_control = if minimized {
-            "Ctrl+] expand"
-        } else {
-            "Ctrl+] minimize"
-        };
+        let size_control = format!("{} close", self.view_key);
         let (retained, total) = self.retained();
         let scope = if total > retained as u64 {
             format!("Latest {retained} of {total} • ")
         } else {
             String::new()
         };
-        let full_activity = format!("{title} • {scope}{}", self.count());
+        let full_activity = format!("{title} • {scope}{}{rows}", self.count());
         let notice_space = columns.saturating_sub(minimum_controls);
-        let left_width = if minimized || self.policy.pending {
+        let left_width = if self.policy.pending {
             notice_width
                 .map(|width| width + display_width(&count))
                 .unwrap_or_else(|| display_width(identity))
@@ -364,30 +332,30 @@ impl Banner {
             activity_start.map_or(left_width, |start| start + display_width(title) + 2)
                 + hint_width,
         );
-        let (policy, minimize) = [r"Ctrl+\ policy on/off", r"Ctrl+\"]
+        let (policy, close) = [r"Ctrl+\ policy on/off", r"Ctrl+\"]
             .into_iter()
             .find_map(|policy| {
                 [compact_activity.as_str(), title]
                     .into_iter()
                     .find_map(|activity| {
-                        [size_control, "Ctrl+]"]
+                        [size_control.as_str(), self.view_key.as_str()]
                             .into_iter()
-                            .find(|minimize| {
-                                let width = display_width(policy) + display_width(minimize) + 3;
+                            .find(|close| {
+                                let width = display_width(policy) + display_width(close) + 3;
                                 width + 2 <= controls_width
                                     && activity_start.is_none_or(|begin| {
                                         begin + display_width(activity) + width + 3 + hint_width
                                             <= columns
                                     })
                             })
-                            .map(|minimize| (policy, minimize))
+                            .map(|close| (policy, close))
                     })
             })
             .unwrap_or_default();
-        let suffix = if minimize.is_empty() {
+        let suffix = if close.is_empty() {
             String::new()
         } else {
-            format!(" {policy} • {minimize} ")
+            format!(" {policy} • {close} ")
         };
         let start = columns - display_width(&suffix);
         let content_end = start.saturating_sub(hint_width);
@@ -415,8 +383,7 @@ impl Banner {
             String::new()
         };
         let metadata = match &message {
-            Some(message) if policy_notice => format!(" • {message}{profile}{cwd}{count}"),
-            Some(message) => format!("{profile} • {message}"),
+            Some(message) => format!(" • {message}{profile}{cwd}{count}"),
             None => format!("{profile}{cwd}{count}"),
         };
         let mut left = if width >= display_width(identity) {
@@ -466,49 +433,25 @@ impl Banner {
         };
         let remaining = start - display_width(&left);
         let policy_start = start + 1;
-        let minimize_start = policy_start + display_width(policy) + 3;
+        let close_start = policy_start + display_width(policy) + 3;
         Heading {
             reload,
             message,
             policy_notice,
-            clipboard,
             line: format!("{left}{}{suffix}", " ".repeat(remaining)),
             policy: if suffix.is_empty() {
                 0..0
             } else {
                 policy_start..policy_start + display_width(policy)
             },
-            minimize: if suffix.is_empty() {
+            close: if suffix.is_empty() {
                 0..0
             } else {
-                minimize_start..minimize_start + display_width(minimize)
+                close_start..close_start + display_width(close)
             },
             activity,
         }
     }
-}
-
-/// Whether the user can have seen the notice of a clipboard write by the agent.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ClipboardWrite {
-    /// The user did nothing since the write, so nobody may be there.
-    Unseen,
-    /// The user's first key, click or scroll after the write.
-    SeenAt(Instant),
-}
-
-impl ClipboardWrite {
-    pub(super) fn shows(self) -> bool {
-        match self {
-            Self::Unseen => true,
-            Self::SeenAt(at) => is_fresh(at),
-        }
-    }
-}
-
-/// Whether a notice about something that happened `at` this moment still shows.
-pub(super) fn is_fresh(at: Instant) -> bool {
-    at.elapsed() < Duration::from_secs(5)
 }
 
 pub(super) fn clean(text: &str) -> String {
@@ -641,6 +584,7 @@ mod tests {
             .unwrap();
 
         let mut banner = Banner::new("claude", "/p/profile.toml", "/p/policy.dw");
+        banner.activity = ActivityView::TopDenials;
         banner.restore(saved);
         assert_eq!((banner.blocked, banner.total), (3, 4));
         assert!(banner.recent_denial().is_none());
@@ -683,6 +627,7 @@ mod tests {
     #[test]
     fn top_denials_groups_refused_requests_by_host_and_shows_the_latest_path() {
         let mut banner = Banner::new("custom", "/run/box.toml", "/run/policy.dw");
+        banner.activity = ActivityView::TopDenials;
         for path in ["/v1/a", "/v1/b", "/v1/a", "/v1/c"] {
             let resource = format!("example.org:443{path}");
             banner.record(false, "http:request", &resource, None, "no_org");
@@ -709,6 +654,11 @@ mod tests {
     #[test]
     fn views_keep_counts_and_individual_approved_and_denied_operations() {
         let mut banner = Banner::new("custom", "/run/box.toml", "/run/policy.dw");
+        assert_eq!(
+            banner.activity,
+            ActivityView::TopDenials,
+            "the view opens on the top denials"
+        );
         banner.record(false, "http:request", "blocked", None, "private");
         banner.record(true, "http:request", "allowed", None, "permit");
         banner.record(false, "http:request", "blocked", None, "private");
@@ -739,7 +689,7 @@ mod tests {
         banner.policy.changed_at = Some(Instant::now());
         assert!(
             banner
-                .heading(120, None, true)
+                .heading(120, None, "")
                 .line
                 .contains(" • ~/project • 2 operations denied")
         );

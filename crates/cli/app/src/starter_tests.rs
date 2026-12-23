@@ -1518,15 +1518,12 @@ fn a_run_of_a_profile_that_exists_refuses_a_config_toml_that_does_not_parse() {
         "not toml [",
     )
     .expect("config");
-    for flag in [None, Some(true), Some(false)] {
-        let error = host
-            .launcher()
-            .banner(flag)
-            .prepare("claude", &host.project(), None)
-            .map(|_| ())
-            .expect_err("a bad config.toml stops the run");
-        assert!(matches!(error, Error::Config { .. }), "{flag:?}: {error}");
-    }
+    let error = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .map(|_| ())
+        .expect_err("a bad config.toml stops the run");
+    assert!(matches!(error, Error::Config { .. }), "{error}");
 }
 
 #[cfg(target_os = "macos")]
@@ -2695,7 +2692,7 @@ fn your_config_cannot_set_the_default_tools() {
         .expect_err("a refusal")
         .to_string();
     assert!(
-        error.contains("`config.toml` holds the unknown key `tools`; it holds `[starters]` and `[policy-starters]`"),
+        error.contains("`config.toml` holds the unknown key `tools`; it holds `[starters]`, `[policy-starters]`, and `[key-bindings]`"),
         "{error}"
     );
     assert_eq!(

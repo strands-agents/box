@@ -32,7 +32,6 @@ const LANGUAGE_KEYS: &[&str] = &[
     "options",
     "storage",
     "policies",
-    BANNER,
     PLUGINS,
     MCP_SERVERS,
 ];
@@ -91,9 +90,6 @@ pub const PROFILE_FILESYSTEM: &str = "filesystem";
 
 /// The lists of a profile's `[filesystem]`.
 const PROFILE_LISTS: &[&str] = &["deny", "deny_write"];
-
-/// The table, in a profile and in `~/.strands/box/config.toml`, that turns the activity banner on or off.
-pub const BANNER: &str = "banner";
 
 /// The key of the `[agent] command` element that marks where `agent-args` goes.
 const SLOT: &str = "slot";
@@ -1215,34 +1211,6 @@ fn check_profile_filesystem(table: &toml::Table) -> Result<(), Refusal> {
     ))
 }
 
-/// The `enabled` of the `[banner]` table in `table`, or `None` when it sets none. Refuses a
-/// `[banner]` that holds another key, or an `enabled` that is not `true` or `false`.
-pub(crate) fn read_banner(table: &toml::Table) -> Result<Option<bool>, Refusal> {
-    let Some(banner) = table.get(BANNER) else {
-        return Ok(None);
-    };
-    if !banner.is_table() {
-        return Err(Refusal::at(
-            format!("`[{BANNER}]` is a table with `enabled`, `true` or `false`"),
-            &[BANNER],
-        ));
-    }
-    refuse_unknown_keys(table, &[BANNER], &["enabled"])?;
-    match banner.get("enabled") {
-        None => Ok(None),
-        Some(toml::Value::Boolean(enabled)) => Ok(Some(*enabled)),
-        Some(_) => Err(Refusal::at(
-            format!("`{BANNER}.enabled` is `true` or `false`"),
-            &[BANNER, "enabled"],
-        )),
-    }
-}
-
-/// The `[banner] enabled` of a file such as `~/.strands/box/config.toml`, or the reason it is refused.
-pub fn banner_enabled(table: &toml::Table) -> Result<Option<bool>, String> {
-    read_banner(table).map_err(|refusal| refusal.reason)
-}
-
 /// Move each `[tool.<name>.grammar]` of `layer`, and the `grammar.toml` beside a tool pack, out of
 /// its table into `layer.grammars`.
 fn take_grammars(layer: &mut Layer, tool_pack: bool) -> Result<(), Error> {
@@ -1321,7 +1289,6 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             FILE_ATTRIBUTES,
             LIMITS,
             PROJECT,
-            BANNER,
         ]
     } else {
         &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS]
@@ -1415,7 +1382,6 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
                 EXPERIMENTAL_FEATURES,
                 PROJECT,
                 PROFILE_FILESYSTEM,
-                BANNER,
                 "storage",
                 "policies",
                 PROFILE_HEADER,

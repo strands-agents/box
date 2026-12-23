@@ -39,7 +39,7 @@ and MCP call. So what the box allows is what the agent does. Keep that small:
   program in the box can use each route.
 - Leave MCP import and hook import off unless the work needs them.
 
-With the activity banner on, **Ctrl+\\** turns off what you add to the policy until you press it
+In the [activity view](cli.md#the-activity-view), **Ctrl+\\** turns off what you add to the policy until you press it
 again: the rules in your policy files, and the shell and Python limits of your profile's
 `[filesystem] deny` and `deny_write`. Then the box allows every operation except what `box` forbids
 for every box, such as changes to the box home, your profile, and `.box`
@@ -108,15 +108,17 @@ If you don't trust the work, clone the project into a new folder and run `box ru
 instead. When you've read the changes (step 1 first), bring back the ones you want as a patch:
 run `git diff > ~/agent.patch` in the clone, and `git apply ~/agent.patch` in your project.
 
-## The agent can replace your clipboard
+## The agent writes to your terminal
 
-A program in a terminal can write to your clipboard, and agents use that for their own copy commands.
-So the agent can put a command there that runs when you paste it into a shell. The banner says
-**CLIPBOARD CHANGED** for each write, but it can't tell whether you asked for the copy, and it doesn't
-show the text. It also says so when your terminal refuses the write.
+`box` passes what the agent draws to your terminal unchanged, so the agent can use anything your
+terminal does with that output. It can set the tab title, send a notification, show a link whose
+text differs from where it goes, and put text on your clipboard (OSC 52). What it puts on the
+clipboard can hold a command, so read a copied command before you paste it into a shell.
 
-With the banner on, `box` drops a write that holds control characters other than a tab or a new line,
-and the agent can't read your clipboard. With the banner off, both pass, and nothing tells you.
+Your terminal decides whether a program can also read your clipboard this way. Many terminals
+refuse or ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask,
+when you run an agent: a clipboard read sends what you last copied, such as a password, to the
+agent.
 
 ## File times on macOS
 
