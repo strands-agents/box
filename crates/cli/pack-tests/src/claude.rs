@@ -352,37 +352,54 @@ fn a_claude_run_names_no_left_copy_for_a_turned_off_row_whose_source_does_not_re
 }
 
 /// The line for a left copy names the option that turns its row on again, written as `[options]`
-/// takes it, only when the row's `when` names an input and the value it equals.
+/// takes it, only when the row's `when` names an input and a value that the input can take.
 #[test]
-fn a_claude_run_names_the_option_for_a_left_copy_only_when_its_row_names_one() {
+fn a_run_names_the_option_for_a_left_copy_only_when_its_row_names_one() {
     let host = FakeHost::new();
+    let row = |name: &str, when: &str| {
+        format!(
+            "[[storage.files]]\nsource = '${{{{ home }}}}/{name}'\ntarget = 'config/{name}'\n\
+             optional = true\nsync = true\nwhen = {when}\n"
+        )
+    };
     operator_pack(
         &host,
         "team-notes",
-        "[[storage.files]]\nsource = '${{ home }}/team-notes'\ntarget = 'config/team-notes'\n\
-         optional = true\nsync = true\nwhen = '${{ inputs.claude.import-agents }}'\n\
-         [[storage.files]]\nsource = '${{ home }}/team-host'\ntarget = 'config/team-host'\n\
-         optional = true\nsync = true\n\
-         when = { variable = 'inputs.claude.host', equals = 'anthropic' }\n",
+        &format!(
+            "[inputs.team.notes]\ndescription = 'Copy the team notes.'\ntype = 'bool'\n\
+             default = false\n\
+             [inputs.team.mode]\ndescription = 'Which team notes to copy.'\ntype = 'string'\n\
+             values = ['on', 'off']\ndefault = 'off'\n{}{}{}",
+            row("placeholder", "'${{ inputs.team.notes }}'"),
+            row(
+                "other-value",
+                "{ variable = 'inputs.team.notes', equals = 'yes' }"
+            ),
+            row("mode", "{ variable = 'inputs.team.mode', equals = 'on' }"),
+        ),
     );
     let root = storage_root(&host.home().join(".strands/box"), "claude");
-    for folder in ["team-notes", "team-host"] {
+    let folders = ["placeholder", "other-value", "mode"];
+    for folder in folders {
         strands_box_cli_profile::fixtures::write(
             &root.join("agent/config").join(folder).join("a.md"),
             "kept",
         );
     }
+    let rows: Vec<String> = folders
+        .iter()
+        .map(|folder| {
+            format!("\"agent/config/{folder}\":{{\"a.md\":{{\"sha256\":\"0\",\"size\":4}}}}")
+        })
+        .collect();
     strands_box_cli_profile::fixtures::write(
         &root.join("copies.json"),
-        "{\"version\":1,\"rows\":{\
-         \"agent/config/team-notes\":{\"a.md\":{\"sha256\":\"0\",\"size\":4}},\
-         \"agent/config/team-host\":{\"a.md\":{\"sha256\":\"0\",\"size\":4}}}}",
+        &format!("{{\"version\":1,\"rows\":{{{}}}}}", rows.join(",")),
     );
     host.profile()
         .with("claude")
         .with("bedrock")
         .with("team-notes")
-        .option("claude.import-agents", "false")
         .create()
         .expect("a profile")
         .write(false)
@@ -391,25 +408,24 @@ fn a_claude_run_names_the_option_for_a_left_copy_only_when_its_row_names_one() {
         .launcher()
         .prepare("claude", &host.project(), None)
         .expect("a launch");
-    let left = "this profile no longer copies it, and the copy an earlier run made stays in the \
-                box: ";
+    let line = |folder: &str, option: &str| {
+        (
+            format!("~/{folder}"),
+            format!(
+                "this profile no longer copies it, and the copy an earlier run made stays in \
+                 the box: {option}delete \
+                 ~/.strands/box/storage/claude/default/agent/config/{folder} to take it out"
+            ),
+        )
+    };
     assert_eq!(
         launch.not_copied().to_vec(),
         vec![
-            (
-                "~/team-notes".to_string(),
-                format!(
-                    "{left}delete ~/.strands/box/storage/claude/default/agent/config/team-notes \
-                     to take it out"
-                ),
-            ),
-            (
-                "~/team-host".to_string(),
-                format!(
-                    "{left}set `claude.host = \"anthropic\"` under `[options]` to copy it again, \
-                     or delete ~/.strands/box/storage/claude/default/agent/config/team-host to \
-                     take it out"
-                ),
+            line("placeholder", ""),
+            line("other-value", ""),
+            line(
+                "mode",
+                "set `team.mode = \"on\"` under `[options]` to copy it again, or "
             ),
         ]
     );

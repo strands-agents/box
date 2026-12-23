@@ -5665,19 +5665,21 @@ impl<S: Sources> Resolver<'_, S> {
     }
 
     /// The option that makes a `{ variable, equals }` `when` on an input hold, as `[options]`
-    /// writes it, such as `claude.import-agents = true`.
+    /// writes it, such as `claude.import-agents = true`, or `None` when no option does.
     fn turn_on(&self, when: &toml::Value) -> Option<String> {
         let input = when.get("variable")?.as_str()?.strip_prefix("inputs.")?;
         let equals = when.get("equals")?.as_str()?;
-        let bare = self
+        let bool = self
             .declarations
             .get(input)
             .is_some_and(|declaration| declaration.kind == "bool");
-        Some(if bare {
-            format!("{input} = {equals}")
+        if bool {
+            // A `bool` input takes only these two, so no option makes another value hold.
+            matches!(equals, "true" | "false").then(|| format!("{input} = {equals}"))
         } else {
-            format!("{input} = {equals:?}")
-        })
+            let value = toml::Value::String(equals.to_string());
+            Some(format!("{input} = {value}"))
+        }
     }
 
     /// Resolve an import path, retaining a refusal of its environment-derived root.
