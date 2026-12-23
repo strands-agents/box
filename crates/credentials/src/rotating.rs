@@ -30,8 +30,9 @@ const REFRESH_MARGIN_MAX: Duration = Duration::from_secs(60);
 /// issuer whose clock runs behind the daemon's.
 pub(crate) const RETIRED_GRACE: Duration = Duration::from_secs(30);
 
-/// The most replaced tokens kept for redaction; past it the one that expires first is dropped.
-const RETIRED_MAX: usize = 4;
+/// How many replaced tokens are kept for redaction before Box warns that it holds more; none is
+/// dropped before its grace ends.
+const RETIRED_EXPECTED: usize = 4;
 
 /// The correlation id a refresh read uses for its audit record.
 const REFRESH_CORRELATION: &str = "credential-store-refresh";
@@ -273,6 +274,8 @@ struct TokenState {
     retry: Option<Deadline>,
     backoff: Duration,
     reauth_reported: bool,
+    /// Whether the warning for more than [`RETIRED_EXPECTED`] kept tokens was already given.
+    crowded_reported: bool,
     /// Whether a settled read is still writing its operator report, outside the lock.
     reporting: bool,
 }
@@ -288,8 +291,9 @@ impl TokenState {
             .filter(|token| !token.expiry.passed(now))
     }
 
-    /// Keep `token` for redaction until its `forget` deadline, holding at most [`RETIRED_MAX`].
-    fn retire(&mut self, token: CachedToken, now: Moment) {
+    /// Keep `token` for redaction until its `forget` deadline, and say whether the kept tokens
+    /// now number more than [`RETIRED_EXPECTED`] for the first time.
+    fn retire(&mut self, token: CachedToken, now: Moment) -> bool {
         let held = self.current.iter().chain(&self.retired);
         if !held
             .into_iter()
@@ -298,12 +302,8 @@ impl TokenState {
             self.retired.push(token);
         }
         self.prune(now);
-        while self.retired.len() > RETIRED_MAX {
-            let first = (0..self.retired.len())
-                .min_by_key(|&index| self.retired[index].forget.wall)
-                .expect("the list is not empty");
-            self.retired.swap_remove(first);
-        }
+        self.retired.len() > RETIRED_EXPECTED
+            && !std::mem::replace(&mut self.crowded_reported, true)
     }
 
     fn prune(&mut self, now: Moment) {
@@ -327,6 +327,7 @@ impl RotatingToken {
                 retry: None,
                 backoff: REFRESH_RETRY,
                 reauth_reported: false,
+                crowded_reported: false,
                 reporting: false,
             }),
             settled: Condvar::new(),
@@ -412,17 +413,18 @@ impl RotatingToken {
     }
 
     /// Record a read's outcome, wake every request waiting on it, and report a new re-authentication
-    /// failure after releasing the lock, so a blocked stderr cannot stall requests.
+    /// failure or a crowded kept set after releasing the lock, so a blocked stderr cannot stall requests.
     fn settle(&self, read: Result<CachedToken, TokenFailure>) -> MutexGuard<'_, TokenState> {
         let mut state = self.lock();
-        let mut report = None;
+        let mut reports = Vec::new();
+        let mut crowded = false;
         state.refreshing = false;
         state.attempts += 1;
         let now = self.source.clock.now();
         match read {
             Ok(next) => {
                 if let Some(replaced) = state.current.replace(next) {
-                    state.retire(replaced, now);
+                    crowded = state.retire(replaced, now);
                 }
                 self.generation.fetch_add(1, Ordering::AcqRel);
                 state.failure = None;
@@ -437,7 +439,7 @@ impl RotatingToken {
                     Some(token) => retry = retry.earlier(token.expiry),
                     None => {
                         if let Some(expired) = state.current.take() {
-                            state.retire(expired, now);
+                            crowded = state.retire(expired, now);
                         }
                     }
                 }
@@ -447,7 +449,7 @@ impl RotatingToken {
                     && !state.reauth_reported
                 {
                     state.reauth_reported = true;
-                    report = Some(format!(
+                    reports.push(format!(
                         "{}; once the held token expires, requests that need it are refused until a \
                          read succeeds",
                         failure.message(&self.source.credential)
@@ -456,14 +458,25 @@ impl RotatingToken {
                 state.failure = Some(failure);
             }
         }
-        let Some(message) = report else {
+        if crowded {
+            reports.push(format!(
+                "credsd credential {credential:?} was replaced while more than {RETIRED_EXPECTED} \
+                 of its earlier tokens were within {grace}s of their expiry; Box scans responses \
+                 on its routes for every one of them, which delays streamed responses",
+                credential = self.source.credential,
+                grace = RETIRED_GRACE.as_secs()
+            ));
+        }
+        if reports.is_empty() {
             self.settled.notify_all();
             return state;
-        };
+        }
         state.reporting = true;
         self.settled.notify_all();
         drop(state);
-        self.source.report(&message);
+        for message in &reports {
+            self.source.report(message);
+        }
         let mut state = self.lock();
         state.reporting = false;
         self.settled.notify_all();
@@ -604,10 +617,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Replaced tokens are kept until their grace ends, at most `RETIRED_MAX` of them, and the one
-    /// dropped first is the one whose grace ends first.
+    /// Every replaced token is kept until its grace ends, however many there are, and going past
+    /// `RETIRED_EXPECTED` of them is reported once.
     #[test]
-    fn retired_tokens_are_bounded_and_pruned_after_their_grace() {
+    fn replaced_tokens_are_all_kept_until_their_grace_and_reported_once_past_four() {
         let base = Instant::now();
         let at = |seconds: u64| Moment {
             monotonic: base + Duration::from_secs(seconds),
@@ -627,12 +640,24 @@ pub(crate) mod tests {
             retry: None,
             backoff: REFRESH_RETRY,
             reauth_reported: false,
+            crowded_reported: false,
             reporting: false,
         };
+        let mut reported = Vec::new();
         for (index, expires) in [100, 200, 300, 400, 500, 600].into_iter().enumerate() {
-            state.retire(token(&format!("t{index}"), expires), at(0));
-            state.retire(token(&format!("t{index}"), expires), at(0));
+            reported.push(state.retire(token(&format!("t{index}"), expires), at(0)));
+            reported.push(state.retire(token(&format!("t{index}"), expires), at(0)));
         }
+        // The fifth kept token is the first past the expected number, and the only one reported.
+        let fifth = 2 * RETIRED_EXPECTED;
+        assert_eq!(
+            reported
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &said)| said.then_some(index))
+                .collect::<Vec<_>>(),
+            [fifth]
+        );
         let kept = |state: &TokenState| {
             let mut kept: Vec<String> = state
                 .retired
@@ -644,20 +669,23 @@ pub(crate) mod tests {
         };
         assert_eq!(
             kept(&state),
-            ["t2", "t3", "t4", "t5"],
-            "a repeat is kept once"
+            ["t0", "t1", "t2", "t3", "t4", "t5"],
+            "a repeat is kept once and none is dropped"
         );
-        state.prune(at(300 + RETIRED_GRACE.as_secs() - 1));
-        assert_eq!(kept(&state), ["t2", "t3", "t4", "t5"]);
+        state.prune(at(100 + RETIRED_GRACE.as_secs() - 1));
+        assert_eq!(kept(&state), ["t0", "t1", "t2", "t3", "t4", "t5"]);
         // The wall clock alone stepping past the grace keeps the token; both clocks drop it.
-        let grace_end = 300 + RETIRED_GRACE.as_secs();
+        let grace_end = 100 + RETIRED_GRACE.as_secs();
         state.prune(Moment {
             monotonic: base + Duration::from_secs(grace_end - 1),
             wall: SystemTime::UNIX_EPOCH + Duration::from_secs(grace_end + 3600),
         });
-        assert_eq!(kept(&state), ["t2", "t3", "t4", "t5"]);
+        assert_eq!(kept(&state), ["t0", "t1", "t2", "t3", "t4", "t5"]);
         state.prune(at(grace_end));
-        assert_eq!(kept(&state), ["t3", "t4", "t5"]);
+        assert_eq!(kept(&state), ["t1", "t2", "t3", "t4", "t5"]);
+        // A later token past the expected number is not reported again.
+        assert!(!state.retire(token("t6", 700), at(grace_end)));
+        assert_eq!(kept(&state).len(), 6);
     }
 
     /// Each deadline passes on whichever clock reaches it first, so neither a wall-clock step back
