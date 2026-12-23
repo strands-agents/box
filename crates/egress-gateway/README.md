@@ -140,6 +140,8 @@ signed AWS request carried, with the request through response delivery. The sepa
 `apply_to_request` and `apply_to_response` calls cannot carry that state.
 `apply_to_request` refuses rotating credentials before applying any edits. It still signs an AWS
 request, but `apply_to_response` does not scan its response for the signing credentials.
+The gateway also removes `Set-Cookie` from the response to a request whose `Cookie` header a
+credential took over, and `apply_to_response` keeps it.
 
 Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no

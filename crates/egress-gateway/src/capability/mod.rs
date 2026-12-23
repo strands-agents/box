@@ -36,17 +36,23 @@ enum RequestMode {
     Paired,
 }
 
-/// The response checks from the capabilities matched by this exchange's request.
+/// The response checks from the capabilities matched by this exchange's request, and whether one
+/// of them stripped the request `Cookie` header.
 pub(crate) enum ExchangeResponse {
     Unmatched,
-    Matched(Vec<ResponseRedactor>),
+    Matched(Vec<ResponseRedactor>, bool),
 }
 
 impl ExchangeResponse {
-    fn capture(&mut self, redactor: Option<ResponseRedactor>) {
+    fn capture(&mut self, redactor: Option<ResponseRedactor>, strip_set_cookie: bool) {
         match self {
-            Self::Unmatched => *self = Self::Matched(redactor.into_iter().collect()),
-            Self::Matched(redactors) => redactors.extend(redactor),
+            Self::Unmatched => {
+                *self = Self::Matched(redactor.into_iter().collect(), strip_set_cookie);
+            }
+            Self::Matched(redactors, strip) => {
+                redactors.extend(redactor);
+                *strip |= strip_set_cookie;
+            }
         }
     }
 
@@ -55,7 +61,7 @@ impl ExchangeResponse {
     #[cfg(feature = "tls-intercept")]
     pub(crate) fn extend(&mut self, redactors: Vec<ResponseRedactor>) {
         for redactor in redactors {
-            self.capture(Some(redactor));
+            self.capture(Some(redactor), false);
         }
     }
 
@@ -66,9 +72,15 @@ impl ExchangeResponse {
         status: u16,
         headers: &mut HeaderMap,
     ) -> std::result::Result<ResponseControls, String> {
-        let Self::Matched(redactors) = self else {
+        let Self::Matched(redactors, strip_set_cookie) = self else {
             return Ok(ResponseControls::default());
         };
+        // The gateway took over this exchange's `Cookie` header, so the workload cannot send a
+        // cookie of its own on it: drop every `Set-Cookie`, before the scrub so two secret-bearing
+        // lines cannot collide.
+        if strip_set_cookie {
+            headers.remove("set-cookie");
+        }
         // Some forms are scanned only in an error response, where an upstream echoes the request.
         let redactors: Vec<ResponseRedactor> = redactors
             .into_iter()
@@ -230,7 +242,7 @@ impl CapabilitySet {
         let mut advisory: Vec<String> = Vec::new();
         let mut evaluate = |credential: &CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req, mode)?;
-            response.capture(edits.redactor);
+            response.capture(edits.redactor, edits.strip_set_cookie);
             advisory.extend(edits.advisory);
             Ok(edits.mutations)
         };
@@ -949,7 +961,7 @@ mod tests {
             let mut response = ExchangeResponse::Unmatched;
             for credential in set.matching(&target.as_destination()) {
                 let edits = credential.on_request(&req, RequestMode::Paired).unwrap();
-                response.capture(edits.redactor);
+                response.capture(edits.redactor, edits.strip_set_cookie);
             }
             response
         }
