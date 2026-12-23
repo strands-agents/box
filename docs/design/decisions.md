@@ -1960,9 +1960,10 @@ administrator added to the keychain, such as a TLS-inspection root, and fails in
 works on the host. On Linux, each distribution keeps its bundle in a different place, so one fixed
 path would be wrong on some. A tool pack that knows a client reads only a file sets that file in
 the table's `env`. On Linux, under `/etc/ssl`, a tool reads only the certificate and OpenSSL
-configuration paths that [the user guide lists](../user/egress.md), and where one of them is a link,
-what it points to. A client that reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
-Fedora, needs a `read` entry for that path.
+configuration paths that [the user guide lists](../user/egress.md). Where one of the files is a link,
+the tool also reads the file it points to, and where `/etc/ssl/certs` is a link, the tool reads
+neither the link nor its target. A client that reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
+Fedora, needs a `read_file` entry for that path.
 
 On macOS, many clients verify a certificate through Apple's trust check, which asks the
 `com.apple.trustd.agent` and `com.apple.SecurityServer` services. The sandbox denied both, so Go
