@@ -109,20 +109,22 @@ git rev-parse HEAD
 
 After the run, before you run anything in the project, `git` included:
 
-1. Check `.git`, and look for a second repository:
+1. Delete `.cache`, then check `.git` and look for a second repository:
 
    ```sh
+   rm -rf .cache
    diff ~/my-app.gitconfig .git/config
    ls .git/hooks | grep -v '\.sample$'
    ls .git/commondir .git/config.worktree
    find . -mindepth 2 -name .git
    ```
 
-   `diff` and `find` should print nothing, the first `ls` only your own hooks, and the second `ls`
-   no file. Read each hook, including in a `core.hooksPath` folder you set. If `diff` shows a change
-   you didn't make, delete `.git/config` and copy the saved file back. Delete a hook, file, or
-   repository you didn't add. With no copy, clone your remote again into another folder, from an
-   address you know, compare the two configs, and look up each line that differs.
+   `.cache` goes first because uv keeps a file named `.git` in it. `diff` and `find` should print
+   nothing, the first `ls` only your own hooks, and the second `ls` no file. Read each hook,
+   including in a `core.hooksPath` folder you set. If `diff` shows a change you didn't make, delete
+   `.git/config` and copy the saved file back. Delete a hook, file, or repository you didn't add.
+   With no copy, clone your remote again into another folder, from an address you know, compare the
+   two configs, and look up each line that differs.
 
 2. Run `git status --ignored` and `git diff <commit>`, with the commit you noted, or the last one
    you pushed, and read each change. Plain `git diff` misses what the agent committed. `--ignored`
@@ -133,7 +135,7 @@ After the run, before you run anything in the project, `git` included:
 4. Delete each ignored folder or file from step 2 that a tool can build again, such as:
 
    ```sh
-   rm -rf node_modules .venv target .cache
+   rm -rf node_modules .venv target
    ```
 
    Do this last: the rebuild runs what the files from step 3 say.
