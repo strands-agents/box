@@ -16,6 +16,7 @@ use policy::{Decision, DecisionObserver, DenyReason, PolicyAttribution, RuleId};
 use telemetry::{DecisionCause, DecisionRecord};
 
 use crate::error::BoxError;
+use crate::run::broker::complete::DiscoveryCoordinator;
 
 /// Re-exported so a caller naming this module reaches the live handle through it.
 pub(crate) use telemetry::Collector;
@@ -517,7 +518,10 @@ pub(crate) fn capture_policy_action(
 pub(crate) struct EgressDecisionInterceptor {
     inner: Arc<dyn EgressEffectInterceptor>,
     recorder: Arc<DecisionRecorder>,
-    catalogs: Option<Arc<policy::ToolCatalogs>>,
+    lists: Option<(
+        Arc<policy::ToolCatalogs>,
+        std::sync::Mutex<Arc<DiscoveryCoordinator>>,
+    )>,
 }
 
 impl EgressDecisionInterceptor {
@@ -530,21 +534,22 @@ impl EgressDecisionInterceptor {
         Arc::new(Self {
             inner,
             recorder,
-            catalogs: None,
+            lists: None,
         })
     }
 
     /// [`Self::over`], also warning about each tool that staging a remote catalog leaves out of
-    /// `catalogs`.
+    /// `catalogs`, and recording each list outcome through `coordinator`.
     pub(crate) fn over_reporting(
         inner: Arc<dyn EgressEffectInterceptor>,
         recorder: Arc<DecisionRecorder>,
         catalogs: Arc<policy::ToolCatalogs>,
+        coordinator: Arc<DiscoveryCoordinator>,
     ) -> Arc<dyn EgressEffectInterceptor> {
         Arc::new(Self {
             inner,
             recorder,
-            catalogs: Some(catalogs),
+            lists: Some((catalogs, std::sync::Mutex::new(coordinator))),
         })
     }
 }
@@ -767,10 +772,53 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
         reply: egress_gateway::McpListReply<'_>,
     ) -> io::Result<()> {
         let staged = self.inner.stage_mcp_catalog(server, reply);
-        if let Some(catalogs) = &self.catalogs {
+        if let Some((catalogs, coordinator)) = &self.lists {
             crate::run::broker::mcp::report_omitted(catalogs, server);
+            // Held from the take to the last write, so replies that stage at once are recorded in
+            // the order they staged.
+            let coordinator = coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for outcome in catalogs.take_remote_outcomes() {
+                coordinator.control(remote_list_record(&outcome));
+            }
         }
         staged
+    }
+}
+
+/// The `schema_installed` record of one remote tool list, which names the source by number alone.
+fn remote_list_record(outcome: &policy::RemoteListOutcome) -> ControlRecord {
+    match outcome {
+        policy::RemoteListOutcome::Accepted {
+            server,
+            source,
+            tools,
+            left_out,
+            replaced,
+        } => {
+            let list = if *replaced { "replaced" } else { "first" };
+            let mut detail = format!("http source {source}, {list} list, {tools} tools");
+            if *left_out > 0 {
+                detail.push_str(&format!(", {left_out} left out"));
+            }
+            ControlRecord::completed(ControlOperation::SchemaInstalled, server).detailed(&detail)
+        }
+        policy::RemoteListOutcome::Refused {
+            server,
+            source,
+            reason,
+            had_accepted,
+            keeps_accepted,
+        } => {
+            let accepted = match (had_accepted, keeps_accepted) {
+                (true, true) => "accepted tools kept",
+                (true, false) => "accepted tools withdrawn",
+                (false, _) => "none accepted",
+            };
+            ControlRecord::refused(ControlOperation::SchemaInstalled, server, reason)
+                .detailed(&format!("http source {source}, {accepted}"))
+        }
     }
 }
 
@@ -1402,6 +1450,7 @@ mod tests {
             Arc::clone(&policy),
             [("demo".to_string(), policy::McpServerKind::Http)],
         ));
+        let coordinator = DiscoveryCoordinator::testing(Arc::clone(&policy));
         let inner = EgressPolicyInterceptor::into_handle_with_discovery(
             policy,
             Principal::agent(),
@@ -1414,6 +1463,7 @@ mod tests {
             inner,
             DecisionRecorder::discarding(),
             Arc::clone(&catalogs),
+            coordinator,
         );
         let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
             {"name": "read", "inputSchema": {"type": "object"}},
@@ -1447,6 +1497,271 @@ mod tests {
             catalogs.take_omitted("demo").is_empty(),
             "the box took the left-out tool to report it"
         );
+    }
+
+    /// The interceptor a box puts in front of one remote server `demo`, whose lists write to
+    /// `collector`.
+    fn recording_lists(
+        history: &std::path::Path,
+        collector: Arc<Collector>,
+    ) -> Arc<dyn EgressEffectInterceptor> {
+        let policy = Arc::new(
+            PolicyEngine::open_staged(
+                &policy::Operator::unanchored(),
+                vec![Policy {
+                    origin: PathBuf::from("lists.dw"),
+                    text: r#"permit(principal, action == Box::Action::"mcp:call", resource);
+                            permit(principal, action == demo::Action::"count", resource)
+                            when { context.input.value == 1 };"#
+                        .to_string(),
+                }],
+                &history.join("dogwood.redb"),
+            )
+            .expect("the staged policy opens"),
+        );
+        let catalogs = Arc::new(policy::ToolCatalogs::new(
+            Arc::clone(&policy),
+            [("demo".to_string(), policy::McpServerKind::Http)],
+        ));
+        let (fatal, _dropped) = tokio::sync::mpsc::unbounded_channel();
+        let coordinator = DiscoveryCoordinator::new(
+            std::collections::BTreeSet::new(),
+            Arc::clone(&policy),
+            fatal,
+            Some(collector),
+        );
+        let inner = EgressPolicyInterceptor::into_handle_with_discovery(
+            policy,
+            Principal::agent(),
+            GovernedBox::assigned("test-box"),
+            vec![("mcp-fixture.demo".to_string(), "demo".to_string())],
+            Arc::clone(&catalogs),
+            Arc::new(|| {}),
+        );
+        EgressDecisionInterceptor::over_reporting(
+            inner,
+            DecisionRecorder::discarding(),
+            catalogs,
+            coordinator,
+        )
+    }
+
+    /// A collector with one file target at `path` that takes `signal`.
+    fn collector_taking(path: &std::path::Path, signal: telemetry::Signal) -> Arc<Collector> {
+        let target = telemetry::Target::new(telemetry::TargetKind::File, path.to_string_lossy())
+            .receiving(vec![signal]);
+        Arc::new(
+            telemetry::open(telemetry::TelemetryConfig::for_box("demo").with_target(target))
+                .expect("open the collector"),
+        )
+    }
+
+    /// Stage one reply to the `tools/list` that named `cursor`.
+    fn stage_list(
+        interceptor: &Arc<dyn EgressEffectInterceptor>,
+        cursor: Option<&str>,
+        body: &str,
+    ) -> Result<(), String> {
+        interceptor
+            .stage_mcp_catalog(
+                "demo",
+                egress_gateway::McpListReply {
+                    endpoint: [1; 32],
+                    request_id: "1",
+                    session: None,
+                    cursor,
+                    body: body.as_bytes(),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    /// One `tools/list` reply naming `tools`, each with one `value` argument of `kind`.
+    fn list_of(tools: &[&str], kind: &str, next: Option<&str>) -> String {
+        let tools: Vec<_> = tools
+            .iter()
+            .map(|name| {
+                serde_json::json!({"name": name, "inputSchema": {"type": "object",
+                    "properties": {"value": {"type": kind}}, "required": ["value"]}})
+            })
+            .collect();
+        serde_json::json!({"jsonrpc": "2.0", "id": 1,
+            "result": {"tools": tools, "nextCursor": next}})
+        .to_string()
+    }
+
+    /// Every `schema_installed` record in `path`, as its attributes without the operation.
+    fn schema_records(path: &std::path::Path) -> Vec<serde_json::Map<String, serde_json::Value>> {
+        let text = std::fs::read_to_string(path).expect("the records file");
+        text.lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("one request"))
+            .flat_map(|request| {
+                request["resourceLogs"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .flat_map(|resource| {
+                resource["scopeLogs"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|scope| scope["scope"]["name"] == "strands-box.control")
+            .flat_map(|scope| scope["logRecords"].as_array().cloned().unwrap_or_default())
+            .filter_map(|record| {
+                let mut found: serde_json::Map<_, _> = record["attributes"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|attribute| {
+                        let key = attribute["key"].as_str()?;
+                        let key = key.strip_prefix("strands.box.control.")?;
+                        Some((key.to_string(), attribute["value"]["stringValue"].clone()))
+                    })
+                    .collect();
+                (found.remove("operation")? == "schema_installed").then_some(found)
+            })
+            .collect()
+    }
+
+    /// The attributes of one `schema_installed` record about `demo`.
+    fn schema_record(
+        outcome: &str,
+        reason: Option<&str>,
+        detail: &str,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut record = serde_json::Map::new();
+        record.insert("outcome".to_string(), outcome.into());
+        record.insert("subject".to_string(), "demo".into());
+        if let Some(reason) = reason {
+            record.insert("reason".to_string(), reason.into());
+        }
+        record.insert("detail".to_string(), detail.into());
+        record
+    }
+
+    /// A remote server's first list and each changed one write a record, and a middle page, a page
+    /// of no captured list, and an unchanged list write none.
+    #[tokio::test]
+    async fn a_remote_list_is_recorded_when_it_is_first_accepted_and_when_it_is_replaced() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("records.jsonl");
+        let collector = collector_taking(&path, telemetry::Signal::ControlPlane);
+        let lists = recording_lists(directory.path(), Arc::clone(&collector));
+
+        stage_list(&lists, None, &list_of(&["read"], "string", Some("next"))).expect("a page");
+        stage_list(&lists, Some("other"), &list_of(&["read"], "string", None)).expect("ignored");
+        stage_list(&lists, Some("next"), &list_of(&["write"], "string", None)).expect("a list");
+        let both = list_of(&["write", "read"], "string", None);
+        stage_list(&lists, None, &both).expect("the same list in one page");
+        let left_out = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+            {"name": "read", "inputSchema": {"type": "object"}},
+            {"name": "create_account", "inputSchema": {"type": "object",
+                "properties": {"account": {"$ref": "#/$defs/create-account"}},
+                "$defs": {"create-account": {"type": "object"}}}}
+        ]}})
+        .to_string();
+        stage_list(&lists, None, &left_out).expect("a changed list");
+        collector.drained().await;
+
+        assert_eq!(
+            schema_records(&path),
+            [
+                schema_record("ok", None, "http source 1, first list, 2 tools"),
+                schema_record(
+                    "ok",
+                    None,
+                    "http source 1, replaced list, 1 tools, 1 left out"
+                ),
+            ]
+        );
+    }
+
+    /// A refused remote list writes one record that says why, and whether it withdrew accepted
+    /// tools or there were none.
+    #[tokio::test]
+    async fn a_refused_remote_list_is_recorded_with_what_became_of_the_accepted_tools() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("records.jsonl");
+        let collector = collector_taking(&path, telemetry::Signal::ControlPlane);
+        let lists = recording_lists(directory.path(), Arc::clone(&collector));
+
+        stage_list(&lists, None, "no list").expect_err("no list arrived");
+        stage_list(&lists, None, &list_of(&["count"], "integer", None)).expect("a list");
+        let mistyped = list_of(&["count"], "string", None);
+        let refusal = stage_list(&lists, None, &mistyped).expect_err("the rule reads a number");
+        stage_list(&lists, None, &mistyped).expect_err("the rule still reads a number");
+        collector.drained().await;
+
+        let reason = refusal
+            .strip_prefix("schema for \"demo\" rejected: ")
+            .expect("the policy refused the schema");
+        let reason = format!("policy staging: {reason}");
+        assert_eq!(
+            schema_records(&path),
+            [
+                schema_record(
+                    "refused",
+                    Some("catalog capture"),
+                    "http source 1, none accepted"
+                ),
+                schema_record("ok", None, "http source 2, first list, 1 tools"),
+                schema_record(
+                    "refused",
+                    Some(&reason),
+                    "http source 2, accepted tools withdrawn"
+                ),
+                schema_record("refused", Some(&reason), "http source 3, none accepted"),
+            ]
+        );
+    }
+
+    /// A change past the limit writes a refusal that says the accepted tools are kept.
+    #[tokio::test]
+    async fn a_remote_change_past_the_limit_is_recorded_as_keeping_the_accepted_tools() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("records.jsonl");
+        let collector = collector_taking(&path, telemetry::Signal::ControlPlane);
+        let lists = recording_lists(directory.path(), Arc::clone(&collector));
+
+        for change in 0..=16 {
+            let tool = format!("tool-{change}");
+            stage_list(&lists, None, &list_of(&[&tool], "string", None)).expect("a change");
+        }
+        stage_list(&lists, None, &list_of(&["last"], "string", None)).expect_err("one too many");
+        collector.drained().await;
+
+        let records = schema_records(&path);
+        assert_eq!(records.len(), 18);
+        assert_eq!(
+            records.last(),
+            Some(&schema_record(
+                "refused",
+                Some(
+                    "policy staging: MCP server \"demo\" changed its catalog more than 16 times, \
+                     so its accepted catalog stays"
+                ),
+                "http source 1, accepted tools kept"
+            ))
+        );
+    }
+
+    /// A box whose target takes no control-plane record stages each list as it does otherwise.
+    #[tokio::test]
+    async fn a_remote_list_that_no_target_records_stages_the_same() {
+        let staged = |signal| {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let path = directory.path().join("records.jsonl");
+            let lists = recording_lists(directory.path(), collector_taking(&path, signal));
+            [
+                stage_list(&lists, None, &list_of(&["count"], "integer", None)),
+                stage_list(&lists, None, &list_of(&["count"], "string", None)),
+                stage_list(&lists, None, "no list"),
+            ]
+        };
+        let unrecorded = staged(telemetry::Signal::PolicyDenied);
+        assert_eq!(unrecorded, staged(telemetry::Signal::ControlPlane));
+        assert!(unrecorded[0].is_ok() && unrecorded[1].is_err() && unrecorded[2].is_err());
     }
 
     #[test]

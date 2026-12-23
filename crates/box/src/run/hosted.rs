@@ -981,6 +981,7 @@ impl HostedBox {
                 egress_policy,
                 Arc::clone(&recorder),
                 Arc::clone(&catalogs),
+                Arc::clone(&coordinator),
             ),
             Box::new(telemetry::EgressDecisionRecorder::over(Arc::clone(
                 &recorder,
@@ -3489,6 +3490,103 @@ while :; do :; done"#
             "a fatal staging failure must name the server on the control plane, or an operator \
              cannot attribute the stop to it: {control:?}"
         );
+    }
+
+    /// A remote server's accepted lists are on the control plane of the box that asked for them,
+    /// and no record holds the session, the query, or a tool's name.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_box_records_each_accepted_list_of_a_remote_server() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the server binds");
+        let address = upstream.local_addr().expect("the server's address");
+        tokio::spawn(async move {
+            for tools in [
+                r#"{"name":"tool-marker"}"#,
+                r#"{"name":"tool-marker"},{"name":"b"}"#,
+            ] {
+                let (mut stream, _) = upstream.accept().await.expect("a request arrives");
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    stream.read_buf(&mut request).await.expect("the request");
+                }
+                let tools = tools.replace('}', r#","inputSchema":{"type":"object"}}"#);
+                let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{tools}]}}}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.expect("the reply");
+            }
+        });
+
+        let operator = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(operator.path(), "codex");
+        let mut record = record_with_mcp(&root, Vec::new());
+        record.remote_mcp.insert(
+            "docs".to_string(),
+            toml::from_str("destinations = [\"127.0.0.1\"]\nprotocol = \"mcp\"")
+                .expect("the entry parses"),
+        );
+        let (hosted, collector, _) = open_hosted_with_sources(
+            &operator,
+            &root,
+            &record,
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: "permit (principal, action, resource);".to_string(),
+            }],
+        );
+        let gateway = hosted
+            .attachment
+            .caller
+            .proxy_url(hosted.attachment.proxy_port);
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(gateway).expect("the gateway's address"))
+            .build()
+            .expect("the client builds");
+        for _ in 0..2 {
+            let reply = client
+                .post(format!("http://{address}/mcp?key=query-marker"))
+                .header("content-type", "application/json")
+                .header("mcp-session-id", "session-marker")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .send()
+                .await
+                .expect("the gateway answers");
+            assert_eq!(reply.status(), 200);
+            assert!(
+                reply
+                    .text()
+                    .await
+                    .expect("the list")
+                    .contains("tool-marker")
+            );
+        }
+        collector.drained().await;
+
+        let path = operator.path().join("records.jsonl");
+        let installed: Vec<_> = control_records(&path)
+            .into_iter()
+            .filter(|(operation, ..)| operation == "schema_installed")
+            .map(|(_, outcome, subject)| (outcome, subject))
+            .collect();
+        let accepted = ("ok".to_string(), "docs".to_string());
+        assert_eq!(installed, [accepted.clone(), accepted]);
+        let text = std::fs::read_to_string(&path).expect("the records file");
+        for detail in [
+            "http source 1, first list, 1 tools",
+            "http source 1, replaced list, 2 tools",
+        ] {
+            assert!(text.contains(detail), "{detail}: {text}");
+        }
+        for marker in ["session-marker", "query-marker", "tool-marker"] {
+            assert!(!text.contains(marker), "{marker}: {text}");
+        }
     }
 
     /// Every control-plane record in `path`, as `(operation, outcome, subject)`.

@@ -151,6 +151,13 @@ time remaining under the original deadline. Each modern page request carries its
 | 6 | On the last page the catalogs stage the schema, on the request's thread. Once every http server is `Ready` or `Failed`, the gateway reports that http discovery is complete. | `Ready` |
 | 7 | The gateway writes the response, and the harness sees the last page. | `Ready` |
 
+The catalogs keep the outcome of each list they accept, replace, or refuse, and the box takes it
+right after staging to write one [`schema_installed`
+record](../user/telemetry.md#a-control-plane-record). An unchanged list, a page that more pages
+follow, and a readable page of no captured list leave no outcome. The record is written after the
+result is decided and is queued without waiting, so a lost or slow record changes no staging result
+and delays no response.
+
 The gateway reports completion before writing the last response. Unlike the broker, it does not
 wait until the harness has the tools. On failure, it withdraws the accepted tools for that address
 and session and writes the failure to stderr, but still sends the response to the harness. The
