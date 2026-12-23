@@ -351,6 +351,17 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
                 forms.push(Zeroizing::new(last.to_owned()));
             }
         }
+    } else if matches!(inject, InjectMode::QueryParam { .. }) {
+        // A query parameter value is sent percent-encoded per RFC 3986, so an upstream echoing the
+        // request URL carries the encoded spelling, not the literal one. The request writes
+        // uppercase `%XX`; an upstream can also normalise it to lowercase, so scan both when they
+        // differ. A secret made only of unreserved bytes encodes to the literal already listed.
+        for upper in [true, false] {
+            let encoded = percent_encoded(secret, upper);
+            if !forms.iter().any(|known| known.as_str() == encoded.as_str()) {
+                forms.push(encoded);
+            }
+        }
     }
     forms
 }
@@ -615,6 +626,32 @@ mod tests {
                 .expect("a credential is bound for this destination");
         }
         (at_open, drain_captured_warnings())
+    }
+
+    /// A `QueryParam` secret rides percent-encoded, so its wire forms list the literal then the
+    /// percent-encoded spelling in both hex cases. An unreserved-only secret needs no encoding and
+    /// is listed once, never duplicated.
+    #[test]
+    fn query_param_wire_forms_include_percent_encoded_spellings() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let forms: Vec<String> = wire_forms(&inject, "q+secret/with=chars")
+            .iter()
+            .map(|form| form.to_string())
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "q+secret/with=chars",
+                "q%2Bsecret%2Fwith%3Dchars",
+                "q%2bsecret%2fwith%3dchars",
+            ]
+        );
+
+        let forms: Vec<String> = wire_forms(&inject, "unreserved_9.~-value")
+            .iter()
+            .map(|form| form.to_string())
+            .collect();
+        assert_eq!(forms, ["unreserved_9.~-value"]);
     }
 
     /// Every credential is scanned as text in any response, and as percent-encoded text and S3 hex
