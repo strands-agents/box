@@ -203,8 +203,10 @@ impl CapabilitySet {
     ) -> std::result::Result<ExchangeResponse, String> {
         // The route the request matched, before an edit can rewrite its path.
         let target = req.target.clone();
-        let (mut response, scanned) = self.apply_request_edits(req, RequestMode::Paired)?;
+        let mut response = self.apply_request_edits(req, RequestMode::Paired)?;
         self.prepare_scanned_request(&target, &mut req.headers);
+        // A paired attachment comes with the scrubber for its route's own fixed secret.
+        let scanned = self.matching(&target.as_destination());
         response.extend(self.host_scrubbers(&target, &scanned));
         Ok(response)
     }
@@ -241,7 +243,7 @@ impl CapabilitySet {
     }
 
     /// Every scrubber a response from `target`'s host is scanned with beyond those of `scanned`,
-    /// the credentials whose attachment already scans this exchange: the one list that
+    /// the credentials whose paired attachment already scans this exchange: the one list that
     /// [`header_edits`] and the body scan read, and that any other per-response check must read.
     ///
     /// A vault one of `scanned` attached from leaves out the secret bound to `target`, which that
@@ -261,20 +263,15 @@ impl CapabilitySet {
             .collect()
     }
 
-    fn apply_request_edits<'s>(
-        &'s self,
+    fn apply_request_edits(
+        &self,
         req: &mut InterceptedRequest,
         mode: RequestMode,
-    ) -> std::result::Result<(ExchangeResponse, Vec<&'s CredentialCapability>), String> {
+    ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
-        // The credentials whose attachment came with a scrubber for this response.
-        let mut scanned: Vec<&'s CredentialCapability> = Vec::new();
-        let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
+        let mut evaluate = |credential: &CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req, mode)?;
-            if edits.redactor.is_some() {
-                scanned.push(credential);
-            }
             response.capture(edits.redactor);
             advisory.extend(edits.advisory);
             Ok(edits.mutations)
@@ -319,7 +316,7 @@ impl CapabilitySet {
         if !advisory.is_empty() {
             req.advisory_note = Some(advisory.join("; "));
         }
-        Ok((response, scanned))
+        Ok(response)
     }
 
     /// Sign a re-routed request for its backend, AFTER the gateway has rewritten the `Host` to the

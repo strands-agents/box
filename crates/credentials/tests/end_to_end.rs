@@ -923,26 +923,26 @@ fn a_leaked_secret_is_redacted_out_of_the_response() {
 /// another path, another port, a sibling under a wildcard, and the host the wildcard is written
 /// under are all scanned; other hosts are not.
 #[test]
-fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
-    set_var("E2E_HOST_LEAK_PATH", "path_scoped_secret");
-    set_var("E2E_HOST_LEAK_WILD", "wildcard_scoped_secret");
-    set_var("E2E_HOST_LEAK_PORT", "port_scoped_secret");
+fn a_fixed_secret_is_redacted_on_every_route_of_its_host() {
+    set_var("E2E_HOST_ROUTE_PATH", "path_scoped_secret");
+    set_var("E2E_HOST_ROUTE_WILD", "wildcard_scoped_secret");
+    set_var("E2E_HOST_ROUTE_PORT", "port_scoped_secret");
 
     let opened = Vault::open(
         VaultConfig::new(Backend::local(), "tenant-a")
             .route(RouteSpec::opaque(
                 DestinationPattern::parse("api.echo.example/v1/").unwrap(),
-                Locator::parse_uri("env://E2E_HOST_LEAK_PATH").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_ROUTE_PATH").unwrap(),
                 header("Bearer {}"),
             ))
             .route(RouteSpec::opaque(
                 DestinationPattern::parse("api.echo.example:9000/v2/").unwrap(),
-                Locator::parse_uri("env://E2E_HOST_LEAK_PORT").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_ROUTE_PORT").unwrap(),
                 header("Bearer {}"),
             ))
             .route(RouteSpec::opaque(
                 DestinationPattern::parse("*.wild.example:8443").unwrap(),
-                Locator::parse_uri("env://E2E_HOST_LEAK_WILD").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_ROUTE_WILD").unwrap(),
                 header("Bearer {}"),
             )),
     )
@@ -990,9 +990,9 @@ fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
         assert!(!store.scans_host(host), "{host}");
     }
 
-    clear_var("E2E_HOST_LEAK_PATH");
-    clear_var("E2E_HOST_LEAK_WILD");
-    clear_var("E2E_HOST_LEAK_PORT");
+    clear_var("E2E_HOST_ROUTE_PATH");
+    clear_var("E2E_HOST_ROUTE_WILD");
+    clear_var("E2E_HOST_ROUTE_PORT");
 }
 
 /// A `cmd://` route is refused at open, naming the destination.

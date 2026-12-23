@@ -197,7 +197,7 @@ impl Redactions {
     }
 
     /// Scan `res` for each wire form of every `(secret, inject)` pair, returning `None` if none
-    /// leaked. Headers are masked against all forms at once; the body is scanned one form per pass.
+    /// is present. Headers are masked against all forms at once; the body is scanned one form per pass.
     pub(crate) fn scan_all<'s>(
         res: &Inbound<'_>,
         secrets: impl IntoIterator<Item = (&'s Secret, &'s InjectMode)>,
