@@ -2170,6 +2170,11 @@ mod tests {
                     DestinationPattern::parse("query.example.com").unwrap(),
                     a_ref(),
                     InjectMode::query_param("api_key").unwrap(),
+                ))
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("path.example.com").unwrap(),
+                    a_ref(),
+                    InjectMode::url_path("/v1/{}/models").unwrap(),
                 )),
         )
         .unwrap();
