@@ -2374,14 +2374,14 @@ fn key_variables(entry: &toml::Value) -> Vec<&str> {
 /// Why a stdio server cannot come in, when one of its fields reads a variable that a secret source
 /// passes to its program, or a field that `box` fills in reads a variable that holds the stand-in
 /// of a key from a secret source: a name in a `variable-names` field, or a variable that a
-/// `references` field writes in `syntax`. `args` is never filled in, so the harness passes the
-/// stand-in there.
+/// `references` field writes in `syntax`, as `(the variable, the reason)`. `args` is never filled
+/// in, so the harness passes the stand-in there.
 fn reads_credential(
     fields: &Map<String, Value>,
     roles: &BTreeMap<String, Role>,
     syntax: Option<&Syntax>,
     context: &Context<'_>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let strings = |value: &Value| -> Vec<String> {
         match value {
             Value::String(text) => vec![text.clone()],
@@ -2417,8 +2417,9 @@ fn reads_credential(
             .iter()
             .find_map(|name| Some((name, context.credentials.passing(name)?)))
         {
-            return Some(format!(
-                "reads {name}, which {source}, so no server in the box gets its value"
+            return Some((
+                name.clone(),
+                format!("reads {name}, which {source}, so no server in the box gets its value"),
             ));
         }
         if let Some((name, owner)) = names
@@ -2426,8 +2427,11 @@ fn reads_credential(
             .filter(|_| field != "args")
             .find_map(|name| Some((name, context.stand_ins.get(name)?)))
         {
-            return Some(format!(
-                "reads {name}, which {owner}, and the host's value of {name} is not that key"
+            return Some((
+                name.clone(),
+                format!(
+                    "reads {name}, which {owner}, and the host's value of {name} is not that key"
+                ),
             ));
         }
     }
@@ -2766,10 +2770,10 @@ fn stdio(
     path_reach: Option<&str>,
     launchers: &mut Launchers<'_>,
 ) -> Result<Converted, String> {
-    if let Some(reason) = reads_credential(fields, roles, syntax, context) {
+    if let Some((named, reason)) = reads_credential(fields, roles, syntax, context) {
         // The reason names the variable, and a name that holds the value is not printed.
-        let named = reason.split([' ', ',']).nth(1).unwrap_or_default();
-        let held = held_credential(std::iter::once(("", named)), &*sources, context.credentials);
+        let named = std::iter::once(("", named.as_str()));
+        let held = held_credential(named, &*sources, context.credentials);
         return Err(match held {
             Some((_, variable, source)) => format!(
                 "reads a variable whose name holds the value of {variable}, which {source}, so \
