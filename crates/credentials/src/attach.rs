@@ -192,7 +192,19 @@ pub struct Redactions {
 impl Redactions {
     /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
     pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
-        let forms = crate::legs::spellings(inject, secret.as_str());
+        Self::scan_forms(
+            res,
+            &crate::legs::spellings(inject, secret.as_str()),
+            inject,
+        )
+    }
+
+    /// Scan `res` for each of `forms` under `inject`, returning `None` if none leaked.
+    pub(crate) fn scan_forms(
+        res: &Inbound<'_>,
+        forms: &[crate::legs::Spelling],
+        inject: &InjectMode,
+    ) -> Option<Self> {
         // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
@@ -207,7 +219,7 @@ impl Redactions {
             )
             .map(Zeroizing::new);
         } else {
-            for form in &forms {
+            for form in forms {
                 let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
                 if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
                     body = Some(Zeroizing::new(redacted));

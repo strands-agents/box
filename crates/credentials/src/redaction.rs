@@ -1,11 +1,13 @@
 //! Incremental response redaction with retained state bounded by the credential's size.
 
 use std::fmt;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
 use crate::attach::{REDACTION, mask_in_str};
 use crate::legs::Spelling;
+use crate::rotating::RotatingToken;
 use crate::{InjectMode, Secret};
 
 /// An owned response scrubber that retains a tail between body chunks, as long as the longest
@@ -21,6 +23,15 @@ pub struct ResponseRedactor {
     next: Option<Box<ResponseRedactor>>,
     /// Several forms scanned together instead of the single form above, which is then empty.
     joint: Option<Box<JointScan>>,
+    /// The rotating token whose later reads this scrubber adds while a response streams.
+    rotation: Option<Box<Rotation>>,
+}
+
+/// A rotating token a scrubber follows, and the token generation it last covered.
+struct Rotation {
+    token: Arc<RotatingToken>,
+    inject: InjectMode,
+    generation: u64,
 }
 
 /// One wire form and how much of it the bytes just seen match.
@@ -200,6 +211,15 @@ impl ResponseRedactor {
         Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form")
     }
 
+    /// Chain the scrubbers for each of `secrets` under `inject`, in order, or `None` without one.
+    fn for_credentials(secrets: &[Arc<Secret>], inject: &InjectMode) -> Option<Self> {
+        let nodes = secrets
+            .iter()
+            .flat_map(|secret| Self::unlink(Self::new(secret, inject)))
+            .collect();
+        Self::link(nodes)
+    }
+
     /// One scrubber that scans every one of `forms` together. None is empty: a credential is
     /// never empty, and neither is an encoding of it.
     fn joint(forms: Vec<Spelling>) -> Self {
@@ -211,7 +231,65 @@ impl ResponseRedactor {
             error_only: false,
             next: None,
             joint: Some(Box::new(JointScan::new(forms))),
+            rotation: None,
         }
+    }
+
+    /// Scan for every token `token` still redacts, `attached` first, and for each token it reads
+    /// later while the response streams. `None` when it holds no token and none was attached.
+    pub(crate) fn rotating(
+        token: &Arc<RotatingToken>,
+        inject: &InjectMode,
+        attached: Option<&Arc<Secret>>,
+    ) -> Option<Self> {
+        let generation = token.generation();
+        let mut secrets: Vec<Arc<Secret>> = attached.cloned().into_iter().collect();
+        for secret in token.redactable() {
+            if !secrets
+                .iter()
+                .any(|known| known.as_str() == secret.as_str())
+            {
+                secrets.push(secret);
+            }
+        }
+        let mut redactor = Self::for_credentials(&secrets, inject)?;
+        redactor.rotation = Some(Box::new(Rotation {
+            token: Arc::clone(token),
+            inject: inject.clone(),
+            generation,
+        }));
+        Some(redactor)
+    }
+
+    /// After the followed token was read again, scan for each token not yet scanned for, after
+    /// this scrubber and before the ones it feeds, so every byte still held passes through them.
+    fn follow_rotation(&mut self) {
+        let Some(rotation) = self.rotation.as_mut() else {
+            return;
+        };
+        let generation = rotation.token.generation();
+        if generation == rotation.generation {
+            return;
+        }
+        rotation.generation = generation;
+        let inject = rotation.inject.clone();
+        let mut added: Vec<Arc<Secret>> = Vec::new();
+        for secret in rotation.token.redactable() {
+            // Every scrubber of a credential searches for its literal form.
+            let known = self.forms().any(|(known, _)| known == secret.as_str())
+                || added.iter().any(|known| known.as_str() == secret.as_str());
+            if !known {
+                added.push(secret);
+            }
+        }
+        let Some(added) = Self::for_credentials(&added, &inject) else {
+            return;
+        };
+        let mut nodes = Self::unlink(added);
+        if let Some(rest) = self.next.take() {
+            nodes.extend(Self::unlink(*rest));
+        }
+        self.next = Self::link(nodes).map(Box::new);
     }
 
     /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
@@ -295,6 +373,7 @@ impl ResponseRedactor {
             error_only,
             next,
             joint: None,
+            rotation: None,
         }
     }
 
@@ -330,6 +409,7 @@ impl ResponseRedactor {
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.follow_rotation();
         if let Some(joint) = &mut self.joint {
             let output = joint.push(chunk);
             return match &mut self.next {
@@ -372,6 +452,7 @@ impl ResponseRedactor {
 
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
     pub fn finish(mut self) -> Vec<u8> {
+        self.follow_rotation();
         let output = match &mut self.joint {
             Some(joint) => joint.finish(),
             None => {

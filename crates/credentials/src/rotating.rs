@@ -8,6 +8,7 @@
 //! | Expired, or none | Waits for the running read, or starts one; refused while a failed read waits to retry. |
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,6 +25,13 @@ const REFRESH_RETRY_MAX: Duration = Duration::from_secs(10);
 
 /// The latest a refresh deadline falls before expiry.
 const REFRESH_MARGIN_MAX: Duration = Duration::from_secs(60);
+
+/// How long past its expiry a replaced or expired token is still redacted from responses, for an
+/// issuer whose clock runs behind the daemon's.
+pub(crate) const RETIRED_GRACE: Duration = Duration::from_secs(30);
+
+/// The most replaced tokens kept for redaction; past it the one that expires first is dropped.
+const RETIRED_MAX: usize = 4;
 
 /// The correlation id a refresh read uses for its audit record.
 const REFRESH_CORRELATION: &str = "credential-store-refresh";
@@ -132,6 +140,8 @@ pub(crate) struct CachedToken {
     secret: Arc<Secret>,
     refresh: Deadline,
     expiry: Deadline,
+    /// When a replaced copy of this token stops being redacted: its expiry plus [`RETIRED_GRACE`].
+    forget: Deadline,
 }
 
 impl CachedToken {
@@ -149,6 +159,7 @@ impl CachedToken {
             secret: Arc::new(secret),
             refresh: now.after(remaining - refresh_margin(remaining)),
             expiry: now.after(remaining),
+            forget: now.after(remaining + RETIRED_GRACE),
         })
     }
 }
@@ -242,10 +253,14 @@ pub(crate) struct RotatingToken {
     source: TokenSource,
     state: Mutex<TokenState>,
     settled: Condvar,
+    /// Counts each change to the held tokens, so a running scrubber knows when to look again.
+    generation: AtomicU64,
 }
 
 struct TokenState {
     current: Option<CachedToken>,
+    /// Tokens a read replaced or that expired, still redacted until each one's `forget` deadline.
+    retired: Vec<CachedToken>,
     refreshing: bool,
     /// Completed reads, so a waiter knows when the read it waited on settles.
     attempts: u64,
@@ -267,6 +282,28 @@ impl TokenState {
             .as_ref()
             .filter(|token| !token.expiry.passed(now))
     }
+
+    /// Keep `token` for redaction until its `forget` deadline, holding at most [`RETIRED_MAX`].
+    fn retire(&mut self, token: CachedToken, now: Moment) {
+        let held = self.current.iter().chain(&self.retired);
+        if !held
+            .into_iter()
+            .any(|kept| kept.secret.as_str() == token.secret.as_str())
+        {
+            self.retired.push(token);
+        }
+        self.prune(now);
+        while self.retired.len() > RETIRED_MAX {
+            let first = (0..self.retired.len())
+                .min_by_key(|&index| self.retired[index].forget.wall)
+                .expect("the list is not empty");
+            self.retired.swap_remove(first);
+        }
+    }
+
+    fn prune(&mut self, now: Moment) {
+        self.retired.retain(|token| !token.forget.passed(now));
+    }
 }
 
 impl RotatingToken {
@@ -275,6 +312,7 @@ impl RotatingToken {
             source,
             state: Mutex::new(TokenState {
                 current: Some(first),
+                retired: Vec::new(),
                 refreshing: false,
                 attempts: 0,
                 failure: None,
@@ -284,7 +322,28 @@ impl RotatingToken {
                 reporting: false,
             }),
             settled: Condvar::new(),
+            generation: AtomicU64::new(0),
         })
+    }
+
+    /// Every token a response may still carry: the held one and each retired one, until its expiry
+    /// plus [`RETIRED_GRACE`]. Reads nothing from the daemon.
+    pub(crate) fn redactable(&self) -> Vec<Arc<Secret>> {
+        let mut state = self.lock();
+        let now = self.source.clock.now();
+        state.prune(now);
+        state
+            .current
+            .iter()
+            .filter(|token| !token.forget.passed(now))
+            .chain(&state.retired)
+            .map(|token| Arc::clone(&token.secret))
+            .collect()
+    }
+
+    /// Changes each time a token is read or dropped, so a scrubber can add the new set.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// The token to attach, refused only when no valid token is held and none can be read now.
@@ -354,7 +413,10 @@ impl RotatingToken {
         let now = self.source.clock.now();
         match read {
             Ok(next) => {
-                state.current = Some(next);
+                if let Some(replaced) = state.current.replace(next) {
+                    state.retire(replaced, now);
+                }
+                self.generation.fetch_add(1, Ordering::AcqRel);
                 state.failure = None;
                 state.retry = None;
                 state.backoff = REFRESH_RETRY;
@@ -365,7 +427,11 @@ impl RotatingToken {
                 match state.valid(now) {
                     // The next read is due no later than expiry, when the request path needs it.
                     Some(token) => retry = retry.earlier(token.expiry),
-                    None => state.current = None,
+                    None => {
+                        if let Some(expired) = state.current.take() {
+                            state.retire(expired, now);
+                        }
+                    }
                 }
                 state.retry = Some(retry);
                 state.backoff = (state.backoff * 2).min(REFRESH_RETRY_MAX);
@@ -528,6 +594,50 @@ pub(crate) mod tests {
             refresh_wall(0, "not-a-time").err(),
             Some(TokenFailure::InvalidExpiry)
         );
+    }
+
+    /// Replaced tokens are kept until their grace ends, at most `RETIRED_MAX` of them, and the one
+    /// dropped first is the one whose grace ends first.
+    #[test]
+    fn retired_tokens_are_bounded_and_pruned_after_their_grace() {
+        let token = |value: &str, expires: u64| {
+            let secret = Secret::new(zeroize::Zeroizing::new(value.into()), "credsd://t").unwrap();
+            let at = format!("1970-01-01T00:{:02}:{:02}Z", expires / 60, expires % 60);
+            CachedToken::new(secret, &at, epoch(0)).unwrap()
+        };
+        let mut state = TokenState {
+            current: None,
+            retired: Vec::new(),
+            refreshing: false,
+            attempts: 0,
+            failure: None,
+            retry: None,
+            backoff: REFRESH_RETRY,
+            reauth_reported: false,
+            reporting: false,
+        };
+        for (index, expires) in [100, 200, 300, 400, 500, 600].into_iter().enumerate() {
+            state.retire(token(&format!("t{index}"), expires), epoch(0));
+            state.retire(token(&format!("t{index}"), expires), epoch(0));
+        }
+        let kept = |state: &TokenState| {
+            let mut kept: Vec<String> = state
+                .retired
+                .iter()
+                .map(|token| token.secret.as_str().to_owned())
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(
+            kept(&state),
+            ["t2", "t3", "t4", "t5"],
+            "a repeat is kept once"
+        );
+        state.prune(epoch(300 + RETIRED_GRACE.as_secs() - 1));
+        assert_eq!(kept(&state), ["t2", "t3", "t4", "t5"]);
+        state.prune(epoch(300 + RETIRED_GRACE.as_secs()));
+        assert_eq!(kept(&state), ["t3", "t4", "t5"]);
     }
 
     /// Each deadline passes on whichever clock reaches it first, so neither a wall-clock step back

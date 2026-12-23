@@ -51,11 +51,20 @@ impl BoundSecret {
             }
             Self::Rotating(token) => {
                 acquired = token.acquire()?;
-                acquired.as_ref()
+                crate::legs::attach_secret(inject, acquired.as_str(), attachment);
+                // A token the vault replaced can still be valid at its issuer, so the scrubber
+                // covers it too, and any token read while this response streams.
+                return Ok(ResponseRedactor::rotating(token, inject, Some(&acquired)));
             }
         };
         Ok(attach_fixed(secret, inject, attachment, paired))
     }
+}
+
+/// The secret a response to a destination is scanned for.
+enum Held<'a> {
+    Fixed(&'a Secret),
+    Rotating(&'a Arc<RotatingToken>),
 }
 
 /// Attach `secret`, with a scrubber for it when the caller keeps one.
@@ -666,28 +675,41 @@ impl Vault {
         }
     }
 
-    /// Scan for the fixed secret bound to this destination, if any.
+    /// Scan for the secret bound to this destination, if any, and every token it still redacts.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        let (secret, inject) = self.response_secret(&res.destination)?;
-        Redactions::scan(&res, secret, inject)
+        match self.response_secret(&res.destination)? {
+            (Held::Fixed(secret), inject) => Redactions::scan(&res, secret, inject),
+            (Held::Rotating(token), inject) => {
+                let forms: Vec<_> = token
+                    .redactable()
+                    .iter()
+                    .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+                    .collect();
+                Redactions::scan_forms(&res, &forms, inject)
+            }
+        }
     }
 
-    /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.
+    /// Create a scrubber for the secret bound to `destination`, which for a rotating token covers
+    /// each token it still redacts without reading a new one.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
-        let (secret, inject) = self.response_secret(&destination)?;
-        Some(ResponseRedactor::new(secret, inject))
+        match self.response_secret(&destination)? {
+            (Held::Fixed(secret), inject) => Some(ResponseRedactor::new(secret, inject)),
+            (Held::Rotating(token), inject) => ResponseRedactor::rotating(token, inject, None),
+        }
     }
 
-    /// Return the fixed secret bound to `destination` and the placement that puts it on the wire.
-    fn response_secret(&self, destination: &Destination<'_>) -> Option<(&Secret, &InjectMode)> {
+    /// Return the secret bound to `destination` and the placement that puts it on the wire.
+    fn response_secret(&self, destination: &Destination<'_>) -> Option<(Held<'_>, &InjectMode)> {
         if let Some(owner) = Self::first_match(&self.box_owned, destination) {
-            return Some((&owner.secret, &owner.inject));
+            return Some((Held::Fixed(&owner.secret), &owner.inject));
         }
         let binding = self.resolve_opaque(destination).ok()??;
-        match &binding.secret {
-            BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
-            BoundSecret::Rotating(_) => None,
-        }
+        let held = match &binding.secret {
+            BoundSecret::Fixed(secret) => Held::Fixed(secret),
+            BoundSecret::Rotating(token) => Held::Rotating(token),
+        };
+        Some((held, &binding.inject))
     }
 
     /// Resolve the opaque binding for `dest`, failing closed on ambiguity.
@@ -1601,6 +1623,113 @@ mod tests {
             .to_owned()
     }
 
+    /// Scrub `body` with `redactor` in one chunk.
+    fn scrubbed(mut redactor: ResponseRedactor, body: &[u8]) -> Vec<u8> {
+        let mut output = redactor.push(body);
+        output.extend(redactor.finish());
+        output
+    }
+
+    /// A vault holding one token route on `first.example.com` whose first token expires at 100s
+    /// and whose second never does, with the request that presents the placeholder.
+    fn rotating_vault(name: &str, check: PhantomCheck) -> (Vault, String) {
+        let second =
+            token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", "second-token");
+        let first =
+            token_reply(r#""1970-01-01T00:01:40Z""#).replace("ghp_vault_example", "first-token");
+        let socket = credsd_answering(name, [first, second]);
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com").phantom_check(check)),
+        )
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_owned();
+        (opened.into_vault(), phantom)
+    }
+
+    /// Move past the first token's refresh deadline and let the vault read the second.
+    fn rotate(vault: &Vault, clock: &crate::rotating::tests::ManualClock, request: Outbound<'_>) {
+        clock.set(85);
+        assert_eq!(attached(vault, request), "Bearer first-token");
+        rotating_token(vault, "first.example.com").wait_settled();
+        assert_eq!(attached(vault, request), "Bearer second-token");
+    }
+
+    #[test]
+    fn a_replaced_token_is_redacted_until_it_expires_and_a_grace_passes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-retired", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+
+        // The first token is still valid at its issuer until 100s, so a later response hides it.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let body = b"old first-token new second-token";
+        assert_eq!(
+            scrubbed(redactor.unwrap(), body),
+            b"old [REDACTED] new [REDACTED]"
+        );
+        let leaks = |vault: &Vault| {
+            vault
+                .redact_leaks(Inbound {
+                    destination: dest("first.example.com", 443, "/"),
+                    headers: &[],
+                    body,
+                })
+                .and_then(|found| found.body().map(<[u8]>::to_vec))
+        };
+        assert_eq!(leaks(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
+
+        // Kept for a grace past expiry, then forgotten, so the kept set stays bounded.
+        clock.set(100 + crate::rotating::RETIRED_GRACE.as_secs() - 1);
+        assert_eq!(leaks(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
+        clock.set(100 + crate::rotating::RETIRED_GRACE.as_secs());
+        assert_eq!(leaks(&vault).unwrap(), b"old first-token new [REDACTED]");
+    }
+
+    #[test]
+    fn a_response_that_started_before_a_rotation_hides_the_next_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-streaming", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(b"first first-token, then ");
+        rotate(&vault, &clock, request);
+        body.extend(redactor.push(b"second-"));
+        body.extend(redactor.push(b"token"));
+        body.extend(redactor.finish());
+        assert_eq!(body, b"first [REDACTED], then [REDACTED]");
+    }
+
+    #[test]
+    fn an_optional_token_is_redacted_from_a_response_to_a_request_without_it() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-optional", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let without = Outbound {
+            headers: &[],
+            ..request
+        };
+        let (attachment, redactor) = vault.attach_with_redactor(without).unwrap().unwrap();
+        assert_eq!(attachment.set_headers().count(), 0, "nothing is attached");
+        assert_eq!(
+            scrubbed(redactor.unwrap(), b"echo first-token"),
+            b"echo [REDACTED]"
+        );
+        // After a rotation it covers both tokens, still without reading one for this request.
+        rotate(&vault, &clock, request);
+        let (_, redactor) = vault.attach_with_redactor(without).unwrap().unwrap();
+        assert_eq!(
+            scrubbed(redactor.unwrap(), b"first-token second-token"),
+            b"[REDACTED] [REDACTED]"
+        );
+    }
+
     #[test]
     fn credsd_refresh_is_shared_audited_backed_off_and_pins_each_response() {
         let clock = crate::rotating::tests::ManualClock::install();
@@ -1649,7 +1778,11 @@ mod tests {
                 .to_string()
                 .contains("paired")
         );
-        assert!(vault.response_redactor(request.destination).is_none());
+        // An expired token may still be valid at its issuer for a short while, so a response is
+        // still scanned for it, without a read.
+        let held = vault.response_redactor(request.destination).unwrap();
+        let sent = original.set_headers().next().unwrap().1.as_str()["Bearer ".len()..].to_owned();
+        assert_eq!(scrubbed(held, sent.as_bytes()), b"[REDACTED]");
 
         // A missing placeholder cannot provoke an acquisition.
         assert!(
