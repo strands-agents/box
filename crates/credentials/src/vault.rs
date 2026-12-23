@@ -54,7 +54,7 @@ impl BoundSecret {
                 crate::legs::attach_secret(inject, acquired.as_str(), attachment);
                 // A token the vault replaced can still be valid at its issuer, so the scrubber
                 // covers it too, and any token read while this response streams.
-                return Ok(ResponseRedactor::rotating(token, inject, Some(&acquired)));
+                return Ok(Some(ResponseRedactor::rotating(token, inject, Some(&acquired))));
             }
         };
         Ok(attach_fixed(secret, inject, attachment, paired))
@@ -685,17 +685,20 @@ impl Vault {
                     .iter()
                     .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
                     .collect();
-                Redactions::scan_forms(&res, &forms, inject)
+                // The whole body is scanned as a streamed one is, so both replace the same text.
+                Redactions::scan_forms(&res, &forms, crate::legs::scans_tokens_together(inject))
             }
         }
     }
 
     /// Create a scrubber for the secret bound to `destination`, which for a rotating token covers
-    /// each token it still redacts without reading a new one.
+    /// each token it still redacts and each one read later, without reading a new one itself.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
         match self.response_secret(&destination)? {
             (Held::Fixed(secret), inject) => Some(ResponseRedactor::new(secret, inject)),
-            (Held::Rotating(token), inject) => ResponseRedactor::rotating(token, inject, None),
+            (Held::Rotating(token), inject) => {
+                Some(ResponseRedactor::rotating(token, inject, None))
+            }
         }
     }
 
@@ -1711,10 +1714,10 @@ mod tests {
         assert_eq!(body, b"first [REDACTED], then [REDACTED]");
     }
 
-    /// A token read while a response streams is found in bytes any scrubber of the chain still
-    /// holds, not only the first.
+    /// A token read while a response streams is found when it starts in bytes the scrubber still
+    /// holds and ends in a later chunk.
     #[test]
-    fn a_token_read_mid_response_is_hidden_across_a_later_scrubbers_held_bytes() {
+    fn a_token_read_mid_response_is_hidden_across_the_held_bytes() {
         let clock = crate::rotating::tests::ManualClock::install();
         let third = "third-token-that-is-much-longer";
         let socket = credsd_answering(
@@ -1736,15 +1739,16 @@ mod tests {
         let headers = [("authorization".into(), format!("Bearer {phantom}"))];
         let request = token_request(&headers);
         rotate(&vault, &clock, request);
-        // The chain is [second-token, first-token].
+        // The scrubber looks for the second and first tokens and holds eleven bytes, so the first
+        // ten bytes of the third token are all still held when Box reads it.
         let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
         let mut redactor = redactor.unwrap();
-        let mut body = redactor.push(format!("{}{}", "x".repeat(40), &third[..20]).as_bytes());
+        let mut body = redactor.push(format!("{}{}", "x".repeat(40), &third[..10]).as_bytes());
         clock.set(180);
         assert_eq!(attached(&vault, request), "Bearer second-token");
         rotating_token(&vault, "first.example.com").wait_settled();
         assert_eq!(attached(&vault, request), format!("Bearer {third}"));
-        body.extend(redactor.push(&third.as_bytes()[20..]));
+        body.extend(redactor.push(&third.as_bytes()[10..]));
         body.extend(redactor.finish());
         assert_eq!(
             String::from_utf8(body).unwrap(),
@@ -1775,7 +1779,7 @@ mod tests {
     }
 
     /// A response that stays open stops scanning for a token once it is past its grace and Box
-    /// has read again, and the bytes that token's scrubber held come out in order.
+    /// has read again, and the bytes held at that read come out in order.
     #[test]
     fn a_response_open_across_reads_stops_scanning_for_a_token_past_its_grace() {
         let clock = crate::rotating::tests::ManualClock::install();
@@ -1798,8 +1802,8 @@ mod tests {
         let headers = [("authorization".into(), format!("Bearer {phantom}"))];
         let request = token_request(&headers);
         rotate(&vault, &clock, request);
-        // The chain is [second-token, first-token]. The second token's scrubber holds the last
-        // eleven bytes, so the first token's scrubber ends on a partial match of `first-to`.
+        // The scrubber looks for the second and first tokens. It holds the last eleven bytes,
+        // which end on `first-to`, the start of the first token.
         let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
         let mut redactor = redactor.unwrap();
         let mut body = redactor.push(b"a first-token b second-token c first-toward-and-on");
@@ -1939,7 +1943,7 @@ mod tests {
             [
                 "Box holds more than 4 earlier tokens of credsd credential \"github\", each until \
               30s past its expiry; it scans responses on the credential's routes for every one \
-              of them, which delays streamed responses"
+              of them"
             ]
         );
         let body = "token-0 token-1 token-2 token-3 token-4 token-5 token-6";
@@ -1973,7 +1977,8 @@ mod tests {
             );
         }
         clock.set(130);
-        assert!(vault.response_redactor(destination).is_none());
+        let held = vault.response_redactor(destination).unwrap();
+        assert_eq!(scrubbed(held, b"first-token"), b"first-token");
     }
 
     /// A token read after the last chunk of a response is still found in the bytes the scrubber
@@ -2014,10 +2019,10 @@ mod tests {
         assert_eq!(body, b"now [REDACTED] end");
     }
 
-    /// A response open across a read holds back one tail for each token, and a token it already
-    /// scans for is not added again.
+    /// A response open across a read holds back one tail for all its tokens, as long as the
+    /// longest of them less one byte.
     #[test]
-    fn a_response_open_across_a_read_holds_back_one_tail_for_each_token() {
+    fn a_response_open_across_a_read_holds_back_one_tail_for_all_its_tokens() {
         let clock = crate::rotating::tests::ManualClock::install();
         let (vault, phantom) = rotating_vault("rotate-tails", PhantomCheck::Strict);
         let headers = [("authorization".into(), format!("Bearer {phantom}"))];
@@ -2028,10 +2033,13 @@ mod tests {
         let (first_tail, second_tail) = ("first-token".len() - 1, "second-token".len() - 1);
         assert_eq!(redactor.push(&chunk), vec![b'x'; 100 - first_tail]);
         rotate(&vault, &clock, request);
-        // The second token's tail is held from here on, and the first token's only once.
-        assert_eq!(redactor.push(&chunk), vec![b'x'; 100 - second_tail]);
+        // The tail grows to the second token's, by one byte, and is held once.
+        assert_eq!(
+            redactor.push(&chunk),
+            vec![b'x'; 100 + first_tail - second_tail]
+        );
         assert_eq!(redactor.push(&chunk), chunk);
-        assert_eq!(redactor.finish(), vec![b'x'; first_tail + second_tail]);
+        assert_eq!(redactor.finish(), vec![b'x'; second_tail]);
     }
 
     /// A token that expired and could not be read again is still scanned for until its grace ends.
@@ -2060,10 +2068,10 @@ mod tests {
         assert_eq!(scrubbed(held, b"old first-token"), b"old [REDACTED]");
     }
 
-    /// A read that returns the token Box already holds adds no scrubber, and the bytes held by
-    /// the scrubber of a token past its grace still come out, in order.
+    /// A read that returns the token Box already holds still stops the scan for a token past its
+    /// grace, and the bytes held at that read come out in order.
     #[test]
-    fn a_read_of_the_same_token_releases_the_bytes_a_removed_scrubber_held() {
+    fn a_read_of_the_same_token_stops_the_scan_for_a_token_past_its_grace() {
         let clock = crate::rotating::tests::ManualClock::install();
         let socket = credsd_answering(
             "rotate-same",
@@ -2084,7 +2092,7 @@ mod tests {
         let headers = [("authorization".into(), format!("Bearer {phantom}"))];
         let request = token_request(&headers);
         rotate(&vault, &clock, request);
-        // The chain is [second-token, first-token], and the first token's scrubber is its end.
+        // The scrubber looks for the second and first tokens, and holds a start of the first.
         let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
         let mut redactor = redactor.unwrap();
         let mut body = redactor.push(b"a first-token b first-toward-and-on");
@@ -2130,7 +2138,7 @@ mod tests {
         let headers = [("authorization".into(), format!("Bearer {phantom}"))];
         let request = token_request(&headers);
         rotate(&vault, &clock, request);
-        // The chain is [second-token, first-token], and the second token never expires.
+        // The scrubber looks for the second and first tokens, and the second never expires.
         let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
         clock.set(131);
         assert_eq!(
@@ -2139,10 +2147,10 @@ mod tests {
         );
     }
 
-    /// A token the daemon issues a second time while Box still keeps its first copy gets one
-    /// scrubber in a response that is open across the reads.
+    /// A token the daemon issues a second time while Box still keeps its first copy is replaced
+    /// in a response that is open across the reads, which still holds back one tail.
     #[test]
-    fn a_token_issued_again_is_added_once_to_an_open_response() {
+    fn a_token_issued_again_is_replaced_in_an_open_response() {
         let clock = crate::rotating::tests::ManualClock::install();
         let socket = credsd_answering(
             "rotate-again",
@@ -2177,10 +2185,14 @@ mod tests {
             token.wait_settled();
         }
         assert_eq!(attached(&vault, request), "Bearer second-token");
-        // The first token's scrubber stays, and the second and third tokens get one each.
-        let tails = 3 * ("first-token".len() - 1) + 1;
-        assert_eq!(redactor.push(&[b'x'; 100]), vec![b'x'; 100 - tails]);
-        assert_eq!(redactor.finish(), vec![b'x'; tails]);
+        let tail = "second-token".len() - 1;
+        assert_eq!(redactor.push(&[b'x'; 100]), vec![b'x'; 100 - tail]);
+        let mut rest = redactor.push(b" second-token third-token first-token");
+        rest.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(rest).unwrap(),
+            format!("{} [REDACTED] [REDACTED] [REDACTED]", "x".repeat(tail))
+        );
     }
 
     #[test]
@@ -2205,6 +2217,258 @@ mod tests {
         assert_eq!(
             scrubbed(redactor.unwrap(), b"first-token second-token"),
             b"[REDACTED] [REDACTED]"
+        );
+    }
+
+    /// A bearer token route whose daemon answers each of `tokens` in turn, as `(expiry, token)`.
+    fn bearer_rotating_vault<const N: usize>(name: &str, tokens: [(&str, &str); N]) -> Vault {
+        rotating_vault_of(name, tokens, header_mode())
+    }
+
+    /// A token route on `first.example.com` under `inject` whose daemon answers each of `tokens`
+    /// in turn, as `(expiry, token)`.
+    fn rotating_vault_of<const N: usize>(
+        name: &str,
+        tokens: [(&str, &str); N],
+        inject: InjectMode,
+    ) -> Vault {
+        let replies = tokens.map(|(expires_at, token)| {
+            let expires_at = format!("\"{expires_at}\"");
+            token_reply_of(&expires_at, token)
+        });
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(credsd_answering(name, replies))
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("first.example.com").unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    inject,
+                )),
+        )
+        .unwrap()
+        .into_vault()
+    }
+
+    /// Let `token` read at `seconds`, where it still holds `held`, and check that it read `next`.
+    fn read_next(
+        token: &Arc<RotatingToken>,
+        clock: &crate::rotating::tests::ManualClock,
+        seconds: u64,
+        held: &str,
+        next: &str,
+    ) {
+        clock.set(seconds);
+        assert_eq!(token.acquire().unwrap().as_str(), held);
+        token.wait_settled();
+        assert_eq!(token.acquire().unwrap().as_str(), next);
+    }
+
+    /// An earlier token that starts with the held one is replaced whole in a body, in a stream
+    /// split anywhere, and in a header, because every token is found in the original bytes.
+    #[test]
+    fn an_earlier_token_that_starts_with_the_held_one_is_replaced_whole() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let vault = bearer_rotating_vault(
+            "rotate-prefix",
+            [
+                ("1970-01-01T00:01:40Z", "tok-a-longer"),
+                ("2099-01-01T00:00:00Z", "tok-a"),
+            ],
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        read_next(&token, &clock, 85, "tok-a-longer", "tok-a");
+        let destination = dest("first.example.com", 443, "/");
+        let whole = "x tok-a-longer y tok-a z";
+        let expected = "x [REDACTED] y [REDACTED] z";
+        let headers = [("x-echoed-text".to_owned(), whole.to_owned())];
+        let found = vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &headers,
+                body: whole.as_bytes(),
+            })
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            found.set_headers().collect::<Vec<_>>(),
+            [("x-echoed-text", expected)]
+        );
+        for split in 0..=whole.len() {
+            let mut redactor = vault.response_redactor(destination).unwrap();
+            let mut body = redactor.push(&whole.as_bytes()[..split]);
+            body.extend(redactor.push(&whole.as_bytes()[split..]));
+            body.extend(redactor.finish());
+            assert_eq!(String::from_utf8(body).unwrap(), expected, "split {split}");
+        }
+    }
+
+    /// A response that opened when Box had no token to look for is scanned for a token read
+    /// while it is still arriving.
+    #[test]
+    fn a_response_opened_with_no_token_to_look_for_follows_a_later_read() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-late", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        // The first token is past its grace and no request has asked for another.
+        clock.set(130);
+        let mut open = vault.response_redactor(request.destination).unwrap();
+        let mut body = open.push(b"a first-token b ");
+        assert_eq!(body, b"a first-token b ", "nothing is held back");
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        body.extend(open.push(b"second-token c"));
+        body.extend(open.finish());
+        assert_eq!(body, b"a first-token b [REDACTED] c");
+    }
+
+    /// A response keeps looking for the token its request carried after that token's grace, and
+    /// a response whose request carried none does not.
+    #[test]
+    fn a_response_keeps_looking_for_the_token_its_request_carried_past_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let vault = bearer_rotating_vault(
+            "rotate-carried",
+            [
+                ("1970-01-01T00:01:40Z", "first-token"),
+                ("1970-01-01T00:05:00Z", "second-token"),
+                ("2099-01-01T00:00:00Z", "third-token"),
+            ],
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let first = token.acquire().unwrap();
+        let mut carried = ResponseRedactor::rotating(&token, &header_mode(), Some(&first));
+        let mut without = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut bodies = [carried.push(b"a "), without.push(b"a ")];
+        read_next(&token, &clock, 85, "first-token", "second-token");
+        // Past the first token's grace, Box reads the third.
+        read_next(&token, &clock, 260, "second-token", "third-token");
+        bodies[0].extend(carried.push(b"first-token b third-token"));
+        bodies[0].extend(carried.finish());
+        bodies[1].extend(without.push(b"first-token b third-token"));
+        bodies[1].extend(without.finish());
+        assert_eq!(bodies[0], b"a [REDACTED] b [REDACTED]");
+        assert_eq!(bodies[1], b"a first-token b [REDACTED]");
+    }
+
+    /// The base64 text a `basic_auth` route sends for `pair`.
+    fn base64_of(pair: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(pair)
+    }
+
+    /// A `basic_auth` response that opened when Box had no token to look for is scanned for
+    /// every form of a token read while it is still arriving.
+    #[test]
+    fn a_basic_auth_response_opened_with_no_token_to_look_for_follows_a_later_read() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (first, second) = ("fake-user:first-pass-0123", "fake-user:second-pass-0123");
+        let vault = rotating_vault_of(
+            "rotate-late-basic",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", second),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        clock.set(130);
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut body = open.push(format!("a {first} b ").as_bytes());
+        // The first token has expired, so this request waits for the read of the second.
+        assert_eq!(token.acquire().unwrap().as_str(), second);
+        token.wait_settled();
+        let rest = format!("{second} c {} d second-pass-0123 e", base64_of(second));
+        body.extend(open.push(rest.as_bytes()));
+        body.extend(open.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("a {first} b [REDACTED] c [REDACTED] d [REDACTED] e")
+        );
+    }
+
+    /// A new `basic_auth` token that equals the password of a kept one is scanned for in its own
+    /// base64 form too.
+    #[test]
+    fn a_new_basic_auth_token_equal_to_a_kept_tokens_password_is_scanned_in_each_form() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (first, second) = ("fake-user:fake-pass-0123", "fake-pass-0123");
+        let vault = rotating_vault_of(
+            "rotate-same-form",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", second),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut body = open.push(b"x ");
+        read_next(&token, &clock, 85, first, second);
+        body.extend(open.push(format!("{} y", base64_of(second)).as_bytes()));
+        body.extend(open.finish());
+        assert_eq!(body, b"x [REDACTED] y");
+    }
+
+    /// A `basic_auth` response open across reads keeps every form of the token its request
+    /// carried, and one whose request carried none stops scanning for a token past its grace
+    /// and releases the bytes that token's scrubbers held, in order.
+    #[test]
+    fn a_basic_auth_response_open_across_reads_keeps_only_the_token_its_request_carried() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (first, second, third) = (
+            "fake-user:first-pass-0123",
+            "fake-user:second-pass-0123",
+            "fake-user:third-pass-0123",
+        );
+        let vault = rotating_vault_of(
+            "rotate-carried-basic",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("1970-01-01T00:05:00Z", second),
+                ("2099-01-01T00:00:00Z", third),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let sent = token.acquire().unwrap();
+        let mut carried =
+            ResponseRedactor::rotating(&token, &InjectMode::basic_auth(), Some(&sent));
+        let mut without = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        // The chunk ends inside the pair and inside the password, so each scrubber holds bytes.
+        let opening = b"a first-pass-0123 b fake-user:first-pa";
+        let mut bodies = [carried.push(opening), without.push(opening)];
+        read_next(&token, &clock, 85, first, second);
+        // Past the first token's grace, Box reads the third.
+        read_next(&token, &clock, 260, second, third);
+        let rest = format!(
+            "ss-9 c first-pass-0123 d {} e third-pass-0123 f",
+            base64_of(first)
+        );
+        bodies[0].extend(carried.push(rest.as_bytes()));
+        bodies[0].extend(carried.finish());
+        bodies[1].extend(without.push(rest.as_bytes()));
+        bodies[1].extend(without.finish());
+        assert_eq!(
+            String::from_utf8(bodies[0].clone()).unwrap(),
+            "a [REDACTED] b fake-user:first-pass-9 c [REDACTED] d [REDACTED] e [REDACTED] f"
+        );
+        assert_eq!(
+            String::from_utf8(bodies[1].clone()).unwrap(),
+            format!(
+                "a first-pass-0123 b fake-user:first-pass-9 c first-pass-0123 d {} e [REDACTED] f",
+                base64_of(first)
+            )
         );
     }
 

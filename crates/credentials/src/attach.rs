@@ -195,21 +195,22 @@ impl Redactions {
         Self::scan_forms(
             res,
             &crate::legs::spellings(inject, secret.as_str()),
-            inject,
+            crate::legs::scans_forms_together(inject),
         )
     }
 
-    /// Scan `res` for each of `forms` under `inject`, returning `None` when none appears.
+    /// Scan `res` for each of `forms`, in one pass over the original body when `together` and one
+    /// pass per form otherwise, returning `None` when none appears.
     pub(crate) fn scan_forms(
         res: &Inbound<'_>,
         forms: &[crate::legs::Spelling],
-        inject: &InjectMode,
+        together: bool,
     ) -> Option<Self> {
         // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
-        if crate::legs::scans_forms_together(inject) {
+        if together {
             // Spellings that overlap are masked together against the original bytes, as in a header.
             body = mask_in_bytes(
                 res.body,

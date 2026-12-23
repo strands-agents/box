@@ -11,7 +11,7 @@ use crate::rotating::RotatingToken;
 use crate::{InjectMode, Secret};
 
 /// An owned response scrubber that retains a tail between body chunks, as long as the longest
-/// form it searches for less one byte.
+/// form it searches for less one byte, or one such tail per form when it scans them in a chain.
 pub struct ResponseRedactor {
     secret: Zeroizing<String>,
     fallback: Zeroizing<Vec<usize>>,
@@ -38,6 +38,24 @@ struct Rotation {
     token: std::panic::AssertUnwindSafe<Arc<RotatingToken>>,
     inject: InjectMode,
     generation: u64,
+    /// The token the request carried, which its response is scanned for until it ends.
+    carried: Option<Arc<Secret>>,
+}
+
+impl Rotation {
+    /// The token the request carried, then every other token the followed token now redacts.
+    fn wanted(&self) -> Vec<Arc<Secret>> {
+        let mut secrets: Vec<Arc<Secret>> = self.carried.iter().cloned().collect();
+        for secret in self.token.redactable() {
+            if !secrets
+                .iter()
+                .any(|known| known.as_str() == secret.as_str())
+            {
+                secrets.push(secret);
+            }
+        }
+        secrets
+    }
 }
 
 /// One wire form and how much of it the bytes just seen match.
@@ -97,8 +115,8 @@ impl Form {
     }
 }
 
-/// Several wire forms of one credential scanned together over the original bytes, so spellings
-/// that overlap are masked under one marker, as a header value is.
+/// Several wire forms, of one credential or of every token a route keeps, scanned together over
+/// the original bytes, so forms that overlap are masked under one marker, as a header value is.
 ///
 /// It holds a fixed tail of the longest form's length less one byte, whatever matches, so a
 /// partial match never changes which bytes are released.
@@ -118,9 +136,10 @@ struct JointScan {
 
 impl JointScan {
     fn new(forms: Vec<Spelling>) -> Self {
-        let hold = forms.iter().map(|form| form.text.len()).max().unwrap_or(1) - 1;
+        let forms: Vec<Form> = forms.into_iter().map(Form::new).collect();
+        let hold = Self::hold_for(&forms);
         Self {
-            forms: forms.into_iter().map(Form::new).collect(),
+            forms,
             pending: Zeroizing::new(Vec::with_capacity(hold)),
             released: 0,
             hold,
@@ -131,6 +150,42 @@ impl JointScan {
 
     fn fresh(&self) -> bool {
         self.released == 0 && self.pending.is_empty()
+    }
+
+    /// Search for exactly `wanted` from here on: a form already followed keeps its place, and
+    /// each new one is also looked for in the held tail.
+    fn follow(&mut self, wanted: Vec<Spelling>) {
+        let same = |left: &Spelling, right: &Spelling| left.parts() == right.parts();
+        self.forms
+            .retain(|form| wanted.iter().any(|kept| same(kept, &form.needle)));
+        for needle in wanted {
+            if self.forms.iter().any(|form| same(&form.needle, &needle)) {
+                continue;
+            }
+            let mut form = Form::new(needle);
+            let length = form.needle.text.len();
+            for (index, &byte) in self.pending.iter().enumerate() {
+                if !form.step(byte) {
+                    continue;
+                }
+                let (start, end) = (index + 1 - length, index + 1);
+                let byte_at = |index: usize| self.pending[start + index];
+                let (text, hex_after_percent) = form.needle.parts();
+                if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
+                    let offset = self.released;
+                    self.covered
+                        .push((offset + start as u64, offset + end as u64));
+                }
+            }
+            self.forms.push(form);
+        }
+        self.hold = Self::hold_for(&self.forms);
+    }
+
+    /// The tail held for `forms`: the longest one's length less one byte, and none without a form.
+    fn hold_for(forms: &[Form]) -> usize {
+        let longest = forms.iter().map(|form| form.needle.text.len()).max();
+        longest.unwrap_or(1) - 1
     }
 
     /// Scan `chunk`, then release all but the fixed tail.
@@ -232,8 +287,9 @@ impl ResponseRedactor {
         Self::link(nodes)
     }
 
-    /// One scrubber that scans every one of `forms` together. None is empty: a credential is
-    /// never empty, and neither is an encoding of it.
+    /// One scrubber that scans every one of `forms` together, and passes every byte on when
+    /// there is none. No form is empty: a credential is never empty, and neither is an encoding
+    /// of it.
     fn joint(forms: Vec<Spelling>) -> Self {
         Self {
             secret: Zeroizing::new(String::new()),
@@ -248,37 +304,49 @@ impl ResponseRedactor {
         }
     }
 
-    /// Scan for every token `token` still redacts, `attached` first, and for each token it reads
-    /// later while the response streams. `None` when it holds no token and none was attached.
+    /// Scan for `attached` and every token `token` still redacts, and for each token it reads
+    /// later while the response streams, also when it has no token to scan for yet.
     pub(crate) fn rotating(
         token: &Arc<RotatingToken>,
         inject: &InjectMode,
         attached: Option<&Arc<Secret>>,
-    ) -> Option<Self> {
-        let generation = token.generation();
-        let mut secrets: Vec<Arc<Secret>> = attached.cloned().into_iter().collect();
-        for secret in token.redactable() {
-            if !secrets
-                .iter()
-                .any(|known| known.as_str() == secret.as_str())
-            {
-                secrets.push(secret);
-            }
-        }
-        let mut redactor = Self::for_credentials(&secrets, inject)?;
-        redactor.rotation = Some(Box::new(Rotation {
+    ) -> Self {
+        // The generation is read before the tokens, so a read between the two is followed again.
+        let rotation = Rotation {
             token: std::panic::AssertUnwindSafe(Arc::clone(token)),
             inject: inject.clone(),
-            generation,
-        }));
-        Some(redactor)
+            generation: token.generation(),
+            carried: attached.cloned(),
+        };
+        let secrets = rotation.wanted();
+        let mut redactor = if crate::legs::scans_tokens_together(inject) {
+            Self::joint(Self::spellings_of(&secrets, inject))
+        } else {
+            // A first scrubber with no form, so the scrubbers of every token can be removed.
+            let mut nodes = vec![Self::joint(Vec::new())];
+            if let Some(chain) = Self::for_credentials(&secrets, inject) {
+                nodes.extend(Self::unlink(chain));
+            }
+            Self::link(nodes).expect("the first scrubber is there")
+        };
+        redactor.rotation = Some(Box::new(rotation));
+        redactor
+    }
+
+    /// Every spelling of every one of `secrets` under `inject`, in order.
+    fn spellings_of(secrets: &[Arc<Secret>], inject: &InjectMode) -> Vec<Spelling> {
+        secrets
+            .iter()
+            .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+            .collect()
     }
 
     /// After the followed token was read again, stop scanning for each token it no longer redacts
-    /// and scan for each new one at the end of the chain, returning the bytes the chain released.
+    /// and scan for each new one, returning the bytes a chain released.
     ///
-    /// A removed scrubber's held bytes pass through the scrubbers after it, so every byte still
-    /// held is scanned for every token kept. This scrubber itself stays, whatever its token.
+    /// The token the request carried stays. Every byte still held is scanned for every token
+    /// kept: one joint scan looks through its tail for each new form, and in a chain a removed
+    /// scrubber's held bytes pass through the scrubbers after it.
     fn follow_rotation(&mut self) -> Vec<u8> {
         let Some(rotation) = self.rotation.as_mut() else {
             return Vec::new();
@@ -289,15 +357,12 @@ impl ResponseRedactor {
         }
         rotation.generation = generation;
         let inject = rotation.inject.clone();
-        let redacted = rotation.token.redactable();
-        let mut added: Vec<Arc<Secret>> = Vec::new();
-        for secret in &redacted {
-            // Every scrubber of a credential searches for its literal form.
-            let known = self.forms().any(|(known, _)| known == secret.as_str())
-                || added.iter().any(|known| known.as_str() == secret.as_str());
-            if !known {
-                added.push(Arc::clone(secret));
+        let wanted = rotation.wanted();
+        if crate::legs::scans_tokens_together(&inject) {
+            if let Some(joint) = &mut self.joint {
+                joint.follow(Self::spellings_of(&wanted, &inject));
             }
+            return Vec::new();
         }
         // The new scrubbers go on first, at the end of the chain, so the bytes a removed scrubber
         // held pass through them too.
@@ -306,6 +371,19 @@ impl ResponseRedactor {
             .take()
             .map(|rest| Self::unlink(*rest))
             .unwrap_or_default();
+        // A token is known by its own scrubbers: one that equals another token's base64 or
+        // password form still gets a scrubber for each of its forms.
+        let scanned = |nodes: &[Self], secret: &str| {
+            nodes
+                .iter()
+                .filter_map(|node| node.token.as_ref())
+                .any(|token| token.as_str() == secret)
+        };
+        let added: Vec<Arc<Secret>> = wanted
+            .iter()
+            .filter(|secret| !scanned(&nodes, secret.as_str()))
+            .cloned()
+            .collect();
         if let Some(added) = Self::for_credentials(&added, &inject) {
             nodes.extend(Self::unlink(added));
         }
@@ -315,7 +393,7 @@ impl ResponseRedactor {
         let mut kept: Option<Box<Self>> = None;
         for mut node in nodes.into_iter().rev() {
             let dropped = node.token.as_ref().is_some_and(|token| {
-                !redacted
+                !wanted
                     .iter()
                     .any(|secret| secret.as_str() == token.as_str())
             });

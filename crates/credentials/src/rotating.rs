@@ -469,7 +469,7 @@ impl RotatingToken {
             reports.push(format!(
                 "Box holds more than {RETIRED_EXPECTED} earlier tokens of credsd credential \
                  {credential:?}, each until {grace}s past its expiry; it scans responses on the \
-                 credential's routes for every one of them, which delays streamed responses",
+                 credential's routes for every one of them",
                 credential = self.source.credential,
                 grace = RETIRED_GRACE.as_secs()
             ));

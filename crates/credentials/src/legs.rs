@@ -341,6 +341,13 @@ pub(crate) fn scans_forms_together(inject: &InjectMode) -> bool {
     matches!(inject, InjectMode::QueryParam { .. })
 }
 
+/// Whether a response is scanned for every token a rotating route redacts in one pass over the
+/// original bytes, as every placement but `basic_auth` is, so one tail is held however many
+/// tokens are kept.
+pub(crate) fn scans_tokens_together(inject: &InjectMode) -> bool {
+    !matches!(inject, InjectMode::BasicAuth)
+}
+
 /// One wire form of a credential, and how a response scrub compares it.
 pub(crate) struct Spelling {
     pub(crate) text: Zeroizing<String>,
