@@ -1400,52 +1400,14 @@ pub(crate) fn detect(
         });
     }
     for (name, mut import) in imports {
-        let holds = import
-            .value
-            .as_object()
-            .is_some_and(|fields| imports_credential(fields, &*sources, context.credentials));
-        let argument = import
-            .value
-            .as_object()
-            .is_some_and(|fields| imports_argument(fields, &*sources, context.credentials));
         let program = declared_stdio(&import, mcp);
-        if argument && let Some(fields) = import.value.as_object_mut() {
-            fields.remove("args");
-        }
-        let settings: Vec<String> = import
-            .value
-            .as_object()
-            .map(|fields| held_settings(fields, &*sources, context.credentials, true))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(field, ..)| field)
-            .collect();
-        // An entry cannot lose its `url`, and an entry that is no table has no field to lose, so
-        // each stays out as a whole.
-        if settings.iter().any(|field| field == "url")
-            || bare_credential(&import.value, &*sources, context.credentials)
-        {
+        let covered = program.is_some();
+        let Some(copy) = agent_copy(&import, program, &*sources, context.credentials) else {
             continue;
-        }
-        if let Some(fields) = import.value.as_object_mut() {
-            for field in &settings {
-                fields.remove(field);
-            }
-        }
-        if (holds || program.is_some())
-            && let Some(fields) = import.value.as_object_mut()
-        {
-            fields.remove("env");
-            for field in &import.env_fields {
-                fields.remove(field);
-            }
-            // A `command` that holds the value stays out, and so does its filename.
-            if let Some(program) = program
-                && !settings.iter().any(|field| field == "command")
-            {
-                fields.insert("command".into(), Value::String(program));
-            }
-        } else if declared.contains(&name)
+        };
+        import.value = copy;
+        if !covered
+            && declared.contains(&name)
             && carries_env(&import)
             && let Some(skip) = servers.skipped.iter_mut().find(|skip| skip.name == name)
         {
@@ -1469,6 +1431,49 @@ pub(crate) fn detect(
         .skipped
         .sort_by(|left, right| left.name.cmp(&right.name));
     servers
+}
+
+/// The agent's copy of `import`, or `None` when the entry stays out as a whole: the entry without
+/// each setting that holds the operator's value of a variable that a secret source passes to its
+/// program, and, when its `env` holds or sets one or a declaration runs `program` for it, without
+/// its environment and with `program` as its `command`.
+fn agent_copy(
+    import: &Import,
+    program: Option<String>,
+    sources: &impl Sources,
+    credentials: &Credentials,
+) -> Option<Value> {
+    let Some(fields) = import.value.as_object() else {
+        // An entry that is no table has no field to lose.
+        return (!bare_credential(&import.value, sources, credentials))
+            .then(|| import.value.clone());
+    };
+    let settings: Vec<String> = held_settings(fields, sources, credentials)
+        .into_iter()
+        .map(|(field, ..)| field)
+        .collect();
+    // An entry cannot lose its `url`.
+    if settings.iter().any(|field| field == "url") {
+        return None;
+    }
+    let holds = imports_credential(fields, sources, credentials);
+    let mut fields = fields.clone();
+    for field in &settings {
+        fields.remove(field);
+    }
+    if holds || program.is_some() {
+        fields.remove("env");
+        for field in &import.env_fields {
+            fields.remove(field);
+        }
+        // A `command` that holds the value stays out, and so does its filename.
+        if let Some(program) = program
+            && !settings.iter().any(|field| field == "command")
+        {
+            fields.insert("command".into(), Value::String(program));
+        }
+    }
+    Some(Value::Object(fields))
 }
 
 /// The filename that an imported stdio entry runs on `PATH` when a final stdio declaration covers
@@ -2631,24 +2636,6 @@ fn holds_argument(
     ))
 }
 
-/// Whether the imported stdio entry `fields` writes, in its `args`, the operator's value of a
-/// variable that a `pass-secret-env` entry covers, which the agent would read in its own
-/// configuration.
-fn imports_argument(
-    fields: &Map<String, Value>,
-    sources: &impl Sources,
-    credentials: &Credentials,
-) -> bool {
-    let Some(Value::Array(args)) = fields.get("args") else {
-        return false;
-    };
-    let args: Vec<String> = args
-        .iter()
-        .filter_map(|argument| argument.as_str().map(str::to_string))
-        .collect();
-    transport_of(fields) == Ok("stdio") && holds_argument(&args, sources, credentials).is_some()
-}
-
 /// Whether the imported stdio entry `fields` writes, in its `env`, the operator's value of a
 /// variable that a `pass-secret-env` entry covers, or sets such a variable, which the agent would
 /// read in its own configuration.
@@ -2687,9 +2674,6 @@ fn texts<'a>(value: &'a Value, key: Option<&'a str>, found: &mut Vec<(Option<&'a
 /// Whether `value`, which is no table, holds the operator's value of a variable that a secret
 /// source passes to its program, so the import cannot remove a field of it.
 fn bare_credential(value: &Value, sources: &impl Sources, credentials: &Credentials) -> bool {
-    if value.is_object() {
-        return false;
-    }
     let mut found = Vec::new();
     texts(value, None, &mut found);
     held_credential(
@@ -2702,22 +2686,16 @@ fn bare_credential(value: &Value, sources: &impl Sources, credentials: &Credenti
 
 /// Each setting of the server `fields` that holds the operator's value of a variable that a secret
 /// source passes to its program, a prefix entry included, in a form that `held_credential` reads,
-/// as `(the field, its place in a message, the variable, its source)`. A stdio server's `args` and
-/// `env` have checks of their own, which name an argument or a variable, so they are read here
-/// only with `every`, as the import does to find one of them that is no list or table of strings.
-/// Its other settings, such as `url` or `cwd`, are always read here. The name of a field counts as
-/// a part of the field, and the place of a field whose name holds such a value is `field name`, so
-/// no place holds the value.
+/// as `(the field, its place in a message, the variable, its source)`. The name of a field counts
+/// as a part of the field, and the place of a field whose name holds such a value is `field name`,
+/// so no place holds the value.
 fn held_settings(
     fields: &Map<String, Value>,
     sources: &impl Sources,
     credentials: &Credentials,
-    every: bool,
 ) -> Vec<(String, String, String, String)> {
-    let stdio = transport_of(fields) == Ok("stdio");
     fields
         .iter()
-        .filter(|(field, _)| every || !(stdio && matches!(field.as_str(), "args" | "env")))
         .filter_map(|(field, value)| {
             let holds = |name: &str| {
                 held_credential(std::iter::once(("", name)), sources, credentials).is_some()
@@ -2751,10 +2729,13 @@ fn holds_setting(
     sources: &impl Sources,
     credentials: &Credentials,
 ) -> Option<String> {
-    let (_, place, variable, source) = held_settings(fields, sources, credentials, false)
+    let stdio = transport_of(fields) == Ok("stdio");
+    // A stdio server's `args` and `env` have checks of their own, which name an argument or a
+    // variable.
+    let (_, place, variable, source) = held_settings(fields, sources, credentials)
         .into_iter()
-        .next()?;
-    let end = if transport_of(fields) == Ok("stdio") {
+        .find(|(field, ..)| !(stdio && matches!(field.as_str(), "args" | "env")))?;
+    let end = if stdio {
         "no server in the box gets its value"
     } else {
         "the box sends its value to no host"
