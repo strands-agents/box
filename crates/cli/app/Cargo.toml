@@ -20,7 +20,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 nix = { version = "0.28", features = ["dir", "resource", "term", "user"] }
-notify = "8"
+notify = "9"
 ratatui = { version = "0.30", default-features = false }
 ratatui-termion = { version = "0.1", default-features = false }
 regex = "1"
