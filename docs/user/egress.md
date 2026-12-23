@@ -420,12 +420,27 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 - The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
   `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
   full path.
-- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
-  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
-  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
+- No process of the box can write a file that the `credential_process` line names, or a link on the way
+  to one: the helper, and a script, a settings file, or another file in its arguments. When a write
+  grant reaches one, `box run` stops before the helper runs. To keep the grant, list an existing folder
+  that holds the file in `deny_write` of the same table. The Shell and Monty can't change such a file
+  either, whatever policy permits.
+- Box follows `source_profile` from the profile that `aws://` names to the helper that runs. It reads
+  quotes, `~/`, `$NAME`, and `${NAME}` in the line as the shell does. When the line holds a command
+  substitution, a file pattern such as `*` or `{a,b}`, a `~user`, or another `${...}` form, Box can't
+  tell which files it names, and `box run` stops. Put such a line in a script, and write the full path
+  of the script in the profile.
+- Box doesn't check a folder that the line names, or a file that only the helper itself knows, such as
+  a module that it loads. Keep those where no process of the box can write too.
+- When the profile names a helper, no process of the box can write a folder on that `PATH`. When a write
+  grant reaches one, such as the `.venv/bin` of an active virtual environment in the project, `box run`
+  stops before the helper runs. To keep the grant, list all of `.venv` in
   [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
   also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
   folder on that `PATH` either, whatever policy permits.
+- Box reads which helper a profile names when the box starts, and runs no other helper until the box
+  starts again. After you add a helper to the profile or change its `credential_process` line, start the
+  box again. Until then, a request keeps the last credentials that are still valid, or fails.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
@@ -439,11 +454,10 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 > credentials. That program runs as a child of the box's trusted process, **outside** the sandbox. So if a
 > filesystem list grants the workload (the agent, a tool, the interpreter, or the Shell) write
 > access to `~/.aws` or any parent of it, the workload can write
-> `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
-> next `aws://` request. This covers a named profile as much as the bare form, since both resolve
+> `credential_process = /path/to/its-own-program` and have the next start of a box run it outside
+> containment. This covers a named profile as much as the bare form, since both resolve
 > `credential_process`. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. Box does not check the helper's own file against your write grants, so
-> keep that file, and each file that it links to, where no process of the box can write.
+> can write there is trusted**.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see

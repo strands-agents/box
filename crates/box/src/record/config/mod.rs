@@ -50,6 +50,7 @@ use policy::{Policy, PolicyEngine, ToolGrammars};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
+use crate::run::aws_helpers::AwsHelpers;
 use crate::run::contain::boundary::RuntimeReach;
 
 #[cfg(test)]
@@ -210,7 +211,8 @@ pub(crate) struct ProcessTables {
     pub(crate) policy: Option<PathBuf>,
     /// Whether the configuration declares a stdio MCP server.
     pub(crate) declares_stdio_mcp: bool,
-    /// Each table that names an `aws://` secret, whose AWS profile can name a `credential_process`.
+    /// Each table whose AWS profile can name a `credential_process` helper: each table that names an
+    /// `aws://` secret, until [`knowing_aws_helpers`](Self::knowing_aws_helpers) leaves out the others.
     pub(crate) aws_tables: Vec<String>,
     /// Each path that a secret source of the configuration keeps from each workload.
     pub(crate) source_paths: Vec<ProtectedPath>,
@@ -250,6 +252,12 @@ impl ProcessTables {
             aws_tables,
             source_paths: secret_source::protected_paths(secret_source),
         }
+    }
+
+    /// These tables, where only a table of `helpers` finds a `credential_process` helper on `PATH`.
+    pub(crate) fn knowing_aws_helpers(mut self, helpers: &AwsHelpers) -> Self {
+        self.aws_tables = helpers.iter().map(|helper| helper.table.clone()).collect();
+        self
     }
 }
 
@@ -1521,29 +1529,37 @@ impl Record {
             &self.contained_mcp,
             self.policy.clone(),
             self.declares_stdio_mcp(),
-            self.aws_tables(),
+            self.aws_references()
+                .into_iter()
+                .map(|(table, _)| table)
+                .collect(),
             &self.secret_source,
         )
     }
 
-    /// Each table of this record where a route, a backend, or a telemetry target names an `aws://`
-    /// secret.
-    fn aws_tables(&self) -> Vec<String> {
-        let aws = |reference: &String| {
-            secret_source::routed_scheme(reference.trim()).is_ok_and(|scheme| scheme == AWS_SCHEME)
-        };
+    /// Each `aws://` reference of a route, a backend, or a telemetry target of this record, with its
+    /// table.
+    pub(crate) fn aws_references(&self) -> Vec<(String, String)> {
         let routes = [("egress", &self.egress), ("mcp", &self.remote_mcp)];
-        let routes = routes
-            .into_iter()
-            .flat_map(|(table, entries)| entries.iter().map(move |(name, it)| (table, name, it)))
-            .filter(|(_, _, entry)| entry.secrets().any(|secret| aws(&secret.reference)))
-            .map(|(table, name, _)| format!("[{table}.{name}]"));
-        let targets = self
-            .telemetry
-            .iter()
-            .filter(|(_, target)| target.secret.as_ref().is_some_and(|it| aws(&it.reference)))
-            .map(|(name, _)| format!("[telemetry.{name}]"));
-        routes.chain(targets).collect()
+        let routes = routes.into_iter().flat_map(|(kind, entries)| {
+            entries.iter().flat_map(move |(name, entry)| {
+                let table = format!("[{kind}.{name}]");
+                entry
+                    .secrets()
+                    .map(move |it| (table.clone(), &it.reference))
+            })
+        });
+        let targets = self.telemetry.iter().filter_map(|(name, target)| {
+            let secret = target.secret.as_ref()?;
+            Some((format!("[telemetry.{name}]"), &secret.reference))
+        });
+        routes
+            .chain(targets)
+            .map(|(table, reference)| (table, reference.trim().to_string()))
+            .filter(|(_, reference)| {
+                secret_source::routed_scheme(reference).is_ok_and(|scheme| scheme == AWS_SCHEME)
+            })
+            .collect()
     }
 
     /// Whether this record declares a stdio MCP server.

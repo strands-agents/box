@@ -13,6 +13,7 @@ use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
 };
 use crate::record::layout::BoxRoot;
+use crate::run::aws_helpers::AwsHelpers;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
@@ -97,6 +98,7 @@ struct LockedRun {
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
+    aws_helpers: AwsHelpers,
     owned: Lock,
     /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
     #[cfg(target_os = "linux")]
@@ -576,7 +578,9 @@ async fn hosted(
         .clone()
         .ok_or(ConfigError::EmptyWorkload)?;
     let home = agent_home(&agent)?;
-    let commands = Arc::new(ConfiguredCommands::load(&locked.record)?);
+    let mut commands = ConfiguredCommands::load(&locked.record)?;
+    commands.add_aws_helpers(&locked.aws_helpers);
+    let commands = Arc::new(commands);
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
         &locked.record,
@@ -824,6 +828,8 @@ fn prepare_contract(
     let request = contract.into_request(&root)?;
     let existed = root.is_configured();
     request.verify_sources()?;
+    // Before the first secret is read, so no helper starts before its files are judged.
+    let aws_helpers = AwsHelpers::read(&request.record)?;
     // The one check of the declared sources: each program file, each table that lets a workload
     // go around a source, and one line for each source. Only the value that it returns reads a
     // secret, and only through its two read steps: it gives no backend to this module. It starts
@@ -833,7 +839,12 @@ fn prepare_contract(
     // this run starts and no other. The `left out` lines and a refusal of that choice come after
     // the record is stored.
     let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
-        SecretSources::check(record, &request.sources, ::diagnostics::stderr())
+        SecretSources::check(
+            record,
+            &aws_helpers,
+            &request.sources,
+            ::diagnostics::stderr(),
+        )
     })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
@@ -879,6 +890,7 @@ fn prepare_contract(
         policy_identity,
         grammar_programs,
         sources: request.sources,
+        aws_helpers,
         owned,
         #[cfg(target_os = "linux")]
         workload_cgroup: None,
@@ -1432,7 +1444,9 @@ mod tests {
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
+        let check = |record: &Record| {
+            SecretSources::check(record, &AwsHelpers::default(), &[], std::io::sink())
+        };
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)

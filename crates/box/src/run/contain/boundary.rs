@@ -88,7 +88,9 @@ impl ApprovedReach {
             std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?);
         // The tables that the early check of a secret source program judges, so no table reaches
         // one judgement and not the other.
-        let judged = stored.process_tables();
+        let judged = stored
+            .process_tables()
+            .knowing_aws_helpers(commands.aws_helpers());
         let mut hosted_mount_roots = Vec::new();
         let tables = judged
             .tables
@@ -215,8 +217,7 @@ pub(crate) fn search_path(tables: &ProcessTables) -> SearchPath {
     }
     if !tables.aws_tables.is_empty() {
         programs.push(format!(
-            "the `credential_process` helper of an AWS profile, because {} uses `aws://` (this \
-             applies even if the profile names no helper)",
+            "the `credential_process` helper of an AWS profile that {} uses",
             tables.aws_tables.join(", ")
         ));
     }

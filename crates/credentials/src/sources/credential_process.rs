@@ -2,23 +2,28 @@
 //!
 //! | Step | Owner |
 //! |---|---|
+//! | Name the files of a profile's helper, which the caller keeps from every workload | [`aws_helper_files`] |
 //! | Put a Box provider where the SDK would run a profile's helper | [`profile_provider`] |
 //! | Run the helper under `/bin/sh` from `/`, with its time and output bounded | [`Helper::credentials`] |
 //! | Read the credentials that the helper printed | [`read`] |
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use aws_config::profile::{Profile, ProfileFileCredentialsProvider};
+use aws_config::profile::{Profile, ProfileFileCredentialsProvider, ProfileSet};
 use aws_config::provider_config::ProviderConfig;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{self, ProvideCredentials, future};
 use serde_json::Value;
 
+use super::aws::AwsSource;
 use super::command::{Bounds, ChildVariable, FIXED_PATH, STDOUT_LIMIT, run};
+use super::helper_line::named_files;
+use crate::{CredentialError, Locator};
 
 /// The shell that reads a `credential_process` value, as every AWS SDK has one read it.
 const SHELL: &str = "/bin/sh";
@@ -37,6 +42,77 @@ const READ_FIRST: [&str; 8] = [
     "sso_session",
     "login_session",
 ];
+
+/// Each profile and `credential_process` line that [`aws_helper_files`] answered for, or `None`
+/// before its first call, when every helper may run.
+static ANSWERED: Mutex<Option<BTreeSet<(String, String)>>> = Mutex::new(None);
+
+/// The AWS profile whose `credential_process` helper gives the `aws://` reference its credentials,
+/// with each file that the helper's line names, or `None` when no helper does.
+///
+/// From the first call on, this process runs a helper only when a call answered for it, so a helper
+/// that the AWS configuration gains later does not start.
+pub fn aws_helper_files(reference: &Locator) -> crate::Result<Option<(String, Vec<PathBuf>)>> {
+    let profile = AwsSource::parse_profile(reference)?;
+    let mut answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
+    let answered = answered.get_or_insert_default();
+    let Some((profile, line)) = read_helper(profile.as_deref())? else {
+        return Ok(None);
+    };
+    let folders: Vec<_> = std::env::split_paths(&search_path()).collect();
+    let files = named_files(&line, &folders).ok_or_else(|| {
+        CredentialError::Credential(format!(
+            "Box can't tell which files the credential_process of profile {profile:?} runs, \
+             because its line holds a command substitution, a file pattern such as `*` or \
+             `{{a,b}}`, a `~user`, or a `${{…}}` form. Put the line in a script, and write the full \
+             path of the script there"
+        ))
+    })?;
+    answered.insert((profile.clone(), line));
+    Ok(Some((profile, files)))
+}
+
+/// The profile whose helper gives `profile` its first credentials, and the line of that helper.
+fn read_helper(profile: Option<&str>) -> crate::Result<Option<(String, String)>> {
+    let read = || {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        // a file that does not load names no helper, and the first resolve reports its error
+        let profiles = runtime.block_on(load_profiles()).ok();
+        Ok(profiles.and_then(|profiles| helper_of(&profiles, profile)))
+    };
+    // a thread of its own, because the caller can be in an async runtime
+    std::thread::scope(|scope| scope.spawn(read).join())
+        .unwrap_or_else(|_| Err(std::io::Error::other("the reader stopped")))
+        .map_err(|error| {
+            CredentialError::Credential(format!("could not read the AWS profile files: {error}"))
+        })
+}
+
+/// The profile that [`read_helper`] looks for in `profiles`, found through each `source_profile`.
+fn helper_of(profiles: &ProfileSet, profile: Option<&str>) -> Option<(String, String)> {
+    let mut name = profile.unwrap_or_else(|| profiles.selected_profile());
+    // as many links as profiles, because the links can form a loop
+    for _ in profiles.profiles() {
+        let found = profiles.get_profile(name)?;
+        if let (Some(line), Some(_)) = (
+            found.get("credential_process"),
+            helper_source(found, "helper"),
+        ) {
+            return Some((name.to_string(), line.to_string()));
+        }
+        found.get("role_arn")?;
+        name = found.get("source_profile")?;
+    }
+    None
+}
+
+/// The operator's profile files, as the SDK reads them.
+#[allow(deprecated)]
+async fn load_profiles()
+-> std::result::Result<ProfileSet, aws_config::profile::ProfileFileLoadError> {
+    let files = aws_config::profile::profile_file::ProfileFiles::default();
+    aws_config::profile::load(&Default::default(), &Default::default(), &files, None).await
+}
 
 /// The provider of `profile`, or of the profile that `AWS_PROFILE` selects, in which Box runs each
 /// `credential_process` helper for at most `timeout`.
@@ -57,11 +133,8 @@ pub(super) async fn profile_provider(
     if let Some(profile) = profile {
         provider = provider.profile_name(profile);
     }
-    let files = ProfileFiles::default();
-    let loaded =
-        aws_config::profile::load(&Default::default(), &Default::default(), &files, None).await;
     // the SDK reads the same files and reports the same error
-    let Ok(profiles) = loaded else {
+    let Ok(profiles) = load_profiles().await else {
         return provider.build();
     };
     let mut sources = String::new();
@@ -118,6 +191,13 @@ struct Helper {
 }
 
 impl Helper {
+    /// Whether no caller asked for the files of helpers, or one was answered for this helper.
+    fn may_run(&self) -> bool {
+        let answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
+        let this = (self.profile.clone(), self.command.clone());
+        answered.as_ref().is_none_or(|all| all.contains(&this))
+    }
+
     /// Run the helper and read its credentials.
     fn credentials(&self) -> provider::Result {
         let refusal = |reason: String| {
@@ -126,6 +206,13 @@ impl Helper {
                 self.profile
             ))
         };
+        if !self.may_run() {
+            return Err(refusal(
+                "is not the one that the AWS configuration held when the box started, so it does \
+                 not run. Start the box again"
+                    .to_string(),
+            ));
+        }
         let environment: Vec<_> = std::env::vars_os()
             .filter(|(name, _)| name != "PATH")
             .chain([("PATH".into(), search_path())])

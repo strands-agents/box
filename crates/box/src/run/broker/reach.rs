@@ -304,8 +304,8 @@ impl Reach {
     ) -> Self {
         self.unchangeable.push(Unchangeable::new(
             &[],
-            &commands.server_places(),
-            SERVER_PROGRAM,
+            &commands.on_demand_places(),
+            ON_DEMAND_PROGRAM,
         ));
         self.commands = commands;
         self
@@ -606,8 +606,8 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
 const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path where this box finds the \
      program of an MCP server or of an AWS `credential_process`, which no policy may change";
 
-const SERVER_PROGRAM: &str = "is or holds the program of a stdio MCP server, or a link on the way to \
-     it, which no policy may change";
+const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server or a file that an AWS \
+     `credential_process` names, or a link on the way to one, which no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
@@ -1420,7 +1420,7 @@ mod linked_command_mutation_tests {
         .into_iter()
         .chain(other_case)
         {
-            mutation_refused_for(&reach, &home.join(relative), relative, SERVER_PROGRAM);
+            mutation_refused_for(&reach, &home.join(relative), relative, ON_DEMAND_PROGRAM);
         }
         for relative in ["servers/beside", "search/beside"] {
             reach

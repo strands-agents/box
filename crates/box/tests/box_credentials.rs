@@ -840,6 +840,65 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
     }
 }
 
+/// A route that signs with the identity `secret` names.
+fn signed_route(secret: &str) -> String {
+    format!(
+        "[egress.c]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\nsecret.ref = \"{secret}\"\n"
+    )
+}
+
+/// What a `credential_process` helper prints.
+const HELPER_OUTPUT: &str =
+    "echo '{\"Version\":1,\"AccessKeyId\":\"K\",\"SecretAccessKey\":\"s\"}'";
+
+/// A box beside an AWS configuration of its own, whose agent can write `tools`, the folder above the
+/// `PATH` folder `bin` that holds `aws-helper`.
+struct BesideHelper {
+    request: Request,
+    tools: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    helper: StandInProgram,
+    /// The folder of the AWS configuration file.
+    aws: tempfile::TempDir,
+}
+
+impl BesideHelper {
+    /// `profiles` is the AWS configuration, with `{tools}` where the folder belongs.
+    fn new(name: &str, policy: &str, config: &str, profiles: &str) -> Self {
+        let helper = StandInProgram::new(HELPER_OUTPUT);
+        let request = Request::with_config(name, policy, config);
+        let tools = request.workspace().join("tools");
+        let bin = tools.join("bin");
+        std::fs::create_dir_all(&bin).expect("a folder of PATH");
+        std::fs::copy(helper.path(), bin.join("aws-helper")).expect("name the helper");
+        let aws = fixture::short_temporary_home();
+        let file = aws.path().join("config");
+        let profiles = profiles.replace("{tools}", &tools.display().to_string());
+        std::fs::write(&file, profiles).expect("the AWS configuration");
+        let request = request
+            .agent_read(&[&tools])
+            .agent_write(&[&tools])
+            .env("AWS_CONFIG_FILE", &file.display().to_string())
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_REGION", "us-east-1");
+        Self {
+            request,
+            tools,
+            bin,
+            helper,
+            aws,
+        }
+    }
+
+    /// Put `bin` first on the `PATH` of `box run`.
+    fn on_the_search_path(mut self) -> Self {
+        let path = format!("{}:/usr/bin:/bin", self.bin.display());
+        self.request = self.request.env("PATH", &path);
+        self
+    }
+}
+
 /// **No process of a box can write a `PATH` folder where a `credential_process` helper is found**:
 /// the box stops before the helper runs, for a route and for a telemetry target, unless
 /// `deny_write` keeps that folder, and then the Shell can't write there under a policy that permits
@@ -849,50 +908,39 @@ fn a_write_grant_over_the_search_path_of_an_aws_helper_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    const ROUTE: &str = "[egress.c]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\n\
-         secret.ref = \"aws://\"\n";
     const TARGET: &str = "[telemetry.c]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
          log_group = \"box\"\nlog_stream = \"e2e\"\nsecret.ref = \"aws://\"\n";
-    let request = |name: &str, config: &str| {
-        let helper = StandInProgram::new(
-            "echo '{\"Version\":1,\"AccessKeyId\":\"K\",\"SecretAccessKey\":\"s\"}'",
-        );
-        let request =
-            Request::with_config(name, &permit_egress_to("api.example.test", 443), config);
-        // the helper is on the search path, and the write grant is on the folder above
-        let folder = request.workspace().join("tools");
-        let bin = folder.join("bin");
-        std::fs::create_dir_all(&bin).expect("a folder of PATH");
-        std::fs::copy(helper.path(), bin.join("aws-helper")).expect("name the helper");
-        let aws = tempfile::tempdir().expect("a folder for the AWS configuration");
-        let file = aws.path().join("config");
-        std::fs::write(&file, "[default]\ncredential_process = aws-helper\n").unwrap();
-        let request = request
-            .agent_read(&[&folder])
-            .agent_write(&[&folder])
-            .env("PATH", &format!("{}:/usr/bin:/bin", bin.display()))
-            .env("AWS_CONFIG_FILE", &file.display().to_string())
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-            .env("AWS_EC2_METADATA_DISABLED", "true")
-            .env("AWS_REGION", "us-east-1");
-        (request, bin, helper, aws)
+    let policy = permit_egress_to("api.example.test", 443);
+    let beside = |name: &str, config: &str| {
+        let profiles = "[default]\ncredential_process = aws-helper\n";
+        BesideHelper::new(name, &policy, config, profiles).on_the_search_path()
     };
     for (name, config, table) in [
-        ("aws-path-route", ROUTE, "[egress."),
+        (
+            "aws-path-route",
+            signed_route("aws://").as_str(),
+            "[egress.",
+        ),
         ("aws-path-target", TARGET, "[telemetry."),
     ] {
-        let (request, bin, helper, _aws) = request(name, config);
-        let (box_, output) = request.attempt();
-        let named = format!("{}, which is on the search path", bin.display());
+        let it = beside(name, config);
+        let (box_, output) = it.request.attempt();
+        let named = format!("{}, which is on the search path", it.bin.display());
         assert_refused(
             &box_,
             &output,
-            &[&named, "credential_process", table, "even if", "deny_write"],
+            &[&named, "credential_process", table, "deny_write"],
         );
-        assert_eq!(helper.runs().len(), 0, "{name}: the helper must not start");
+        assert_eq!(
+            it.helper.runs().len(),
+            0,
+            "{name}: the helper must not start"
+        );
     }
-    let (request, bin, helper, _aws) = request("aws-path-kept", ROUTE);
-    let box_ = request
+    let it = beside("aws-path-kept", &signed_route("aws://"));
+    let bin = &it.bin;
+    let box_ = it
+        .request
         .agent_list("deny_write", &[&bin.display().to_string()])
         .expect();
     let (inside, beside) = (bin.join("another"), bin.with_file_name("beside"));
@@ -902,10 +950,111 @@ fn a_write_grant_over_the_search_path_of_an_aws_helper_is_refused() {
         beside.display()
     ));
     assert!(
-        !helper.runs().is_empty(),
+        !it.helper.runs().is_empty(),
         "the kept helper runs: {output:?}"
     );
     assert!(!inside.exists() && beside.exists(), "{output:?}");
+}
+
+/// **No process of a box can write a file that a `credential_process` line names**, outside `PATH`
+/// too: the box stops before the helper runs, for the default profile and for one that
+/// `source_profile` leads to, unless `deny_write` keeps the file, and then the Shell can't change it
+/// under a policy that permits every write.
+#[test]
+fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    const DEFAULT: &str = "[default]\ncredential_process = {tools}/bin/aws-helper --json\n";
+    const LINKED: &str = "[profile dev]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+         source_profile = base\n[profile base]\ncredential_process = {tools}/bin/aws-helper\n";
+    let policy = permit_egress_to("api.example.test", 443);
+    for (name, secret, profiles, profile) in [
+        ("aws-file", "aws://", DEFAULT, "\"default\""),
+        ("aws-file-linked", "aws://dev", LINKED, "\"base\""),
+    ] {
+        let it = BesideHelper::new(name, &policy, &signed_route(secret), profiles);
+        let (box_, output) = it.request.attempt();
+        let place = it.bin.join("aws-helper").display().to_string();
+        assert_refused(
+            &box_,
+            &output,
+            &["credential_process", profile, &place, "deny_write"],
+        );
+        assert_eq!(
+            it.helper.runs().len(),
+            0,
+            "{name}: the helper must not start"
+        );
+    }
+    let it = BesideHelper::new("aws-file-kept", &policy, &signed_route("aws://"), DEFAULT);
+    let (helper, beside) = (it.bin.join("aws-helper"), it.tools.join("beside"));
+    let box_ = it
+        .request
+        .agent_list("deny_write", &[&it.bin.display().to_string()])
+        .expect();
+    let before = std::fs::read(&helper).expect("the helper");
+    let output = box_.bash(&format!(
+        "zsh -lc 'printf new > {}'; zsh -lc 'printf new > {}'",
+        helper.display(),
+        beside.display()
+    ));
+    assert!(
+        !it.helper.runs().is_empty(),
+        "the kept helper runs: {output:?}"
+    );
+    assert_eq!(std::fs::read(&helper).expect("the helper"), before);
+    assert!(beside.exists(), "{output:?}");
+}
+
+/// **A box whose AWS profile names no helper can write a `PATH` folder, and runs no helper that the
+/// profile gains later**: after the agent makes the AWS configuration name a helper from that folder,
+/// the next request still signs with the keys that the profile held at the start.
+#[test]
+fn a_helper_that_an_aws_profile_gains_during_the_run_does_not_start() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let route = format!(
+        "[egress.c]\ndestinations = [\"api.example.test\"]\n[[egress.c.backends]]\n\
+         url = \"https://localhost:{}\"\nauth.ref = \"aws://\"\nauth.aws.service = \"sts\"\n\
+         auth.aws.region = \"us-east-1\"\n",
+        upstream.port
+    );
+    let it = BesideHelper::new(
+        "aws-late-helper",
+        &permit_egress_to("api.example.test", 443),
+        &route,
+        "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\n",
+    )
+    .on_the_search_path();
+    let roots = it.aws.path().join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let changed = it.tools.join("aws");
+    std::fs::create_dir(&changed).expect("a folder for the AWS configuration");
+    let file = changed.join("config");
+    std::fs::copy(it.aws.path().join("config"), &file).expect("the AWS configuration");
+    let box_ = it
+        .request
+        .env("AWS_CONFIG_FILE", &file.display().to_string())
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .expect();
+    let output = box_.bash(&format!(
+        "zsh -lc 'curl -sS https://api.example.test/first'; \
+         printf '[default]\\ncredential_process = aws-helper\\n' > {} && echo READY; \
+         zsh -lc 'curl -sS https://api.example.test/second; printf new > {}'",
+        file.display(),
+        it.bin.join("another").display()
+    ));
+    assert_ran(&output);
+    assert!(it.bin.join("another").exists(), "{output:?}");
+    let signed = upstream.authorizations();
+    assert!(
+        signed.len() == 2 && signed.iter().all(|by| by.contains("Credential=STATIC/")),
+        "each request is signed with the keys that the profile held: {signed:?} {output:?}"
+    );
+    assert_eq!(it.helper.runs().len(), 0, "the helper must not start");
 }
 
 /// The body of a configuration whose `op://` source runs `program` for one route and protects

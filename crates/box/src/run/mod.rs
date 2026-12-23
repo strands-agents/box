@@ -18,6 +18,7 @@
 //! | `netns_relay` | splicing the workload's namespace-bound listeners to their sinks (Linux) |
 //! | `resource_limits` | the workload's cgroup, which `[limits]` `processes`, `memory`, `memory_soft`, and `cpu` cap (Linux) |
 
+pub(crate) mod aws_helpers;
 pub(crate) mod broker;
 pub(crate) mod caller;
 pub(crate) mod commands;

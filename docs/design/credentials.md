@@ -406,9 +406,14 @@ in [the egress guide](../user/egress.md#credential-sources).
 [declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
 `sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
 project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
-`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
-`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
-which file a profile names, so it can't refuse a grant over a helper file outside those folders.
+`PATH` and the operator's other variables.
+
+Before the first vault opens, `aws_helper_files` answers which profile's helper runs for an `aws://`
+reference and which files its line names. The box crate refuses a write grant over one of those files,
+and over a folder on that `PATH`, as it does for a stdio MCP server. A profile without a helper needs
+neither refusal. The AWS configuration can still gain a helper during the run, so the runner starts a
+helper only when `aws_helper_files` answered for its profile and its line. The refusal sits there because
+the AWS files are read again on each resolve, long after the write grants were judged.
 
 When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
 sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared

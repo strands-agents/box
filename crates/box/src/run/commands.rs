@@ -1,5 +1,5 @@
 //! The configured programs that no workload may change during one run: of each tool, of each secret
-//! source, and of each stdio MCP server.
+//! source, of each stdio MCP server, and of each AWS `credential_process` helper.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -18,6 +18,7 @@ use crate::record::layout::{
     disk_identity, end_and_way, lies_within, open_without_following, resolved_through_links,
 };
 
+use super::aws_helpers::{AwsHelper, AwsHelpers};
 use super::contain::executable::{candidates, resolve};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -28,18 +29,26 @@ pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
-    /// The program of each stdio `[mcp.<name>]` table.
-    servers: Vec<ServerProgram>,
+    /// The program of each stdio `[mcp.<name>]` table, and the files of each AWS helper.
+    on_demand: Vec<OnDemand>,
+    aws_helpers: AwsHelpers,
 }
 
-/// The program of one stdio MCP server, which starts on demand, so a run does not pin its file.
+/// What starts on demand, so a run does not pin its file.
 #[derive(Debug)]
-struct ServerProgram {
-    table: String,
-    /// The program as `command` spells it.
-    program: String,
-    /// Each place where a change makes `program` start another file, whether one is there or not.
+struct OnDemand {
+    starter: Starter,
+    /// Each place where a change makes another file start, whether one is there or not.
     places: Vec<PathBuf>,
+}
+
+/// Which part of the configuration starts a program on demand.
+#[derive(Debug)]
+enum Starter {
+    /// A stdio MCP server, with its program as `command` spells it.
+    Server { table: String, program: String },
+    /// The `credential_process` helper of an AWS profile that `table` uses.
+    AwsHelper { table: String, profile: String },
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -162,17 +171,29 @@ impl ConfiguredCommands {
             })
             .collect::<Result<_, BoxError>>()?;
         let sources = Self::source_programs(&record.secret_source)?;
-        let servers = record
+        let on_demand = record
             .contained_mcp
             .iter()
             .filter(|(_, server)| !grammar_refuses_a_late_program(record, &server.spec))
-            .map(|(name, server)| ServerProgram::of(format!("[mcp.{name}]"), &server.spec))
+            .map(|(name, server)| OnDemand::server(format!("[mcp.{name}]"), &server.spec))
             .collect();
         Ok(Self {
             tools,
             sources,
-            servers,
+            on_demand,
+            aws_helpers: AwsHelpers::default(),
         })
+    }
+
+    /// Protect each file that a helper of `helpers` names too.
+    pub(crate) fn add_aws_helpers(&mut self, helpers: &AwsHelpers) {
+        let started = helpers.iter().map(OnDemand::aws_helper);
+        self.on_demand.extend(started);
+        self.aws_helpers = helpers.clone();
+    }
+
+    pub(crate) fn aws_helpers(&self) -> &AwsHelpers {
+        &self.aws_helpers
     }
 
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.
@@ -325,9 +346,9 @@ impl ConfiguredCommands {
         }
     }
 
-    /// Each place that decides which file a stdio server's `command` starts.
-    pub(crate) fn server_places(&self) -> Vec<PathBuf> {
-        let places = self.servers.iter().flat_map(|server| &server.places);
+    /// Each place that decides which file a stdio server's `command` or an AWS helper starts.
+    pub(crate) fn on_demand_places(&self) -> Vec<PathBuf> {
+        let places = self.on_demand.iter().flat_map(|started| &started.places);
         places.cloned().collect()
     }
 
@@ -379,15 +400,15 @@ impl ConfiguredCommands {
                     .into());
                 }
             }
-            // `deny_write` and `deny` keep the program of a stdio server, and of no tool or source
+            // `deny_write` and `deny` keep what starts on demand, and no tool or source
             let kept = kept_trees(&reach.refusals, &reach.write_protections);
-            for server in &self.servers {
+            for started in &self.on_demand {
                 let changes = |place: &&PathBuf| match grant.scope {
                     // by identity, because the file can be a second name of the program
                     Scope::File => lies_within(place, &grant.resolved),
                     Scope::Root | Scope::Dir => grant.can_replace(place, &kept),
                 };
-                let Some(place) = server.places.iter().find(changes) else {
+                let Some(place) = started.places.iter().find(changes) else {
                     continue;
                 };
                 let or_keep = match grant.scope {
@@ -399,15 +420,7 @@ impl ConfiguredCommands {
                 return Err(ConfigError::Filesystem {
                     table: table.to_string(),
                     entry: grant.authored.clone(),
-                    reason: format!(
-                        "this write grant can change {} command {} or its path, at {}. Keep the \
-                         program of each stdio MCP server, and each link on the way to it, outside \
-                         every process's write grants{or_keep}, or give `command` the full \
-                         path of a program outside them",
-                        server.table,
-                        server.program,
-                        place.display(),
-                    ),
+                    reason: started.starter.refusal(place, or_keep),
                 }
                 .into());
             }
@@ -450,21 +463,53 @@ impl ConfiguredCommands {
     }
 }
 
-impl ServerProgram {
+impl OnDemand {
     /// The program of the stdio server that `spec` states in `table`; one that cannot run refuses
     /// its own start later, and not the box.
-    fn of(table: String, spec: &ProcessSpec) -> Self {
+    fn server(table: String, spec: &ProcessSpec) -> Self {
+        let program = spec.program().to_string();
+        let files = candidates(Path::new(&program), &spec.search_path());
+        Self::of(Starter::Server { table, program }, &files)
+    }
+
+    fn aws_helper(helper: &AwsHelper) -> Self {
+        let starter = Starter::AwsHelper {
+            table: helper.table.clone(),
+            profile: helper.profile.clone(),
+        };
+        Self::of(starter, &helper.files)
+    }
+
+    fn of(starter: Starter, files: &[PathBuf]) -> Self {
+        let places = files.iter().flat_map(|file| {
+            let (end, mut places) = end_and_way(file);
+            places.push(end);
+            places
+        });
         Self {
-            table,
-            program: spec.program().to_string(),
-            places: candidates(Path::new(spec.program()), &spec.search_path())
-                .iter()
-                .flat_map(|candidate| {
-                    let (end, mut places) = end_and_way(candidate);
-                    places.push(end);
-                    places
-                })
-                .collect(),
+            starter,
+            places: places.collect(),
+        }
+    }
+}
+
+impl Starter {
+    /// Why a write grant that can change `place` is refused, with `or_keep` after the first fix.
+    fn refusal(&self, place: &Path, or_keep: &str) -> String {
+        let place = place.display();
+        match self {
+            Self::Server { table, program } => format!(
+                "this write grant can change {table} command {program} or its path, at {place}. \
+                 Keep the program of each stdio MCP server, and each link on the way to it, outside \
+                 every process's write grants{or_keep}, or give `command` the full path of a \
+                 program outside them"
+            ),
+            Self::AwsHelper { table, profile } => format!(
+                "this write grant can change a file that the `credential_process` helper of AWS \
+                 profile {profile:?} names, at {place}, and {table} runs that helper outside every \
+                 sandbox. Keep each file that the helper names, and each link on the way to it, \
+                 outside every process's write grants{or_keep}"
+            ),
         }
     }
 }
