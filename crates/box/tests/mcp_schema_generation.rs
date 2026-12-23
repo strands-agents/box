@@ -1115,6 +1115,31 @@ fn generate_schema_sends_a_key_to_host_box_internal_spelled_with_a_trailing_dot(
     );
 }
 
+/// **A remote MCP server's key reaches `HOST.BOX.INTERNAL`, spelled in upper case, at
+/// `127.0.0.1`**: the name is read in any letter case, so the server keeps plain HTTP and each
+/// request carries the key.
+#[test]
+fn generate_schema_sends_a_key_to_host_box_internal_spelled_in_upper_case() {
+    let tools = json!([{"name": "inspect", "inputSchema": {"type": "object"}}]);
+    let (destination, requests) = remote_mcp_server(tools);
+    let port = destination.rsplit_once(':').expect("a port").1;
+    let (success, stderr) = generate_schema_with_a_remote_keyed_by(
+        &format!("HOST.BOX.INTERNAL:{port}"),
+        "secret = { ref = \"env://MCP_TOKEN\" }\n",
+    );
+    assert!(success, "{stderr}");
+    let authorizations = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive the remote MCP trace")
+        .into_iter()
+        .map(|request| request["http.authorization"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        authorizations,
+        vec![Some("Bearer fake-discovery-key".to_string()); 3]
+    );
+}
+
 /// **A remote MCP server with no key follows a redirect**: a server on a custom port that answers
 /// with a redirect is reached at the URL it names.
 #[test]
