@@ -5653,7 +5653,10 @@ impl<S: Sources> Resolver<'_, S> {
         // keeps it current.
         for row in stale {
             if !files.iter().any(|file| file.target == row.target)
-                && !self.turned_off.iter().any(|other| other.target == row.target)
+                && !self
+                    .turned_off
+                    .iter()
+                    .any(|other| other.target == row.target)
             {
                 self.turned_off.push(row);
             }
