@@ -109,6 +109,9 @@ when {
 };
 ```
 
+The address list in `metadata_addresses` is not complete, so add your cloud's metadata address if
+it is missing.
+
 [Cloud instance metadata](../design/egress.md#cloud-instance-metadata) in the design guide states
 that these two rules are the only check on the metadata endpoints.
 
