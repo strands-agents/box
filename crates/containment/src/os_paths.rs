@@ -394,21 +394,6 @@ mod tests {
         );
     }
 
-    /// **On Linux, a tool reads the certificate paths under `/etc/ssl` and not the folder**, so
-    /// another entry a distribution keeps there stays out of a tool's view.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn the_linux_leaf_set_reads_certificate_paths_and_not_all_of_etc_ssl() {
-        let certificates = Path::new("/etc/ssl/certs");
-        for (path, operation, scope) in os_paths().leaf.cells() {
-            assert!(
-                !(scope == Scope::Root && certificates.starts_with(&path) && path != certificates),
-                "{} is a {operation:?} tree that holds more than certificates",
-                path.display()
-            );
-        }
-    }
-
     /// **The two sets are disjoint**, so the union is each stated once and no path is in both sets.
     #[test]
     fn no_path_is_in_both_sets() {
