@@ -689,7 +689,8 @@ impl Vault {
                     .iter()
                     .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
                     .collect();
-                // The whole body is scanned as a streamed one is, so both replace the same text.
+                // One pass over the original body, as a streamed one gets, so a token that starts
+                // with another is replaced whole in both.
                 Redactions::scan_forms(&res, &forms, crate::legs::scans_tokens_together(inject))
             }
         }
@@ -2456,7 +2457,7 @@ mod tests {
         // Past the first token's grace, Box reads the third.
         read_next(&token, &clock, 260, second, third);
         let rest = format!(
-            "ss-9 c first-pass-0123 d {} e third-pass-0123 f",
+            "ss-9 c first-pass-0123 d {} e third-pass-0123 f {first} g",
             base64_of(first)
         );
         bodies[0].extend(carried.push(rest.as_bytes()));
@@ -2465,12 +2466,14 @@ mod tests {
         bodies[1].extend(without.finish());
         assert_eq!(
             String::from_utf8(bodies[0].clone()).unwrap(),
-            "a [REDACTED] b fake-user:first-pass-9 c [REDACTED] d [REDACTED] e [REDACTED] f"
+            "a [REDACTED] b fake-user:first-pass-9 c [REDACTED] d [REDACTED] e [REDACTED] f \
+             [REDACTED] g"
         );
         assert_eq!(
             String::from_utf8(bodies[1].clone()).unwrap(),
             format!(
-                "a first-pass-0123 b fake-user:first-pass-9 c first-pass-0123 d {} e [REDACTED] f",
+                "a first-pass-0123 b fake-user:first-pass-9 c first-pass-0123 d {} e [REDACTED] f \
+                 {first} g",
                 base64_of(first)
             )
         );
@@ -2498,11 +2501,84 @@ mod tests {
             .unwrap();
         let opening: Vec<u8> = (b'a'..=b'z').cycle().take(300).collect();
         let mut body = open.push(&opening);
-        assert!(body.len() < opening.len(), "every scrubber holds bytes");
+        // Each token holds back its pair, its base64 text and its password, less one byte each.
+        let tails = 2 * (24 + 35 + 14) + (25 + 35 + 15);
+        assert_eq!(body.len(), opening.len() - tails);
         // The first token is past its grace at 130 and the second is kept until 140.
         read_next(&token, &clock, 131, tokens[2].1, tokens[3].1);
         body.extend(open.finish());
         assert_eq!(body, opening);
+    }
+
+    /// A `basic_auth` response holds back one tail for each form of a token, and looks once for
+    /// the token its request carried, which Box also still holds.
+    #[test]
+    fn a_basic_auth_response_holds_back_one_tail_for_each_form_of_a_token() {
+        let _clock = crate::rotating::tests::ManualClock::install();
+        let vault = rotating_vault_of(
+            "rotate-tails-basic",
+            [("2099-01-01T00:00:00Z", "fake-user:first-pass-0123")],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let sent = token.acquire().unwrap();
+        let mut carried =
+            ResponseRedactor::rotating(&token, &InjectMode::basic_auth(), Some(&sent));
+        // The pair, its base64 text and the password, less one byte each.
+        assert_eq!(carried.push(&[b'x'; 200]).len(), 200 - (24 + 35 + 14));
+    }
+
+    /// A token read while a response streams is found whole in the bytes still held, after
+    /// earlier bytes were released.
+    #[test]
+    fn a_token_read_mid_response_is_hidden_in_the_held_bytes_after_a_release() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let first = "first-token-that-is-longer";
+        let vault = bearer_rotating_vault(
+            "rotate-released",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", "tok-2"),
+            ],
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut body = open.push(format!("{} tok-2 end", "x".repeat(40)).as_bytes());
+        assert_eq!(body, vec![b'x'; 25], "all but the held tail is released");
+        read_next(&token, &clock, 85, first, "tok-2");
+        body.extend(open.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{} [REDACTED] end", "x".repeat(40))
+        );
+    }
+
+    /// A `query_param` token read while a response streams is replaced in the bytes still held,
+    /// and text there that differs from it outside its hex digits is kept.
+    #[test]
+    fn a_query_param_token_read_mid_response_is_matched_exactly_in_the_held_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let first = "b a b a b a b a b";
+        let vault = rotating_vault_of(
+            "rotate-query-held",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", "c/d e"),
+            ],
+            InjectMode::query_param("api_key").unwrap(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        // Shorter than the longest spelling of the first token, so every byte is held.
+        let mut body = open.push(b"x C%2FD%20E y c%2fd+e z");
+        assert!(body.is_empty());
+        read_next(&token, &clock, 85, first, "c/d e");
+        body.extend(open.finish());
+        assert_eq!(body, b"x C%2FD%20E y [REDACTED] z");
     }
 
     #[test]

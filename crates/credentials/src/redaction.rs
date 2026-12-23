@@ -430,7 +430,7 @@ impl ResponseRedactor {
     pub(crate) fn followed_by(self, later: Self) -> Self {
         let mut nodes = Self::unlink(self);
         nodes.extend(Self::unlink(later));
-        Self::link(nodes).expect("both chains hold a form")
+        Self::link(nodes).expect("both chains hold a scrubber")
     }
 
     /// Keep the error-only forms for an error `status` (400 or above), and drop them otherwise.
