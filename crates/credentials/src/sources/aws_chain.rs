@@ -1287,6 +1287,8 @@ mod tests {
         ) -> String {
             let file = self.root.join("aws-config");
             std::fs::write(&file, config).expect("write the config file");
+            let typed = self.root.join("typed");
+            std::fs::write(&typed, "TYPED\n").expect("write what the operator types");
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture"])
                 .arg("sources::aws_chain::tests::child_resolves_one_reference")
@@ -1300,6 +1302,7 @@ mod tests {
                 .env(CHILD_TIMEOUT, "60")
                 .envs(variables.iter().copied())
                 .current_dir(self.root.join("project"))
+                .stdin(std::fs::File::open(&typed).expect("the input opens"))
                 .output()
                 .expect("the child runs");
             let printed = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1373,15 +1376,41 @@ mod tests {
         );
     }
 
+    /// A helper reads nothing from the stdin of Box, where the operator types to the agent.
+    #[test]
+    fn a_helper_gets_no_stdin() {
+        let scene = Scene::new("input");
+        let root = scene.root.display();
+        scene.helper("tools/helper", "KEY");
+        scene.script(
+            "tools/asks",
+            &format!("read -r HELPER_NOTE; export HELPER_NOTE; exec {root}/tools/helper"),
+        );
+        let config = format!("[profile dev]\ncredential_process = {root}/tools/asks\n");
+        assert_eq!(
+            scene.resolve(&config, "dev", "/usr/bin:/bin", &[]),
+            format!("resolved KEY /| {HELPER_EXPIRY}")
+        );
+    }
+
     /// A profile that assumes a role gets its first credentials from the helper of its source,
-    /// which can be the profile itself. The helper fails, so no request leaves the test.
+    /// which can be the profile itself, whatever other profiles are named. The helper fails, so no
+    /// request leaves the test.
     #[test]
     fn a_role_profile_reaches_the_helper_of_its_source() {
         let scene = Scene::new("role");
         let root = scene.root.display();
         scene.script("tools/helper", "echo source helper ran >&2; exit 3");
+        let named_like_a_source: String = (0..2)
+            .map(|index| {
+                format!(
+                    "[profile strands-box-helper-{index}]\naws_access_key_id = OTHER\n\
+                     aws_secret_access_key = s\n"
+                )
+            })
+            .collect();
         let config = format!(
-            "[profile base]\ncredential_process = {root}/tools/helper\n\
+            "{named_like_a_source}[profile base]\ncredential_process = {root}/tools/helper\n\
              [profile role]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = base\n\
              [profile own]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = own\n\
              credential_process = {root}/tools/helper\n"

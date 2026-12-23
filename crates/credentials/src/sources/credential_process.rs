@@ -65,19 +65,21 @@ pub(super) async fn profile_provider(
         return provider.build();
     };
     let mut sources = String::new();
-    for (index, name) in profiles.profiles().enumerate() {
-        let source = format!("strands-box-helper-{index}");
-        let Some((command, lines)) = profiles.get_profile(name).and_then(|profile| {
-            Some((
-                profile.get("credential_process")?,
-                helper_source(profile, &source)?,
-            ))
-        }) else {
+    // a source can become a profile, which must not merge with one of the operator's
+    let unused = (0..)
+        .map(|index| format!("strands-box-helper-{index}"))
+        .filter(|name| profiles.get_profile(name).is_none());
+    let helpers = profiles.profiles().filter_map(|name| {
+        let profile = profiles.get_profile(name)?;
+        Some((profile, profile.get("credential_process")?))
+    });
+    for ((profile, command), source) in helpers.zip(unused) {
+        let Some(lines) = helper_source(profile, &source) else {
             continue;
         };
         sources.push_str(&lines);
         let helper = Helper {
-            profile: name.to_string(),
+            profile: profile.name().to_string(),
             command: command.to_string(),
             timeout,
         };
