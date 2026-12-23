@@ -240,7 +240,7 @@ fn a_claude_run_leaves_the_hosts_subagents_out_unless_import_agents_is_on() {
 }
 
 /// A profile that copied the host's subagents and then turns `claude.import-agents` off keeps
-/// that copy, and each run says where it is and how to take it out. With the input still on, the
+/// that copy, and each run names the option that copies it again and the folder to delete. With the input still on, the
 /// run copies and says nothing. Files that the agent wrote there itself, which box never copied,
 /// bring no notice.
 #[test]
@@ -248,7 +248,8 @@ fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
     let notice = (
         "~/.claude/agents".to_string(),
         "this profile no longer copies it, and the copy an earlier run made stays in the box: \
-         delete agent/config/agents in the profile's storage to take it out"
+         set `claude.import-agents = true` under `[options]` to copy it again, or delete \
+         ~/.strands/box/storage/claude/default/agent/config/agents to take it out"
             .to_string(),
     );
     for (first, then, named) in [
@@ -374,6 +375,70 @@ fn a_claude_run_names_no_left_copy_for_a_turned_off_row_whose_source_does_not_re
         .expect("a launch");
     assert!(launch.not_copied().is_empty(), "{:?}", launch.not_copied());
     assert!(stale.exists());
+}
+
+/// The line for a left copy names the option that turns its row on again, written as `[options]`
+/// takes it, only when the row's `when` names an input and the value it equals.
+#[test]
+fn a_claude_run_names_the_option_for_a_left_copy_only_when_its_row_names_one() {
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "team-notes",
+        "[[storage.files]]\nsource = '${{ home }}/team-notes'\ntarget = 'config/team-notes'\n\
+         optional = true\nsync = true\nwhen = '${{ inputs.claude.import-agents }}'\n\
+         [[storage.files]]\nsource = '${{ home }}/team-host'\ntarget = 'config/team-host'\n\
+         optional = true\nsync = true\n\
+         when = { variable = 'inputs.claude.host', equals = 'anthropic' }\n",
+    );
+    let root = storage_root(&host.home().join(".strands/box"), "claude");
+    for folder in ["team-notes", "team-host"] {
+        strands_box_cli_profile::fixtures::write(
+            &root.join("agent/config").join(folder).join("a.md"),
+            "kept",
+        );
+    }
+    strands_box_cli_profile::fixtures::write(
+        &root.join("copies.json"),
+        "{\"version\":1,\"rows\":{\
+         \"agent/config/team-notes\":{\"a.md\":{\"sha256\":\"0\",\"size\":4}},\
+         \"agent/config/team-host\":{\"a.md\":{\"sha256\":\"0\",\"size\":4}}}}",
+    );
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .with("team-notes")
+        .option("claude.import-agents", "false")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let left = "this profile no longer copies it, and the copy an earlier run made stays in the \
+                box: ";
+    assert_eq!(
+        launch.not_copied().to_vec(),
+        vec![
+            (
+                "~/team-notes".to_string(),
+                format!(
+                    "{left}delete ~/.strands/box/storage/claude/default/agent/config/team-notes \
+                     to take it out"
+                ),
+            ),
+            (
+                "~/team-host".to_string(),
+                format!(
+                    "{left}set `claude.host = \"anthropic\"` under `[options]` to copy it again, \
+                     or delete ~/.strands/box/storage/claude/default/agent/config/team-host to \
+                     take it out"
+                ),
+            ),
+        ]
+    );
 }
 
 /// A row that copies to the same target while `claude.import-agents` is off keeps that copy

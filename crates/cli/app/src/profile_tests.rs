@@ -15025,6 +15025,7 @@ fn only_an_agents_synced_row_that_its_when_turns_off_reaches_the_copy_step() {
             source: scene.home().join(".rustup/notes"),
             target: synced.root.join("agent/rustup/notes"),
             relative: "agent/rustup/notes".into(),
+            turn_on: None,
         }]
     );
     let copied_once = storage(

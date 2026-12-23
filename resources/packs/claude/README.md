@@ -205,8 +205,12 @@ Before this input, `box` copied `~/.claude/agents` into every Claude Code profil
 in the profile's storage until you delete it, and turning the input off leaves a copy in place too.
 To take it out, delete `config/agents` in each profile's storage folder,
 `~/.strands/box/storage/<profile>/default/agent/`, and change any key that was written in one of
-your subagent files. Until you do, each `box run` that finds a file `box` copied there prints
-`box: did not copy ~/.claude/agents: this profile no longer copies it, and the copy an earlier run made stays in the box: ...`.
+your subagent files. Until you do, each `box run` that finds a file `box` copied there prints this
+line, with the profile's name in the path:
+
+```text
+box: did not copy ~/.claude/agents: this profile no longer copies it, and the copy an earlier run made stays in the box: set `claude.import-agents = true` under `[options]` to copy it again, or delete ~/.strands/box/storage/<profile>/default/agent/config/agents to take it out
+```
 
 A link to `~/.claude/agents` from a folder that does come in, such as `~/.claude/skills/team`,
 brings your subagent files in through that folder, whatever `claude.import-agents` says. Keep such

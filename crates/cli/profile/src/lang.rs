@@ -4131,6 +4131,9 @@ pub struct TurnedOff {
     pub target: PathBuf,
     /// The target relative to the storage root, which the record of copies names.
     pub relative: String,
+    /// The option that turns the row on again, as `[options]` writes it, when its `when` names
+    /// an input.
+    pub turn_on: Option<String>,
 }
 
 /// One `[[storage.hooks]]` row, resolved.
@@ -5549,6 +5552,7 @@ impl<S: Sources> Resolver<'_, S> {
                         source: crate::host::expand_home(self.inputs.home, Path::new(&source)),
                         target,
                         relative,
+                        turn_on: self.turn_on(when),
                     });
                 }
                 continue;
@@ -5655,6 +5659,22 @@ impl<S: Sources> Resolver<'_, S> {
             }
         }
         Ok(files)
+    }
+
+    /// The option that makes a `{ variable, equals }` `when` on an input hold, as `[options]`
+    /// writes it, such as `claude.import-agents = true`.
+    fn turn_on(&self, when: &toml::Value) -> Option<String> {
+        let input = when.get("variable")?.as_str()?.strip_prefix("inputs.")?;
+        let equals = when.get("equals")?.as_str()?;
+        let bare = self
+            .declarations
+            .get(input)
+            .is_some_and(|declaration| declaration.kind == "bool");
+        Some(if bare {
+            format!("{input} = {equals}")
+        } else {
+            format!("{input} = {equals:?}")
+        })
     }
 
     /// Resolve an import path, retaining a refusal of its environment-derived root.

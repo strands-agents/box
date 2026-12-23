@@ -656,7 +656,7 @@ pub struct Copied {
 }
 
 /// Each turned-off row of `storage` with a file that `record` names still in storage, as
-/// `(source, how to take it out)`.
+/// `(source, how to copy it again or take it out)`.
 pub fn left_copies(storage: &Storage, record: &Record, home: &Path) -> Vec<(String, String)> {
     storage
         .turned_off
@@ -676,12 +676,17 @@ pub fn left_copies(storage: &Storage, record: &Record, home: &Path) -> Vec<(Stri
             })
         })
         .map(|row| {
+            let turn_on = row
+                .turn_on
+                .as_ref()
+                .map(|option| format!("set `{option}` under `[options]` to copy it again, or "))
+                .unwrap_or_default();
             (
                 tilde(home, &row.source),
                 format!(
                     "this profile no longer copies it, and the copy an earlier run made stays \
-                     in the box: delete {} in the profile's storage to take it out",
-                    row.relative
+                     in the box: {turn_on}delete {} to take it out",
+                    tilde(home, &row.target)
                 ),
             )
         })
