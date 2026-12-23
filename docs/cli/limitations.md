@@ -432,8 +432,9 @@ list of every program's private files, so a `read` on a folder that another prog
 in goes through. Before you add a folder, look at what's in it, and grant the subfolder you need
 instead of its parent. `box profile show --full <profile>` prints every grant of a run.
 
-A pack's `deny` entries are on the agent. They don't apply to a grant in a `[tool.<name>]` or
-`[mcp.<name>]` table, and `box` doesn't check your project folder against them: run `box` in a
+A pack's `deny` entries are on the agent, and on each local MCP server that `box` declares from
+the agent's settings, which takes the agent's list. They don't apply to a grant in a
+`[tool.<name>]` table or in an `[mcp.<name>]` table you write, and `box` doesn't check your project folder against them: run `box` in a
 folder that holds a tool's private file, and a file that appears during the run is the agent's to
 read. To refuse a path to every process, list it in your profile's
 `[filesystem] deny` ([Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process)).

@@ -325,7 +325,8 @@ is absent ([A pack's `deny` entry stops a run](troubleshooting.md#a-packs-deny-e
 shipped tool packs do this for their own tools, in packs named `@box/<tool>-denials`.
 
 List only what you know about your tool, and say where each path comes from in a comment. The
-entries cover the agent, not another tool or an MCP server, and they don't stop an operator who
+entries cover the agent and the local MCP servers that `box` declares from its settings, not a
+tool or an MCP server you declare, and they don't stop an operator who
 grants the file by its exact path in a `[tool.<name>]` table
 ([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)).
 

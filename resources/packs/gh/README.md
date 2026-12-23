@@ -34,7 +34,8 @@ when an agent grant in your profile names a folder that holds one of them. On ma
 the file is absent. Once the file is there, the grant loads and the agent still can't reach the
 file. Grant the subfolder the agent needs instead.
 
-The entries are on the agent only, and `box` doesn't check your project folder against them. If
+The entries are on the agent, and on the local MCP servers that `box` declares from the agent's
+settings. They aren't on a tool, and `box` doesn't check your project folder against them. If
 you run `box` in a folder that holds one of these files, a file that appears during the run is
 the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
 

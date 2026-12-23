@@ -582,7 +582,8 @@ process, the tool that owns the file included, and is the operator's choice
 ([profile-wide lists](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)).
 
 **Cost.** A tool with no pack, or a pack that lists nothing, leaves its files to the operator. The
-entries are on the agent, so a broad grant in a `[tool.<name>]` or `[mcp.<name>]` table passes.
+entries are on the agent and on each detected stdio MCP server, which takes the agent's `deny`
+list, so a broad grant in a `[tool.<name>]` table or an authored `[mcp.<name>]` table passes.
 The workspace grant is not checked, so a project folder that holds a listed file gets no refusal.
 The refusal names the profile and not the pack that brought the entry. A profile whose agent
 already reads a folder that holds a listed file, such as `~/.config`, stops until the operator
