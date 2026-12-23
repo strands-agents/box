@@ -2187,7 +2187,9 @@ mod tests {
         drain_captured_warnings();
         let socket = credsd_answering_once(
             name,
-            token_reply(expires_at).replace("ghp_vault_example", "fake-user:fake-pass-0123"),
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"gh\",\"material\":{{\"type\":\"access_token\",\"token\":\"fake-user:fake-pass-0123\",\"token_type\":\"Bearer\"}},\"expires_at\":{expires_at}}}}}\n"
+            ),
         );
         let _opened = Vault::open(
             VaultConfig::new(Backend::local(), "t")
