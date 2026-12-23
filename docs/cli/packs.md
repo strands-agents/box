@@ -321,10 +321,12 @@ extend = ["team-cli-denials"]
 Every profile that uses `team-cli` now refuses the agent that file. Mark each entry `optional`,
 because the file is absent until someone signs in. A run then also stops when an agent grant names
 a folder that holds the file, such as `~/.team-cli`: always on Linux, and on macOS while the file
-is absent ([A pack's `deny` entry stops a run](troubleshooting.md#a-packs-deny-entry-stops-a-run)). The
+is absent, or any other optional entry in that folder is ([A pack's `deny` entry stops a run](troubleshooting.md#a-packs-deny-entry-stops-a-run)). The
 shipped tool packs do this for their own tools, in packs named `@box/<tool>-denials`.
 
 List only what you know about your tool, and say where each path comes from in a comment. The
+entries are for programs in the box, not for the box's shell or Python, which follow the policy
+([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)). The
 entries cover the agent and the local MCP servers that `box` declares from its settings, not a
 tool or an MCP server you declare, and they don't stop an operator who
 grants the file by its exact path in a `[tool.<name>]` table

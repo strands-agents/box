@@ -432,6 +432,11 @@ list of every program's private files, so a `read` on a folder that another prog
 in goes through. Before you add a folder, look at what's in it, and grant the subfolder you need
 instead of its parent. `box profile show --full <profile>` prints every grant of a run.
 
+A pack's `deny` entries don't decide the box's shell or Python. Those follow your policy
+([Where file rules apply](file-rules.md)), so a rule that permits reading a folder also permits
+reading a file a pack refuses the agent there. To close a path to the shell and Python as well,
+list it in your profile's `[filesystem] deny`, or write a `forbid` for it.
+
 A pack's `deny` entries are on the agent, and on each local MCP server that `box` declares from
 the agent's settings, which takes the agent's list. They don't apply to a grant in a
 `[tool.<name>]` table or in an `[mcp.<name>]` table you write, and `box` doesn't check your project folder against them: run `box` in a

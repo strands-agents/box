@@ -586,8 +586,9 @@ entries are on the agent and on each detected stdio MCP server, which takes the 
 list, so a broad grant in a `[tool.<name>]` table or an authored `[mcp.<name>]` table passes.
 The workspace grant is not checked, so a project folder that holds a listed file gets no refusal.
 The refusal names the profile and not the pack that brought the entry. A profile whose agent
-already reads a folder that holds a listed file, such as `~/.config`, stops until the operator
-names a narrower folder.
+already reads a folder that holds a listed file, such as `~/.config/gh` or `~/.local/share`, stops until the operator
+names a narrower folder. The entries do not bind the Shell or Monty: `box` writes no forbid for an
+`[agent.filesystem] deny` entry, so the operator's policy decides those two.
 
 <a id="a-collection-adds-scoped-names"></a>
 ### A collection adds names under its own scope, and never replaces a name that another place gives
