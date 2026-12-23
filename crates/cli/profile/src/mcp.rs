@@ -2591,8 +2591,8 @@ fn with_defaults(text: &str) -> Option<String> {
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
 /// variable, its source)`. A value holds it as written, in percent-encoded form, or in a base64
-/// word, each also with every `${NAME:-default}` or `{env:NAME:-default}` read as `default`, and
-/// in no other form.
+/// word, each also with every `${NAME:-default}` or `{env:NAME:-default}` read as `default`, a
+/// default inside a default included, and in no other form.
 fn held_credential<'a>(
     env: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     sources: &impl Sources,
@@ -2618,8 +2618,11 @@ fn held_credential<'a>(
                 || (held.contains('%') && percent_unescaped(held).contains(value))
                 || base64_words(held).any(|decoded| decoded.contains(value))
         };
+        // A default can hold another default, so the defaults are read until none is left.
         let (name, _) = env.clone().find(|(_, held)| {
-            holds(held) || with_defaults(held).is_some_and(|filled| holds(&filled))
+            holds(held)
+                || std::iter::successors(with_defaults(held), |filled| with_defaults(filled))
+                    .any(|filled| holds(&filled))
         })?;
         Some((name, variable, source))
     })
@@ -7034,8 +7037,8 @@ mod tests {
     }
 
     /// A setting that holds the operator's value of a vault credential once `${NAME:-default}` is
-    /// read as `default` leaves its server out, and the agent's copy loses that setting. A
-    /// default that makes another value comes in.
+    /// read as `default`, a default inside a default included, leaves its server out, and the
+    /// agent's copy loses that setting. A default that makes another value comes in.
     #[test]
     fn a_vault_credential_that_a_default_completes_is_found() {
         let mut host = Host::new();
@@ -7084,7 +7087,7 @@ mod tests {
                 "encoded": {"url": "https://e.example.com/mcp"},
                 "form": {"url": "https://f.example.com/mcp"},
                 "both": {"command": "tool", "args": ["--both"], "env": {"X": "${HEAD}_${UNSET:-real}"}},
-                "nested": {"command": "tool", "args": ["--nested"], "env": {"X": "ops_${UNSET:-${NONE:-real}}"}},
+                "nested": {"command": "tool", "args": ["--nested"]},
                 "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
             })
         );

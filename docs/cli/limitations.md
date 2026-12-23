@@ -328,7 +328,7 @@ opens:
     the variable and not its value. A variable that the box sets itself, such as `USER`, is
     dropped instead, and its server comes in.
   - In any setting with each `${NAME:-default}` or `{env:NAME:-default}` read as `default`, such
-    as `ops_${TAIL:-real}`.
+    as `ops_${TAIL:-real}` or `ops_${A:-${B:-real}}`.
 
   `box` doesn't find the value in these forms:
 
@@ -340,8 +340,6 @@ opens:
   - In JSON text that a setting holds as a string, where `\/` stands for `/`.
   - With `+` for a space.
   - Completed by a default that a pack writes in another variable syntax.
-  - Completed by a default inside another default, such as `ops_${A:-${B:-real}}`. `box` leaves
-    out a local server that has it in `env`, and the agent's copy keeps that `env`.
   - Split across two settings or two arguments.
   - Split by a variable in an argument or in another setting that `box` doesn't fill in, such as
     `ops_${TAIL}` in `cwd`.
