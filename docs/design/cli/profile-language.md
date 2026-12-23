@@ -1670,9 +1670,9 @@ and a box that can write a file can change how it looks. It does not count again
 same profile when the run's own box can write it (`Used::own`): the profile accepts that its box
 changes its own arguments, such as a database, or the source of a server that the agent works on. A
 program always counts. `compile_run` adds the profile file, its policy files, each file that it
-imported hooks from, and each MCP source that waits for an answer. A hooks file that `box` refuses to
-read does not count. `box` holds such a source back (`Sources::check_settings`), so its servers are
-known, and asked about, only after a yes. The arguments of a detected server that no profile extends
+imported hooks from, and each MCP source that waits for an answer. `box` holds such an MCP source back
+(`Sources::check_settings`), so its servers are known, and asked about, only after a yes. A hooks file
+that `box` refuses to read does not count. The arguments of a detected server that no profile extends
 are left out, as in [the run's own check](decisions.md#a-detected-servers-arguments-are-not-programs).
 
 An interpreter after an `env` line with a flag or an assignment, other than `env -S <program>`, is not
@@ -1682,16 +1682,17 @@ At a terminal (`Launcher::asks`), a profile file that runs by its path and its p
 answer whoever wrote them (`Used::by_path`), and not only when an earlier box could write them. `box`
 prints their text before the question. `shared::marked` marks all the lines between the first and the
 last change, so it can mark a line that did not change, and never leaves one that did without a mark.
-It leaves out the other lines, except for the nearest ones. A character that a terminal does not show
-as itself gets an escape. When the window cannot hold the text, the question says how many lines it has
-(`Terminal::show`), so no line can leave the window unnoticed.
+It keeps every other line, because a change in one line can give another line a meaning. A character
+that a terminal does not show as itself gets an escape. The question always says how many lines the
+text has, so a person knows when to scroll up. `box` does not compute what the window shows.
 
 The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
-profile's box can write: the real path of each file, and the SHA-256 of its contents. For the profile
-file and a hooks file it is the text that `box` parsed, and for each rule file the joined policy, so a
-box that runs meanwhile cannot change what the yes covers. The profile file and the rules of a run by
-its path are kept as text, so that the next question can mark what changed. After a yes, `box` prepares the run again and reads each
-file again, so a file that changed during the question asks again. A policy that `box` reloads during
+profile's box can write: the real path of each file, and the SHA-256 of its contents (`Answers::hashes`).
+For the profile file and a hooks file it is the text that `box` parsed, and for each rule file the
+joined policy, so a box that runs meanwhile cannot change what the yes covers. The profile file and
+the rules of a run by its path are kept as text (`Answers::texts`), so that the next question can mark
+what changed. A yes keeps only the texts of its own run, so a rule that one run leaves out has a mark
+when it comes back. After a yes, `box` prepares the run again and reads each file again, so a file that changed during the question asks again. A policy that `box` reloads during
 the run is not compared. When another box that could write the file still holds the lock on its run
 folder, the question names it, because it can change the file after the answer. The box that this run
 uses again does not count. An earlier yes to the same contents asks nothing, also while such a box runs.

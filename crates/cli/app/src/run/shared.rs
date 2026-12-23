@@ -2,7 +2,7 @@
 //! it runs by its path.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
@@ -11,7 +11,7 @@ use super::{Hold, Instance, Launcher, PROFILE_RECORD, Preparation, hold, profile
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, open_regular};
 use crate::host::{box_home_base, resolved, tilde};
-use crate::shared::{Grants, SharedFiles, Used, marked, places};
+use crate::shared::{Answers, Grants, SharedFiles, Used, marked, places};
 
 /// The record of the operator's answers: in the profile's storage folder, beside its namespaces,
 /// where no box can write.
@@ -31,8 +31,7 @@ pub(crate) struct Shared {
     current: String,
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
-    /// What the operator answered yes to, by real path, as [`SharedFiles::answers`] has it.
-    answers: BTreeMap<String, String>,
+    answers: Answers,
     /// Whether a profile file that runs by its path needs an answer, whoever wrote it.
     by_path: bool,
 }
@@ -41,7 +40,11 @@ impl Shared {
     /// Refuse the files of `used` that need an answer. The first use of a file decides its contents.
     pub(crate) fn check<'t>(&self, used: impl IntoIterator<Item = Used<'t>>) -> Result<(), Error> {
         let mut seen = BTreeSet::new();
-        let mut answers = self.answers.clone();
+        // a text that this run does not use is not what the last yes covered
+        let mut answers = Answers {
+            hashes: self.answers.hashes.clone(),
+            ..Answers::default()
+        };
         let mut text = Vec::new();
         let mut shown: Vec<Shown> = Vec::new();
         let mut running = BTreeSet::new();
@@ -69,7 +72,14 @@ impl Shared {
                 Some(text) => format!("{:x}", Sha256::digest(text)),
                 None => sha256(&places[0])?,
             };
-            let before = answers.insert(places[0].display().to_string(), read.clone());
+            let path = places[0].display().to_string();
+            let before = match used.by_path {
+                true => {
+                    answers.texts.insert(path.clone(), read.clone());
+                    self.answers.texts.get(&path).cloned()
+                }
+                false => answers.hashes.insert(path, read.clone()),
+            };
             if before.as_ref() == Some(&read) {
                 continue;
             }
@@ -142,10 +152,7 @@ impl Shown {
     /// The names of the files, then the text with its changes marked.
     fn marked(&self) -> String {
         let marked = marked(self.before.as_deref().unwrap_or_default(), &self.text);
-        match marked.is_empty() {
-            true => marked,
-            false => format!("{}:\n{marked}\n", self.files.join(", ")),
-        }
+        format!("{}:\n{marked}\n", self.files.join(", "))
     }
 }
 
@@ -224,7 +231,7 @@ impl Launcher {
     pub(super) fn allow(&self, shared: &SharedFiles) -> Result<(), Error> {
         let folder = self.storage_folder(&shared.profile);
         create_real_directory(&folder, box_home_base(&self.host.home, &self.host.box_home))?;
-        let text = serde_json::to_string_pretty(&shared.answers).expect("a map of strings");
+        let text = serde_json::to_string_pretty(&shared.answers).expect("maps of strings");
         replace(&folder.join(ANSWERS), &text)
     }
 }

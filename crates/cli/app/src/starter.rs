@@ -1,8 +1,6 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use ratatui::text::Span;
-
 use crate::detect::{self, Detect, Line, Reading, Source};
 use crate::error::Error;
 use crate::files::io_error;
@@ -946,26 +944,6 @@ impl<'a> Terminal<'a> {
     pub fn pick(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
         self.question(question);
         self.pick_choice(question, choices)
-    }
-
-    /// Print `text`, and return `question` with a line about `text` when the window cannot hold both.
-    pub fn show(&mut self, text: &str, question: &str) -> String {
-        let _ = write!(self.output, "{text}");
-        let (columns, rows) = crate::prompt::size().unwrap_or((80, 24));
-        let height = |text: &str| -> usize {
-            let widths = text.lines().map(|line| Span::raw(line).width());
-            widths.map(|width| width.max(1).div_ceil(columns)).sum()
-        };
-        // two choices, the key help, and the lines around them
-        const CHOICES: usize = 5;
-        if text.is_empty() || height(text) + height(question) + CHOICES <= rows {
-            return question.to_string();
-        }
-        format!(
-            "The text above has {} lines, more than this window shows. Scroll up, or open each file, \
-             to read all of it.\n{question}",
-            text.lines().count()
-        )
     }
 
     /// Introduce an interactive command and its help.

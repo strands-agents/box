@@ -1297,20 +1297,12 @@ fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
         let command = scene.command(&scene.workspace(), "./.box/profile.toml", &[]);
         let screen = answered(command, "cloned", keys, code);
-        for text in ["+ command = [\"/bin/echo\", \"ran\"]\r\n", last] {
+        let count = "The text above has 10 lines. Scroll up if this window does not show all";
+        for text in ["+ command = [\"/bin/echo\", \"ran\"]\r\n", count, last] {
             assert!(screen.contains(text), "{screen}");
         }
-        assert!(!screen.contains("more than this window"), "{screen}");
         assert_eq!(scene.runs().len(), usize::from(code == 0), "{screen}");
     }
-
-    // a long text pushes its first lines out of the window
-    let text = std::fs::read_to_string(&file).expect("the profile");
-    std::fs::write(&file, format!("{text}{}", "# more\n".repeat(40))).expect("a profile");
-    let command = scene.command(&scene.workspace(), "./.box/profile.toml", &[]);
-    let screen = answered(command, "cloned", "\r", 1);
-    let note = "The text above has 46 lines, more than this window shows.";
-    assert!(screen.contains(note), "{screen}");
 }
 
 #[test]

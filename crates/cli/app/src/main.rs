@@ -1010,13 +1010,19 @@ fn ask_shared(shared: &SharedFiles) -> Result<(), Error> {
     if !interactive() {
         return Err(Error::SharedFiles(shared.clone()));
     }
+    let above = match shared.contents.lines().count() {
+        0 => String::new(),
+        lines => format!(
+            "The text above has {lines} lines. Scroll up if this window does not show all of them.\n"
+        ),
+    };
     let question = format!(
-        "{}\nCheck each file first. Run `{}` anyway?",
+        "{above}{}\nCheck each file first. Run `{}` anyway?",
         shared.text, shared.profile
     );
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stderr());
+    eprint!("{}", shared.contents);
     let mut terminal = Terminal::stdio(&mut input, &mut output);
-    let question = terminal.show(&shared.contents, &question);
     match terminal.pick(&question, &["Stop", "Run"])? {
         1 => Ok(()),
         _ => Err(Error::StarterAborted { question }),

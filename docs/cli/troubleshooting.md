@@ -283,9 +283,8 @@ which of your files the box can read, which of your keys it can use, and which h
 then pick **Run** or **Stop**.
 
 `box` remembers what you said yes to. When a file changes, also when you changed it yourself, `box` asks
-again. It then shows only what changed, with a few lines around it: a new line has a `+`, and a removed
-line has a `-`. When the text is longer than your window, the question says so. Scroll up, or open each
-file, before you answer.
+again and marks what changed: a new line has a `+`, and a removed line has a `-`. The question says how
+many lines the text has. Scroll up if your window does not show all of them before you answer.
 
 [`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
 cover other files that the profile names, such as a script beside it.

@@ -324,27 +324,45 @@ fn a_profile_file_that_runs_by_its_path_shows_a_person_each_version() {
             .collect()
     };
     let block = |names: &str, text: &str| format!("{names}:\n{text}\n");
+    let changed = |old: &str, new: &str| crate::shared::marked(old, new);
     let profile_file = "\"~/project/.box/profile.toml\"";
     let rules_file = "\"~/project/.box/rules.dw\"";
 
     assert_eq!(asked_by(host.launcher(), &argument), [], "no one to ask");
-    let whole = block(profile_file, &lines("+", BY_FILE));
-    shows(&["profile.toml", "rules.dw"], &whole);
+    let whole = block(profile_file, &format!("{}  \n", lines("+", BY_FILE)));
+    let empty = block(rules_file, "  \n");
+    shows(&["profile.toml", "rules.dw"], &[whole, empty].concat());
     write(&rules, "// new");
-    shows(&["rules.dw"], &block(rules_file, "+ // new\n"));
+    shows(&["rules.dw"], &block(rules_file, "- \n+ // new\n"));
     let added = "[agent.env]\nA = \"\\u001b\"\n";
     let text = format!("{BY_FILE}{added}");
     write(&file, &text);
-    let marks = crate::shared::marked(BY_FILE, &text);
-    assert!(marks.ends_with(&lines("+", added)), "{marks}");
+    // each line that did not change shows too, because a change elsewhere can give it a meaning
+    let marks = [lines(" ", BY_FILE), lines("+", added), "  \n".into()].concat();
     shows(&["profile.toml"], &block(profile_file, &marks));
 
     // the rules show once, and those of the last yes have no mark
     write(&project.join(".box/more.dw"), "// more");
     let more = text.replace("[\"rules.dw\"]", "[\"more.dw\", \"rules.dw\"]");
     write(&file, &more);
-    let marks = block(profile_file, &crate::shared::marked(&text, &more));
+    let marks = block(profile_file, &changed(&text, &more));
     let both = format!("\"~/project/.box/more.dw\", {rules_file}");
+    let rules = block(&both, "+ // more\n+ \n  // new\n");
+    shows(
+        &["profile.toml", "more.dw", "rules.dw"],
+        &[marks, rules].concat(),
+    );
+
+    // a rule that the last yes left out has a mark when it comes back
+    write(&file, &text);
+    let alone = "- // more\n- \n  // new\n";
+    let marks = block(profile_file, &changed(&more, &text));
+    shows(
+        &["profile.toml", "rules.dw"],
+        &[marks, block(rules_file, alone)].concat(),
+    );
+    write(&file, &more);
+    let marks = block(profile_file, &changed(&text, &more));
     let rules = block(&both, "+ // more\n+ \n  // new\n");
     shows(
         &["profile.toml", "more.dw", "rules.dw"],

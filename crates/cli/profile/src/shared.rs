@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::compile::{argument_files, interpreters, reaches};
 use crate::host::{expand_home, is_executable_file, resolved, within};
 use crate::lang::{links, process_paths};
@@ -115,6 +117,16 @@ pub fn used_files(
     used
 }
 
+/// What the operator answered yes to, by real path.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Answers {
+    /// The SHA-256 of each file.
+    pub hashes: BTreeMap<String, String>,
+    /// The text of each file that the last question about a run by its path showed.
+    pub texts: BTreeMap<String, String>,
+}
+
 /// The files that need an answer before a run starts.
 #[derive(Debug, Clone)]
 pub struct SharedFiles {
@@ -124,18 +136,14 @@ pub struct SharedFiles {
     pub text: String,
     /// The contents to show before the question.
     pub contents: String,
-    /// What to keep on a yes, by real path, with each earlier answer: the text of a file whose
-    /// contents the question shows, and the SHA-256 of another.
-    pub answers: BTreeMap<String, String>,
+    /// What to keep on a yes.
+    pub answers: Answers,
 }
 
-/// The lines without a change that [`marked`] keeps on each side of the change.
-const CONTEXT: usize = 3;
-
 /// `new` with a `+` before each line that `old` may not have, and each line of `old` that `new` may
-/// not have after a `-`: all the lines between the first and the last change, with [`CONTEXT`].
+/// not have after a `-`: all the lines between the first and the last change.
 pub fn marked(old: &str, new: &str) -> String {
-    let lines = |text| str::split_terminator(text, '\n').collect();
+    let lines = |text| str::split(text, '\n').collect();
     let (old, new): (Vec<_>, Vec<_>) = (lines(old), lines(new));
     let same = |pairs: &mut dyn Iterator<Item = (&&str, &&str)>| {
         pairs.take_while(|(old, new)| old == new).count()
@@ -146,20 +154,12 @@ pub fn marked(old: &str, new: &str) -> String {
         let shown = |line: &&str| format!("{mark} {}\n", visible(line));
         lines.iter().map(shown).collect()
     };
-    let omitted = |count: usize| match count {
-        0 => String::new(),
-        _ => format!("  … {count} without a change\n"),
-    };
     let bottom = new.len() - end;
-    let above = top.saturating_sub(CONTEXT);
-    let below = new.len().min(bottom + CONTEXT);
     [
-        omitted(above),
-        part(' ', &new[above..top]),
+        part(' ', &new[..top]),
         part('-', &old[top..old.len() - end]),
         part('+', &new[top..bottom]),
-        part(' ', &new[bottom..below]),
-        omitted(new.len() - below),
+        part(' ', &new[bottom..]),
     ]
     .concat()
 }
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn a_changed_text_marks_each_line_between_the_first_and_the_last_change() {
         for (old, new, expected) in [
-            ("", "a\nb", "+ a\n+ b\n"),
+            ("", "a\nb\n", "+ a\n+ b\n  \n"),
             ("a\nb\nc", "a\nc", "  a\n- b\n  c\n"),
             // the second `a` is new, not the first one again
             ("a\nb", "a\na\nb", "  a\n+ a\n  b\n"),
@@ -191,17 +191,13 @@ mod tests {
                 "[x]\n[y]\na",
                 "  [x]\n- a\n- [y]\n+ [y]\n+ a\n",
             ),
-            (
-                "1\n2\n3\n4\n5\n6\n7\n8\n9",
-                "1\n2\n3\n4\nx\n6\n7\n8\n9",
-                "  … 1 without a change\n  2\n  3\n  4\n- 5\n+ x\n  6\n  7\n  8\n  … 1 without a change\n",
-            ),
-            ("a\n", "a\r\n", "- a\n+ a\\r\n"),
+            ("a\n", "a\r\n", "- a\n+ a\\r\n  \n"),
+            ("a", "a\n", "  a\n+ \n"),
             // no character can hide or reorder text in the terminal
             (
-                "",
+                "a",
                 "\u{1b}[2Ka\u{202e}b\r\t\"'\\",
-                "+ \\u{1b}[2Ka\\u{202e}b\\r\t\"'\\\n",
+                "- a\n+ \\u{1b}[2Ka\\u{202e}b\\r\t\"'\\\n",
             ),
         ] {
             assert_eq!(marked(old, new), expected, "{old:?} to {new:?}");
