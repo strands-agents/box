@@ -413,6 +413,9 @@ its effect at the server stays.
 | Any other | Box cannot complete its directory scan. [Check the reported cause and scan constraints](config.md#configured-command-integrity). | `<path>: cannot finish checking for configured tool command hard links: <cause>` |
 | Any other | The operation would change an installed Box program or an enclosing path. [Update the installation between runs](config.md#installation-integrity). | `<path>: cannot change a trusted Box executable or its path` |
 
+When policy permits `shell:exec` for a bare name, a program that policy refuses under `shell:spawn` exits `126`, and a name found nowhere exits `127`.
+A workload can therefore learn whether a name that the Shell does not implement, and that no `[tool.<name>]` answers to, is on the [`PATH`](#path) that `box run` started with.
+
 ## See also
 
 - [Write policy for shell commands](./shell-policy.md): rules for commands, programs, and paths.
