@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use crate::compile::{argument_files, interpreters, reaches};
 use crate::host::{expand_home, is_executable_file, resolved, within};
 use crate::lang::{links, process_paths};
@@ -117,16 +115,6 @@ pub fn used_files(
     used
 }
 
-/// What the operator answered yes to, by real path.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Answers {
-    /// The SHA-256 of each file.
-    pub hashes: BTreeMap<String, String>,
-    /// The text of each file that the last question about a run by its path showed.
-    pub texts: BTreeMap<String, String>,
-}
-
 /// The files that need an answer before a run starts.
 #[derive(Debug, Clone)]
 pub struct SharedFiles {
@@ -134,73 +122,8 @@ pub struct SharedFiles {
     pub profile: String,
     /// Why each file needs an answer, one line for each.
     pub text: String,
-    /// The contents to show before the question.
-    pub contents: String,
-    /// What to keep on a yes.
-    pub answers: Answers,
-}
-
-/// `new` with a `+` before each line that `old` may not have, and each line of `old` that `new` may
-/// not have after a `-`: all the lines between the first and the last change.
-pub fn marked(old: &str, new: &str) -> String {
-    let lines = |text| str::split(text, '\n').collect();
-    let (old, new): (Vec<_>, Vec<_>) = (lines(old), lines(new));
-    let same = |pairs: &mut dyn Iterator<Item = (&&str, &&str)>| {
-        pairs.take_while(|(old, new)| old == new).count()
-    };
-    let top = same(&mut old.iter().zip(&new));
-    let end = same(&mut old[top..].iter().rev().zip(new[top..].iter().rev()));
-    let part = |mark: char, lines: &[&str]| -> String {
-        let shown = |line: &&str| format!("{mark} {}\n", visible(line));
-        lines.iter().map(shown).collect()
-    };
-    let bottom = new.len() - end;
-    [
-        part(' ', &new[..top]),
-        part('-', &old[top..old.len() - end]),
-        part('+', &new[top..bottom]),
-        part(' ', &new[bottom..]),
-    ]
-    .concat()
-}
-
-/// `line` with an escape for each character that a terminal does not show as itself.
-fn visible(line: &str) -> String {
-    let keep = |c: &char| matches!(c, '"' | '\'' | '\\' | '\t');
-    let shown = |c: char| match keep(&c) {
-        true => c.to_string(),
-        false => c.escape_debug().to_string(),
-    };
-    line.chars().map(shown).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::marked;
-
-    #[test]
-    fn a_changed_text_marks_each_line_between_the_first_and_the_last_change() {
-        for (old, new, expected) in [
-            ("", "a\nb\n", "+ a\n+ b\n  \n"),
-            ("a\nb\nc", "a\nc", "  a\n- b\n  c\n"),
-            // the second `a` is new, not the first one again
-            ("a\nb", "a\na\nb", "  a\n+ a\n  b\n"),
-            // a line that moves to another table changes what it means
-            (
-                "[x]\na\n[y]",
-                "[x]\n[y]\na",
-                "  [x]\n- a\n- [y]\n+ [y]\n+ a\n",
-            ),
-            ("a\n", "a\r\n", "- a\n+ a\\r\n  \n"),
-            ("a", "a\n", "  a\n+ \n"),
-            // no character can hide or reorder text in the terminal
-            (
-                "a",
-                "\u{1b}[2Ka\u{202e}b\r\t\"'\\",
-                "- a\n+ \\u{1b}[2Ka\\u{202e}b\\r\t\"'\\\n",
-            ),
-        ] {
-            assert_eq!(marked(old, new), expected, "{old:?} to {new:?}");
-        }
-    }
+    /// Whether `--no-ask` runs the files with no answer.
+    pub no_ask_runs: bool,
+    /// What to keep on a yes: the real path of each file, with its SHA-256.
+    pub answers: BTreeMap<String, String>,
 }

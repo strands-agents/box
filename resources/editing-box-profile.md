@@ -880,9 +880,10 @@ program that later runs trust. Keep programs outside writable locations.
 
 When an earlier box could write a program, a file in a command, an MCP settings file, or the profile
 file that a run uses, `box run` asks the operator, and stops without a terminal. Do not answer for the
-operator, and do not add `--no-ask`, which skips the question, unless the operator tells you to. To avoid the question in later runs, keep such files outside the writable locations of every
-profile. `box run <path>` also shows the operator each new version of that profile file
-and its rule files, and asks, and stops without a terminal. That answer is the operator's too.
+operator. To avoid the question in later runs, keep such files outside the writable locations of every
+profile. `box run <path>` also asks about each new version of that profile file and its rule files,
+and stops without a terminal. That answer is the operator's too, so do not add `--no-ask`, which skips
+this question, unless the operator tells you to.
 
 When investigating a runtime denial, use the action and resource in the run's `records.jsonl`:
 `fs:*` may need the relevant filesystem grant and shell rule, network calls need a route, and

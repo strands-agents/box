@@ -1679,25 +1679,18 @@ An interpreter after an `env` line with a flag or an assignment, other than `env
 followed. The interpreters before that line still count.
 
 A profile file that runs by its path and its policy files need an
-answer whoever wrote them (`Used::by_path`), and not only when an earlier box could write them. `box`
-prints their text before the question. `shared::marked` marks all the lines between the first and the
-last change, so it can mark a line that did not change, and never leaves one that did without a mark.
-It keeps every other line, because a change in one line can give another line a meaning. A character
-that a terminal does not show as itself gets an escape. The question always says how many lines the
-text has, so a person knows when to scroll up. `box` does not compute what the window shows.
+answer whoever wrote them (`Used::by_path`), and not only when an earlier box could write them.
 
 The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
-profile's box can write: the real path of each file, and the SHA-256 of its contents (`Answers::hashes`).
+profile's box can write: the real path of each file, and the SHA-256 of its contents.
 For the profile file and a hooks file it is the text that `box` parsed, and for each rule file the
-joined policy, so a box that runs meanwhile cannot change what the yes covers. The profile file and
-the rules of a run by its path are kept as text (`Answers::texts`), so that the next question can mark
-what changed. A yes keeps only the texts of its own run, so a rule that one run leaves out has a mark
-when it comes back. After a yes, `box` prepares the run again and reads each file again, so a file that changed during the question asks again. A policy that `box` reloads during
+joined policy, so a box that runs meanwhile cannot change what the yes covers. After a yes, `box` prepares the run again and reads each file again, so a file that changed during the question asks again. A policy that `box` reloads during
 the run is not compared. When another box that could write the file still holds the lock on its run
 folder, the question names it, because it can change the file after the answer. The box that this run
 uses again does not count. An earlier yes to the same contents asks nothing, also while such a box runs.
 
-`--no-ask` (`Launcher::no_ask`) skips the comparison and records nothing.
+`--no-ask` (`Launcher::no_ask`) skips the question about a profile file that runs by its path and
+records nothing. A file that an earlier box could write still stops the run, with no question.
 
 ## Safety rules
 

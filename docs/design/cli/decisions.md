@@ -439,14 +439,14 @@ other write, and a project that holds a recorded profile file outside its own `.
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
 
-`box run` shows a profile file that it runs by its path, with its policy files, and asks before it
-uses them. After a change it asks again and marks the lines that the last yes did not cover. Such a
-file can come with a project, and it names host files, host variables, credentials, log
+`box run` asks before it uses a profile file that it runs by its path, with its policy files, and
+asks again after a change. Such a file can come with a project, and it names host files, host variables, credentials, log
 destinations, and hosts. The answer is kept with [those about earlier
 boxes](#a-file-an-earlier-box-could-write-needs-a-yes). Without a terminal the run stops unless an
 earlier yes covers these contents, because no one can answer. A script or a CI job passes
 `--no-ask`, which skips the question for that run and records no answer, so a later run at a
-terminal still asks.
+terminal still asks. A file that an earlier box could write, the profile file included, still stops
+the run, because the operator who added the flag has not seen what that box wrote.
 
 **Rejected.** A `--profile` flag: the positional argument already names the profile. The file name
 or a hash of the path as the name: many projects use `profile.toml`, so a file name collides, and a
@@ -1964,7 +1964,7 @@ program, reads an MCP source, copies a file into storage, or uses its own profil
 that file with each of those records. If one covers it, `box` names the file and asks. A yes holds
 until the contents change ([profile
 language](profile-language.md#files-that-an-earlier-box-could-write)). Without a terminal a run that
-needs an answer stops, unless the operator passes `--no-ask`. An argument or a variable does not ask
+needs an answer stops, also with `--no-ask`, unless an earlier yes covers the contents. An argument or a variable does not ask
 about earlier boxes of the same profile when the run's own box can write the file too, because the
 profile already accepts that. The answer only starts or stops the run. It changes no grant, so two
 runs of one profile still get the same ones ([a run sets no
@@ -2037,7 +2037,7 @@ then asks only when stdin and stderr are terminals. At a terminal it still asks 
 detection answered, with the detected choice as the preset, because detection reads no key, so a
 choice whose only sign is a key, such as the Anthropic API or a Claude subscription, has no
 `detect`. With no terminal, `box profile reset`, `box profile clean`, `box profile delete`, and a
-`box run` that has a question about its files refuse unless the operator gives `--no-ask`, and a
+`box run` of a profile file by its path, in a version with no earlier yes, refuse unless the operator gives `--no-ask`, and a
 starter takes defaults or stops with the flag that answers
 ([starters](starters.md#without-a-terminal)). The policy question has no default there, so it stops
 `box` until `--policy` answers it. A profile that runs the agent the way the host runs it is worth

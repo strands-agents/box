@@ -262,30 +262,16 @@ stops before it runs the program at all. Set it to a program outside your projec
 ### A profile file needs your yes
 
 ```text
-"~/src/my-app/.box/profile.toml":
-+ [profile]
-+ name = "my-app"
-+ [agent]
-+ command = ["claude"]
-+ [storage]
-+ directories = ["config"]
-+ [[storage.files]]
-+ source = "~/.ssh/id_ed25519"
-+ target = "config/key"
-
-box: The text above has 12 lines. Scroll up if this window does not show all of them.
-"~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
 Check each file first. Run `my-app` anyway?
 ```
 
 You ran a profile file by its path, such as one that came with a project you cloned. The file decides
 which of your files the box can read, which of your keys it can use, and which hosts it can reach. So
-`box` shows you the file and its `policies` files. This one copies your SSH key into the box. Read them,
-then pick **Run** or **Stop**.
+`box` names the file and each of its `policies` files. Read them first, then pick **Run** or **Stop**.
 
-`box` remembers what you said yes to. When a file changes, also when you changed it yourself, `box` asks
-again and marks what changed: a new line has a `+`, and a removed line has a `-`. The question says how
-many lines the text has. Scroll up if your window does not show all of them before you answer.
+`box` remembers what you said yes to, and asks again when a file changes, also when you changed it
+yourself.
 
 [`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
 cover other files that the profile names, such as a script beside it.
@@ -300,9 +286,8 @@ box: error: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can r
 Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
 ```
 
-In CI, add `--no-ask` when you trust the files that the run uses: `box run --no-ask .box/profile.toml`.
-It also skips the question about
-[a file that an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses). A pull
+In CI, add `--no-ask` when you trust the file: `box run --no-ask .box/profile.toml`. The run still
+stops for [a file that an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses). A pull
 request can change the file, so don't use the flag in a job that has your keys and runs for pull requests from
 people you don't trust.
 
@@ -317,14 +302,13 @@ Without a terminal, such as in CI, `box` can't ask, so the run stops:
 
 ```text
 box: error: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
-Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
+Check each file first, then run this once at a terminal without `--no-ask`, where box asks and keeps the answer until the file changes
 ```
 
 Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
 agent in that box could have changed what `release` is about to run with its own keys. Read the file
-first, such as with `git diff`, then run the same command at a terminal and pick **Run**. `box`
-remembers your answer for this profile, and asks again when the file changes, whoever changed it.
-`--no-ask` skips the question for one run, and `box` doesn't remember it.
+first, such as with `git diff`, then run the command at a terminal without `--no-ask` and pick **Run**.
+`box` remembers your answer for this profile, and asks again when the file changes, whoever changed it.
 
 If that `claude` box is still running, the question also names it, because its agent can change the
 file again after you read it:

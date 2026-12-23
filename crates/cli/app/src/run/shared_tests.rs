@@ -121,6 +121,45 @@ fn a_no_starts_nothing_and_is_not_kept() {
     assert!(!storage.exists());
 }
 
+/// `--no-ask` runs a profile file only while no earlier box could write it or a file that it uses.
+#[test]
+fn no_ask_refuses_a_file_that_an_earlier_box_could_write() {
+    let refused = |host: &FakeHost, no_ask: bool| {
+        let ask = |shared: &SharedFiles| {
+            assert!(!no_ask, "asks");
+            Err(Error::SharedFiles(shared.clone()))
+        };
+        let project = host.home().join("src/app");
+        let argument = project.join(".box/profile.toml").display().to_string();
+        let launcher = host.launcher().no_ask(no_ask);
+        let prepared = launcher.prepare_asking(&argument, &project, None, ask);
+        prepared.result.err().map(|error| error.to_string())
+    };
+    let refused_for = |host: &FakeHost, path: &str| {
+        let error = refused(host, true).expect("a refusal");
+        let question = format!("a box of `claude` could write \"{path}\", which `byfile` uses\n");
+        assert!(error.starts_with(&question), "{error}");
+        assert!(
+            error.contains("at a terminal without `--no-ask`"),
+            "{error}"
+        );
+    };
+    let host = FakeHost::new();
+    let script = shared_script(&host);
+    let project = profile_file(&host, "src/app");
+    let error = refused(&host, false).expect("a refusal");
+    let hint = "In a script or CI, `--no-ask` runs it without the question";
+    assert!(error.ends_with(hint), "{error}");
+    assert_eq!(refused(&host, true), None);
+    let uses_script = format!("{BY_FILE}{}", publish(&script));
+    write(&project.join(".box/profile.toml"), &uses_script);
+    refused_for(&host, "~/project/publish.sh");
+
+    let host = FakeHost::new();
+    profile_file(&host, "src");
+    refused_for(&host, "~/src/app/.box/profile.toml");
+}
+
 /// The operator's check of a file says little while its writer can change it again.
 #[test]
 fn a_question_says_when_a_box_that_could_write_the_file_still_runs() {
@@ -288,94 +327,31 @@ fn a_profile_file_and_its_policy_ask_after_a_box_in_the_folder_above() {
     }
 }
 
-/// A project can bring its own profile file, so a person reads it, and later what changed in it.
+/// A project can bring its own profile file, so each version of it and of its rules asks.
 #[test]
-fn a_profile_file_that_runs_by_its_path_shows_a_person_each_version() {
+fn a_profile_file_that_runs_by_its_path_asks_about_each_version() {
     let host = FakeHost::new();
     let project = host.project();
     let file = project.join(".box/profile.toml");
     let rules = project.join(".box/rules.dw");
-    write(&file, BY_FILE);
-    write(&rules, "");
     let argument = file.display().to_string();
-    let asked_by = |launcher: Launcher, name: &str| {
-        let mut questions = Vec::new();
-        let ask = |shared: &SharedFiles| {
-            questions.push((shared.text.clone(), shared.contents.clone()));
-            Ok(())
-        };
-        let prepared = launcher.prepare_asking(name, &project, None, ask);
-        prepared
-            .result
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        questions
-    };
-    let shows = |names: &[&str], contents: &str| {
+    let asks = |names: &[&str]| {
         let reach = "sets what the box of `byfile` can reach, such as your files and your keys";
         let line = |name: &&str| format!("\"~/project/.box/{name}\" {reach}");
-        let lines: Vec<String> = names.iter().map(line).collect();
-        let question = (lines.join("\n"), contents.to_string());
-        assert_eq!(asked_by(host.launcher(), &argument), [question]);
-        assert_eq!(asked_by(host.launcher(), &argument), [], "the yes holds");
+        let question = Vec::from_iter(names.iter().map(line)).join("\n");
+        assert_eq!(asked_in(&host, &project, &argument), [question]);
+        assert_eq!(asked_in(&host, &project, &argument), [""; 0], "the yes");
     };
-    let lines = |mark: &str, text: &str| -> String {
-        text.lines()
-            .map(|line| format!("{mark} {line}\n"))
-            .collect()
-    };
-    let block = |names: &str, text: &str| format!("{names}:\n{text}\n");
-    let changed = |old: &str, new: &str| crate::shared::marked(old, new);
-    let profile_file = "\"~/project/.box/profile.toml\"";
-    let rules_file = "\"~/project/.box/rules.dw\"";
-
-    let unasked = || asked_by(host.launcher().no_ask(true), &argument);
-    assert_eq!(unasked(), []);
-    let whole = block(profile_file, &format!("{}  \n", lines("+", BY_FILE)));
-    let empty = block(rules_file, "  \n");
-    shows(&["profile.toml", "rules.dw"], &[whole, empty].concat());
+    write(&file, BY_FILE);
+    write(&rules, "");
+    asks(&["profile.toml", "rules.dw"]);
     write(&rules, "// new");
-    shows(&["rules.dw"], &block(rules_file, "- \n+ // new\n"));
-    let added = "[agent.env]\nA = \"\\u001b\"\n";
-    let text = format!("{BY_FILE}{added}");
-    write(&file, &text);
-    // each line that did not change shows too, because a change elsewhere can give it a meaning
-    let marks = [lines(" ", BY_FILE), lines("+", added), "  \n".into()].concat();
-    shows(&["profile.toml"], &block(profile_file, &marks));
-
-    // the rules show once, and those of the last yes have no mark
-    write(&project.join(".box/more.dw"), "// more");
-    let more = text.replace("[\"rules.dw\"]", "[\"more.dw\", \"rules.dw\"]");
-    write(&file, &more);
-    let marks = block(profile_file, &changed(&text, &more));
-    let both = format!("\"~/project/.box/more.dw\", {rules_file}");
-    let rules = block(&both, "+ // more\n+ \n  // new\n");
-    shows(
-        &["profile.toml", "more.dw", "rules.dw"],
-        &[marks, rules].concat(),
-    );
-
-    // a rule that the last yes left out has a mark when it comes back
-    write(&file, &text);
-    let alone = "- // more\n- \n  // new\n";
-    let marks = block(profile_file, &changed(&more, &text));
-    shows(
-        &["profile.toml", "rules.dw"],
-        &[marks, block(rules_file, alone)].concat(),
-    );
-    write(&file, &more);
-    let marks = block(profile_file, &changed(&text, &more));
-    let rules = block(&both, "+ // more\n+ \n  // new\n");
-    shows(
-        &["profile.toml", "more.dw", "rules.dw"],
-        &[marks, rules].concat(),
-    );
+    asks(&["rules.dw"]);
+    write(&file, &format!("{BY_FILE}[agent.env]\nA = \"1\"\n"));
+    asks(&["profile.toml"]);
 
     profile(&host, "claude", WRITES_PROJECT);
-    assert_eq!(
-        asked_by(host.launcher(), "claude"),
-        [],
-        "the operator's own profile"
-    );
+    run(&host, "claude");
 }
 
 /// A box that runs meanwhile can change a file after `box` has parsed it.

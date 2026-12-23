@@ -1308,10 +1308,7 @@ fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
         let command = run(&[]);
         let screen = answered(command, "cloned", keys, code);
-        let count = "The text above has 10 lines. Scroll up if this window does not show all";
-        for text in ["+ command = [\"/bin/echo\", \"ran\"]\r\n", count, last] {
-            assert!(screen.contains(text), "{screen}");
-        }
+        assert!(screen.contains(last), "{screen}");
         let ran = scene.runs().len() - before;
         assert_eq!(ran, usize::from(code == 0), "{screen}");
     }
@@ -1346,58 +1343,6 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     assert_eq!(stdout(&run()), "released v1\n");
     writes("v2");
     stopped_to_ask(&run(), question);
-    let unasked = scene
-        .command_with(
-            &scene.workspace(),
-            "release",
-            &["--no-ask"],
-            &["release.sh"],
-        )
-        .output();
-    assert_eq!(stdout(&unasked.expect("box runs")), "released v2\n");
-    stopped_to_ask(&run(), question);
-}
-
-/// The new run's own grants and the saved profiles do not show the box that wrote the file.
-#[test]
-fn a_file_that_a_box_wrote_in_another_folder_asks() {
-    let scene = Scene::new();
-    let home = scene.home();
-    for folder in ["one", "two"] {
-        std::fs::create_dir_all(home.join(folder)).expect("a folder");
-    }
-    let tool = home.join("one/tool.sh");
-    std::fs::write(&tool, "#!/bin/bash\n").expect("a tool");
-    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("an executable tool");
-    scene.profile(
-        "release",
-        &format!("{PRINTS}[tool.publish]\ncommand = [{tool:?}]\n"),
-        "",
-    );
-    let writes_a_profile = format!("printf '{PRINTS}[profile]\nname = \"new\"\n' > profile.toml");
-    for (script, profile, name, file) in [
-        (
-            &*writes_a_profile,
-            "../one/profile.toml",
-            "new",
-            "profile.toml",
-        ),
-        (
-            "echo '#!/bin/bash' > tool.sh",
-            "release",
-            "release",
-            "tool.sh",
-        ),
-    ] {
-        scene.profile("probe", PROBE, PROBE_POLICY);
-        succeeded(&scene.probe(&home.join("one"), script));
-        std::fs::remove_dir_all(home.join(".strands/box/profiles/probe")).expect("a profile");
-        let output = scene.command(&home.join("two"), profile, &[]).output();
-        let question =
-            format!("a box of `probe` could write \"~/one/{file}\", which `{name}` uses");
-        stopped_to_ask(&output.expect("box runs"), &question);
-    }
 }
 
 #[test]

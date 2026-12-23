@@ -2,7 +2,7 @@
 //! it runs by its path.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
@@ -11,7 +11,7 @@ use super::{Hold, Instance, Launcher, PROFILE_RECORD, Preparation, hold, profile
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, open_regular};
 use crate::host::{box_home_base, resolved, tilde};
-use crate::shared::{Answers, Grants, SharedFiles, Used, marked, places};
+use crate::shared::{Grants, SharedFiles, Used, places};
 
 /// The record of the operator's answers: in the profile's storage folder, beside its namespaces,
 /// where no box can write.
@@ -25,27 +25,26 @@ pub(crate) struct Shared {
     profile: String,
     /// What follows `--` on `box run`.
     pub(super) arguments: Vec<String>,
+    /// Whether a profile file by its path runs with no answer.
+    no_ask: bool,
     home: PathBuf,
     runs: PathBuf,
     /// The box ID of this run, whose folder this process has locked.
     current: String,
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
-    answers: Answers,
+    /// The SHA-256 of each file that the operator said yes to, by real path.
+    answers: BTreeMap<String, String>,
 }
 
 impl Shared {
     /// Refuse the files of `used` that need an answer. The first use of a file decides its contents.
     pub(crate) fn check<'t>(&self, used: impl IntoIterator<Item = Used<'t>>) -> Result<(), Error> {
         let mut seen = BTreeSet::new();
-        // a text that this run does not use is not what the last yes covered
-        let mut answers = Answers {
-            hashes: self.answers.hashes.clone(),
-            ..Answers::default()
-        };
+        let mut answers = self.answers.clone();
         let mut text = Vec::new();
-        let mut shown: Vec<Shown> = Vec::new();
         let mut running = BTreeSet::new();
+        let mut no_ask_runs = true;
         for used in used {
             if used.text.is_none() && !used.file.is_file() {
                 continue;
@@ -61,39 +60,17 @@ impl Shared {
                 })
                 .filter(|(_, name)| !used.own || name.as_ref() != Some(&self.profile))
                 .collect();
-            if (writers.is_empty() && !used.by_path) || !seen.insert(places[0].clone()) {
+            let asks = !writers.is_empty() || (used.by_path && !self.no_ask);
+            if !asks || !seen.insert(places[0].clone()) {
                 continue;
             }
             let read = match used.text {
-                Some(text) if used.by_path => text.to_string(),
                 Some(text) => format!("{:x}", Sha256::digest(text)),
                 None => sha256(&places[0])?,
             };
-            let path = places[0].display().to_string();
-            let before = match used.by_path {
-                true => {
-                    answers.texts.insert(path.clone(), read.clone());
-                    self.answers.texts.get(&path).cloned()
-                }
-                false => answers.hashes.insert(path, read.clone()),
-            };
-            if before.as_ref() == Some(&read) {
+            let before = answers.insert(places[0].display().to_string(), read.clone());
+            if before == Some(read) {
                 continue;
-            }
-            if used.by_path {
-                let file = format!("{:?}", tilde(&self.home, &used.file));
-                // each rule file has the text of all of them
-                match shown.iter_mut().find(|it| it.text == read) {
-                    Some(it) => {
-                        it.files.push(file);
-                        it.before = it.before.take().or(before);
-                    }
-                    None => shown.push(Shown {
-                        files: vec![file],
-                        before,
-                        text: read,
-                    }),
-                }
             }
             if writers.is_empty() {
                 text.push(format!(
@@ -103,6 +80,7 @@ impl Shared {
                 ));
                 continue;
             }
+            no_ask_runs = false;
             for (id, _) in &writers {
                 if **id != self.current && matches!(hold(&self.runs, id)?, Hold::Running) {
                     running.insert(id.as_str());
@@ -131,25 +109,9 @@ impl Shared {
         Err(Error::SharedFiles(SharedFiles {
             profile: self.profile.clone(),
             text: text.join("\n"),
-            contents: shown.iter().map(Shown::marked).collect(),
+            no_ask_runs,
             answers,
         }))
-    }
-}
-
-/// A text that the question shows.
-struct Shown {
-    files: Vec<String>,
-    /// The text of the last yes.
-    before: Option<String>,
-    text: String,
-}
-
-impl Shown {
-    /// The names of the files, then the text with its changes marked.
-    fn marked(&self) -> String {
-        let marked = marked(self.before.as_deref().unwrap_or_default(), &self.text);
-        format!("{}:\n{marked}\n", self.files.join(", "))
     }
 }
 
@@ -189,6 +151,7 @@ impl Launcher {
         Ok(Shared {
             profile: name.to_string(),
             arguments: arguments.map(|it| it.to_string_lossy().into()).collect(),
+            no_ask: self.no_ask,
             home: self.host.home.clone(),
             runs: self.runs_root(),
             current: instance.name.clone(),
@@ -199,8 +162,8 @@ impl Launcher {
         })
     }
 
-    /// Prepare a run as [`Self::prepare_with_context`] does, where `ask` allows the files that an
-    /// earlier box could write, or fails.
+    /// Prepare a run as [`Self::prepare_with_context`] does, where `ask` allows the files that need an
+    /// answer, or fails. With [`Self::no_ask`] it is not called.
     pub fn prepare_asking(
         &self,
         name: &str,
@@ -210,8 +173,9 @@ impl Launcher {
     ) -> Preparation {
         loop {
             let prepared = self.prepare_with_context(name, workspace, box_id);
-            let Err(Error::SharedFiles(shared)) = &prepared.result else {
-                return prepared;
+            let shared = match &prepared.result {
+                Err(Error::SharedFiles(shared)) if !self.no_ask => shared,
+                _ => return prepared,
             };
             // The next pass reads the files again, so one that changed meanwhile asks again.
             if let Err(error) = ask(shared).and_then(|()| self.allow(shared)) {

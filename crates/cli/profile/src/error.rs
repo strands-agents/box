@@ -354,8 +354,10 @@ pub enum Error {
     /// The run uses a file that an earlier box could write, or a profile file by its path, and the
     /// operator has not answered for its contents.
     #[error(
-        "{}\nCheck each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question",
-        .0.text
+        "{}\nCheck each file first, then run this once at a terminal{}, where box asks and keeps the answer until the file changes{}",
+        .0.text,
+        if .0.no_ask_runs { "" } else { " without `--no-ask`" },
+        if .0.no_ask_runs { ". In a script or CI, `--no-ask` runs it without the question" } else { "" }
     )]
     SharedFiles(crate::shared::SharedFiles),
     /// The program of a secret source, its `#!` interpreter, or a path in its `command`, lies under

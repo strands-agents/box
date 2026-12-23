@@ -59,8 +59,9 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Without this, start with fresh history. Does not resume an agent conversation.
         #[arg(long, value_name = "BOX_ID")]
         box_id: Option<String>,
-        /// Run without asking first about a profile file that you name by its path, or about files
-        /// that an earlier box could write. For a script or CI, where you trust these files.
+        /// Run a profile file that you name by its path without asking first, for a script or CI where
+        /// you trust it. A file that an earlier box could write still stops the run, unless you said
+        /// yes to its contents.
         #[arg(long)]
         no_ask: bool,
         /// Show the activity banner, even when the profile or `~/.strands/box/config.toml` turns it off.
@@ -1014,18 +1015,11 @@ fn ask_shared(shared: &SharedFiles) -> Result<(), Error> {
     if !interactive() {
         return Err(Error::SharedFiles(shared.clone()));
     }
-    let above = match shared.contents.lines().count() {
-        0 => String::new(),
-        lines => format!(
-            "The text above has {lines} lines. Scroll up if this window does not show all of them.\n"
-        ),
-    };
     let question = format!(
-        "{above}{}\nCheck each file first. Run `{}` anyway?",
+        "{}\nCheck each file first. Run `{}` anyway?",
         shared.text, shared.profile
     );
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stderr());
-    eprint!("{}", shared.contents);
     let mut terminal = Terminal::stdio(&mut input, &mut output);
     match terminal.pick(&question, &["Stop", "Run"])? {
         1 => Ok(()),

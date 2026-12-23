@@ -678,7 +678,8 @@ impl Launcher {
         self
     }
 
-    /// Run without a question about the files that the run uses, when `no_ask`.
+    /// When `no_ask`, run a profile file by its path without a question, and refuse a file that an
+    /// earlier box could write.
     pub fn no_ask(mut self, no_ask: bool) -> Self {
         self.no_ask = no_ask;
         self
@@ -1226,10 +1227,7 @@ impl Launcher {
         };
         let prepared = (|| {
             let claim = minted.take().map_or_else(|| claim(&instance), Ok)?;
-            let shared = match self.no_ask {
-                true => None,
-                false => Some(self.shared(name, &instance)?),
-            };
+            let shared = self.shared(name, &instance)?;
             let run = compile_run(
                 Loaded {
                     profile: &profile,
@@ -1248,7 +1246,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
-                    shared: shared.as_ref(),
+                    shared: Some(&shared),
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
