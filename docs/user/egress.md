@@ -361,11 +361,12 @@ looks for the pair, its base64 text, and the password one after another, and kee
 of each of them, less one byte, for every token. A long event stream is delayed by that much.
 
 Box keeps every earlier token for its 30 seconds, with no upper limit on their number, and warns
-once with `B0602` when it keeps more than four for one credential, which takes tokens that live for
-seconds. Each kept token adds one search to every response of the route. If the daemon gives again
-a token that Box replaced and still keeps, that token is replaced until 30 seconds past the later
-of its two expiries. Box keeps earlier tokens in memory only: a new `box run` looks for the token
-it reads at startup and the ones it reads after that, and not for a token an earlier run held.
+once with `B0602` when it keeps more than four for one credential. That happens when the daemon
+gives tokens that live under about 10 seconds, so have it give tokens that live longer. Each kept
+token adds one search to every response of the route. If the daemon gives again a token that Box
+replaced and still keeps, that token is replaced until 30 seconds past the later of its two
+expiries. Box keeps earlier tokens in memory only: a new `box run` looks for the token it reads at
+startup and the ones it reads after that, and not for a token an earlier run held.
 
 A response looks for the token its request carried until the response ends, also after that
 token's 30 seconds. A response that is open when another token passes its 30 seconds stops looking

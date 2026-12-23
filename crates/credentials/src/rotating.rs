@@ -34,6 +34,11 @@ pub(crate) const RETIRED_GRACE: Duration = Duration::from_secs(30);
 /// dropped before its grace ends.
 const RETIRED_EXPECTED: usize = 4;
 
+/// The token lifetime in seconds below which more than [`RETIRED_EXPECTED`] tokens are kept: a
+/// token is replaced after four fifths of its lifetime and kept for the last fifth plus
+/// [`RETIRED_GRACE`], which spans more than four replacements only under this lifetime.
+const CROWDED_LIFETIME_SECS: u64 = 10;
+
 /// The correlation id a refresh read uses for its audit record.
 const REFRESH_CORRELATION: &str = "credential-store-refresh";
 
@@ -469,7 +474,9 @@ impl RotatingToken {
             reports.push(format!(
                 "Box holds more than {RETIRED_EXPECTED} earlier tokens of credsd credential \
                  {credential:?}, each until {grace}s past its expiry; it scans responses on the \
-                 credential's routes for every one of them",
+                 credential's routes for every one of them. This happens when the daemon gives \
+                 tokens that live under about {CROWDED_LIFETIME_SECS} seconds; have it give \
+                 tokens that live longer",
                 credential = self.source.credential,
                 grace = RETIRED_GRACE.as_secs()
             ));
@@ -569,6 +576,19 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             TEST_CLOCK.with(|clock| *clock.borrow_mut() = None);
         }
+    }
+
+    /// The lifetime the kept-token warning names is where the kept time, a fifth of the lifetime
+    /// plus the grace, equals four replacements, each four fifths of the lifetime apart.
+    #[test]
+    fn the_kept_token_warning_names_the_lifetime_that_keeps_more_than_four() {
+        let replacements = u64::try_from(RETIRED_EXPECTED).unwrap();
+        assert_eq!(
+            CROWDED_LIFETIME_SECS + 5 * RETIRED_GRACE.as_secs(),
+            replacements * 4 * CROWDED_LIFETIME_SECS
+        );
+        let lifetime = Duration::from_secs(CROWDED_LIFETIME_SECS);
+        assert_eq!(refresh_margin(lifetime), lifetime / 5);
     }
 
     fn epoch(seconds: u64) -> Moment {

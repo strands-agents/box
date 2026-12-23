@@ -1962,7 +1962,8 @@ mod tests {
             [
                 "Box holds more than 4 earlier tokens of credsd credential \"github\", each until \
               30s past its expiry; it scans responses on the credential's routes for every one \
-              of them"
+              of them. This happens when the daemon gives tokens that live under about 10 \
+              seconds; have it give tokens that live longer"
             ]
         );
         let body = "token-0 token-1 token-2 token-3 token-4 token-5 token-6";
