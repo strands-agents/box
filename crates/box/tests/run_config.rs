@@ -610,6 +610,135 @@ fn a_tool_grant_cannot_expose_private_state() {
     );
 }
 
+/// `ln(1)`, which the agent runs to change a name in its workspace.
+fn link_program() -> &'static str {
+    ["/usr/bin/ln", "/bin/ln"]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .expect("this platform ships `ln` at neither /usr/bin/ln nor /bin/ln")
+}
+
+/// Write a configuration whose agent runs `program` and writes the workspace, and whose tool has
+/// the filesystem lists `tool`.
+fn write_workspace_and_tool_lists(fixture: &ContractFixture, program: &str, tool: &str) {
+    let workspace = fixture.workspace_text();
+    fixture.write_document(
+        None,
+        program,
+        "",
+        &format!(
+            "[agent.filesystem]\nread = [{workspace:?}]\nwrite = [{workspace:?}]\n\
+             [tool.show]\ncommand = [\"/usr/bin/od\"]\n\
+             [tool.show.filesystem]\n{tool}\n"
+        ),
+    );
+}
+
+/// **A later run refuses a read entry whose path has become a link in the workspace the agent
+/// writes**, also when the entry itself lies outside the workspace.
+#[test]
+fn a_later_run_refuses_a_read_entry_that_became_a_link_in_the_writable_workspace() {
+    if !namespace_launcher_is_usable() {
+        return;
+    }
+    let mut accepted = Vec::new();
+    for case in ["a file", "a link from outside"] {
+        let fixture = ContractFixture::new();
+        let home = fixture.home.path().canonicalize().expect("the home");
+        let name = PathBuf::from(fixture.workspace_text()).join("settings.json");
+        let elsewhere = home.join("elsewhere.txt");
+        std::fs::write(&elsewhere, "not named").expect("a file that no entry names");
+        std::fs::write(&name, "named").expect("a workspace file");
+        let mut entry = name.clone();
+        if case == "a link from outside" {
+            entry = home.join("settings-link.json");
+            std::os::unix::fs::symlink(&name, &entry).expect("a link from outside");
+        }
+        let lists = format!("read_file = [{:?}]", entry.display().to_string());
+
+        write_workspace_and_tool_lists(&fixture, link_program(), &lists);
+        let first = fixture.run(
+            &fixture.config,
+            &[
+                "-sf",
+                elsewhere.to_str().expect("a UTF-8 path"),
+                name.to_str().expect("a UTF-8 path"),
+            ],
+        );
+        assert!(first.status.success(), "{case}: {}", text(&first));
+        assert_eq!(
+            std::fs::read_link(&name).expect("the agent changed the name"),
+            elsewhere,
+            "{case}"
+        );
+
+        write_workspace_and_tool_lists(&fixture, no_op_program(), &lists);
+        let second = fixture.run(&fixture.config, &[]);
+        if second.status.success() {
+            accepted.push(format!("{case}: {}", text(&second)));
+            continue;
+        }
+        let refusal = text(&second);
+        for part in [
+            "`[tool.show]` filesystem entry",
+            &entry.display().to_string(),
+            &format!("passes through {}, a symbolic link", name.display()),
+            "`[agent]` can change",
+        ] {
+            assert!(refusal.contains(part), "{case}: {part}: {refusal}");
+        }
+        assert!(
+            !refusal.contains(&elsewhere.display().to_string()),
+            "{case}: the refusal must not suggest where the link leads: {refusal}"
+        );
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+}
+
+/// **A box starts with a link that the agent cannot change, and with the folder that holds one
+/// that it can**, on the first run and on a later one.
+#[test]
+fn a_box_starts_with_a_fixed_link_or_the_folder_of_a_changeable_one() {
+    if !namespace_launcher_is_usable() {
+        return;
+    }
+    let fixture = ContractFixture::new();
+    let home = fixture.home.path().canonicalize().expect("the home");
+    let workspace = PathBuf::from(fixture.workspace_text());
+    std::fs::write(home.join("shared.json"), "named").expect("a file outside the workspace");
+    let fixed = home.join("settings-link.json");
+    std::os::unix::fs::symlink("shared.json", &fixed).expect("a link outside the workspace");
+    let changeable = workspace.join("settings.json");
+    std::fs::write(workspace.join("base.json"), "named").expect("a workspace file");
+    std::os::unix::fs::symlink("base.json", &changeable).expect("a link in the workspace");
+
+    for (lists, starts) in [
+        (
+            format!("read_file = [{:?}]", fixed.display().to_string()),
+            true,
+        ),
+        (
+            format!("read_file = [{:?}]", changeable.display().to_string()),
+            false,
+        ),
+        (
+            format!("read = [{:?}]", workspace.display().to_string()),
+            true,
+        ),
+    ] {
+        write_workspace_and_tool_lists(&fixture, no_op_program(), &lists);
+        for run in ["first", "later"] {
+            let output = fixture.run(&fixture.config, &[]);
+            assert_eq!(
+                output.status.success(),
+                starts,
+                "{lists} {run}: {}",
+                text(&output)
+            );
+        }
+    }
+}
+
 /// **An `[agent.filesystem]` entry naming a child of the box directory is refused by name.**
 ///
 /// `box_dir` is a caller-selected absolute with no `.strands-box` component, so the component rule

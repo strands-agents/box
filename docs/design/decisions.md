@@ -499,13 +499,24 @@ follows `current`. A linked folder anywhere else, such as `current` in
 with the file the run approved, so a hop swapped after the spawn check is refused rather than
 granted. We rejected granting the folders that hold the links, such as
 `/usr/bin` or `/etc/alternatives`, because that grants every file in them. The link must sit in its
-own real folder, and every other list still refuses a link. A link inside a credential store is
-refused, because the store exception resolves the entry again at each spawn, and the link could be
-pointed at another file of the store during a run. A write, exec, list or metadata grant
-through a link would act on a name the operator did not state as that file.
+own real folder, and every other list still refuses a link.
+
+At each start, Box compares the folder of each link on the way to the file with the `write` entries
+of the agent, each tool, and each stdio MCP server. It refuses the entry when one of them covers
+that folder, because the entry must keep naming the file that the operator chose. The check is the
+same for an entry that was a plain file at an earlier start and is now a link. A folder that the
+writing process holds under `deny` or `deny_write` doesn't count. The refusal names the link and the
+`write` entry. The operator checks the file and names it by a path with no link. The check has
+[limits](limitations.md#protections-box-doesnt-provide).
+
+A link inside a credential store is refused, because the store exception resolves the entry again at
+each spawn, and the link could be pointed at another file of the store during a run. A write, exec,
+list or metadata grant through a link would act on a name the operator did not state as that file.
 `a_read_entry_naming_a_link_to_a_file_reads_by_both_names`,
-`a_read_entry_naming_a_link_through_a_linked_folder_reads_by_both_names` and
-`a_link_hop_swapped_after_the_spawn_check_is_refused` pin it.
+`a_read_entry_naming_a_link_through_a_linked_folder_reads_by_both_names`,
+`a_link_hop_swapped_after_the_spawn_check_is_refused`,
+`a_later_run_refuses_a_read_entry_that_became_a_link_in_the_writable_workspace` and
+`a_read_entry_through_a_link_that_no_process_can_change_loads` pin it.
 
 <a id="the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one"></a>
 ### The runtime minimum is two sets, and the agent takes only the smaller one

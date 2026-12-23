@@ -106,6 +106,12 @@ Box does not provide the following protections:
   that daemon start processes outside the cap. See [process and memory
   limits](containment.md#process-and-memory-limits) and [children inherit the
   boundary](decisions.md#children-inherit-the-boundary).
+- At each start, Box compares the links on the way of each `read` and `read_file` entry with the
+  filesystem lists of that configuration alone. It doesn't detect a change to a link by another
+  program or another box, by Strands Shell or Monty where policy permits it, or under an earlier
+  configuration of the same box. The entry then grants the file that the link leads to at that
+  start. See [a read entry may name a link to a
+  file](decisions.md#a-read-entry-may-name-a-link-to-a-file).
 - The hosting platform must isolate tenants on a shared machine. See [non-goals](tenets.md#non-goals).
 - Box relies on the kernel to enforce the sandbox. An exploit that defeats the kernel defeats the box. The same tenets exclude kernel exploits.
 - Ingress does not authenticate callers. See [who can reach the agent](ingress.md#who-can-reach-the-agent).

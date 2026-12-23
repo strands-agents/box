@@ -167,7 +167,8 @@ const _: () = assert!(
 );
 
 /// Check a read grant on the absolute `path` as a box checks a `read` entry, and return whether it
-/// lies in a credential store, which a box grants only when a grant names it, and announces.
+/// lies in a credential store, which a box grants only when a grant names it, and announces; a box
+/// also refuses a link in a folder that one of its `write` entries covers.
 pub fn check_read_grant(path: &Path) -> Result<bool, GrantRefused> {
     record::config::filesystem::judge_read_grant(path)
         .map_err(|(kind, error)| GrantRefused { kind, error })

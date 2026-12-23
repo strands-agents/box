@@ -1049,6 +1049,14 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
 - The grant is the file the link resolves to, checked like any other entry.
 - The box shows that file at the link's name as well, read-only.
 - The link must sit in its own real folder. A link reached through a linked folder is refused.
+- At each start, Box refuses the entry when a `write` entry of the agent, a tool, or a local MCP
+  server covers the folder of a link on the way to the file. This includes a link in a writable
+  project, such as `node_modules/.bin/tsc`, and an entry that was a plain file before and is now a
+  link. A folder that the same process lists in `deny` or `deny_write` doesn't count as writable.
+  Check the file you intend, and name it by a path with no link. A program can still open it by the
+  link's name when `read` also covers the folder of the link. If that folder holds the file, the
+  `read` entry for the folder is enough. The check has
+  [limits](../design/limitations.md#protections-box-doesnt-provide).
 - Two links to one file, such as `/usr/bin/cc` and `/usr/bin/gcc` on Ubuntu, are two entries. A
   link beside a `read` folder that holds its file is kept too, because the link's name is outside
   that folder. A link listed next to its own file is refused as granted twice.
@@ -1099,6 +1107,7 @@ happen after the box directory is created and before the workload starts.
 | The same path twice in one list | ``` `filesystem.read` path <path> is duplicated``` |
 | A path that does not exist | `<path> is not there: No such file or directory (os error 2). A grant on a path that does not exist grants nothing and says so nowhere` |
 | A symbolic link, except a link to a file in `read` or `read_file` | `<path> is a symbolic link to <target>. A grant carries the identity the kernel checks, so a link renders a rule that matches nothing; name <target> instead` |
+| A `read` or `read_file` path through a link in a folder that a `write` entry covers | ``its path passes through <link>, a symbolic link that `[agent]` can change through its `write` entry "<entry>", so a later start can find another file there. Name the file you intend by a path with no symbolic link. Check that file first, because this box can have changed the link. A program can still open it by the link's name when `read` also covers the folder of the link. If that folder holds the file, the `read` entry for the folder is enough`` |
 | A spelling the kernel resolves elsewhere | `<path> is not the path the kernel checks, which is <path>. A grant carries the identity it acts on, so name that path instead` |
 | A directory in `read_file` or `write_file` | ``<path> is a directory; `read_file` names one file, and a tree belongs in `read` `` |
 | A file in `list` | ``<path> is a file, and `list` enumerates a directory tree`` |
