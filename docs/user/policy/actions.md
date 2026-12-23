@@ -111,7 +111,7 @@ Each outbound call is two decisions, both of which must permit.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `host` | String | The destination host. |
+| `host` | String | The destination host as the client wrote it, in lowercase and without a final dot. To forbid an address, [use `ip4` and `ip6`](../policy.md#which-field-matches-what). |
 | `port` | Long | The destination port. |
 | `ip4?` | String | The IPv4 address the gateway connects to, as a dotted quad, such as `"203.0.113.7"`. Present for an IPv4 destination, and for an IPv6 destination that carries an IPv4 address in a wrapping Box recognises. |
 | `ip6?` | String | The IPv6 address the gateway connects to, as text, compressed and in lowercase, such as `"64:ff9b::cb00:7107"`. Present for every IPv6 destination, and absent for an IPv4 one. |
@@ -129,7 +129,7 @@ with `expected ipaddr but saw String`.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `host` | String | The destination host. |
+| `host` | String | The destination host, spelled as in `net:connect`. |
 | `port` | Long | The destination port. |
 | `method` | String | `GET`, `POST`, and so on. |
 | `path` | String | The URL path in canonical form, without the query. |
