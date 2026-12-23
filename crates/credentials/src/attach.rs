@@ -197,31 +197,48 @@ impl Redactions {
     }
 
     /// Scan `res` for each wire form of every `(secret, inject)` pair, returning `None` if none
-    /// is present. Headers are masked against all forms at once; the body is scanned one form per pass.
+    /// is present. Headers are masked against all forms at once; the body is scanned one pair
+    /// after another, each as its placement asks.
     pub(crate) fn scan_all<'s>(
         res: &Inbound<'_>,
         secrets: impl IntoIterator<Item = (&'s Secret, &'s InjectMode)>,
     ) -> Option<Self> {
-        let forms: Vec<Zeroizing<String>> = secrets
-            .into_iter()
-            .flat_map(|(secret, inject)| crate::legs::wire_forms(inject, secret.as_str()))
-            .collect();
+        let mut forms = Vec::new();
         // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
-        for form in &forms {
-            let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-            if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
-                body = Some(Zeroizing::new(redacted));
+        for (secret, inject) in secrets {
+            let spellings = crate::legs::spellings(inject, secret.as_str());
+            if crate::legs::scans_forms_together(inject) {
+                // Spellings that overlap are masked together against the bytes as the pairs
+                // before left them, which are the original bytes for the first pair, as in a header.
+                let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+                let masked = mask_in_bytes(
+                    scanned,
+                    spellings
+                        .iter()
+                        .map(|form| (form.text.as_bytes(), form.hex_after_percent)),
+                );
+                if let Some(masked) = masked {
+                    body = Some(Zeroizing::new(masked));
+                }
+            } else {
+                for form in &spellings {
+                    let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+                    if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
+                        body = Some(Zeroizing::new(redacted));
+                    }
+                }
             }
+            forms.extend(spellings);
         }
         let body = body.map(|mut body| std::mem::take(&mut *body));
         let set_headers: Vec<(String, String)> = res
             .headers
             .iter()
             .filter_map(|(name, value)| {
-                let redacted = mask_in_str(value, forms.iter().map(|form| form.as_str()))?;
+                let redacted = mask_in_str(value, forms.iter().map(|form| form.parts()))?;
                 Some((name.clone(), redacted))
             })
             .collect();
@@ -243,27 +260,44 @@ impl Redactions {
 }
 
 /// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
-/// against the original text, returning `None` when none appears.
+/// against the original text, returning `None` when none appears. Each form comes with how many
+/// bytes after each of its `%` match in either letter case.
 pub(crate) fn mask_in_str<'a>(
     value: &str,
-    forms: impl IntoIterator<Item = &'a str>,
+    forms: impl IntoIterator<Item = (&'a str, usize)>,
 ) -> Option<String> {
-    // Byte ranges only, so no secret is copied. Each search restarts one character past the last
-    // match, so overlapping copies of one form all count.
+    // A form is whole characters and only its ASCII hex digits match in either case, so each
+    // covered stretch is whole characters too.
+    let forms = forms.into_iter().map(|(form, hex)| (form.as_bytes(), hex));
+    mask_in_bytes(value.as_bytes(), forms)
+        .map(|masked| String::from_utf8_lossy(&masked).into_owned())
+}
+
+/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
+/// against the original bytes, returning `None` when none appears.
+pub(crate) fn mask_in_bytes<'a>(
+    value: &[u8],
+    forms: impl IntoIterator<Item = (&'a [u8], usize)>,
+) -> Option<Vec<u8>> {
+    // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of
+    // one form all count.
     let mut covered: Vec<(usize, usize)> = Vec::new();
-    for form in forms.into_iter().filter(|form| !form.is_empty()) {
-        let mut from = 0;
-        while let Some(found) = value[from..].find(form) {
-            let start = from + found;
-            covered.push((start, start + form.len()));
-            from = start + value[start..].chars().next().map_or(1, char::len_utf8);
-        }
+    for (form, hex_after_percent) in forms.into_iter().filter(|(form, _)| !form.is_empty()) {
+        covered.extend(
+            value
+                .windows(form.len())
+                .enumerate()
+                .filter(|(_, window)| {
+                    crate::legs::is_spelled_by(form, hex_after_percent, |index| window[index])
+                })
+                .map(|(start, _)| (start, start + form.len())),
+        );
     }
     if covered.is_empty() {
         return None;
     }
     covered.sort_unstable();
-    let mut masked = String::with_capacity(value.len());
+    let mut masked = Vec::with_capacity(value.len());
     let mut written = 0;
     let mut covered = covered.into_iter().peekable();
     while let Some((start, mut end)) = covered.next() {
@@ -272,11 +306,11 @@ pub(crate) fn mask_in_str<'a>(
         while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
             end = end.max(next_end);
         }
-        masked.push_str(&value[written..start]);
-        masked.push_str(REDACTION);
+        masked.extend_from_slice(&value[written..start]);
+        masked.extend_from_slice(REDACTION.as_bytes());
         written = end;
     }
-    masked.push_str(&value[written..]);
+    masked.extend_from_slice(&value[written..]);
     Some(masked)
 }
 
@@ -441,6 +475,61 @@ mod tests {
         assert_eq!(set, [("X-Echo", "[REDACTED]")]);
     }
 
+    /// A `QueryParam` secret echoed back percent-encoded in a URL is redacted from both a header
+    /// and the body, while a literal echo of the same query-param secret still matches.
+    #[test]
+    fn scan_redacts_a_percent_encoded_query_param_secret() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret("q+secret/with=chars");
+        let encoded = "q%2Bsecret%2Fwith%3Dchars";
+        let headers = vec![(
+            "Location".to_string(),
+            format!("https://api.example.com/cb?api_key={encoded}"),
+        )];
+        let body = format!("{{\"url\":\"https://api.example.com/cb?api_key={encoded}\"}}");
+        let redactions = Redactions::scan(&inbound(&headers, body.as_bytes()), &secret, &inject)
+            .expect("the encoded secret leaked");
+        let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+        assert_eq!(
+            set,
+            [("Location", "https://api.example.com/cb?api_key=[REDACTED]")]
+        );
+        let scrubbed = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
+        assert_eq!(
+            scrubbed,
+            "{\"url\":\"https://api.example.com/cb?api_key=[REDACTED]\"}"
+        );
+
+        let literal =
+            Redactions::scan(&inbound(&[], b"echo q+secret/with=chars"), &secret, &inject)
+                .expect("the literal secret leaked");
+        assert_eq!(
+            String::from_utf8(literal.body().unwrap().to_vec()).unwrap(),
+            "echo [REDACTED]"
+        );
+    }
+
+    /// A `QueryParam` secret repeated with both hex cases in one value, or encoded once more, is
+    /// replaced in a header and in the body of a response scanned whole.
+    #[test]
+    fn scan_redacts_a_query_param_secret_in_mixed_hex_case_or_encoded_twice() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret("q+s/x=1");
+        for echoed in ["q%2bs%2Fx%3d1", "q%252Bs%252fx%253D1"] {
+            let headers = vec![("Location".to_string(), format!("/cb?api_key={echoed}"))];
+            let body = format!("{{\"url\":\"/cb?api_key={echoed}\"}}");
+            let redactions =
+                Redactions::scan(&inbound(&headers, body.as_bytes()), &secret, &inject).unwrap();
+            let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+            assert_eq!(set, [("Location", "/cb?api_key=[REDACTED]")], "{echoed}");
+            assert_eq!(
+                String::from_utf8(redactions.body().unwrap().to_vec()).unwrap(),
+                "{\"url\":\"/cb?api_key=[REDACTED]\"}",
+                "{echoed}"
+            );
+        }
+    }
+
     #[test]
     fn scan_returns_none_when_nothing_leaked() {
         assert!(
@@ -580,7 +669,7 @@ mod tests {
             ("clean", &["secret", ""][..], None),
         ] {
             assert_eq!(
-                mask_in_str(value, forms.iter().copied()).as_deref(),
+                mask_in_str(value, forms.iter().map(|form| (*form, 0))).as_deref(),
                 expected,
                 "{value} {forms:?}"
             );

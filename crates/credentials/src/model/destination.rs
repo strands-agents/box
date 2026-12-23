@@ -271,6 +271,15 @@ impl DestinationPattern {
         }
     }
 
+    /// Whether this pattern covers the host and port of `dest` and only some of its paths.
+    pub fn restricts_path_on(&self, dest: &Destination<'_>) -> bool {
+        let all_paths = match &self.path {
+            PathPattern::Prefix(prefix) => prefix.is_empty() || prefix == "/",
+            PathPattern::Suffix(suffix) => suffix.is_empty(),
+        };
+        !all_paths && self.host_matches(dest.host, dest.port)
+    }
+
     /// Exact port comparison; an unset pattern port matches only the standard web defaults.
     fn port_matches(&self, port: u16) -> bool {
         match self.port {
