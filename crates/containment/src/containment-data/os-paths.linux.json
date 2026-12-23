@@ -1,5 +1,5 @@
 {
-  "description": "The operating system's own paths on Linux, in two sets named for the containment that receives each. `agent` is agent containment: what any process needs to load and run. `leaf` is leaf containment: what a host tool needs in addition to agent containment. `box` selects the containment through `RuntimeReach`. Each list names one cell, so a set states no exec grant and writes nothing but the null device. Per platform, because a path present on both platforms is not always granted on both: this file withholds /usr/share/icu, /usr/share/locale and /usr/share/terminfo although all three exist on Linux. The paths no grant may reach are a second file, and one list rather than two, because a config authored on one platform can be applied on another.",
+  "description": "The operating system's own paths on Linux, in two sets named for the containment that receives each. `agent` is agent containment: what any process needs to load and run. `leaf` is leaf containment: what a host tool needs in addition to agent containment. `box` selects the containment through `RuntimeReach`. Each list names one cell, so a set states no exec grant and writes nothing but the null device. `read_root_unless_link` is the read-tree cell with one condition: the path is granted where it is a directory and withheld where it is a link, because a grant through a link also reaches the link's target. Per platform, because a path present on both platforms is not always granted on both: this file withholds /usr/share/icu, /usr/share/locale and /usr/share/terminfo although all three exist on Linux. The paths no grant may reach are a second file, and one list rather than two, because a config authored on one platform can be applied on another.",
   "agent": {
     "description": "What any process on this operating system needs to load and run, whatever it is. A process that only runs its own program receives this set alone.",
     "read_root": ["/usr/share/zoneinfo"],
@@ -9,8 +9,24 @@
     "metadata_dir": ["/etc", "/var"]
   },
   "leaf": {
-    "description": "What leaf containment needs in addition to agent containment: the loader's cache and library directories, and the entropy devices a runtime seeds from. A read root here is also a directory the loader maps code from, which a bind cannot make readable without letting code run there, so the startup disclosure says so on each of those lines.",
-    "read_root": ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ssl"],
-    "read_file": ["/dev/urandom", "/dev/random", "/dev/zero", "/etc/ld.so.cache"]
+    "description": "What leaf containment needs in addition to agent containment: the loader's cache and library directories, the certificate directory, the OpenSSL configuration and the directories a distribution's configuration includes, and the bundle file a TLS client reads under /etc/ssl, and the entropy devices a runtime seeds from. /etc/ssl itself is not a read root, because a distribution keeps more there than certificates, so a tool that reads another file there states it. /etc/ssl/certs is granted only where it is a directory of its own: where a distribution makes it a link, a grant would also reach whichever directory the link names, and on some distributions that directory holds more than certificates. A read root here is also a directory the loader maps code from, which a bind cannot make readable without letting code run there, so the startup disclosure says so on each of those lines.",
+    "read_root": [
+      "/lib",
+      "/lib64",
+      "/usr/lib",
+      "/usr/lib64",
+      "/etc/ssl/openssl.conf.d",
+      "/etc/ssl/engines3.d",
+      "/etc/ssl/engdef3.d"
+    ],
+    "read_root_unless_link": ["/etc/ssl/certs"],
+    "read_file": [
+      "/dev/urandom",
+      "/dev/random",
+      "/dev/zero",
+      "/etc/ld.so.cache",
+      "/etc/ssl/cert.pem",
+      "/etc/ssl/openssl.cnf"
+    ]
   }
 }
