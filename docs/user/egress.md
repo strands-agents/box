@@ -117,12 +117,15 @@ credential that a server:
 
 ## Ranged requests on a credential route
 
-The gateway scans a response on a credential route as one whole body. So on these routes it asks
-the server for the whole response, and it refuses a response that is only a range of its bytes.
+The gateway scans a response on a credential route as one whole body. So on these routes a `GET`
+or `HEAD` asks the server for the whole response, and the gateway refuses a response to any
+request that is only a range of its bytes. The rows below apply to every method, except that the
+gateway removes headers only from a `GET` or `HEAD`. Any other request, such as a `PUT` that
+writes a range of a blob with `x-ms-range`, keeps all four headers.
 
 | Request | What the gateway does |
 |---|---|
-| A route matches it, and it gets a credential or an [optional credential skips it](#a-credential-that-some-requests-skip) | Removes the `Range`, `If-Range`, `Request-Range`, and `x-ms-range` headers before the request leaves. The server then answers `200` with the whole response. |
+| A route matches it, and it gets a credential or an [optional credential skips it](#a-credential-that-some-requests-skip) | Removes the `Range`, `If-Range`, `Request-Range`, and `x-ms-range` headers from a `GET` or `HEAD` before the request leaves. The server then answers `200` with the whole response. |
 | The same request, when the server still answers with a range of bytes | Refuses the response with `response blocked by egress control`. A response is a range of bytes when a `Content-Range` header gives its range in `bytes`, when its `Content-Type` is `multipart/byteranges`, or when its status is `206` and it has no `Content-Range` header. This applies whether or not the request carried one of the four headers. The request has already reached the server. |
 | The same request, when the response has a `Content-Range` in another unit or with no unit, such as `items 0-24/319` or `0-24/*` | Delivers the response, with status `200` or `206`. The gateway takes such a range to count rows of a listing, not bytes, and scans the body as one. |
 | Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
@@ -131,7 +134,7 @@ the server for the whole response, and it refuses a response that is only a rang
 | A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
 | No route matches it | Changes nothing. |
 
-The first time a request loses one of these headers, Box prints one warning for the route's host.
+The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the route's host.
 It names the headers and never a value:
 
 ```text
@@ -161,10 +164,11 @@ What this does not cover:
 
 - A request that only an `aws://` route signs. The gateway scans each response to it as it
   arrives, one part at a time.
-- A server that returns part of a resource chosen by a query or body parameter, or by a header
-  other than the four above, and marks the response in none of the three ways above. That
-  includes a response whose `Content-Range` names a unit other than `bytes`, or no unit. The
-  gateway can't tell that response from a whole one.
+- A server that returns part of a resource chosen by a query or body parameter, by a header
+  other than the four above, or by one of the four on a request other than a `GET` or `HEAD`,
+  and marks the response in none of the three ways above. That includes a response whose
+  `Content-Range` names a unit other than `bytes`, or no unit. The gateway can't tell that
+  response from a whole one.
 
 ## Several credentials on one route
 

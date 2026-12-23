@@ -395,7 +395,7 @@ flowchart LR
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, it asks the server for an uncompressed response and
    refuses a compressed one, so that every copy of the secret can be found. For the same reason it
-   [asks for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
+   [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
    except on a request that only a signer edits. A WebSocket's messages
    after its `101` pass unchanged, as [WebSocket](#websocket) describes.
 
