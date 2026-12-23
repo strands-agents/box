@@ -114,6 +114,17 @@ fixes keeps them in a README, linked here.
 - [`@box/uvx`](../../resources/packs/uvx/README.md)
 - [`@box/yarn`](../../resources/packs/yarn/README.md)
 
+**Files a tool keeps from the agent**
+
+Each of these comes with its tool pack, so a profile doesn't list it. The tool pack's README names
+the files.
+
+- `@box/cargo-denials`: with `@box/cargo`
+- `@box/gh-denials`: with `@box/gh`
+- `@box/git-denials`: with `@box/git`, and so with `@box/gh` and `@box/go`
+- `@box/node-denials`: with `@box/node`, and so with `@box/npm`, `@box/npx`, `@box/pnpm`, `@box/pnpx`, `@box/yarn`, and `@box/bunx`
+- `@box/uv-denials`: with `@box/uv` and `@box/uvx`
+
 **MCP servers**
 
 - [`@box/playwright`](../../resources/packs/playwright/README.md): the Playwright MCP server, with a headless Chromium

@@ -3,6 +3,7 @@
 name = "@box/cargo"
 version = 1
 kind = "tool"
+extend = ["@box/cargo-denials"]
 
 [inputs.cargo.path]
 description = "The cargo program."
@@ -27,7 +28,7 @@ from = "env:RUSTUP_HOME"
 default = "${{ home }}/.rustup"
 
 [inputs.rust.cargo_home]
-description = "Where rustup keeps its proxies, in bin."
+description = "Where cargo keeps its files: the rustup proxies in bin, and its login file."
 from = "env:CARGO_HOME"
 default = "${{ home }}/.cargo"
 
