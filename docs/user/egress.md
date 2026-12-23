@@ -101,6 +101,8 @@ writes it when it puts the URL it received inside another URL. A credential made
 digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway looks for one spelling. For any
 other, it looks for up to four, and keeps back the end of a streamed response, up to five times
 the credential's length instead of its length, until more bytes arrive or the response ends.
+A response that sends a short event and then waits, such as a server-sent event or a long poll,
+delivers the end of that event late, when the next bytes arrive.
 
 These are selected spellings, not every one a server can write. The gateway does not match a
 credential that a server:
