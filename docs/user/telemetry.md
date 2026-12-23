@@ -68,9 +68,10 @@ the operator's home. These destinations are refused:
 with the `write` and `write_file` entries of `[agent]`, each `[tool.<name>]`, and each stdio
 `[mcp.<name>]`. A folder that the same table lists in `deny` or `deny_write` does not count, and
 neither does a record file that it lists in `deny`. Both count when a separate entry of that table
-reaches them under another name. Name the real path in `deny`. An entry does not take out a folder
-or a file when its path passes through a symbolic link that a process can change. A process can
-truncate or replace a file that one of its entries covers, so the box starts with a warning:
+reaches them under another name, unless the table lists that name too. Name the real path in `deny`.
+An entry does not take out a folder or a file when its path passes through a symbolic link that a
+process can change. A process can truncate or replace a file that one of its entries covers, so the
+box starts with a warning:
 `strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>; name a destination outside every write grant`.
 The default destination needs no such care, because it sits in the box's private tree, which no
 process can reach.
