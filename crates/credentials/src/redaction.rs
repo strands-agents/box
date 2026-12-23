@@ -5,6 +5,7 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 use crate::attach::{REDACTION, mask_in_str};
+use crate::legs::Spelling;
 use crate::{InjectMode, Secret};
 
 /// An owned response scrubber that retains a credential-sized tail between body chunks.
@@ -23,21 +24,21 @@ pub struct ResponseRedactor {
 
 /// One wire form and how much of it the bytes just seen match.
 struct Form {
-    needle: Zeroizing<String>,
+    needle: Spelling,
     fallback: Zeroizing<Vec<usize>>,
     matched: usize,
 }
 
 impl Form {
-    fn new(needle: Zeroizing<String>) -> Self {
-        let bytes = needle.as_bytes();
+    fn new(needle: Spelling) -> Self {
+        let bytes = needle.text.as_bytes();
         let mut fallback = Zeroizing::new(vec![0; bytes.len()]);
         for index in 1..bytes.len() {
             let mut matched = fallback[index - 1];
-            while matched > 0 && bytes[index] != bytes[matched] {
+            while matched > 0 && !Self::alike(&needle, bytes[index], bytes[matched]) {
                 matched = fallback[matched - 1];
             }
-            if bytes[index] == bytes[matched] {
+            if Self::alike(&needle, bytes[index], bytes[matched]) {
                 matched += 1;
             }
             fallback[index] = matched;
@@ -49,14 +50,25 @@ impl Form {
         }
     }
 
-    /// Advance by `byte`, and say whether a whole copy of the form ends at it. After a whole copy
-    /// the match continues from its longest border, so overlapping copies all count.
+    /// Whether two bytes count as one while following `needle`. A form whose hex digits match in
+    /// either case is followed without regard to letter case anywhere, which finds every copy
+    /// and some text that is not one, so the caller checks each candidate against the form.
+    fn alike(needle: &Spelling, left: u8, right: u8) -> bool {
+        if needle.hex_after_percent > 0 {
+            left.eq_ignore_ascii_case(&right)
+        } else {
+            left == right
+        }
+    }
+
+    /// Advance by `byte`, and say whether a candidate copy of the form ends at it. After a
+    /// candidate the match continues from its longest border, so overlapping copies all count.
     fn step(&mut self, byte: u8) -> bool {
-        let needle = self.needle.as_bytes();
-        while self.matched > 0 && byte != needle[self.matched] {
+        let needle = self.needle.text.as_bytes();
+        while self.matched > 0 && !Self::alike(&self.needle, byte, needle[self.matched]) {
             self.matched = self.fallback[self.matched - 1];
         }
-        if byte == needle[self.matched] {
+        if Self::alike(&self.needle, byte, needle[self.matched]) {
             self.matched += 1;
         }
         if self.matched == needle.len() {
@@ -87,8 +99,8 @@ struct JointScan {
 }
 
 impl JointScan {
-    fn new(forms: Vec<Zeroizing<String>>) -> Self {
-        let hold = forms.iter().map(|form| form.len()).max().unwrap_or(1) - 1;
+    fn new(forms: Vec<Spelling>) -> Self {
+        let hold = forms.iter().map(|form| form.text.len()).max().unwrap_or(1) - 1;
         Self {
             forms: forms.into_iter().map(Form::new).collect(),
             pending: Zeroizing::new(Vec::with_capacity(hold)),
@@ -109,8 +121,21 @@ impl JointScan {
         for (offset, &byte) in chunk.iter().enumerate() {
             let end = start + offset as u64 + 1;
             for form in &mut self.forms {
-                if form.step(byte) {
-                    let range = (end - form.needle.len() as u64, end);
+                let length = form.needle.text.len();
+                // The candidate's bytes are the held tail then the chunk up to this byte.
+                let byte_at = |index: usize| {
+                    let index = self.pending.len() + offset + 1 - length + index;
+                    self.pending
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| chunk[index - self.pending.len()])
+                };
+                if !form.step(byte) {
+                    continue;
+                }
+                let (text, hex_after_percent) = form.needle.parts();
+                if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
+                    let range = (end - length as u64, end);
                     if range.0 < self.masked_to {
                         self.masked_to = self.masked_to.max(range.1);
                     } else {
@@ -172,16 +197,22 @@ impl ResponseRedactor {
     /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next, or one
     /// that scans them together when the placement asks for it.
     pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
-        let forms = crate::legs::wire_forms(inject, secret.as_str());
-        if crate::legs::scans_forms_together(inject) && forms.len() > 1 {
-            return Self::joint(forms);
+        if crate::legs::scans_forms_together(inject) {
+            let forms = crate::legs::spellings(inject, secret.as_str());
+            if forms.len() > 1 {
+                return Self::joint(forms);
+            }
         }
+        let forms = crate::legs::wire_forms(inject, secret.as_str());
         Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form")
     }
 
     /// One scrubber that scans every one of the non-empty `forms` together.
-    fn joint(forms: Vec<Zeroizing<String>>) -> Self {
-        let forms: Vec<_> = forms.into_iter().filter(|form| !form.is_empty()).collect();
+    fn joint(forms: Vec<Spelling>) -> Self {
+        let forms: Vec<_> = forms
+            .into_iter()
+            .filter(|form| !form.text.is_empty())
+            .collect();
         Self {
             secret: Zeroizing::new(String::new()),
             fallback: Zeroizing::new(Vec::new()),
@@ -288,19 +319,20 @@ impl ResponseRedactor {
         mask_in_str(value, redactors.iter().flat_map(Self::forms))
     }
 
-    /// The wire forms this scrubber and the ones it feeds search for.
-    fn forms(&self) -> impl Iterator<Item = &str> {
+    /// The wire forms this scrubber and the ones it feeds search for, each with how many bytes
+    /// after each of its `%` match in either letter case.
+    fn forms(&self) -> impl Iterator<Item = (&str, usize)> {
         std::iter::successors(Some(self), |redactor| redactor.next.as_deref()).flat_map(
             |redactor| {
                 let joint = redactor
                     .joint
                     .as_deref()
                     .map(|joint| joint.forms.as_slice());
-                let single = joint.is_none().then(|| redactor.secret.as_str());
+                let single = joint.is_none().then(|| (redactor.secret.as_str(), 0));
                 joint
                     .unwrap_or_default()
                     .iter()
-                    .map(|form| form.needle.as_str())
+                    .map(|form| form.needle.parts())
                     .chain(single)
             },
         )
@@ -637,13 +669,119 @@ mod tests {
         }
     }
 
+    /// Check that `body` reads `expected` once scrubbed for the `QueryParam` secret `value`: as a
+    /// header value, as a whole body, split in two at every point, and one byte at a time.
+    fn assert_query_param_scrub(value: &str, body: &str, expected: &str) {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret(value);
+        let unchanged = body == expected;
+        assert_eq!(
+            ResponseRedactor::new(&secret, &inject).redact_header(body),
+            (!unchanged).then(|| expected.to_string()),
+            "header, {value:?} in {body:?}"
+        );
+        assert_eq!(
+            String::from_utf8(whole_body(&secret, &inject, body.as_bytes())).unwrap(),
+            expected,
+            "whole body, {value:?} in {body:?}"
+        );
+        for split in 0..=body.len() {
+            let mut redactor = ResponseRedactor::new(&secret, &inject);
+            let mut actual = redactor.push(&body.as_bytes()[..split]);
+            actual.extend(redactor.push(&body.as_bytes()[split..]));
+            actual.extend(redactor.finish());
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                expected,
+                "{value:?} in {body:?}, split {split}"
+            );
+        }
+        let mut redactor = ResponseRedactor::new(&secret, &inject);
+        let mut actual = Vec::new();
+        for byte in body.as_bytes() {
+            actual.extend(redactor.push(std::slice::from_ref(byte)));
+        }
+        actual.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            expected,
+            "{value:?} in {body:?}, byte by byte"
+        );
+    }
+
+    /// A `QueryParam` secret echoed percent-encoded is replaced whatever letter case each hex
+    /// digit has, including both cases mixed in one value and inside one `%XX`.
+    #[test]
+    fn a_query_param_secret_encoded_with_mixed_hex_case_is_redacted() {
+        for (value, body) in [
+            ("q+s/x=1", "echo q%2bs%2Fx%3d1 end"),
+            ("q+s/x=1", "echo q%2Bs%2fx%3D1 end"),
+            // One digit of a pair in each case.
+            ("k\u{fa}/z", "echo k%c3%Ba%2fz end"),
+            ("k\u{fa}/z", "echo k%C3%bA%2Fz end"),
+            // With a space as `+`.
+            ("a b/c", "echo a+b%2fc end"),
+            // A `%` just before the copy does not hide it.
+            ("ab/cd", "echo %ab%2fcd end"),
+        ] {
+            let expected = if body.contains("%ab") {
+                "echo %[REDACTED] end"
+            } else {
+                "echo [REDACTED] end"
+            };
+            assert_query_param_scrub(value, body, expected);
+        }
+    }
+
+    /// Only the hex digits of a `QueryParam` secret's encoded spelling match in either case: text
+    /// that differs from the credential in the case of any other letter is left as it is.
+    #[test]
+    fn text_that_differs_from_a_query_param_secret_outside_its_hex_digits_is_kept() {
+        for (value, body) in [
+            // The letters of the credential itself, in the other case.
+            ("ab/cd", "echo AB%2Fcd end"),
+            ("ab/cd", "echo ab%2fCD end"),
+            ("ab/cd", "echo AB/CD end"),
+            // The credential holds `%` then letters: encoded once, those letters are not hex
+            // digits of the encoding.
+            ("50%ab", "echo 50%25AB end"),
+            ("50%ab", "echo 50%AB end"),
+            // Encoded twice, the letters after `%25XX` are not either.
+            ("a/bc", "echo a%252FBC end"),
+        ] {
+            assert_query_param_scrub(value, body, body);
+        }
+        // The same credentials as written and as encoded are replaced.
+        assert_query_param_scrub(
+            "50%ab",
+            "echo 50%25ab, 50%ab end",
+            "echo [REDACTED], [REDACTED] end",
+        );
+    }
+
+    /// A `QueryParam` secret that a server encodes once more, as it does when it puts the URL it
+    /// received inside another URL, is replaced with its inner hex digits in either case.
+    #[test]
+    fn a_query_param_secret_encoded_twice_is_redacted() {
+        for body in [
+            "next=%2Fcb%3Fapi_key%3Dq%252Bs%252Fx%2520y end",
+            "next=%2Fcb%3Fapi_key%3Dq%252bs%252fx%2520y end",
+            "next=%2Fcb%3Fapi_key%3Dq%252bs%252Fx%2520y end",
+        ] {
+            assert_query_param_scrub("q+s/x y", body, "next=%2Fcb%3Fapi_key%3D[REDACTED] end");
+        }
+        // Overlapping the once-encoded spelling, and next to it.
+        assert_query_param_scrub("a/a", "a%2Fa%252fa end", "[REDACTED] end");
+        assert_query_param_scrub("a/a", "a%2Fa a%252Fa end", "[REDACTED] [REDACTED] end");
+    }
+
     /// The `QueryParam` scrubber holds a fixed tail as long as its longest spelling less one byte,
     /// so a partial match never changes which bytes are released.
     #[test]
     fn query_param_partial_matches_do_not_change_chunk_release() {
         let inject = InjectMode::query_param("api_key").unwrap();
         let value = "a b/c";
-        let longest = "a%20b%2Fc".len();
+        let longest = "a%2520b%252Fc".len();
         let chunks: &[&[u8]] = &[b"data: a%2", b"0", b"", b"b%2", b"Xc more a+b", b"/", b"q"];
         let mut redactor = ResponseRedactor::new(&secret(value), &inject);
         let mut received = Vec::new();

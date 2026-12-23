@@ -341,6 +341,78 @@ pub(crate) fn scans_forms_together(inject: &InjectMode) -> bool {
     matches!(inject, InjectMode::QueryParam { .. })
 }
 
+/// One wire form of a credential, and how a response scrub compares it.
+pub(crate) struct Spelling {
+    pub(crate) text: Zeroizing<String>,
+    /// How many bytes after each `%` of `text` are hex digits that match in either letter case:
+    /// none for text compared as written, two for a percent-encoded form, and four for a form
+    /// encoded twice, where each `%` became `%25`.
+    pub(crate) hex_after_percent: usize,
+}
+
+impl Spelling {
+    /// The text and how many bytes after each `%` match in either case, as the masks take them.
+    pub(crate) fn parts(&self) -> (&str, usize) {
+        (self.text.as_str(), self.hex_after_percent)
+    }
+}
+
+/// Whether the `text.len()` bytes that `byte_at` reads are a copy of `text`, with the
+/// `hex_after_percent` bytes after each `%` of `text` matching in either letter case.
+pub(crate) fn is_spelled_by(
+    text: &[u8],
+    hex_after_percent: usize,
+    byte_at: impl Fn(usize) -> u8,
+) -> bool {
+    let mut hex_left = 0;
+    text.iter().enumerate().all(|(index, &want)| {
+        let got = byte_at(index);
+        let same = if hex_left > 0 {
+            got.eq_ignore_ascii_case(&want)
+        } else {
+            got == want
+        };
+        hex_left = if want == b'%' {
+            hex_after_percent
+        } else {
+            hex_left.saturating_sub(1)
+        };
+        same
+    })
+}
+
+/// List each spelling of `secret` under `inject`, in the order a response scrub scans them.
+pub(crate) fn spellings(inject: &InjectMode, secret: &str) -> Vec<Spelling> {
+    let literal = |text| Spelling {
+        text,
+        hex_after_percent: 0,
+    };
+    if !matches!(inject, InjectMode::QueryParam { .. }) {
+        return wire_forms(inject, secret)
+            .into_iter()
+            .map(literal)
+            .collect();
+    }
+    // A query parameter value is sent percent-encoded per RFC 3986, so a server that repeats the
+    // request URL writes the encoded spelling, not the literal one. The request writes uppercase
+    // `%XX`; a server can also write any of those hex digits in lowercase. A server that rebuilds
+    // the query as an HTML form writes a space as `+` instead, and one that puts the URL it
+    // received inside another URL encodes it once more. A secret made only of unreserved bytes
+    // encodes to the literal alone.
+    let encoded = percent_encoded(secret, true);
+    let twice = percent_encoded(&encoded, true);
+    let mut spellings = vec![literal(Zeroizing::new(secret.to_owned()))];
+    for (text, hex_after_percent) in [(encoded, 2), (form_encoded(secret), 2), (twice, 4)] {
+        if !spellings.iter().any(|known| *known.text == *text) {
+            spellings.push(Spelling {
+                text,
+                hex_after_percent,
+            });
+        }
+    }
+    spellings
+}
+
 /// List each wire form of `secret` under `inject`, in the order a response scrub scans them.
 pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<String>> {
     let mut forms = Vec::with_capacity(3);
@@ -358,24 +430,19 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
             }
         }
     } else if matches!(inject, InjectMode::QueryParam { .. }) {
-        // A query parameter value is sent percent-encoded per RFC 3986, so an upstream echoing the
-        // request URL carries the encoded spelling, not the literal one. The request writes
-        // uppercase `%XX`; an upstream can also normalise it to lowercase, so scan both when they
-        // differ. A secret made only of unreserved bytes encodes to the literal already listed.
-        // An upstream that rebuilds the query as an HTML form writes a space as `+` instead.
-        for upper in [true, false] {
-            for encoded in [percent_encoded(secret, upper), form_encoded(secret, upper)] {
-                if !forms.iter().any(|known| known.as_str() == encoded.as_str()) {
-                    forms.push(encoded);
-                }
-            }
-        }
+        // The literal is already listed; see `spellings` for the encoded forms that follow it.
+        forms.extend(
+            spellings(inject, secret)
+                .into_iter()
+                .skip(1)
+                .map(|spelling| spelling.text),
+        );
     }
     forms
 }
 
 /// `value` as `application/x-www-form-urlencoded` writes it: percent-encoded, with a space as `+`.
-fn form_encoded(value: &str, upper: bool) -> Zeroizing<String> {
+fn form_encoded(value: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
     for &byte in value.as_bytes() {
         if byte == b' ' {
@@ -384,7 +451,7 @@ fn form_encoded(value: &str, upper: bool) -> Zeroizing<String> {
             out.push(char::from(byte));
         } else {
             out.push('%');
-            push_hex(&mut out, byte, upper);
+            push_hex(&mut out, byte, true);
         }
     }
     out
@@ -652,9 +719,9 @@ mod tests {
         (at_open, drain_captured_warnings())
     }
 
-    /// A `QueryParam` secret rides percent-encoded, so its wire forms list the literal then the
-    /// percent-encoded spelling in both hex cases. An unreserved-only secret needs no encoding and
-    /// is listed once, never duplicated.
+    /// A `QueryParam` secret rides percent-encoded, so its wire forms list the literal, then the
+    /// percent-encoded spelling, then that spelling encoded once more. An unreserved-only secret
+    /// needs no encoding and is listed once, never duplicated.
     #[test]
     fn query_param_wire_forms_include_percent_encoded_spellings() {
         let inject = InjectMode::query_param("api_key").unwrap();
@@ -667,7 +734,7 @@ mod tests {
             [
                 "q+secret/with=chars",
                 "q%2Bsecret%2Fwith%3Dchars",
-                "q%2bsecret%2fwith%3dchars",
+                "q%252Bsecret%252Fwith%253Dchars",
             ]
         );
 
@@ -678,8 +745,8 @@ mod tests {
         assert_eq!(forms, ["unreserved_9.~-value"]);
     }
 
-    /// A `QueryParam` secret holding a space is also listed with the space as `+`, in both hex
-    /// cases, after the `%20` spellings; a literal `+` still encodes as `%2B`.
+    /// A `QueryParam` secret holding a space is also listed with the space as `+`, after the `%20`
+    /// spelling; a literal `+` still encodes as `%2B`.
     #[test]
     fn query_param_wire_forms_include_a_space_written_as_plus() {
         let inject = InjectMode::query_param("api_key").unwrap();
@@ -693,13 +760,43 @@ mod tests {
                 "a b+c/d",
                 "a%20b%2Bc%2Fd",
                 "a+b%2Bc%2Fd",
-                "a%20b%2bc%2fd",
-                "a+b%2bc%2fd",
+                "a%2520b%252Bc%252Fd",
             ]
         );
         // Without a space, the `+` spelling equals the `%20` one and is listed once.
         let forms = wire_forms(&inject, "q+secret/with=chars");
         assert_eq!(forms.len(), 3);
+    }
+
+    /// Each spelling says which of its bytes match in either letter case: none of the literal's,
+    /// the two hex digits after each `%` of an encoded spelling, and the four after each `%` of
+    /// the spelling encoded twice. Another placement's forms are all compared as written.
+    #[test]
+    fn query_param_spellings_say_which_hex_digits_match_in_either_case() {
+        let listed = |inject: &InjectMode, secret: &str| -> Vec<(String, usize)> {
+            spellings(inject, secret)
+                .iter()
+                .map(|spelling| (spelling.text.to_string(), spelling.hex_after_percent))
+                .collect()
+        };
+        let inject = InjectMode::query_param("api_key").unwrap();
+        assert_eq!(
+            listed(&inject, "a b/c"),
+            [
+                ("a b/c".to_string(), 0),
+                ("a%20b%2Fc".to_string(), 2),
+                ("a+b%2Fc".to_string(), 2),
+                ("a%2520b%252Fc".to_string(), 4),
+            ]
+        );
+        assert_eq!(
+            listed(&InjectMode::BasicAuth, "u:%2f"),
+            [
+                ("u:%2f".to_string(), 0),
+                ("dTolMmY=".to_string(), 0),
+                ("%2f".to_string(), 0),
+            ]
+        );
     }
 
     /// Every credential is scanned as text in any response, and as percent-encoded text and S3 hex

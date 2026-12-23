@@ -192,19 +192,24 @@ pub struct Redactions {
 impl Redactions {
     /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
     pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
-        let forms = crate::legs::wire_forms(inject, secret.as_str());
+        let forms = crate::legs::spellings(inject, secret.as_str());
         // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
         if crate::legs::scans_forms_together(inject) {
             // Spellings that overlap are masked together against the original bytes, as in a header.
-            body = mask_in_bytes(res.body, forms.iter().map(|form| form.as_bytes()))
-                .map(Zeroizing::new);
+            body = mask_in_bytes(
+                res.body,
+                forms
+                    .iter()
+                    .map(|form| (form.text.as_bytes(), form.hex_after_percent)),
+            )
+            .map(Zeroizing::new);
         } else {
             for form in &forms {
                 let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-                if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
+                if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
                     body = Some(Zeroizing::new(redacted));
                 }
             }
@@ -214,7 +219,7 @@ impl Redactions {
             .headers
             .iter()
             .filter_map(|(name, value)| {
-                let redacted = mask_in_str(value, forms.iter().map(|form| form.as_str()))?;
+                let redacted = mask_in_str(value, forms.iter().map(|form| form.parts()))?;
                 Some((name.clone(), redacted))
             })
             .collect();
@@ -236,57 +241,36 @@ impl Redactions {
 }
 
 /// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
-/// against the original text, returning `None` when none appears.
+/// against the original text, returning `None` when none appears. Each form comes with how many
+/// bytes after each of its `%` match in either letter case.
 pub(crate) fn mask_in_str<'a>(
     value: &str,
-    forms: impl IntoIterator<Item = &'a str>,
+    forms: impl IntoIterator<Item = (&'a str, usize)>,
 ) -> Option<String> {
-    // Byte ranges only, so no secret is copied. Each search restarts one character past the last
-    // match, so overlapping copies of one form all count.
-    let mut covered: Vec<(usize, usize)> = Vec::new();
-    for form in forms.into_iter().filter(|form| !form.is_empty()) {
-        let mut from = 0;
-        while let Some(found) = value[from..].find(form) {
-            let start = from + found;
-            covered.push((start, start + form.len()));
-            from = start + value[start..].chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    if covered.is_empty() {
-        return None;
-    }
-    covered.sort_unstable();
-    let mut masked = String::with_capacity(value.len());
-    let mut written = 0;
-    let mut covered = covered.into_iter().peekable();
-    while let Some((start, mut end)) = covered.next() {
-        // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the body
-        // scrub writes them.
-        while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
-            end = end.max(next_end);
-        }
-        masked.push_str(&value[written..start]);
-        masked.push_str(REDACTION);
-        written = end;
-    }
-    masked.push_str(&value[written..]);
-    Some(masked)
+    // A form is whole characters and only its ASCII hex digits match in either case, so each
+    // covered stretch is whole characters too.
+    let forms = forms.into_iter().map(|(form, hex)| (form.as_bytes(), hex));
+    mask_in_bytes(value.as_bytes(), forms)
+        .map(|masked| String::from_utf8_lossy(&masked).into_owned())
 }
 
-/// Mask every stretch of `value` that any of `forms` covers with one marker, as [`mask_in_str`]
-/// does for a header value, returning `None` when none appears.
+/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
+/// against the original bytes, returning `None` when none appears.
 pub(crate) fn mask_in_bytes<'a>(
     value: &[u8],
-    forms: impl IntoIterator<Item = &'a [u8]>,
+    forms: impl IntoIterator<Item = (&'a [u8], usize)>,
 ) -> Option<Vec<u8>> {
-    // Every start is tried, so overlapping copies of one form all count.
+    // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of
+    // one form all count.
     let mut covered: Vec<(usize, usize)> = Vec::new();
-    for form in forms.into_iter().filter(|form| !form.is_empty()) {
+    for (form, hex_after_percent) in forms.into_iter().filter(|(form, _)| !form.is_empty()) {
         covered.extend(
             value
                 .windows(form.len())
                 .enumerate()
-                .filter(|(_, window)| window == &form)
+                .filter(|(_, window)| {
+                    crate::legs::is_spelled_by(form, hex_after_percent, |index| window[index])
+                })
                 .map(|(start, _)| (start, start + form.len())),
         );
     }
@@ -298,7 +282,8 @@ pub(crate) fn mask_in_bytes<'a>(
     let mut written = 0;
     let mut covered = covered.into_iter().peekable();
     while let Some((start, mut end)) = covered.next() {
-        // Overlapping ranges merge under one marker; touching ones keep a marker each.
+        // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the body
+        // scrub writes them.
         while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
             end = end.max(next_end);
         }
@@ -644,7 +629,7 @@ mod tests {
             ("clean", &["secret", ""][..], None),
         ] {
             assert_eq!(
-                mask_in_str(value, forms.iter().copied()).as_deref(),
+                mask_in_str(value, forms.iter().map(|form| (*form, 0))).as_deref(),
                 expected,
                 "{value} {forms:?}"
             );

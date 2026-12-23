@@ -94,13 +94,23 @@ replaces a short or common password wherever it appears in a response. On any ot
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
 With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
-with the hex digits in uppercase or in lowercase, and with a space written as `%20` or as `+`,
 because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
-`.`, and `~`. It does not match a credential that a server encodes in only some places, encodes
-twice, writes with uppercase and lowercase hex digits mixed in one value, or encodes with a
-different set of bytes left as they are. For example, Java's `URLEncoder` writes `~` as `%7E` and
-leaves `*` as it is, and JavaScript's `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as
-they are.
+`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, a space matches as
+`%20` or as `+`, and the form matches when it is encoded once more (`%2B` as `%252B`), as a server
+writes it when it puts the URL it received inside another URL. A credential made only of letters,
+digits, `-`, `_`, `.`, and `~` has no encoded form, so nothing changes for it. For any other, a
+streamed response is held back by up to five times the credential's length, instead of its
+length, until more bytes arrive or the response ends.
+
+These are selected spellings, not every one a server can write. The gateway does not match a
+credential that a server:
+
+- encodes in only some places, or with a different set of bytes left as they are. For example,
+  Java's `URLEncoder` writes `~` as `%7E` and leaves `*` as it is, and JavaScript's
+  `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
+- encodes three or more times, or encodes once more after writing a space as `+`.
+- decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
+  `&amp;`). This applies to every placement.
 
 ## Several credentials on one route
 
