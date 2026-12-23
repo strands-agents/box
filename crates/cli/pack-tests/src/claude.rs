@@ -297,6 +297,85 @@ fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
     }
 }
 
+/// Once the operator deletes the copy that an earlier run left, the next run no longer names it.
+#[test]
+fn a_claude_run_stops_naming_the_left_copy_once_it_is_deleted() {
+    let host = FakeHost::new();
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join(".claude/agents/db-analyst.md"),
+        SUBAGENT,
+    );
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/agents");
+    let mut named = Vec::new();
+    for (answer, force, delete) in [
+        ("true", false, false),
+        ("false", true, false),
+        ("false", true, true),
+    ] {
+        host.profile()
+            .with("claude")
+            .with("bedrock")
+            .option("claude.import-agents", answer)
+            .create()
+            .expect("a profile")
+            .write(force)
+            .expect("a write");
+        if delete {
+            std::fs::remove_dir_all(&copy).expect("delete the copy");
+        }
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .expect("a launch");
+        named.push(
+            launch
+                .not_copied()
+                .iter()
+                .any(|(source, _)| source == "~/.claude/agents"),
+        );
+    }
+    assert_eq!(named, [false, true, false]);
+}
+
+/// A turned-off row whose source names an input that holds no value copies nothing and names
+/// nothing, and the run goes on.
+#[test]
+fn a_claude_run_names_no_left_copy_for_a_turned_off_row_whose_source_does_not_resolve() {
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "team-agents",
+        "[inputs.team.dir]\ndescription = 'Team agents.'\ntype = 'string'\n\
+         from = 'env:TEAM_AGENTS_DIR_NOT_SET'\n\
+         [[storage.files]]\nsource = '${{ inputs.team.dir }}'\ntarget = 'config/team'\n\
+         optional = true\nsync = true\n\
+         when = { variable = 'inputs.claude.import-agents', equals = 'true' }\n",
+    );
+    let stale =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/team/a.md");
+    strands_box_cli_profile::fixtures::write(&stale, "kept");
+    strands_box_cli_profile::fixtures::write(
+        &storage_root(&host.home().join(".strands/box"), "claude").join("copies.json"),
+        "{\"version\":1,\"rows\":{\"agent/config/team\":{\"a.md\":{\"sha256\":\"0\",\"size\":4}}}}",
+    );
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .with("team-agents")
+        .option("claude.import-agents", "false")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    assert!(launch.not_copied().is_empty(), "{:?}", launch.not_copied());
+    assert!(stale.exists());
+}
+
 /// A row that copies to the same target while `claude.import-agents` is off keeps that copy
 /// current, so the run does not call it left behind.
 #[test]
