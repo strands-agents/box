@@ -655,6 +655,39 @@ pub struct Copied {
     pub synced: Vec<String>,
 }
 
+/// Each turned-off row of `storage` with a file that `record` names still in storage, as
+/// `(source, how to take it out)`.
+pub fn left_copies(storage: &Storage, record: &Record, home: &Path) -> Vec<(String, String)> {
+    storage
+        .turned_off
+        .iter()
+        .filter(|row| {
+            // Only a file that the record names counts: the agent may have written its own
+            // files to the same place.
+            record.row(&row.relative).is_some_and(|files| {
+                files.keys().any(|key| {
+                    let path = if key.is_empty() {
+                        row.target.clone()
+                    } else {
+                        row.target.join(key)
+                    };
+                    std::fs::symlink_metadata(path).is_ok()
+                })
+            })
+        })
+        .map(|row| {
+            (
+                tilde(home, &row.source),
+                format!(
+                    "this profile no longer copies it, and the copy an earlier run made stays \
+                     in the box: delete {} in the profile's storage to take it out",
+                    row.relative
+                ),
+            )
+        })
+        .collect()
+}
+
 /// Copy each `[[storage.files]]` row whose target storage lacks, building each copy in the run
 /// directory `run`, bring each `sync = true` copy up to date with the host, and apply each `set`
 /// row to a copy already in storage.
@@ -684,7 +717,7 @@ pub(crate) fn copy_files_waiting(
         ..Copied::default()
     };
     let not_copied = &mut copied.not_copied;
-    let syncs = storage.files.iter().any(|file| file.sync);
+    let syncs = storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty();
     let _lock = if syncs {
         Some(lock(&storage.root, wait)?)
     } else {
@@ -696,6 +729,7 @@ pub(crate) fn copy_files_waiting(
         Record::default()
     };
     let before = record.clone();
+    not_copied.extend(left_copies(storage, &record, home));
     for file in &storage.files {
         clear_tool_link(file, &storage.root)?;
     }
@@ -940,6 +974,7 @@ mod tests {
                 launcher_caches: Vec::new(),
                 files: vec![file.clone()],
                 skipped: Vec::new(),
+                turned_off: Vec::new(),
                 links: Vec::new(),
                 hooks: Vec::new(),
                 hook_scripts: Vec::new(),

@@ -14999,6 +14999,55 @@ fn link_rows_link_host_entries_into_a_tools_storage_and_leave_what_is_there() {
     );
 }
 
+/// Only the agent's own `sync = true` row that its `when` turns off reaches the copy step, which
+/// looks for a copy that an earlier run left.
+#[test]
+fn only_an_agents_synced_row_that_its_when_turns_off_reaches_the_copy_step() {
+    let scene = Scene::new();
+    let storage = |agent: &str, tool: &str| {
+        scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = ['/usr/bin/true']\n[storage]\ndirectories = ['rustup']\n\
+                 files = [{agent}]\n\
+                 [tool.fetch]\ncommand = ['/usr/bin/true']\n\
+                 storage.directories = ['rustup']\nstorage.files = [{tool}]"
+            )))
+            .expect("a profile")
+            .storage
+    };
+    let synced = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', sync = true, when = 'linux' }",
+        "",
+    );
+    assert_eq!(
+        synced.turned_off,
+        [crate::lang::TurnedOff {
+            source: scene.home().join(".rustup/notes"),
+            target: synced.root.join("agent/rustup/notes"),
+            relative: "agent/rustup/notes".into(),
+        }]
+    );
+    let copied_once = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', when = 'linux' }",
+        "",
+    );
+    assert!(
+        copied_once.turned_off.is_empty(),
+        "a row without `sync`: {:?}",
+        copied_once.turned_off
+    );
+    let tool = storage(
+        "",
+        "{ mode = 'copy', source = '~/.rustup/notes', target = 'rustup/notes', sync = true, \
+           when = 'linux' }",
+    );
+    assert!(
+        tool.turned_off.is_empty(),
+        "a tool's row: {:?}",
+        tool.turned_off
+    );
+}
+
 #[test]
 fn copy_rows_copy_host_files_into_a_tools_storage_and_the_agent_gets_no_grant() {
     let scene = Scene::new();

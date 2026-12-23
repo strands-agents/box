@@ -1508,11 +1508,16 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
         .map(|(path, reason)| (tilde(home, path), format!("not copied: {reason}")))
         .collect();
     let mut parts = Vec::new();
-    let record = if storage.files.iter().any(|file| file.sync) {
+    let record = if storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty() {
         storage_sync::load(&storage.root)?
     } else {
         storage_sync::Record::default()
     };
+    links.extend(
+        storage_sync::left_copies(storage, &record, home)
+            .into_iter()
+            .map(|(path, reason)| (path, format!("not copied: {reason}"))),
+    );
     for file in &storage.files {
         if file.sync && std::fs::symlink_metadata(&file.target).is_ok() {
             let update = storage_sync::update(

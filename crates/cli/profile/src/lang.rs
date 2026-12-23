@@ -4107,6 +4107,9 @@ pub struct Storage {
     pub files: Vec<StorageFile>,
     /// Each host import omitted because its environment-derived root is unsafe.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
+    /// whose target no other row copies to.
+    pub turned_off: Vec<TurnedOff>,
     /// Each link that a `mode = "link"` or `"link-children"` row of a tool's `[[storage.files]]`
     /// puts in its storage.
     pub links: Vec<StorageLink>,
@@ -4116,6 +4119,18 @@ pub struct Storage {
     /// to read.
     pub hook_scripts: Vec<PathBuf>,
     pub refusals: Refusals,
+}
+
+/// One `sync = true` row of `[[storage.files]]` that its `when` turns off, whose earlier copy
+/// stays in storage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnedOff {
+    /// The host path that the row copies when it is on.
+    pub source: PathBuf,
+    /// Where the copy is in storage.
+    pub target: PathBuf,
+    /// The target relative to the storage root, which the record of copies names.
+    pub relative: String,
 }
 
 /// One `[[storage.hooks]]` row, resolved.
@@ -4284,6 +4299,8 @@ struct Resolver<'a, S> {
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Each turned-off row that [`Storage::turned_off`] holds.
+    turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
     entries: Vec<(String, String, PathBuf)>,
     /// The process and list of the filesystem list that the walk is in.
@@ -4414,6 +4431,7 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
         grants: Vec::new(),
@@ -4488,6 +4506,7 @@ pub(crate) fn expand(
         launcher_caches: Vec::new(),
         files,
         skipped: resolver.skipped.into_values().collect(),
+        turned_off: resolver.turned_off,
         links,
         hooks,
         hook_scripts: Vec::new(),
@@ -5454,8 +5473,7 @@ impl<S: Sources> Resolver<'_, S> {
     ) -> Result<Vec<StorageFile>, String> {
         let mut files: Vec<StorageFile> = Vec::new();
         let mut gates: Vec<Option<String>> = Vec::new();
-        let mut stale: Vec<(PathBuf, PathBuf, String)> = Vec::new();
-        let mut copied: Option<crate::storage_sync::Record> = None;
+        let mut stale: Vec<TurnedOff> = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let at = match tool {
                 None => format!("storage.files[{index}]"),
@@ -5519,39 +5537,19 @@ impl<S: Sources> Resolver<'_, S> {
                 && !self.when(when, &format!("{at} when"))?
             {
                 // A synced copy that an earlier run made stays in storage when its row turns
-                // off, so say where it is. Only a file that box's record of copies names counts:
-                // the agent may have written its own files to the same place.
+                // off. The copy step gets the row and checks it against its record of copies.
                 if tool.is_none()
                     && row.get("sync") == Some(&toml::Value::Boolean(true))
                     && let Some(source) = row.get("source").and_then(toml::Value::as_str)
                     && let Some(relative) = row.get("target").and_then(toml::Value::as_str)
-                    && let Ok((target, shown)) = self.target_in(relative, &at, None)
-                    && copied
-                        .get_or_insert_with(|| {
-                            crate::storage_sync::load(self.inputs.storage).unwrap_or_default()
-                        })
-                        .row(&shown)
-                        .is_some_and(|files| {
-                            files.keys().any(|key| {
-                                let path = if key.is_empty() {
-                                    target.clone()
-                                } else {
-                                    target.join(key)
-                                };
-                                std::fs::symlink_metadata(path).is_ok()
-                            })
-                        })
+                    && let Ok((target, relative)) = self.target_in(relative, &at, None)
                     && let Ok(source) = self.substitute(source, &format!("{at} source"), true)
                 {
-                    stale.push((
+                    stale.push(TurnedOff {
+                        source: crate::host::expand_home(self.inputs.home, Path::new(&source)),
                         target,
-                        PathBuf::from(source),
-                        format!(
-                            "this profile no longer copies it, and the copy an earlier run made \
-                             stays in the box: delete {shown} in the profile's storage to take \
-                             it out"
-                        ),
-                    ));
+                        relative,
+                    });
                 }
                 continue;
             }
@@ -5649,9 +5647,11 @@ impl<S: Sources> Resolver<'_, S> {
         }
         // Another row that copies to the same target, such as the row with the opposite `when`,
         // keeps it current.
-        for (target, source, reason) in stale {
-            if !files.iter().any(|file| file.target == target) {
-                self.skipped.insert(target, (source, reason));
+        for row in stale {
+            if !files.iter().any(|file| file.target == row.target)
+                && !self.turned_off.iter().any(|other| other.target == row.target)
+            {
+                self.turned_off.push(row);
             }
         }
         Ok(files)
