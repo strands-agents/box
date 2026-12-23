@@ -18,6 +18,11 @@ plain text ([git-credential-store](https://git-scm.com/docs/git-credential-store
 - `~/.git-credentials`
 - `git/credentials` in `XDG_CONFIG_HOME`, or in `~/.config`
 
+It also refuses git's two user settings files, `~/.gitconfig` and `git/config` in
+`XDG_CONFIG_HOME` or in `~/.config`, because a header or a URL with a password can be set there
+([git's settings files](https://git-scm.com/docs/git-config#FILES)). If `~/.gitconfig` is a link
+to a file in your project, the agent can't read or change that file either.
+
 A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
 when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
 any listed file in that folder is absent, which is the usual case. When every one of them exists,

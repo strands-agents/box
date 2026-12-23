@@ -16,4 +16,8 @@ deny = [
     # (https://git-scm.com/docs/git-credential-store#FILES).
     { path = "${{ home }}/.git-credentials", optional = true },
     { path = "${{ inputs.xdg.config_home }}/git/credentials", optional = true },
+    # git's two user settings files. `http.extraHeader`, or a URL with a password in it, holds a
+    # login when someone sets it here (https://git-scm.com/docs/git-config#FILES).
+    { path = "${{ home }}/.gitconfig", optional = true },
+    { path = "${{ inputs.xdg.config_home }}/git/config", optional = true },
 ]

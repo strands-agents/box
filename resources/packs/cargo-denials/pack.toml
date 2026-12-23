@@ -17,4 +17,13 @@ deny = [
     # (https://doc.rust-lang.org/cargo/reference/config.html#credentials).
     { path = "${{ inputs.rust.cargo_home }}/credentials.toml", optional = true },
     { path = "${{ inputs.rust.cargo_home }}/credentials", optional = true },
+    # cargo's user settings file, under both names cargo reads. Its `registry.token` and
+    # `registries.<name>.token` keys hold a login when someone sets them here
+    # (https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure).
+    { path = "${{ inputs.rust.cargo_home }}/config.toml", optional = true },
+    { path = "${{ inputs.rust.cargo_home }}/config", optional = true },
+    # cargo also reads ~/.cargo's settings file when it looks in each folder above the project,
+    # wherever CARGO_HOME is.
+    { path = "${{ home }}/.cargo/config.toml", optional = true },
+    { path = "${{ home }}/.cargo/config", optional = true },
 ]

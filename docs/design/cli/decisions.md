@@ -568,6 +568,10 @@ pack extends a support pack that lists them in `[agent.filesystem] deny`, so eac
 uses the tool refuses them to the agent, and a run stops on an agent grant over a folder that
 holds one, as for any optional `deny` entry.
 `@box/cargo` extends `@box/cargo-denials`, and a community pack does the same for its own tool.
+A pack lists two kinds of file: one where the tool saves a login or reads one from, and a settings
+file in the user's home where the tool's documentation gives a setting that can hold a login. The
+tool's documentation is the source for each entry, so a path is in the list or out of it by that
+rule.
 `box` and Box Core keep no list of every program's private files. A grant that the operator adds
 in a profile is checked against Box Core's own list and the `deny` entries of the packs in use,
 and beyond those the operator answers for it.

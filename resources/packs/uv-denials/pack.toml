@@ -10,9 +10,21 @@ description = "The folder that holds each program's data folder: XDG_DATA_HOME, 
 from = "env:XDG_DATA_HOME"
 default = "${{ home }}/.local/share"
 
+[inputs.xdg.config_home]
+description = "The folder that holds each program's settings folder: XDG_CONFIG_HOME, or ~/.config."
+from = "env:XDG_CONFIG_HOME"
+default = "${{ home }}/.config"
+
 [agent.filesystem]
 deny = [
     # Where `uv auth login` keeps each login as plain text
     # (https://docs.astral.sh/uv/concepts/authentication/http/#the-uv-credentials-store).
     { path = "${{ inputs.xdg.data_home }}/uv/credentials/credentials.toml", optional = true },
+    # uv's user settings file. An index URL in it can carry a user name and password
+    # (https://docs.astral.sh/uv/concepts/configuration-files/,
+    # https://docs.astral.sh/uv/concepts/authentication/http/).
+    { path = "${{ inputs.xdg.config_home }}/uv/uv.toml", optional = true },
+    # uv reads each host's login from this file
+    # (https://docs.astral.sh/uv/concepts/authentication/http/#netrc-files).
+    { path = "${{ home }}/.netrc", optional = true },
 ]

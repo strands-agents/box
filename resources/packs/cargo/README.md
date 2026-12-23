@@ -25,6 +25,10 @@ The pack brings `@box/cargo-denials` with it, which refuses the agent cargo's lo
 - `~/.cargo/credentials.toml`
 - `~/.cargo/credentials`
 
+It also refuses cargo's user settings file, `~/.cargo/config.toml` or `~/.cargo/config`, because a
+registry token can be set there
+([cargo's settings files](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)).
+
 A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
 when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
 any listed file in that folder is absent, which is the usual case. When every one of them exists,
