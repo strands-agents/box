@@ -207,12 +207,9 @@ impl ResponseRedactor {
         Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form")
     }
 
-    /// One scrubber that scans every one of the non-empty `forms` together.
+    /// One scrubber that scans every one of `forms` together. None is empty: a credential is
+    /// never empty, and neither is an encoding of it.
     fn joint(forms: Vec<Spelling>) -> Self {
-        let forms: Vec<_> = forms
-            .into_iter()
-            .filter(|form| !form.text.is_empty())
-            .collect();
         Self {
             secret: Zeroizing::new(String::new()),
             fallback: Zeroizing::new(Vec::new()),
@@ -770,9 +767,60 @@ mod tests {
         ] {
             assert_query_param_scrub("q+s/x y", body, "next=%2Fcb%3Fapi_key%3D[REDACTED] end");
         }
+        // Two copies of one spelling that share a byte.
+        assert_query_param_scrub("a a", "x a+a+a y", "x [REDACTED] y");
+        assert_query_param_scrub("a/a", "x a%2fa%2Fa y", "x [REDACTED] y");
         // Overlapping the once-encoded spelling, and next to it.
         assert_query_param_scrub("a/a", "a%2Fa%252fa end", "[REDACTED] end");
         assert_query_param_scrub("a/a", "a%2Fa a%252Fa end", "[REDACTED] [REDACTED] end");
+    }
+
+    /// A `QueryParam` secret made only of unreserved bytes has no encoded spelling, so its
+    /// scrubber releases each chunk exactly as another placement's does.
+    #[test]
+    fn a_query_param_secret_of_unreserved_bytes_is_scrubbed_as_a_header_secret_is() {
+        let value = "plain-key_1.2~3";
+        let mut query =
+            ResponseRedactor::new(&secret(value), &InjectMode::query_param("api_key").unwrap());
+        let mut header = ResponseRedactor::new(&secret(value), &bearer());
+        let chunks: &[&[u8]] = &[
+            b"key plain-k",
+            b"ey_1.2",
+            b"~",
+            b"3 and plain-key_1.2~",
+            b"4",
+        ];
+        for chunk in chunks {
+            assert_eq!(query.push(chunk), header.push(chunk));
+        }
+        assert_eq!(query.finish(), header.finish());
+    }
+
+    /// A `QueryParam` scrubber that holds bytes it has scanned is returned whole for a success
+    /// status, so the scrubbers after it keep their error-only forms.
+    #[test]
+    fn a_query_param_scrubber_that_has_scanned_bytes_keeps_the_forms_after_it() {
+        let build = || {
+            ResponseRedactor::new(
+                &secret("a b/c"),
+                &InjectMode::query_param("api_key").unwrap(),
+            )
+            .followed_by(ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap())
+        };
+        // Unused, a success status drops the error-only form.
+        let unused = build().for_status(200).unwrap();
+        assert_eq!(
+            scanned(unused, b"a%20b%2fc text hexed"),
+            b"[REDACTED] [REDACTED] hexed"
+        );
+        // These bytes are all held by the `QueryParam` scrubber, so no later one has seen any.
+        let mut used = build();
+        assert_eq!(used.push(b"a%2"), b"");
+        let used = used.for_status(200).unwrap();
+        assert_eq!(
+            scanned(used, b"0b%2fc text hexed"),
+            b"[REDACTED] [REDACTED] [REDACTED]"
+        );
     }
 
     /// The `QueryParam` scrubber holds a fixed tail as long as its longest spelling less one byte,
