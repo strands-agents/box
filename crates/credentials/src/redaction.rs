@@ -25,6 +25,9 @@ pub struct ResponseRedactor {
     joint: Option<Box<JointScan>>,
     /// The rotating token whose later reads this scrubber adds while a response streams.
     rotation: Option<Box<Rotation>>,
+    /// The rotating token this scrubber searches for a form of, so it is removed once that token
+    /// is no longer redacted.
+    token: Option<Arc<Secret>>,
 }
 
 /// A rotating token a scrubber follows, and the token generation it last covered.
@@ -218,7 +221,13 @@ impl ResponseRedactor {
     fn for_credentials(secrets: &[Arc<Secret>], inject: &InjectMode) -> Option<Self> {
         let nodes = secrets
             .iter()
-            .flat_map(|secret| Self::unlink(Self::new(secret, inject)))
+            .flat_map(|secret| {
+                let mut nodes = Self::unlink(Self::new(secret, inject));
+                for node in &mut nodes {
+                    node.token = Some(Arc::clone(secret));
+                }
+                nodes
+            })
             .collect();
         Self::link(nodes)
     }
@@ -235,6 +244,7 @@ impl ResponseRedactor {
             next: None,
             joint: Some(Box::new(JointScan::new(forms))),
             rotation: None,
+            token: None,
         }
     }
 
@@ -264,20 +274,47 @@ impl ResponseRedactor {
         Some(redactor)
     }
 
-    /// After the followed token was read again, scan for each token not yet scanned for, at the end
-    /// of the chain, so every byte any scrubber still holds passes through them.
-    fn follow_rotation(&mut self) {
+    /// After the followed token was read again, stop scanning for each token it no longer redacts
+    /// and scan for each new one at the end of the chain, returning the bytes the chain released.
+    ///
+    /// A removed scrubber's held bytes pass through the scrubbers after it, so every byte still
+    /// held is scanned for every token kept. This scrubber itself stays, whatever its token.
+    fn follow_rotation(&mut self) -> Vec<u8> {
         let Some(rotation) = self.rotation.as_mut() else {
-            return;
+            return Vec::new();
         };
         let generation = rotation.token.generation();
         if generation == rotation.generation {
-            return;
+            return Vec::new();
         }
         rotation.generation = generation;
         let inject = rotation.inject.clone();
+        let redacted = rotation.token.redactable();
+        let mut released = Vec::new();
+        // Later scrubbers hold earlier bytes, so the chain is walked from its end: each removed
+        // scrubber's bytes then reach the kept ones after it in stream order.
+        let mut kept: Option<Box<Self>> = None;
+        let fed = self.next.take().map(|rest| Self::unlink(*rest));
+        for mut node in fed.unwrap_or_default().into_iter().rev() {
+            let dropped = node.token.as_ref().is_some_and(|token| {
+                !redacted
+                    .iter()
+                    .any(|secret| secret.as_str() == token.as_str())
+            });
+            if !dropped {
+                node.next = kept;
+                kept = Some(Box::new(node));
+                continue;
+            }
+            let held = Zeroizing::new(node.finish());
+            match &mut kept {
+                Some(later) => released.extend(later.push(&held)),
+                None => released.extend_from_slice(&held),
+            }
+        }
+        self.next = kept;
         let mut added: Vec<Arc<Secret>> = Vec::new();
-        for secret in rotation.token.redactable() {
+        for secret in redacted {
             // Every scrubber of a credential searches for its literal form.
             let known = self.forms().any(|(known, _)| known == secret.as_str())
                 || added.iter().any(|known| known.as_str() == secret.as_str());
@@ -285,16 +322,16 @@ impl ResponseRedactor {
                 added.push(secret);
             }
         }
-        let Some(added) = Self::for_credentials(&added, &inject) else {
-            return;
-        };
-        let mut nodes = self
-            .next
-            .take()
-            .map(|rest| Self::unlink(*rest))
-            .unwrap_or_default();
-        nodes.extend(Self::unlink(added));
-        self.next = Self::link(nodes).map(Box::new);
+        if let Some(added) = Self::for_credentials(&added, &inject) {
+            let mut nodes = self
+                .next
+                .take()
+                .map(|rest| Self::unlink(*rest))
+                .unwrap_or_default();
+            nodes.extend(Self::unlink(added));
+            self.next = Self::link(nodes).map(Box::new);
+        }
+        released
     }
 
     /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
@@ -379,6 +416,7 @@ impl ResponseRedactor {
             next,
             joint: None,
             rotation: None,
+            token: None,
         }
     }
 
@@ -414,7 +452,16 @@ impl ResponseRedactor {
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        self.follow_rotation();
+        let mut output = self.follow_rotation();
+        if output.is_empty() {
+            return self.scan(chunk);
+        }
+        output.extend(self.scan(chunk));
+        output
+    }
+
+    /// Scan `chunk` for this scrubber's forms and pass what it releases to the scrubbers it feeds.
+    fn scan(&mut self, chunk: &[u8]) -> Vec<u8> {
         if let Some(joint) = &mut self.joint {
             let output = joint.push(chunk);
             return match &mut self.next {
@@ -457,7 +504,7 @@ impl ResponseRedactor {
 
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
     pub fn finish(mut self) -> Vec<u8> {
-        self.follow_rotation();
+        let mut released = self.follow_rotation();
         let output = match &mut self.joint {
             Some(joint) => joint.finish(),
             None => {
@@ -469,12 +516,12 @@ impl ResponseRedactor {
         };
         match self.next {
             Some(mut next) => {
-                let mut scanned = next.push(&Zeroizing::new(output));
-                scanned.extend(next.finish());
-                scanned
+                released.extend(next.push(&Zeroizing::new(output)));
+                released.extend(next.finish());
             }
-            None => output,
+            None => released.extend(output),
         }
+        released
     }
 }
 
