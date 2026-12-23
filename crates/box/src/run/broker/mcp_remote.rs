@@ -130,10 +130,11 @@ async fn discover(
     )))
 }
 
-/// The builder of the discovery client for `url`. The host is read as `reqwest` will dial it, so the check and the
-/// connection see one host. With a key (`keyed`), the client follows no redirect, reaches
-/// `host.box.internal` only at `127.0.0.1` and never through a proxy, as in a box, and refuses
-/// plain HTTP to any other host. With no key, it is the client discovery has always used.
+/// The builder of the discovery client for `url`. The host is read as `reqwest` will dial it, so
+/// the check and the connection see one host. With a key (`keyed`), the client follows no
+/// redirect, reaches `host.box.internal` only at `127.0.0.1` and never through a proxy, as in a
+/// box, and refuses plain HTTP to any other host. With no key, it is the client discovery has
+/// always used.
 fn client(url: &str, keyed: bool) -> io::Result<reqwest::ClientBuilder> {
     let parsed = reqwest::Url::parse(url).map_err(other)?;
     let mut builder = reqwest::Client::builder().timeout(DISCOVERY_TIMEOUT);
@@ -328,9 +329,9 @@ mod tests {
         })
     }
 
-    /// **A key reaches an HTTPS server on a custom port**: discovery with a key on
-    /// `https://<host>:<port>/mcp`, the URL a keyed destination off this machine gets, completes
-    /// over TLS, and each request carries the key.
+    /// **A key reaches an HTTPS server on a custom port**: a keyed destination `<host>:<port>` off
+    /// this machine is reached at `https://<host>:<port>/mcp`, discovery completes over TLS, and
+    /// each request carries the key.
     #[cfg(feature = "test-support")]
     #[test]
     fn a_keyed_https_server_on_a_custom_port_is_discovered() {
@@ -396,7 +397,9 @@ mod tests {
             }
         });
 
-        let url = format!("https://{name}:{}/mcp", address.port());
+        let url =
+            crate::record::config::remote_mcp_url(&format!("{name}:{}", address.port()), true);
+        assert_eq!(url, format!("https://{name}:{}/mcp", address.port()));
         let client = client(&url, true)
             .expect("a key may go over HTTPS on any port")
             .tls_built_in_root_certs(false)

@@ -272,7 +272,7 @@ fn remote_mcp_entries(servers: Vec<mcp::HttpMcp>) -> BTreeMap<String, EgressEntr
 /// is not loopback is HTTPS on every port, as `box run` carries a credential only over TLS there;
 /// on a loopback host it keeps plain HTTP, and discovery sends the credential only to
 /// `host.box.internal`. `/mcp` is the de-facto endpoint for these servers.
-fn remote_mcp_url(destination: &str, keyed: bool) -> String {
+pub(crate) fn remote_mcp_url(destination: &str, keyed: bool) -> String {
     let after_scheme = destination
         .split_once("://")
         .map_or(destination, |(_, rest)| rest);
