@@ -561,6 +561,27 @@ mod tests {
     }
 
     #[test]
+    fn a_request_keeps_its_content_type_and_content_range_when_connection_names_them() {
+        let head = b"PUT /x HTTP/1.1\r\nHost: h\r\nConnection: close, Content-Type, content-range, X-Hop\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-1/2\r\nX-Hop: 1\r\nContent-Length: 2\r\n\r\n";
+        let parsed = block_on(read_request(
+            head,
+            Full::new(Bytes::from_static(b"ok")),
+            1024,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.headers.iter().collect::<Vec<_>>(),
+            [
+                ("Host", "h"),
+                ("Content-Type", "text/plain"),
+                ("Content-Range", "bytes 0-1/2"),
+                ("Content-Length", "2")
+            ]
+        );
+    }
+
+    #[test]
     fn nonempty_chunked_trailers_are_rejected() {
         let body = Full::new(Bytes::from_static(b"ok")).with_trailers(async {
             let mut trailers = hyper::HeaderMap::new();
