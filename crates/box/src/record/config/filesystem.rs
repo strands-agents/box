@@ -466,8 +466,8 @@ pub(crate) fn require_judged_identities(
     Ok(())
 }
 
-/// Refuse a read entry whose path passes through a symbolic link that a process of `tables` can
-/// change, because the link can then lead the entry to another file at the next start.
+/// Refuse a read entry whose path passes through a symbolic link in a folder that a `write` entry of
+/// `tables` covers, because the link can then lead the entry to another file at the next start.
 pub(crate) fn require_read_links_out_of_write_reach(
     tables: &BTreeMap<String, DirectReach>,
 ) -> Result<(), ConfigError> {
@@ -490,9 +490,9 @@ pub(crate) fn require_read_links_out_of_write_reach(
                 });
                 if let Some((writer, write)) = writer {
                     return Err(refused(format!(
-                        "its path passes through {}, a symbolic link that `{writer}` can change \
-                         through its `write` entry {:?}, so a later start can find another file \
-                         there. Name the file you intend by a path with no symbolic link. Check \
+                        "its path passes through {}, a symbolic link in a folder that the \
+                         `{writer}` `write` entry {:?} covers, so a later start can find another \
+                         file there. Name the file you intend by a path with no symbolic link. Check \
                          that file first, because this box can have changed the link. A program \
                          can still open it by the link's name when `read` also covers the folder \
                          of the link. If that folder holds the file, the `read` entry for the \
@@ -1821,7 +1821,7 @@ mod tests {
                         "`[tool.show]`".to_string(),
                         format!("{:?}", text(&home.join(entry))),
                         format!("through {},", text(&home.join(link))),
-                        format!("`{writer}` can change through its `write` entry \"~/notes\""),
+                        format!("in a folder that the `{writer}` `write` entry \"~/notes\" covers"),
                         "by a path with no symbolic link".to_string(),
                         "`read` entry for the folder is enough".to_string(),
                     ] {
@@ -1838,7 +1838,10 @@ mod tests {
         );
         symlink("../notes/api.md", home.join("scratch/api.md")).expect("a link out of the folder");
         let refusal = link_refusal(&fixture, &[("[agent]", own)]).expect("its own write entry");
-        assert!(refusal.contains("`[agent]` can change"), "{refusal}");
+        assert!(
+            refusal.contains("in a folder that the `[agent]` `write` entry"),
+            "{refusal}"
+        );
     }
 
     /// **A link that no process can change still names a read entry.**
@@ -1908,7 +1911,10 @@ mod tests {
             ],
         )
         .expect("the second process can change the link");
-        assert!(refusal.contains("`[tool.write]` can change"), "{refusal}");
+        assert!(
+            refusal.contains("in a folder that the `[tool.write]` `write` entry"),
+            "{refusal}"
+        );
     }
 
     /// **`write` no longer implies `read`**, so naming one path in both is how read-write is stated,

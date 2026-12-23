@@ -683,7 +683,7 @@ fn a_later_run_refuses_a_read_entry_that_became_a_link_in_the_writable_workspace
             "`[tool.show]` filesystem entry",
             &entry.display().to_string(),
             &format!("passes through {}, a symbolic link", name.display()),
-            "`[agent]` can change",
+            "in a folder that the `[agent]` `write` entry",
         ] {
             assert!(refusal.contains(part), "{case}: {part}: {refusal}");
         }
