@@ -362,11 +362,13 @@ mod tests {
                 ("/lib64", Operation::Read, Scope::Root),
                 ("/usr/lib", Operation::Read, Scope::Root),
                 ("/usr/lib64", Operation::Read, Scope::Root),
-                ("/etc/ssl", Operation::Read, Scope::Root),
+                ("/etc/ssl/certs", Operation::Read, Scope::Root),
                 ("/dev/urandom", Operation::Read, Scope::File),
                 ("/dev/random", Operation::Read, Scope::File),
                 ("/dev/zero", Operation::Read, Scope::File),
                 ("/etc/ld.so.cache", Operation::Read, Scope::File),
+                ("/etc/ssl/cert.pem", Operation::Read, Scope::File),
+                ("/etc/ssl/openssl.cnf", Operation::Read, Scope::File),
             ],
         );
 
@@ -387,6 +389,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             "the leaf set changed"
         );
+    }
+
+    /// **On Linux, a tool reads the certificate paths under `/etc/ssl` and not the folder**, so
+    /// another entry a distribution keeps there stays out of a tool's view.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_linux_leaf_set_reads_certificate_paths_and_not_all_of_etc_ssl() {
+        let certificates = Path::new("/etc/ssl/certs");
+        for (path, operation, scope) in os_paths().leaf.cells() {
+            assert!(
+                !(scope == Scope::Root && certificates.starts_with(&path) && path != certificates),
+                "{} is a {operation:?} tree that holds more than certificates",
+                path.display()
+            );
+        }
     }
 
     /// **The two sets are disjoint**, so the union is each stated once and no path is in both sets.

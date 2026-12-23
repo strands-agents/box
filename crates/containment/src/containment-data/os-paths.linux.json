@@ -9,8 +9,15 @@
     "metadata_dir": ["/etc", "/var"]
   },
   "leaf": {
-    "description": "What leaf containment needs in addition to agent containment: the loader's cache and library directories, and the entropy devices a runtime seeds from. A read root here is also a directory the loader maps code from, which a bind cannot make readable without letting code run there, so the startup disclosure says so on each of those lines.",
-    "read_root": ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ssl"],
-    "read_file": ["/dev/urandom", "/dev/random", "/dev/zero", "/etc/ld.so.cache"]
+    "description": "What leaf containment needs in addition to agent containment: the loader's cache and library directories, the certificate directory and the two files a TLS client reads under /etc/ssl, and the entropy devices a runtime seeds from. /etc/ssl itself is not a read root, because a distribution keeps more there than certificates, so a tool that reads another file there states it. A read root here is also a directory the loader maps code from, which a bind cannot make readable without letting code run there, so the startup disclosure says so on each of those lines.",
+    "read_root": ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/etc/ssl/certs"],
+    "read_file": [
+      "/dev/urandom",
+      "/dev/random",
+      "/dev/zero",
+      "/etc/ld.so.cache",
+      "/etc/ssl/cert.pem",
+      "/etc/ssl/openssl.cnf"
+    ]
   }
 }

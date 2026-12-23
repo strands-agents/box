@@ -210,8 +210,9 @@ the alternative of running a native interpreter with a readable script argument.
 Box adds the system paths a process needs to start. It uses an agent set and a toolchain set. The
 agent set contains the null device, time zone data, and system libraries. The toolchain set adds
 what a compiler or version control tool reads, such as locale data, linker caches, and the
-certificate authority bundle. The agent gets only the agent set, and a tool or a local MCP server
-gets both. See [the runtime minimum is two
+certificate authority bundle. On Linux, the toolchain set names the certificate directory and two
+files under `/etc/ssl` and not the folder, so a tool reads no other entry a distribution keeps
+there. The agent gets only the agent set, and a tool or a local MCP server gets both. See [the runtime minimum is two
 sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). A path the
 surrounding OS does not have is left out. Each platform's paths are listed in
 [`os-paths.macos.json`](../../crates/containment/src/containment-data/os-paths.macos.json) and
