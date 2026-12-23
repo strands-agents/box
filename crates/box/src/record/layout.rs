@@ -11,7 +11,6 @@
 //! serving N boxes; with the `run` process owning its box, every path a box needs is under that
 //! box's root, and the lock proving who owns it is one of them.
 
-use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -166,7 +165,7 @@ pub(crate) struct BoxRoot {
     name: String,
 
     /// The opened directory identity that keeps the caller-selected root pinned.
-    root_handle: Option<Arc<std::fs::File>>,
+    root_handle: Arc<std::fs::File>,
 
     /// The opened directory identity that keeps private state pinned.
     private_handle: Option<Arc<std::fs::File>>,
@@ -251,7 +250,7 @@ impl BoxRoot {
             root,
             operator_home: canonical(&operator_home_directory()?),
             name: name.to_string(),
-            root_handle: Some(root_handle),
+            root_handle,
             private_handle: Some(private_handle),
             first_use_private: None,
             configured: false,
@@ -394,7 +393,7 @@ impl BoxRoot {
             root,
             operator_home: canonical(&operator_home_directory()?),
             name: identity,
-            root_handle: Some(handle),
+            root_handle: handle,
             private_handle,
             first_use_private,
             configured,
@@ -446,13 +445,7 @@ impl BoxRoot {
 
     fn create_first_use_private(&self) -> Result<FirstUsePrivate, BoxError> {
         self.verify_identity()?;
-        let root = self
-            .root_handle
-            .as_deref()
-            .ok_or_else(|| LayoutError::UnsafeDirectory {
-                path: self.root.clone(),
-                reason: "the caller-owned directory is not open".to_string(),
-            })?;
+        let root = self.root_handle.as_ref();
         if !first_use_contents(root, &self.root, false)? {
             return Err(LayoutError::UnsafeDirectory {
                 path: self.root.clone(),
@@ -489,20 +482,8 @@ impl BoxRoot {
         if self.configured {
             return self.match_supplied_identity(supplied);
         }
-        if self.root_handle.is_some() {
-            if self.name.is_empty() {
-                self.name = first_use_identity(supplied)?;
-            }
-            self.match_supplied_identity(supplied)?;
-            return self.verify_identity();
-        }
-        let path = self.record();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => self.name = Record::parse(&text, &path)?.box_id,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.name = first_use_identity(supplied)?;
-            }
-            Err(source) => return Err(ConfigError::Read { path, source }.into()),
+        if self.name.is_empty() {
+            self.name = first_use_identity(supplied)?;
         }
         self.match_supplied_identity(supplied)?;
         self.verify_identity()
@@ -627,20 +608,13 @@ impl BoxRoot {
         self.verify_identity()?;
         let path = self.trust_directory().join(TRUST_CERTIFICATE_FILE);
         self.remove_file(&path)?;
-        let file = match self.identity_anchor(&path)? {
-            Some((anchor, relative)) => open_relative_with_mode(
-                anchor,
-                relative,
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600,
-            ),
-            None => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path),
-        }
+        let (anchor, relative) = self.identity_anchor(&path)?;
+        let file = open_relative_with_mode(
+            anchor,
+            relative,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
         .map_err(|source| LayoutError::Create {
             path: path.clone(),
             source,
@@ -676,19 +650,13 @@ impl BoxRoot {
     pub(crate) fn open_telemetry_file(&self) -> Result<std::fs::File, BoxError> {
         self.verify_identity()?;
         let path = self.telemetry_file();
-        let file = match self.identity_anchor(&path)? {
-            Some((anchor, relative)) => open_relative_with_mode(
-                anchor,
-                relative,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-                0o600,
-            ),
-            None => OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path),
-        }
+        let (anchor, relative) = self.identity_anchor(&path)?;
+        let file = open_relative_with_mode(
+            anchor,
+            relative,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+            0o600,
+        )
         .map_err(|source| LayoutError::Create {
             path: path.clone(),
             source,
@@ -961,12 +929,8 @@ impl BoxRoot {
                 source,
             })
         };
-        let (source_anchor, source_relative) = self
-            .identity_anchor(source)?
-            .ok_or_else(|| create(std::io::Error::other("the root has no retained identity")))?;
-        let (destination_anchor, destination_relative) = self
-            .identity_anchor(destination)?
-            .ok_or_else(|| create(std::io::Error::other("the root has no retained identity")))?;
+        let (source_anchor, source_relative) = self.identity_anchor(source)?;
+        let (destination_anchor, destination_relative) = self.identity_anchor(destination)?;
         link_relative_file(
             source_anchor,
             source_relative,
@@ -995,17 +959,8 @@ impl BoxRoot {
         let name = destination
             .file_name()
             .ok_or_else(|| create(std::io::Error::other("the destination has no file name")))?;
-        let parent = match self.identity_anchor(destination)? {
-            Some((anchor, relative)) => open_relative_parent(anchor, relative)
-                .map(|(parent, _)| parent)
-                .map_err(create)?,
-            None => {
-                let directory = destination.parent().ok_or_else(|| {
-                    create(std::io::Error::other("the destination has no parent"))
-                })?;
-                open_without_following(directory).map_err(create)?
-            }
-        };
+        let (anchor, relative) = self.identity_anchor(destination)?;
+        let (parent, _) = open_relative_parent(anchor, relative).map_err(create)?;
         place_private_image(&parent, name, source, mode).map_err(create)?;
         self.verify_identity()
     }
@@ -1032,9 +987,7 @@ impl BoxRoot {
     }
 
     fn create_directory_on_identity(&self, path: &Path) -> Result<(), BoxError> {
-        let Some((anchor, relative)) = self.identity_anchor(path)? else {
-            return create_private_directory(path);
-        };
+        let (anchor, relative) = self.identity_anchor(path)?;
         ensure_relative_directory(anchor, relative, path)?;
         Ok(())
     }
@@ -1044,9 +997,7 @@ impl BoxRoot {
         path: &Path,
         flags: libc::c_int,
     ) -> std::io::Result<std::fs::File> {
-        let Some((anchor, relative)) = self.identity_anchor(path).map_err(box_error_as_io)? else {
-            return OpenOptions::new().read(true).open(path);
-        };
+        let (anchor, relative) = self.identity_anchor(path).map_err(box_error_as_io)?;
         open_relative(anchor, relative, flags)
     }
 
@@ -1056,20 +1007,13 @@ impl BoxRoot {
         create: bool,
     ) -> Result<Option<std::fs::File>, BoxError> {
         self.verify_identity()?;
-        let opened = match self.identity_anchor(path)? {
-            Some((anchor, relative)) => open_relative_with_mode(
-                anchor,
-                relative,
-                libc::O_RDWR | if create { libc::O_CREAT } else { 0 },
-                0o600,
-            ),
-            None => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(create)
-                .truncate(false)
-                .open(path),
-        };
+        let (anchor, relative) = self.identity_anchor(path)?;
+        let opened = open_relative_with_mode(
+            anchor,
+            relative,
+            libc::O_RDWR | if create { libc::O_CREAT } else { 0 },
+            0o600,
+        );
         let file = match opened {
             Ok(file) => file,
             Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
@@ -1108,10 +1052,7 @@ impl BoxRoot {
     fn identity_anchor<'a>(
         &'a self,
         path: &'a Path,
-    ) -> Result<Option<(&'a std::fs::File, &'a Path)>, BoxError> {
-        let Some(root) = self.root_handle.as_deref() else {
-            return Ok(None);
-        };
+    ) -> Result<(&'a std::fs::File, &'a Path), BoxError> {
         let relative = path
             .strip_prefix(&self.root)
             .map_err(|_| LayoutError::NotADirectory {
@@ -1129,9 +1070,9 @@ impl BoxRoot {
         if let Some(private) = self.private_handle.as_deref()
             && let Ok(private_relative) = relative.strip_prefix(PRIVATE_DIRECTORY)
         {
-            return Ok(Some((private, private_relative)));
+            return Ok((private, private_relative));
         }
-        Ok(Some((root, relative)))
+        Ok((&self.root_handle, relative))
     }
 
     /// Read one UTF-8 file below this root from the opened directory identity.
@@ -1174,11 +1115,8 @@ impl BoxRoot {
     /// Remove one file below this root from the opened directory identity.
     pub(crate) fn remove_file(&self, path: &Path) -> Result<(), BoxError> {
         self.verify_identity()?;
-        let result = match self.identity_anchor(path)? {
-            Some((anchor, relative)) => remove_relative_file(anchor, relative),
-            None => std::fs::remove_file(path),
-        };
-        let result = match result {
+        let (anchor, relative) = self.identity_anchor(path)?;
+        let result = match remove_relative_file(anchor, relative) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(source) => Err(LayoutError::Remove {
@@ -1285,17 +1223,15 @@ impl BoxRoot {
         persistence: Persistence,
     ) -> Result<std::fs::File, BoxError> {
         self.verify_identity()?;
-        let opened = match self.identity_anchor(path)? {
-            Some((anchor, relative)) => write_relative_opened_file(
-                anchor,
-                relative,
-                path,
-                contents.as_bytes(),
-                mode,
-                persistence,
-            )?,
-            None => write_private_opened_file(path, contents, mode, persistence)?,
-        };
+        let (anchor, relative) = self.identity_anchor(path)?;
+        let opened = write_relative_opened_file(
+            anchor,
+            relative,
+            path,
+            contents.as_bytes(),
+            mode,
+            persistence,
+        )?;
         self.verify_identity()?;
         Ok(opened)
     }
@@ -1358,9 +1294,7 @@ impl BoxRoot {
     }
 
     fn verify_identity(&self) -> Result<(), BoxError> {
-        let Some(handle) = &self.root_handle else {
-            return Ok(());
-        };
+        let handle = &self.root_handle;
         let opened = handle
             .metadata()
             .map_err(|source| LayoutError::ReadDirectory {
@@ -1426,58 +1360,6 @@ fn open_directory_without_following(path: &Path) -> std::io::Result<std::fs::Fil
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-}
-
-fn write_private_opened_file(
-    path: &Path,
-    contents: &str,
-    mode: u32,
-    persistence: Persistence,
-) -> Result<std::fs::File, BoxError> {
-    let directory = path.parent().ok_or_else(|| LayoutError::NotADirectory {
-        path: path.to_path_buf(),
-    })?;
-    static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let (staging, mut file) = loop {
-        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let staging = directory.join(format!(
-            ".{}.{}.{sequence}.tmp",
-            path.file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .unwrap_or("record"),
-            std::process::id()
-        ));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&staging)
-        {
-            Ok(file) => break (staging, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(source) => {
-                return Err(LayoutError::Create {
-                    path: staging,
-                    source,
-                }
-                .into());
-            }
-        }
-    };
-    file.write_all(contents.as_bytes())
-        .and_then(|()| sync_for(&file, persistence))
-        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
-        .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
-        .map_err(|source| LayoutError::Create {
-            path: staging.clone(),
-            source,
-        })?;
-    std::fs::rename(staging, path).map_err(|source| LayoutError::Create {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(file)
 }
 
 fn box_error_as_io(error: BoxError) -> std::io::Error {
@@ -2105,14 +1987,7 @@ fn record_identity_mismatch(root: &Path, stored: &str, found: &str) -> BoxError 
 impl FirstUsePrivate {
     fn verify_before_record(&self, root: &BoxRoot) -> Result<(), BoxError> {
         self.verify_binding(root)?;
-        let root_handle =
-            root.root_handle
-                .as_deref()
-                .ok_or_else(|| LayoutError::UnsafeDirectory {
-                    path: root.root.clone(),
-                    reason: "the caller-owned directory is not open".to_string(),
-                })?;
-        if !first_use_contents(root_handle, &root.root, true)? {
+        if !first_use_contents(&root.root_handle, &root.root, true)? {
             return Err(LayoutError::UnsafeDirectory {
                 path: root.root.clone(),
                 reason: "its first-use contents changed before the record write".to_string(),
@@ -3419,6 +3294,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     fn valid_record(layout: &BoxRoot) -> String {
         valid_record_at(
