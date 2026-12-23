@@ -54,7 +54,11 @@ impl BoundSecret {
                 crate::legs::attach_secret(inject, acquired.as_str(), attachment);
                 // A token the vault replaced can still be valid at its issuer, so the scrubber
                 // covers it too, and any token read while this response streams.
-                return Ok(Some(ResponseRedactor::rotating(token, inject, Some(&acquired))));
+                return Ok(Some(ResponseRedactor::rotating(
+                    token,
+                    inject,
+                    Some(&acquired),
+                )));
             }
         };
         Ok(attach_fixed(secret, inject, attachment, paired))
