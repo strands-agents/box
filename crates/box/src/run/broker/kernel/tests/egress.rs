@@ -260,16 +260,16 @@ fn an_unreachable_gateway_is_named_by_step_and_category_alone() {
     }
 }
 
-/// A marked failure whose body carries hostile text, such as a token, an address, or terminal
-/// escapes, reaches the workload as the fixed template only.
+/// A marked failure whose body carries odd text, such as a token, an address, or terminal
+/// control sequences, reaches the workload as the fixed template only.
 #[test]
-fn a_hostile_failure_body_never_reaches_the_workload() {
-    let hostile = "\u{1b}[31mbox:caller-token 10.1.2.3:8443 \u{202e}evil.example";
+fn a_marked_failure_body_never_reaches_the_workload() {
+    let body = "\u{1b}[31mbox:caller-token 10.1.2.3:8443 \u{202e}other.example";
     for scheme in Scheme::BOTH {
         let (routing, _requests) = scheme.scripted(std::iter::repeat(response(
             "502 Bad Gateway",
             &[("x-strands-box-egress", "failed")],
-            hostile,
+            body,
         )));
 
         let (status, _stdout, stderr) = run(
@@ -281,7 +281,7 @@ fn a_hostile_failure_body_never_reaches_the_workload() {
         for needle in [
             "caller-token",
             "10.1.2.3",
-            "evil.example",
+            "other.example",
             "\u{1b}",
             "\u{202e}",
         ] {
