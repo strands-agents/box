@@ -77,7 +77,7 @@ impl ExchangeResponse {
         let requires_empty_body = credential::content_encoding(headers).is_some();
         let edits = header_edits(&redactors, headers);
         let mut scratch = Target::new("", 0);
-        for mutation in fold(vec![Ok(edits)])? {
+        for mutation in fold(vec![edits])? {
             mutation.apply(headers, &mut scratch);
         }
         Ok(ResponseControls {
@@ -88,9 +88,21 @@ impl ExchangeResponse {
 }
 
 /// One edit per header value that any of `redactors` finds a secret in, each masked against the
-/// original value so overlapping secrets of several credentials leave no fragment.
-fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Mutation> {
-    headers
+/// original value so overlapping secrets of several credentials leave no fragment, or a refusal
+/// when a header name holds a secret.
+fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Outcome {
+    // A name cannot carry the redaction marker, so a response that echoes a secret there is refused.
+    if headers
+        .iter()
+        .any(|(name, _)| ResponseRedactor::finds_in_header_name(redactors, name))
+    {
+        return Err(
+            "a response header name holds the attached credential, which cannot be masked in \
+             place; the response is refused"
+                .to_string(),
+        );
+    }
+    Ok(headers
         .iter()
         .filter_map(|(name, value)| {
             ResponseRedactor::redact_header_all(redactors, value).map(|value| Mutation::SetHeader {
@@ -98,7 +110,7 @@ fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Muta
                 value: Zeroizing::new(value),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
@@ -320,7 +332,7 @@ impl CapabilitySet {
         let outcomes = matching
             .into_iter()
             .map(|credential| credential.on_response(res, target).map(|()| Vec::new()))
-            .chain(std::iter::once(Ok(edits)))
+            .chain(std::iter::once(edits))
             .collect::<Vec<_>>();
         // Response edits only touch headers, so a throwaway target absorbs path and query edits.
         let mut scratch = Target::new("", 0);
@@ -904,6 +916,30 @@ mod tests {
             assert!(actual.starts_with("mutation collision:"), "{actual}");
             assert_eq!(headers, original);
             assert_eq!(baseline.headers, original);
+        }
+
+        /// A header name that holds a secret, in any letter case, refuses the response on both
+        /// paths and leaves the headers as they were.
+        #[test]
+        fn a_secret_in_a_header_name_is_refused_on_both_paths() {
+            let set = CapabilitySet::new(vec![
+                advisory_header_capability("api.example.com", "Abc123").0,
+            ]);
+            let target = Target::new("api.example.com", 443);
+            for name in ["Abc123", "x-abc123-echo", "ABC123"] {
+                let mut headers = HeaderMap::new();
+                headers.append(name, "1");
+                let original = headers.clone();
+                let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
+                let expected = set.apply_to_response(&mut baseline, &target).unwrap_err();
+                let actual = overlapping_response(&set, &target)
+                    .controls(200, &mut headers)
+                    .unwrap_err();
+                assert_eq!(actual, expected, "{name}");
+                assert!(!actual.contains("Abc123"), "{actual}");
+                assert_eq!(headers, original, "{name}");
+                assert_eq!(baseline.headers, original, "{name}");
+            }
         }
 
         #[test]

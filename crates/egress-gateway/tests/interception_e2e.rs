@@ -1702,6 +1702,55 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
+/// The secret is refused when an upstream echoes it as a response header name, in any letter case,
+/// because a name cannot be masked in place.
+#[test]
+fn a_secret_echoed_as_a_header_name_is_refused() {
+    for name in [
+        "fake-OperatorValue42",
+        "FAKE-OPERATORVALUE42",
+        "x-fake-operatorvalue42-echo",
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.last_request().header("authorization").as_deref(),
+            Some("Bearer fake-OperatorValue42"),
+            "the request carried the secret"
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{name}: the reply must be refused: {response:?}"
+        );
+        assert!(
+            !response
+                .to_ascii_lowercase()
+                .contains("fake-operatorvalue42"),
+            "{name}: the secret must not reach the workload: {response:?}"
+        );
+    }
+}
+
 /// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
 /// the text the second starts with.
 const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";

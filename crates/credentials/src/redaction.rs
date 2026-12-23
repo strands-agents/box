@@ -115,6 +115,19 @@ impl ResponseRedactor {
         mask_in_str(value, redactors.iter().flat_map(Self::forms))
     }
 
+    /// Whether a header `name` holds a wire form of any scrubber in `redactors`, ignoring ASCII case
+    /// as header names do.
+    pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
+        // Compare in place, so no case-folded copy of a secret is made.
+        redactors.iter().flat_map(Self::forms).any(|form| {
+            !form.is_empty()
+                && name
+                    .as_bytes()
+                    .windows(form.len())
+                    .any(|window| window.eq_ignore_ascii_case(form.as_bytes()))
+        })
+    }
+
     /// The wire forms this scrubber and the ones it feeds search for.
     fn forms(&self) -> impl Iterator<Item = &str> {
         std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
@@ -491,6 +504,23 @@ mod tests {
             Some("echo [REDACTED] end")
         );
         assert_eq!(ResponseRedactor::redact_header_all(&[], value), None);
+    }
+
+    #[test]
+    fn a_header_name_is_searched_without_letter_case() {
+        let redactors = [ResponseRedactor::new(&secret("fake_Token42"), &bearer())];
+        for name in ["fake_Token42", "FAKE_TOKEN42", "x-fake_token42-echo"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["fake_Token4", "x-echo", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
     }
 
     #[test]
