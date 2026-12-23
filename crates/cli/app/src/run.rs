@@ -36,7 +36,9 @@ use crate::resources;
 use crate::starter::{Menu, Starter, columns, short_name};
 use crate::storage_edit;
 use crate::storage_files::State;
-use crate::storage_sync::{self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, remove_link};
+use crate::storage_sync::{
+    self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, old_link, remove_link,
+};
 use crate::telemetry::{InstallationId, Observations, RunContext};
 
 mod banner;
@@ -1381,7 +1383,7 @@ pub(crate) fn link_storage(storage: &Storage) -> Result<(), Error> {
             if std::fs::symlink_metadata(&link.source).is_err() {
                 let opened = if_real(open_directory_below(parent, &storage.root));
                 if let Some(folder) = opened.map_err(|source| io_error("open", parent, source))?
-                    && let Ok(Some(_)) = read_link_at(&folder, name_of(&link.target))
+                    && old_link(&folder, &link.target)?.is_some()
                 {
                     remove_link(&folder, &link.target)?;
                 }
@@ -1424,10 +1426,9 @@ pub(crate) fn link_storage(storage: &Storage) -> Result<(), Error> {
         };
         let made = names_at(&folder).map_err(|source| io_error("list", &link.target, source))?;
         for name in made {
-            if !names.contains(&name)
-                && let Ok(Some(_)) = read_link_at(&folder, &name)
-            {
-                remove_link(&folder, &link.target.join(&name))?;
+            let path = link.target.join(&name);
+            if !names.contains(&name) && old_link(&folder, &path)?.is_some() {
+                remove_link(&folder, &path)?;
             }
         }
     }

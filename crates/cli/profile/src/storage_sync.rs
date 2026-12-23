@@ -837,7 +837,7 @@ fn clear_tool_link(file: &StorageFile, root: &Path) -> Result<(), Error> {
         }
     }
     for name in names_at(&folder).map_err(|source| io_error("list", &file.target, source))? {
-        if let Ok(Some(to)) = read_link_at(&folder, &name)
+        if let Some(to) = old_link(&folder, &file.target.join(&name))?
             && to.starts_with(&file.source)
         {
             return Err(Error::Copy {
@@ -859,6 +859,14 @@ pub fn copy_state(file: &storage_files::StorageFile, storage: &Storage) -> Resul
         path: file.source.clone(),
         reason,
     })
+}
+
+/// What the link `path` in the open folder `directory` names, or `None` when no link is there.
+pub fn old_link(directory: &OwnedFd, path: &Path) -> Result<Option<PathBuf>, Error> {
+    match read_link_at(directory, path.file_name().unwrap_or_default()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map_err(|source| io_error("inspect", path, source)),
+    }
 }
 
 /// Remove the link `path`, whose folder is open as `directory`.
@@ -1010,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_box_cannot_open_stops_the_search_for_old_links() {
+    fn a_folder_that_box_cannot_open_or_search_stops_the_search_for_old_links() {
         use std::os::unix::fs::PermissionsExt as _;
 
         if nix::unistd::geteuid().is_root() {
@@ -1026,14 +1034,18 @@ mod tests {
             std::fs::set_permissions(&file.target, std::fs::Permissions::from_mode(mode))
                 .expect("a mode");
         };
-        mode(0o000);
-        let cleared = clear_tool_link(&file, &fixture.root);
-        mode(0o700);
-        let error = cleared.expect_err("a folder that box cannot open");
-        assert!(
-            matches!(&error, Error::Io { path, .. } if *path == file.target),
-            "{error}"
-        );
+        let link = file.target.join("a.md");
+        symlink(file.source.join("a.md"), &link).expect("a link");
+        for (bits, named) in [(0o000, &file.target), (0o400, &link)] {
+            mode(bits);
+            let cleared = clear_tool_link(&file, &fixture.root);
+            mode(0o700);
+            let error = cleared.expect_err("a folder that box cannot use");
+            assert!(
+                matches!(&error, Error::Io { path, .. } if path == named),
+                "{error}"
+            );
+        }
     }
 
     fn planned(fixture: &Fixture, file: &StorageFile) -> storage_files::Plan {

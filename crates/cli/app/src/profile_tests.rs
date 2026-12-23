@@ -15112,7 +15112,7 @@ fn no_link_changes_when_the_tools_storage_folder_is_a_link() {
 }
 
 #[test]
-fn a_folder_that_box_cannot_open_stops_the_update_of_links_whose_source_is_gone() {
+fn a_folder_that_box_cannot_open_or_search_stops_the_update_of_links_whose_source_is_gone() {
     use std::os::unix::fs::PermissionsExt as _;
 
     if nix::unistd::geteuid().is_root() {
@@ -15142,14 +15142,18 @@ fn a_folder_that_box_cannot_open_stops_the_update_of_links_whose_source_is_gone(
             std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode))
                 .expect("a mode");
         };
-        mode(0o000);
-        let updated = crate::run::link_storage(&resolved.storage);
-        mode(0o700);
-        let error = updated.expect_err("a folder that box cannot open");
-        assert!(
-            matches!(&error, Error::Io { path, .. } if *path == folder),
-            "{error}"
-        );
+        let link = folder.join("absent");
+        std::os::unix::fs::symlink("/gone", &link).expect("a link");
+        for (bits, named) in [(0o000, &folder), (0o400, &link)] {
+            mode(bits);
+            let updated = crate::run::link_storage(&resolved.storage);
+            mode(0o700);
+            let error = updated.expect_err("a folder that box cannot use");
+            assert!(
+                matches!(&error, Error::Io { path, .. } if path == named),
+                "{error}"
+            );
+        }
     }
 }
 
