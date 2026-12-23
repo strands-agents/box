@@ -397,9 +397,9 @@ impl Vault {
         // `box run` rather than on the first signed request. Only when a bare `aws://` route exists
         // and ambient fallback is allowed: a named-profile-only vault, a `credsd://` vault, or one
         // under `require_scoped_aws_profile` does no resolve at open, so a box that never signs a
-        // bare route forces no credentials to exist. The resolve primes the shared provider cache,
-        // `audit_aws_resolve` emits the one prepare-step record, and the vault warns once here for each
-        // bare route.
+        // bare route forces no credentials to exist. The resolve primes the shared provider cache when
+        // the credential has an expiry, `audit_aws_resolve` emits the one prepare-step record, and the
+        // vault warns once here for each bare route.
         if vault.ambient_policy != AmbientFallbackPolicy::Deny
             && let Some(locator) = vault
                 .signed_aws
