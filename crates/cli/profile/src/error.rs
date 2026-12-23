@@ -351,10 +351,10 @@ pub enum Error {
         /// `mcp.<name>`.
         writer: String,
     },
-    /// An earlier box could write a file that the run uses, and the operator has not answered for
-    /// it.
+    /// The run uses a file that an earlier box could write, or a profile file by its path, and the
+    /// operator has not answered for its contents.
     #[error(
-        "{}\nCheck each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes",
+        "{}\nCheck each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question",
         .0.text
     )]
     SharedFiles(crate::shared::SharedFiles),

@@ -533,8 +533,8 @@ pub struct Launcher {
     display: Display,
     banner: Option<bool>,
     terminal: bool,
-    /// Whether a person can answer a question.
-    asks: bool,
+    /// Whether to run without a question about the files that the run uses.
+    no_ask: bool,
     /// What follows `--` on `box run`, which the agent gets after its own arguments.
     agent_arguments: Vec<OsString>,
 }
@@ -667,7 +667,7 @@ impl Launcher {
             display: Display::Direct,
             banner: None,
             terminal: false,
-            asks: false,
+            no_ask: false,
             agent_arguments: Vec::new(),
         }
     }
@@ -678,9 +678,9 @@ impl Launcher {
         self
     }
 
-    /// Ask about a profile file that runs by its path when `asks`, where a person can answer.
-    pub fn asks(mut self, asks: bool) -> Self {
-        self.asks = asks;
+    /// Run without a question about the files that the run uses, when `no_ask`.
+    pub fn no_ask(mut self, no_ask: bool) -> Self {
+        self.no_ask = no_ask;
         self
     }
 
@@ -1226,6 +1226,10 @@ impl Launcher {
         };
         let prepared = (|| {
             let claim = minted.take().map_or_else(|| claim(&instance), Ok)?;
+            let shared = match self.no_ask {
+                true => None,
+                false => Some(self.shared(name, &instance)?),
+            };
             let run = compile_run(
                 Loaded {
                     profile: &profile,
@@ -1244,7 +1248,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
-                    shared: Some(&self.shared(name, &instance)?),
+                    shared: shared.as_ref(),
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(

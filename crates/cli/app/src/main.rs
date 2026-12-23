@@ -59,6 +59,10 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Without this, start with fresh history. Does not resume an agent conversation.
         #[arg(long, value_name = "BOX_ID")]
         box_id: Option<String>,
+        /// Run without asking first about a profile file that you name by its path, or about files
+        /// that an earlier box could write. For a script or CI, where you trust these files.
+        #[arg(long)]
+        no_ask: bool,
         /// Show the activity banner, even when the profile or `~/.strands/box/config.toml` turns it off.
         #[arg(long, overrides_with = "no_banner")]
         banner: bool,
@@ -488,6 +492,7 @@ fn main() -> ExitCode {
             profile,
             box_id,
             args,
+            no_ask,
             banner,
             no_banner,
         } => {
@@ -495,7 +500,7 @@ fn main() -> ExitCode {
             return finish(
                 profile
                     .map_or_else(|| choose_profile(box_id.as_deref(), context), Ok)
-                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, banner)),
+                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, no_ask, banner)),
                 context,
             );
         }
@@ -537,7 +542,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(Some(name)) => finish(
-            run(&name, None, &[], None),
+            run(&name, None, &[], false, None),
             command.find_subcommand_mut("run").expect("run command"),
         ),
         result => finish(result.map(|_| ExitCode::SUCCESS), context),
@@ -918,12 +923,11 @@ fn run(
     name: &str,
     box_id: Option<&str>,
     args: &[OsString],
+    no_ask: bool,
     banner: Option<bool>,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let launcher = run_launcher(banner)
-        .agent_arguments(args)
-        .asks(interactive());
+    let launcher = run_launcher(banner).agent_arguments(args).no_ask(no_ask);
     let (launch, session) = prepare_run(
         name,
         box_id,

@@ -1678,7 +1678,7 @@ are left out, as in [the run's own check](decisions.md#a-detected-servers-argume
 An interpreter after an `env` line with a flag or an assignment, other than `env -S <program>`, is not
 followed. The interpreters before that line still count.
 
-At a terminal (`Launcher::asks`), a profile file that runs by its path and its policy files need an
+A profile file that runs by its path and its policy files need an
 answer whoever wrote them (`Used::by_path`), and not only when an earlier box could write them. `box`
 prints their text before the question. `shared::marked` marks all the lines between the first and the
 last change, so it can mark a line that did not change, and never leaves one that did without a mark.
@@ -1696,6 +1696,8 @@ when it comes back. After a yes, `box` prepares the run again and reads each fil
 the run is not compared. When another box that could write the file still holds the lock on its run
 folder, the question names it, because it can change the file after the answer. The box that this run
 uses again does not count. An earlier yes to the same contents asks nothing, also while such a box runs.
+
+`--no-ask` (`Launcher::no_ask`) skips the comparison and records nothing.
 
 ## Safety rules
 

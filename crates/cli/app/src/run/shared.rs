@@ -32,8 +32,6 @@ pub(crate) struct Shared {
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
     answers: Answers,
-    /// Whether a profile file that runs by its path needs an answer, whoever wrote it.
-    by_path: bool,
 }
 
 impl Shared {
@@ -63,8 +61,7 @@ impl Shared {
                 })
                 .filter(|(_, name)| !used.own || name.as_ref() != Some(&self.profile))
                 .collect();
-            let by_path = self.by_path && used.by_path;
-            if (writers.is_empty() && !by_path) || !seen.insert(places[0].clone()) {
+            if (writers.is_empty() && !used.by_path) || !seen.insert(places[0].clone()) {
                 continue;
             }
             let read = match used.text {
@@ -199,7 +196,6 @@ impl Launcher {
             answers: answers
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_default(),
-            by_path: self.asks,
         })
     }
 

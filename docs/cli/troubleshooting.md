@@ -290,10 +290,21 @@ many lines the text has. Scroll up if your window does not show all of them befo
 [`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
 cover other files that the profile names, such as a script beside it.
 
-`box` doesn't ask about a profile in `~/.strands/box/profiles/`. It also doesn't ask when its input or
-its error output isn't a terminal, such as in CI. There the command that names the file is the yes. A
-file that [an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses) still stops
-that run.
+`box` doesn't ask about a profile in `~/.strands/box/profiles/`.
+
+When its input or its error output isn't a terminal, such as in CI, `box` can't ask. It runs a version
+that you already said yes to, and stops for any other:
+
+```text
+box: error: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
+```
+
+In CI, add `--no-ask` when you trust the files that the run uses: `box run --no-ask .box/profile.toml`.
+It also skips the question about
+[a file that an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses). A pull
+request can change the file, so don't use the flag in a job that has your keys and runs for pull requests from
+people you don't trust.
 
 ### An earlier box could write a file this run uses
 
@@ -306,13 +317,14 @@ Without a terminal, such as in CI, `box` can't ask, so the run stops:
 
 ```text
 box: error: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
-Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes
+Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
 ```
 
 Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
 agent in that box could have changed what `release` is about to run with its own keys. Read the file
 first, such as with `git diff`, then run the same command at a terminal and pick **Run**. `box`
 remembers your answer for this profile, and asks again when the file changes, whoever changed it.
+`--no-ask` skips the question for one run, and `box` doesn't remember it.
 
 If that `claude` box is still running, the question also names it, because its agent can change the
 file again after you read it:

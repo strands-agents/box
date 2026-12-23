@@ -1294,14 +1294,26 @@ fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
     let file = scene.workspace().join(".box/profile.toml");
     std::fs::create_dir_all(file.parent().expect("a folder")).expect("a .box folder");
     std::fs::write(&file, format!("{PRINTS}[profile]\nname = \"cloned\"\n")).expect("a profile");
+    let run =
+        |flags: &[&str]| scene.command_with(&scene.workspace(), "./.box/profile.toml", flags, &[]);
+    let question = "\"~/project/.box/profile.toml\" sets what the box of `cloned` can reach, such as \
+                    your files and your keys";
+    stopped_to_ask(&run(&[]).output().expect("box runs"), question);
+    assert!(scene.runs().is_empty());
+    assert_eq!(
+        stdout(&run(&["--no-ask"]).output().expect("box runs")),
+        "ran\n"
+    );
+    let before = scene.runs().len();
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
-        let command = scene.command(&scene.workspace(), "./.box/profile.toml", &[]);
+        let command = run(&[]);
         let screen = answered(command, "cloned", keys, code);
         let count = "The text above has 10 lines. Scroll up if this window does not show all";
         for text in ["+ command = [\"/bin/echo\", \"ran\"]\r\n", count, last] {
             assert!(screen.contains(text), "{screen}");
         }
-        assert_eq!(scene.runs().len(), usize::from(code == 0), "{screen}");
+        let ran = scene.runs().len() - before;
+        assert_eq!(ran, usize::from(code == 0), "{screen}");
     }
 }
 
@@ -1333,6 +1345,16 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     }
     assert_eq!(stdout(&run()), "released v1\n");
     writes("v2");
+    stopped_to_ask(&run(), question);
+    let unasked = scene
+        .command_with(
+            &scene.workspace(),
+            "release",
+            &["--no-ask"],
+            &["release.sh"],
+        )
+        .output();
+    assert_eq!(stdout(&unasked.expect("box runs")), "released v2\n");
     stopped_to_ask(&run(), question);
 }
 

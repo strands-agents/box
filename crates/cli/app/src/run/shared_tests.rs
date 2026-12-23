@@ -274,7 +274,8 @@ fn a_profile_file_and_its_policy_ask_after_a_box_in_the_folder_above() {
         let argument = project.join(".box/profile.toml").display().to_string();
         for rules in ["", "// new"] {
             write(&project.join(".box/rules.dw"), rules);
-            let questions = asked_in(&host, &project, &argument);
+            let mut questions = asked_in(&host, &project, &argument);
+            questions.retain(|question| question.contains("a box of `"));
             assert_eq!(questions.len(), expected, "{folder}: {questions:?}");
             let names_file = |question: &String| question.contains("app/.box/profile.toml\"");
             let first = rules.is_empty();
@@ -309,14 +310,13 @@ fn a_profile_file_that_runs_by_its_path_shows_a_person_each_version() {
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         questions
     };
-    let person = || host.launcher().asks(true);
     let shows = |names: &[&str], contents: &str| {
         let reach = "sets what the box of `byfile` can reach, such as your files and your keys";
         let line = |name: &&str| format!("\"~/project/.box/{name}\" {reach}");
         let lines: Vec<String> = names.iter().map(line).collect();
         let question = (lines.join("\n"), contents.to_string());
-        assert_eq!(asked_by(person(), &argument), [question]);
-        assert_eq!(asked_by(person(), &argument), [], "the yes holds");
+        assert_eq!(asked_by(host.launcher(), &argument), [question]);
+        assert_eq!(asked_by(host.launcher(), &argument), [], "the yes holds");
     };
     let lines = |mark: &str, text: &str| -> String {
         text.lines()
@@ -328,7 +328,8 @@ fn a_profile_file_that_runs_by_its_path_shows_a_person_each_version() {
     let profile_file = "\"~/project/.box/profile.toml\"";
     let rules_file = "\"~/project/.box/rules.dw\"";
 
-    assert_eq!(asked_by(host.launcher(), &argument), [], "no one to ask");
+    let unasked = || asked_by(host.launcher().no_ask(true), &argument);
+    assert_eq!(unasked(), []);
     let whole = block(profile_file, &format!("{}  \n", lines("+", BY_FILE)));
     let empty = block(rules_file, "  \n");
     shows(&["profile.toml", "rules.dw"], &[whole, empty].concat());
@@ -371,7 +372,7 @@ fn a_profile_file_that_runs_by_its_path_shows_a_person_each_version() {
 
     profile(&host, "claude", WRITES_PROJECT);
     assert_eq!(
-        asked_by(person(), "claude"),
+        asked_by(host.launcher(), "claude"),
         [],
         "the operator's own profile"
     );
