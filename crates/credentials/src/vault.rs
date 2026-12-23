@@ -1467,7 +1467,10 @@ mod tests {
 
     /// [`token_reply`] carrying `token` in place of its own.
     fn token_reply_of(expires_at: &str, token: &str) -> String {
-        token_reply(expires_at).replace("ghp_vault_example", token)
+        let reply = token_reply(expires_at);
+        let (head, rest) = reply.split_once(r#""token":""#).unwrap();
+        let (_, tail) = rest.split_once('"').unwrap();
+        format!(r#"{head}"token":"{token}"{tail}"#)
     }
 
     /// An opaque `credsd://` route on `host`, attached as a bearer token.
