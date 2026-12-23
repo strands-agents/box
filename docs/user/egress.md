@@ -17,8 +17,8 @@ so it uses its own defaults and verifies the real server's certificate. Its tabl
 `HTTPS_PROXY`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO` and the other proxy and CA names, for a company
 proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the program may ask the
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
-On Linux, a tool reads `/etc/ssl/certs`, `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf` where the
-machine has them, and nothing else under `/etc/ssl`. If the program reads its bundle from another
+On Linux, a tool reads `/etc/ssl/certs`, `/etc/ssl/cert.pem`, `/etc/ssl/openssl.cnf` and
+`/etc/ssl/openssl.conf.d` where the machine has them, and nothing else under `/etc/ssl`. If the program reads its bundle from another
 path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, add a `read` entry for
 it. The startup report shows a `native trust:` line for the program. See
 [a native-egress process keeps its own proxy and trust settings](../design/decisions.md#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).

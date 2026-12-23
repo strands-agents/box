@@ -1959,9 +1959,9 @@ On macOS, `/private/etc/ssl/cert.pem` holds only Apple's shipped roots, and a cl
 administrator added to the keychain, such as a TLS-inspection root, and fails inside the box where it
 works on the host. On Linux, each distribution keeps its bundle in a different place, so one fixed
 path would be wrong on some. A tool pack that knows a client reads only a file sets that file in
-the table's `env`. On Linux, under `/etc/ssl`, a tool reads the `certs` directory and the files
-`cert.pem` and `openssl.cnf`, and where one of them is a link, what it points to. A client that
-reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
+the table's `env`. On Linux, under `/etc/ssl`, a tool reads only the certificate and OpenSSL
+configuration paths that [the user guide lists](../user/egress.md), and where one of them is a link,
+what it points to. A client that reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
 Fedora, needs a `read` entry for that path.
 
 On macOS, many clients verify a certificate through Apple's trust check, which asks the

@@ -363,6 +363,9 @@ mod tests {
                 ("/usr/lib", Operation::Read, Scope::Root),
                 ("/usr/lib64", Operation::Read, Scope::Root),
                 ("/etc/ssl/certs", Operation::Read, Scope::Root),
+                // Ubuntu's `openssl.cnf` includes this directory, and OpenSSL skips an include it
+                // cannot find without a message, so a tool would run without the host's settings.
+                ("/etc/ssl/openssl.conf.d", Operation::Read, Scope::Root),
                 ("/dev/urandom", Operation::Read, Scope::File),
                 ("/dev/random", Operation::Read, Scope::File),
                 ("/dev/zero", Operation::Read, Scope::File),
