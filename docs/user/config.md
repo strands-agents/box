@@ -1562,9 +1562,15 @@ reads the secrets of telemetry targets first and opens its records. Then it read
 keeps each secret in memory for the run and writes none to disk. It reads no secret again during
 the run, so a secret that changes in the vault takes effect at the next start.
 
-The program gets no stdin. Its environment is your `HOME`, the `PATH` `/usr/bin:/bin`, and each
-variable that `pass-env` and `pass-secret-env` name. It must exit with status 0 within 30 seconds
-and print at most 1 MiB. Box removes one trailing newline from what it prints.
+The program gets no stdin. Its environment is your `HOME`, the `PATH` `/usr/bin:/bin`,
+`PYTHONNOUSERSITE=1`, and each variable that `pass-env` and `pass-secret-env` name. It must exit with
+status 0 within 30 seconds and print at most 1 MiB. Box removes one trailing newline from what it
+prints.
+
+With `PYTHONNOUSERSITE=1`, a program in Python doesn't load the packages that `pip install --user` put
+under your home, because a workload can have a write grant there. If the program needs such a package, it
+stops with `ModuleNotFoundError`. Install the program in a virtual environment outside every write
+grant, and name the script in that environment.
 
 A program that keeps a file under your temporary folder needs `TMPDIR` in `pass-env`, because it
 gets no other variable. The example passes it for `op`, which keeps the session of
