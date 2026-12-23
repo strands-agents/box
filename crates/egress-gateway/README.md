@@ -129,21 +129,9 @@ mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
 The response leg follows the host, not the route. Every response from a host is scanned for each
 fixed secret a capability can send to that host, on any port or path, and a wildcard route's
-secret is also scanned for on the host the wildcard is written under. Two rules keep the legs in
-step:
-
-- The scrubbers a response is scanned with are one list, and every other per-response check reads
-  that list. `CapabilitySet::host_scrubbers` builds it, and `header_edits` reads it.
-- Whatever the request leg does because the response is scanned, it does to every request to that
-  host, whether or not a route matched. `CapabilitySet::scans_host` decides, and
-  `CapabilitySet::prepare_scanned_request` sets `accept-encoding: identity`.
-
-An encoded response from such a host is refused, as on the bound route, so a host that sends
-pre-compressed objects whatever the request asks for is refused on every route once a route binds
-a fixed secret there. Every streamed response from such a host waits for the scrubber's fixed
-tail. The host is the name the request used: the same server under another name or address is not
-scanned. A rotating token, and the credentials a signed request carried, are scanned for only in
-the response to the request that carried them.
+secret is also scanned for on the host the wildcard is written under. What that changes for a
+workload, and what is not scanned, is in
+[Responses from a route's host](../../docs/user/egress.md#responses-from-a-routes-host).
 
 The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
 signed AWS request carried, with the request through response delivery. The separate
