@@ -948,13 +948,19 @@ fn generate_schema_with_a_keyed_remote(destination: &str) -> (bool, String) {
 /// As [`generate_schema_with_a_keyed_remote`], with the key written as `key`.
 fn generate_schema_with_a_remote_keyed_by(destination: &str, key: &str) -> (bool, String) {
     let home = tempfile::tempdir().expect("an operator home");
-    let home_path = home.path().canonicalize().expect("the home resolves");
+    generate_schema_in(
+        home.path(),
+        &format!("[mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n{key}"),
+    )
+}
+
+/// Run `policy generate-schema` in `home` on a `box.toml` that holds `tables`, with `MCP_TOKEN`
+/// set, and return its exit status and stderr.
+fn generate_schema_in(home: &Path, tables: &str) -> (bool, String) {
+    let home_path = home.canonicalize().expect("the home resolves");
     std::fs::write(
         home_path.join("box.toml"),
-        format!(
-            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n{key}"
-        ),
+        format!("name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n{tables}"),
     )
     .expect("write box.toml");
     let output = Command::new(box_binary())
@@ -972,66 +978,446 @@ fn generate_schema_with_a_remote_keyed_by(destination: &str, key: &str) -> (bool
     )
 }
 
-/// **A remote MCP server's key never follows a redirect**: for each redirect status, discovery
-/// stops at the redirect, the error names the status and the host it points at and holds no key,
-/// though the redirect's query repeats it, and that host gets no request.
+/// **A remote MCP server's key follows no redirect to another scheme, host or port**: for each
+/// redirect status, discovery stops at the redirect, the error names the status and the host it
+/// points at and holds no key, though the redirect's query repeats it, and the server and the
+/// redirect target get no further connection.
 #[test]
 fn generate_schema_sends_a_remote_mcp_key_to_no_redirect_target() {
     use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     for status in [
+        "300 Multiple Choices",
         "301 Moved Permanently",
         "302 Found",
         "303 See Other",
+        "305 Use Proxy",
         "307 Temporary Redirect",
         "308 Permanent Redirect",
     ] {
-        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
-        target.set_nonblocking(true).expect("a non-blocking target");
-        let location = format!(
-            "http://{}/mcp?session=1&key=fake-discovery-key",
-            target.local_addr().expect("an address")
-        );
-        let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
-        let destination = origin.local_addr().expect("an address").to_string();
-        std::thread::spawn(move || {
-            for stream in origin.incoming() {
-                let mut stream = stream.expect("accept a request");
-                read_http_json(&stream);
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nLocation: {location}\r\n\
-                     Content-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                stream
-                    .write_all(head.as_bytes())
-                    .expect("write the redirect");
-            }
-        });
+        // Each redirect leaves `http://host.box.internal:<server port>`: by its host and port, its
+        // port, its host, or its scheme.
+        for (scheme, host, other_port) in [
+            ("http", "127.0.0.1", true),
+            ("http", "host.box.internal", true),
+            ("http", "127.0.0.1", false),
+            ("http", "localhost", false),
+            ("https", "host.box.internal", false),
+        ] {
+            let target =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
+            target.set_nonblocking(true).expect("a non-blocking target");
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+            let destination = origin.local_addr().expect("an address").to_string();
+            let port = if other_port { &target } else { &origin }
+                .local_addr()
+                .expect("an address")
+                .port();
+            let location = format!("{scheme}://{host}:{port}/mcp?session=1&key=fake-discovery-key");
+            let case = format!("{status} to {scheme}://{host}:{port}");
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&connections);
+            std::thread::spawn(move || {
+                for stream in origin.incoming() {
+                    let mut stream = stream.expect("accept a request");
+                    if accepted.fetch_add(1, Ordering::SeqCst) > 0 {
+                        // A second connection fails the test below; it gets no answer.
+                        continue;
+                    }
+                    read_http_json(&stream);
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nLocation: {location}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream
+                        .write_all(head.as_bytes())
+                        .expect("write the redirect");
+                }
+            });
 
-        let (success, stderr) = generate_schema_with_a_keyed_remote(&host_loopback(&destination));
+            let (success, stderr) =
+                generate_schema_with_a_keyed_remote(&host_loopback(&destination));
+            assert!(!success, "{case}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "cannot discover MCP server \"remote\": MCP server returned HTTP {status} to \
+                     host {host}:"
+                )),
+                "{case}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("fake-discovery-key"),
+                "{case}: the error holds the key: {stderr}"
+            );
+            assert!(!stderr.contains("session=1"), "{case}: {stderr}");
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                1,
+                "{case}: the server got a connection after its redirect"
+            );
+            assert!(
+                matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "{case}: the redirect target got a connection"
+            );
+        }
+    }
+}
+
+/// One request a [`redirecting_mcp_server`] read: its request line, its `x-api-key` header, and its
+/// JSON-RPC method, which is empty for a request with no body.
+#[derive(Debug, PartialEq)]
+struct Redirected {
+    line: String,
+    key: Option<String>,
+    method: String,
+}
+
+/// The path of hop `hop` of a [`redirecting_mcp_server`]: `/mcp`, then `/mcp/`, then `/mcp/2` on.
+fn hop_path(hop: usize) -> String {
+    match hop {
+        0 => "/mcp".to_string(),
+        1 => "/mcp/".to_string(),
+        hop => format!("/mcp/{hop}"),
+    }
+}
+
+/// An MCP server on `127.0.0.1` that answers `/mcp` and each of the next `hops - 1` paths with
+/// `status` and a `Location` for the path after it, and serves discovery at the last path. The
+/// `Location` is a path, or with `absolute` a URL at `host.box.internal` and the server's port.
+/// Returns the port and each request the server read.
+fn redirecting_mcp_server(
+    status: &'static str,
+    hops: usize,
+    absolute: bool,
+) -> (u16, Receiver<Redirected>) {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+    let port = listener.local_addr().expect("an address").port();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept a request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read the request line");
+            let line = line.trim_end().to_string();
+            let mut length = 0;
+            let mut key = None;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).expect("read a header");
+                let Some((name, value)) = header.trim_end().split_once(':') else {
+                    break;
+                };
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().expect("parse Content-Length");
+                } else if name.eq_ignore_ascii_case("x-api-key") {
+                    key = Some(value.trim().to_string());
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("read the body");
+            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+            let hop = (0..=hops).find(|hop| hop_path(*hop) == path);
+            sender
+                .send(Redirected {
+                    line,
+                    key,
+                    method: method.clone(),
+                })
+                .expect("report the request");
+            match (hop, method.as_str()) {
+                (Some(hop), _) if hop < hops => {
+                    let next = hop_path(hop + 1);
+                    let location = if absolute {
+                        format!("http://host.box.internal:{port}{next}")
+                    } else {
+                        next
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nLocation: {location}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream
+                        .write_all(head.as_bytes())
+                        .expect("write the redirect");
+                }
+                (Some(_), "initialize") => {
+                    let initialize = json!({"jsonrpc": "2.0", "id": 1, "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "redirect-test", "version": "0.1"}
+                    }});
+                    write_http_json(&mut stream, "200 OK", Some(&initialize), true);
+                }
+                (Some(_), "notifications/initialized") => {
+                    write_http_json(&mut stream, "202 Accepted", None, false);
+                }
+                (Some(_), "tools/list") => {
+                    let tools = json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+                        "tools": [{"name": "inspect", "inputSchema": {"type": "object"}}]
+                    }});
+                    write_http_json(&mut stream, "200 OK", Some(&tools), false);
+                }
+                // A request that is not a discovery POST, such as a GET after a 303.
+                _ => write_http_json(&mut stream, "405 Method Not Allowed", None, false),
+            }
+        }
+    });
+    (port, receiver)
+}
+
+/// **A remote MCP server's key follows a 307 or 308 to the same scheme, host and port**: a server
+/// at `host.box.internal` that answers `/mcp` with a redirect to `/mcp/`, written as a path or as a
+/// URL, is discovered, and each request, to `/mcp` and to `/mcp/`, is a POST with the key and its
+/// JSON-RPC body, sent to `127.0.0.1`.
+#[test]
+fn generate_schema_follows_a_remote_mcp_redirect_to_the_same_host_and_port_with_its_key() {
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        for absolute in [false, true] {
+            let (port, requests) = redirecting_mcp_server(status, 1, absolute);
+            let (success, stderr) =
+                generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+            assert!(success, "{status}, absolute {absolute}: {stderr}");
+            let expected = ["initialize", "notifications/initialized", "tools/list"]
+                .into_iter()
+                .flat_map(|method| {
+                    ["POST /mcp HTTP/1.1", "POST /mcp/ HTTP/1.1"].map(|line| Redirected {
+                        line: line.to_string(),
+                        key: Some("fake-discovery-key".to_string()),
+                        method: method.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                expected,
+                "{status}, absolute {absolute}"
+            );
+        }
+    }
+}
+
+/// **A remote MCP server's key follows no 301, 302 or 303, even to the same host and port**: those
+/// turn the POST into a GET, so discovery stops, the error names the status and the host, and the
+/// server gets the first request alone.
+#[test]
+fn generate_schema_stops_at_a_remote_mcp_redirect_that_drops_the_post() {
+    for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+        let (port, requests) = redirecting_mcp_server(status, 1, false);
+        let (success, stderr) =
+            generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
         assert!(!success, "{status}: {stderr}");
         assert!(
             stderr.contains(&format!(
                 "cannot discover MCP server \"remote\": MCP server returned HTTP {status} to host \
-                 127.0.0.1:"
+                 host.box.internal:"
             )),
             "{status}: {stderr}"
         );
-        assert!(
-            !stderr.contains("fake-discovery-key"),
-            "{status}: the error holds the key: {stderr}"
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            [Redirected {
+                line: "POST /mcp HTTP/1.1".to_string(),
+                key: Some("fake-discovery-key".to_string()),
+                method: "initialize".to_string(),
+            }],
+            "{status}"
         );
-        assert!(!stderr.contains("session=1"), "{status}: {stderr}");
+    }
+}
+
+/// **A remote MCP server's key follows at most ten redirects for one request**: a server that
+/// redirects ten times is discovered, and one that redirects fifteen times stops discovery after
+/// the first request and ten more, with an error that names the status and the host.
+#[test]
+fn generate_schema_follows_at_most_ten_remote_mcp_redirects_with_a_key() {
+    let (port, requests) = redirecting_mcp_server("307 Temporary Redirect", 10, false);
+    let (success, stderr) =
+        generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+    assert!(success, "{stderr}");
+    assert_eq!(requests.try_iter().count(), 33, "three requests of 11 hops");
+
+    let (port, requests) = redirecting_mcp_server("307 Temporary Redirect", 15, false);
+    let (success, stderr) =
+        generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains(
+            "cannot discover MCP server \"remote\": MCP server returned HTTP 307 Temporary \
+             Redirect to host host.box.internal:"
+        ),
+        "{stderr}"
+    );
+    let lines = requests
+        .try_iter()
+        .map(|request| request.line)
+        .collect::<Vec<_>>();
+    let expected = (0..=10)
+        .map(|hop| format!("POST {} HTTP/1.1", hop_path(hop)))
+        .collect::<Vec<_>>();
+    assert_eq!(lines, expected);
+}
+
+/// **A reply that repeats the credential prints `[REDACTED]` in its place**: a server that answers
+/// 401 with the `Authorization` value it got, and with the token alone, stops discovery with an
+/// error that holds neither, also when the 256-character cut falls inside the value.
+#[test]
+fn generate_schema_prints_no_credential_value_from_a_remote_mcp_reply() {
+    for (padding, printed) in [
+        (0, "\"[REDACTED] and [REDACTED]\"\n".to_string()),
+        (250, format!("\"{}[REDA...\n", "x".repeat(250))),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let destination = listener.local_addr().expect("an address").to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept initialize");
+            let request = read_http_json(&stream);
+            let value = request["http.authorization"]
+                .as_str()
+                .expect("a credential");
+            let token = value.strip_prefix("Bearer ").expect("a bearer token");
+            let body = Value::String(format!("{}{value} and {token}", "x".repeat(padding)));
+            write_http_json(&mut stream, "401 Unauthorized", Some(&body), false);
+        });
+        let (success, stderr) = generate_schema_with_a_remote_keyed_by(
+            &host_loopback(&destination),
+            "secret = { ref = \"env://MCP_TOKEN\" }\n",
+        );
+        assert!(!success, "{stderr}");
         assert!(
-            matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-            "{status}: the redirect target got a connection"
+            stderr.ends_with(&format!(
+                "cannot discover MCP server \"remote\": MCP server returned HTTP 401 \
+                 Unauthorized: {printed}"
+            )),
+            "{padding}: {stderr}"
+        );
+        assert!(!stderr.contains("fake-"), "{padding}: {stderr}");
+    }
+}
+
+/// **A key over plain HTTP to a host other than `host.box.internal` stops `generate-schema` before
+/// a server starts**: the error names the entry, a stdio server beside it never runs, and the
+/// remote server gets no connection.
+#[test]
+fn generate_schema_refuses_a_remote_mcp_key_over_plain_http_before_it_starts_a_server() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a server");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking server");
+    let destination = listener.local_addr().expect("an address").to_string();
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    install_server(&home_path, "local-mcp", "local_tool", "value");
+    let (success, stderr) = generate_schema_in(
+        &home_path,
+        &format!(
+            "[mcp.local]\ntype = \"stdio\"\ncommand = [\"{}\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n{SECRET_KEY}",
+            home_path.join("local-mcp").display()
+        ),
+    );
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains(&plain_http_refusal(&destination)),
+        "{stderr}"
+    );
+    assert!(
+        !home_path.join("local-mcp.trace").exists(),
+        "the stdio server ran: {stderr}"
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a refused server got a connection"
+    );
+}
+
+/// What `generate-schema` prints for a server named `remote` whose key would go over plain HTTP to
+/// `destination`.
+fn plain_http_refusal(destination: &str) -> String {
+    format!(
+        "invalid MCP server \"remote\": destination \"{destination}\" is reached over plain HTTP, \
+         and generate-schema sends a credential only over HTTPS, or over plain HTTP to \
+         `host.box.internal`; write a server on this machine as \"host.box.internal:<port>\""
+    )
+}
+
+/// **A key for `host.box.internal` on an `[[agent.ingress]]` port, or with no port, stops
+/// `generate-schema`, as it stops `box run`**: the error names the entry and the port, and nothing
+/// that listens on the port gets a connection.
+#[test]
+fn generate_schema_refuses_a_host_box_internal_key_on_an_agent_ingress_port() {
+    let listen = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the listen port");
+    let workload = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the workload port");
+    for listener in [&listen, &workload] {
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking server");
+    }
+    let listen_port = listen.local_addr().expect("an address").port();
+    let workload_port = workload.local_addr().expect("an address").port();
+    let ingress = format!(
+        "[experimental-features]\ningress = true\n[agent]\ncommand = [\"/bin/bash\"]\n\
+         [[agent.ingress]]\nlisten = \"127.0.0.1:{listen_port}\"\n\
+         workload_port = {workload_port}\n"
+    );
+    let home = tempfile::tempdir().expect("an operator home");
+    for key in [SECRET_KEY, CREDENTIAL_KEY] {
+        for (destination, reason) in [
+            (
+                format!("host.box.internal:{listen_port}"),
+                format!(
+                    "carries a secret to port {listen_port}, which an `[[agent.ingress]]` entry \
+                     uses"
+                ),
+            ),
+            (
+                format!("host.box.internal:{workload_port}"),
+                format!(
+                    "carries a secret to port {workload_port}, which an `[[agent.ingress]]` entry \
+                     uses"
+                ),
+            ),
+            (
+                "host.box.internal".to_string(),
+                "carries a secret to `host.box.internal` with no port".to_string(),
+            ),
+        ] {
+            let (success, stderr) = generate_schema_in(
+                home.path(),
+                &format!(
+                    "{ingress}[mcp.remote]\ntype = \"http\"\n\
+                     destinations = [\"{destination}\"]\n{key}"
+                ),
+            );
+            assert!(!success, "{destination}: {stderr}");
+            assert!(
+                stderr.contains(&format!("destination \"{destination}\" {reason}")),
+                "{destination}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("cannot discover MCP server"),
+                "{destination}: {stderr}"
+            );
+        }
+    }
+    for listener in [&listen, &workload] {
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a refused server got a connection"
         );
     }
 }
 
 /// **A remote MCP server's key goes over plain HTTP only to `host.box.internal`**: a key on a
-/// custom port of `127.0.0.1` or `localhost` is refused before any connection, and the error names
-/// the entry; a key on another host goes over HTTPS on every port, as `box run` carries it.
+/// custom port of `127.0.0.1` or `localhost` is refused at load, before any connection, and the
+/// error names the entry; a key on another host goes over HTTPS on every port, as `box run`
+/// carries it.
 #[test]
 fn generate_schema_sends_a_remote_mcp_key_over_plain_http_only_to_host_box_internal() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a server");
@@ -1045,11 +1431,7 @@ fn generate_schema_sends_a_remote_mcp_key_over_plain_http_only_to_host_box_inter
             let (success, stderr) = generate_schema_with_a_remote_keyed_by(&destination, key);
             assert!(!success, "{stderr}");
             assert!(
-                stderr.contains(&format!(
-                    "cannot discover MCP server \"remote\": http://{destination}/mcp is plain HTTP, \
-                     and the server's credential is sent only over HTTPS, or over HTTP to \
-                     host.box.internal: write a server on this machine as host.box.internal:<port>"
-                )),
+                stderr.contains(&plain_http_refusal(&destination)),
                 "{destination}: {stderr}"
             );
         }

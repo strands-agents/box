@@ -137,6 +137,13 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
     // as a run judges it.
     let remote_mcp = remote_mcp_entries(remote_mcp);
     validate_egress_and_remote(&file.egress, &remote_mcp, &file.declared_sources()?)?;
+    // Discovery sends a credential to `host.box.internal` over plain HTTP, so the port it names is
+    // judged as a run judges it too.
+    validate_host_loopback_secrets(
+        &file.egress,
+        &remote_mcp,
+        agent_ingress(file.agent.as_ref()),
+    )?;
     let mut servers = Vec::new();
     for (name, remote) in remote_mcp {
         // A re-routed server is reachable only through the backend, and that re-route — with its
@@ -160,9 +167,24 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
             continue;
         };
         let keyed = remote.secret.is_some() || !remote.credential.is_empty();
+        let url = remote_mcp_url(destination, keyed);
+        // Refused here, by name, so the run stops before a stdio server starts or a secret is
+        // read; the discovery client refuses the same URL again.
+        if keyed && url.starts_with("http://") && !names_host_loopback(host_of(destination)) {
+            return Err(ConfigError::Mcp {
+                name,
+                reason: format!(
+                    "destination {destination:?} is reached over plain HTTP, and generate-schema \
+                     sends a credential only over HTTPS, or over plain HTTP to `{loopback}`; \
+                     write a server on this machine as \"{loopback}:<port>\"",
+                    loopback = egress::HOST_LOOPBACK_NAME
+                ),
+            }
+            .into());
+        }
         servers.push(RemoteMcpServer {
             name,
-            url: remote_mcp_url(destination, keyed),
+            url,
             credentials: remote
                 .secret
                 .into_iter()
@@ -298,7 +320,14 @@ fn loopback_host(host: &str) -> bool {
     name.parse::<std::net::IpAddr>()
         .is_ok_and(|address| address.is_loopback())
         || name.eq_ignore_ascii_case("localhost")
-        || name.eq_ignore_ascii_case(egress::HOST_LOOPBACK_NAME)
+        || names_host_loopback(host)
+}
+
+/// Whether `host` is `host.box.internal`, in any letter case and with or without a trailing dot.
+fn names_host_loopback(host: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case(egress::HOST_LOOPBACK_NAME)
 }
 
 /// One loaded authority source and the filesystem identity that supplied its bytes.
