@@ -757,16 +757,47 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
     let width = preview
         .inputs
         .iter()
-        .map(|(name, _, _)| name.len())
+        .map(|input| input.name.len())
         .max()
         .unwrap_or_default();
-    for (input, value, source) in &preview.inputs {
+    for input in &preview.inputs {
+        let source = if input.supplied_by.is_empty() {
+            format!("({})", input.source)
+        } else {
+            format!("({} from {})", input.source, input.supplied_by.join(", "))
+        };
         let _ = writeln!(
             output,
-            "  {}  {value:?}  {}",
-            styled(color, Report::ACCENT, &format!("{input:<width$}")),
-            styled(color, "2", &format!("({source})"))
+            "  {}  {:?}  {}",
+            styled(color, Report::ACCENT, &format!("{:<width$}", input.name)),
+            input.value,
+            styled(color, "2", &source)
         );
+    }
+    if !preview.settings.is_empty() {
+        if guided {
+            section(output, "Settings", color);
+        } else {
+            let _ = writeln!(output, "\n{}", styled(color, "1", "Settings"));
+        }
+        for setting in &preview.settings {
+            let target = setting
+                .target
+                .as_ref()
+                .map(|path| format!("  {path}"))
+                .unwrap_or_default();
+            let origin = format!(
+                "({} from {})",
+                setting.source,
+                setting.supplied_by.join(", ")
+            );
+            let _ = writeln!(
+                output,
+                "  {}{target}  {}",
+                styled(color, Report::ACCENT, &setting.name),
+                styled(color, "2", &origin),
+            );
+        }
     }
     let note = |output: &mut dyn Write, message: String| {
         let _ = writeln!(output, "  {} {message}", styled(color, "33", "!"));
@@ -865,6 +896,23 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
     }
     for warning in &preview.warnings {
         note(output, format!("warning {warning}"));
+    }
+    if !preview.base_rules.is_empty() {
+        if guided {
+            section(output, "Base rules from box", color);
+        } else {
+            let _ = writeln!(output, "\n{}", styled(color, "1", "Base rules from box"));
+        }
+        let mut width = 0;
+        for id in &preview.base_rules {
+            if width > 0 && width + id.len() + 2 > 80 {
+                let _ = writeln!(output);
+                width = 0;
+            }
+            let _ = write!(output, "  {id}");
+            width += 2 + id.len();
+        }
+        let _ = writeln!(output);
     }
     if guided {
         let _ = writeln!(

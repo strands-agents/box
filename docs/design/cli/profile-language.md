@@ -469,6 +469,10 @@ Two packs can declare one name, and then they declare one input:
 
 `@box/bedrock` and `@box/bedrock-mantle` both declare `bedrock.region`, and `@box/codex` uses it.
 
+`Resolver::value_of` records which declarations supplied the selected `from`, `search`, or
+default in `Input::supplied_by`. The list includes every matching supplier on this OS.
+Constraints still apply to an override in `[options]`, but the override leaves the list empty.
+
 An input exists only when it changes what the box allows or how the box is wired
 ([decisions.md](decisions.md#an-option-changes-what-the-box-allows)).
 
@@ -555,6 +559,18 @@ extend = ["@box/base"]
 | `pack` | Bound to each file's own real folder before the merge. |
 | Policy | Only files in the profile's `policies`. Box Core refuses two rules with one `@id` when it checks the run's policy. |
 | Cycles | A pack that imports itself, directly or not, stops the load. |
+
+Before binding `pack` to a directory, `lang::bind_pack` records the names in each environment
+and storage template. `lang::merge` keeps the declaration of each environment variable, route field, and storage
+entry in `Origins`. A profile can override a single field of a route. Joined storage rows keep
+their indices in the merged list even when a `when` removes an earlier row. `Resolver::edit`
+keeps the indices of the `set` rows that apply to a copy. Tool inheritance
+carries the source of a variable with it.
+
+`Resolved::settings` selects the entries that survived expansion and tool and MCP discovery.
+The preview reports their names and sources without copying literal values into the list.
+It takes the base rule IDs from `Compiled::generated_ids`. Neither list changes the files
+that Box Core reads.
 
 The list rules come from nono's `extend` (github.com/nolabs-ai/nono). nono hardcodes runtimes as
 groups of candidate paths. In `box`, a tool pack states paths relative to where the tool is

@@ -232,6 +232,7 @@ pub(crate) fn prepare(
 /// wins, a nearer base wins over a farther one, and `PATH` and `TMPDIR` stay the tool's own.
 fn inherit_bases(
     found: &Found,
+    origins: &mut crate::provenance::Origins,
     before: &BTreeMap<String, Process>,
     process: &mut Process,
     read: &mut Vec<String>,
@@ -244,6 +245,7 @@ fn inherit_bases(
         for (key, value) in &table.env {
             if key != "PATH" && key != "TMPDIR" && !process.env.contains_key(key) {
                 process.env.insert(key.clone(), value.clone());
+                origins.inherit(&found.name, base, key);
             }
         }
         if let Some(program) = table.command.first() {
@@ -940,7 +942,14 @@ pub(crate) fn compose(resolved: &mut Resolved, tools: &mut Tools, workspace: &Pa
             read.push(helper.display().to_string());
             folders.extend(helper.parent().map(|folder| folder.display().to_string()));
         }
-        inherit_bases(found, &before, process, &mut read, &mut folders);
+        inherit_bases(
+            found,
+            &mut resolved.origins,
+            &before,
+            process,
+            &mut read,
+            &mut folders,
+        );
         let mut path: Vec<String> = process
             .env
             .get("PATH")

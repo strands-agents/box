@@ -303,6 +303,7 @@ fn resolve_tools(
         reason,
     };
     let lang::Merged {
+        mut origins,
         mut table,
         policy,
         declarations,
@@ -335,7 +336,7 @@ fn resolve_tools(
     let credentials = reserved_credentials
         .clone()
         .join(Credentials::of(&table, &owners));
-    let expanded = loop {
+    let mut expanded = loop {
         let attempt = lang::expand(
             table.clone(),
             declarations.clone(),
@@ -377,6 +378,7 @@ fn resolve_tools(
             }
         }
     };
+    origins.expanded(&mut expanded);
     let mut table = expanded.table;
     if let Some(toml::Value::Table(tables)) = table.get_mut("tool") {
         for (name, grammar) in grammars {
@@ -395,6 +397,7 @@ fn resolve_tools(
             .and_then(|process| process.grammar.as_ref())
             .and_then(lang::grammar_namespace);
     }
+    resolved.origins = origins;
     resolved.storage = expanded.storage;
     resolved.inputs = expanded.inputs;
     resolved.policy = policy;

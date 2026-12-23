@@ -10206,6 +10206,41 @@ fn packs_that_give_one_input_different_defaults_or_sources_need_an_option() {
 }
 
 #[test]
+fn an_input_names_only_the_packs_that_supplied_its_value() {
+    let scene = Scene::new();
+    scene.share("bounds", "[inputs.d]\nvalues = [\"p\", \"set-value\"]");
+    scene.share("first", "[inputs.d]\ndefault = \"p\"");
+    scene.share(
+        "second",
+        "[inputs.d]\ndefault = { macos = \"p\", linux = \"p\" }",
+    );
+    scene.share("missing", "[inputs.d]\nfrom = \"env:UNSET\"");
+    scene.share("host", "[inputs.d]\nfrom = \"env:SET\"");
+    let read = |pack: &str, options: &str| {
+        let resolved = scene
+            .resolve(&profile(&format!(
+                "packs = [\"@box/bounds\", \"@box/first\", \"@box/second\", \"@box/{pack}\"]\n\
+                 {options}\n[agent]\ncommand = [\"/bin/x\"]\nenv.D = \"${{{{ inputs.d }}}}\""
+            )))
+            .expect("a resolve");
+        resolved
+            .inputs
+            .into_iter()
+            .find(|input| input.name == "d")
+            .expect("the input")
+    };
+    let fallback = read("missing", "");
+    assert_eq!(fallback.source, "default");
+    assert_eq!(fallback.supplied_by, ["@box/first", "@box/second"]);
+    let host = read("host", "");
+    assert_eq!(host.source, "env:SET");
+    assert_eq!(host.supplied_by, ["@box/host"]);
+    let explicit = read("host", "[options]\nd = \"p\"");
+    assert_eq!(explicit.source, "your profile");
+    assert!(explicit.supplied_by.is_empty());
+}
+
+#[test]
 fn two_packs_cannot_give_one_input_two_types() {
     let scene = Scene::new();
     scene.share("i", "[inputs.t]\ntype = \"bool\"\ndefault = true");
@@ -11302,6 +11337,39 @@ fn a_storage_files_source_where_a_box_can_write_is_refused() {
     scene
         .resolve(&profile(&row("${{ home }}/.claude/CLAUDE.md")))
         .expect("an instruction file is accepted");
+}
+
+#[test]
+fn a_copy_from_a_pack_keeps_its_source_after_binding_the_pack_folder() {
+    let scene = Scene::new();
+    scene.share(
+        "guide",
+        r#"
+        [storage]
+        directories = ["config"]
+        [[storage.files]]
+        source = "${{ pack }}/guide.md"
+        target = "config/guide.md"
+        "#,
+    );
+    let compiled = scene
+        .compile(
+            &profile(
+                r#"packs = ["@box/guide"]
+                [agent]
+                command = ["/bin/x"]"#,
+            ),
+            None,
+        )
+        .expect("a copy from a pack");
+    let copy = compiled
+        .settings
+        .iter()
+        .find(|setting| setting.name == "storage.files[0]")
+        .expect("the copy");
+    assert_eq!(copy.source, "pack");
+    assert_eq!(copy.supplied_by, ["@box/guide"]);
+    assert_eq!(copy.target.as_deref(), Some("agent/config/guide.md"));
 }
 
 #[test]
@@ -13102,6 +13170,13 @@ fn an_absolute_mcp_command_drops_an_entirely_relative_inherited_path() {
             Some("/usr/bin:/bin"),
             "{search_path:?}"
         );
+        let path = compiled
+            .settings
+            .iter()
+            .find(|setting| setting.name == "mcp.local.env.PATH")
+            .expect("the fallback PATH");
+        assert_eq!(path.source, "default");
+        assert_eq!(path.supplied_by, ["box"]);
         assert_eq!(
             compiled.path_dropped,
             std::env::split_paths(search_path)

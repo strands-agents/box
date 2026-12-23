@@ -396,6 +396,8 @@ pub struct Layer {
     /// A plugin that the profile lists in `plugins`.
     pub plugin: bool,
     pub table: toml::Table,
+    /// Value sources before `pack` is bound to this file's directory.
+    pub(crate) sources: BTreeMap<String, String>,
     /// The file as written, which a refusal finds its line in.
     pub text: String,
     /// The optional `grammar.toml` as read beside this pack.
@@ -725,6 +727,7 @@ pub fn chain(
             shared: false,
             plugin: false,
             table: table.clone(),
+            sources: BTreeMap::new(),
             text: text.to_string(),
             grammar_text: None,
             policy,
@@ -860,6 +863,7 @@ fn visit(
                 shared: true,
                 plugin: false,
                 table,
+                sources: BTreeMap::new(),
                 text,
                 grammar_text: None,
                 policy,
@@ -899,6 +903,7 @@ pub(crate) fn bind_pack(layer: &mut Layer) -> Result<(), Error> {
         .map(|folder| canonical(folder).unwrap_or_else(|| folder.to_path_buf()))
         .unwrap_or_default();
     let folder = utf8(&folder)?;
+    layer.sources = crate::provenance::sources(&layer.table);
     let mut value = toml::Value::Table(std::mem::take(&mut layer.table));
     let bound = each_string(&mut value, &mut |text| bind(text, "pack", &folder));
     if let toml::Value::Table(table) = value {
@@ -2278,6 +2283,7 @@ impl Declaration {
 /// The packs and the profile merged into one table, with the inputs apart.
 #[derive(Clone)]
 pub struct Merged {
+    pub(crate) origins: crate::provenance::Origins,
     pub table: toml::Table,
     pub(crate) policy: String,
     pub declarations: BTreeMap<String, Declaration>,
@@ -2335,6 +2341,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
     let mut policies = Vec::new();
     let mut declarations: BTreeMap<String, Declaration> = BTreeMap::new();
     let mut values = BTreeMap::new();
+    let mut origins = crate::provenance::Origins::default();
     let mut routes = RouteOwners::default();
     let mut targets = BTreeMap::new();
     let mut tool_packs = BTreeMap::new();
@@ -2367,10 +2374,14 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
     let plugin_inputs = plugin::inputs(layers);
     for layer in layers {
         let mut table = layer.table.clone();
-        if layer.name.starts_with(VENDORED)
+        let replaced = layer
+            .name
+            .starts_with(VENDORED)
+            .then_some(&operator_commands);
+        if let Some(replaced) = replaced
             && let Some(tools) = table.get_mut("tool").and_then(toml::Value::as_table_mut)
         {
-            tools.retain(|name, _| !operator_commands.contains(name));
+            tools.retain(|name, _| !replaced.contains(name));
         }
         let invalid = |reason| Error::Profile {
             path: layer.path.clone(),
@@ -2502,6 +2513,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
             mark_profile_ingress(&mut table);
         }
         merge_table(&mut merged, table, &mut Vec::new());
+        origins.record(layer, &merged, replaced);
         if let Some(policy) = layer.policy.as_deref().filter(|p| !p.is_empty()) {
             policies.push(policy.to_string());
         }
@@ -2584,6 +2596,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         .cloned()
         .collect();
     Ok(Merged {
+        origins,
         table: merged,
         policy,
         declarations,
@@ -4216,6 +4229,8 @@ pub struct Input {
     pub name: String,
     pub value: String,
     pub source: String,
+    /// Each declaration that supplied the value, empty for an explicit option or a built-in.
+    pub supplied_by: Vec<String>,
 }
 
 /// The merged profile with every placeholder filled in.
@@ -4223,6 +4238,8 @@ pub(crate) struct Expanded {
     pub(crate) table: toml::Table,
     pub(crate) storage: Storage,
     pub(crate) inputs: Vec<Input>,
+    pub(crate) route_inputs: BTreeMap<Vec<String>, Vec<String>>,
+    pub(crate) active_sets: BTreeMap<String, Vec<usize>>,
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
@@ -4254,6 +4271,8 @@ struct Resolver<'a, S> {
     cache: BTreeMap<String, String>,
     active: Vec<String>,
     read: Vec<Input>,
+    route_inputs: BTreeMap<Vec<String>, Vec<String>>,
+    active_sets: BTreeMap<String, Vec<usize>>,
     programs: Vec<HostProgram>,
     /// The files that chose a program input's program, such as an npm `package.json`.
     program_sources: Vec<HostProgram>,
@@ -4384,6 +4403,8 @@ pub(crate) fn expand(
         cache: BTreeMap::new(),
         active: Vec::new(),
         read: Vec::new(),
+        route_inputs: BTreeMap::new(),
+        active_sets: BTreeMap::new(),
         programs: Vec::new(),
         program_sources: Vec::new(),
         absent: false,
@@ -4497,6 +4518,8 @@ pub(crate) fn expand(
         table,
         storage,
         inputs: resolver.read,
+        route_inputs: resolver.route_inputs,
+        active_sets: resolver.active_sets,
         mcp_sources,
         dropped: resolver.dropped,
     })
@@ -5738,6 +5761,7 @@ impl<S: Sources> Resolver<'_, S> {
                     places.push(place);
                     set.push(Setting { key, value });
                 }
+                self.active_sets.insert(at.into(), places);
                 set
             }
             Some(_) => {
@@ -6019,6 +6043,16 @@ impl<S: Sources> Resolver<'_, S> {
                     || (is_command(at)
                         && (is_command_head(at)
                             || matches!(pieces(text).ok().as_deref(), Some([Piece::Name(first), ..]) if self.is_path_name(first))));
+                // Record these here, after conditional entries have been removed.
+                if let [group, route, field, ..] = at.as_slice()
+                    && group == "egress"
+                {
+                    let names = self
+                        .route_inputs
+                        .entry(vec![route.clone(), field.clone()])
+                        .or_default();
+                    crate::provenance::placeholders(text, names);
+                }
                 self.routing = is_destination(at);
                 self.url_reach = if is_backend_url(at) {
                     Some("a route's backend url")
@@ -6247,6 +6281,7 @@ impl<S: Sources> Resolver<'_, S> {
             name: here.to_string(),
             value: value.clone(),
             source: format!("env:{variable}"),
+            supplied_by: Vec::new(),
         });
         Ok(Some(value.replace("${{", "$${{")))
     }
@@ -6600,6 +6635,7 @@ impl<S: Sources> Resolver<'_, S> {
                         name: DEVELOPER_DIR.to_string(),
                         value: value.clone(),
                         source: XCODE_SELECT.to_string(),
+                        supplied_by: Vec::new(),
                     });
                 }
                 self.developer_dir = Some(found.clone());
@@ -6649,6 +6685,7 @@ impl<S: Sources> Resolver<'_, S> {
                 name: name.to_string(),
                 value: value.clone(),
                 source: DEVELOPER_DIR.to_string(),
+                supplied_by: Vec::new(),
             });
         }
         Ok(value)
@@ -6782,47 +6819,58 @@ impl<S: Sources> Resolver<'_, S> {
         self.commanding = commanding;
         self.command_head = head;
         self.active.pop();
-        let (mut value, source, written) = resolved?;
-        check_value(name, &declaration, &value)?;
+        let (mut input, written) = resolved?;
+        check_value(name, &declaration, &input.value)?;
         check_header_value(
             name,
             self.header_reach,
-            &value,
+            &input.value,
             self.values.contains_key(name),
         )?;
         if declaration.kind == "program" {
-            self.check_program(name, &value)?;
+            self.check_program(name, &input.value)?;
             if let Some((_, search)) = declaration.searches.first()
-                && source != "search"
+                && input.source != "search"
             {
-                value = self
-                    .candidate(Path::new(&value), Some((name, search)))
-                    .map_err(|why| format!("`inputs.{name}` = {value:?} is {why}"))?;
+                input.value = self
+                    .candidate(Path::new(&input.value), Some((name, search)))
+                    .map_err(|why| format!("`inputs.{name}` = {:?} is {why}", input.value))?;
             }
-            for path in std::iter::once(&value).chain((written != value).then_some(&written)) {
+            for path in
+                std::iter::once(&input.value).chain((written != input.value).then_some(&written))
+            {
                 self.programs.push(HostProgram {
                     name: format!("inputs.{name}"),
                     value: path.clone(),
                 });
             }
         }
-        self.read.push(Input {
-            name: name.to_string(),
-            value: value.clone(),
-            source,
-        });
+        let value = input.value.clone();
+        self.read.push(input);
         self.cache.insert(key, value.clone());
         Ok(value)
     }
 
-    /// The value of an input: the profile's, else its `from` source, else its default.
+    /// The resolved input and the path as written before following any program symlinks.
     fn value_of(
         &mut self,
         name: &str,
         declaration: &Declaration,
-    ) -> Result<(String, String, String), String> {
+    ) -> Result<(Input, String), String> {
+        let input = |value: String, source: &str, supplied_by| Input {
+            name: name.to_string(),
+            value,
+            source: source.to_string(),
+            supplied_by,
+        };
         if let Some(value) = self.values.get(name) {
-            return Ok((value.clone(), "your profile".to_string(), value.clone()));
+            return Ok((
+                input(value.clone(), "your profile", Vec::new()),
+                value.clone(),
+            ));
+        }
+        fn suppliers<T>(items: &[(String, T)]) -> Vec<String> {
+            items.iter().map(|(pack, _)| pack.clone()).collect()
         }
         fn distinct<T: Ord>(items: &[(String, T)]) -> usize {
             let mut seen: Vec<&T> = items.iter().map(|(_, value)| value).collect();
@@ -6855,13 +6903,19 @@ impl<S: Sources> Resolver<'_, S> {
                 ));
             }
             let value = self.sources.env(variable).filter(|value| !value.is_empty());
+            let from_env = |value: String| {
+                (
+                    input(value.clone(), from, suppliers(&declaration.froms)),
+                    value,
+                )
+            };
             match (key, value) {
-                (None, Some(value)) => return Ok((value.clone(), from.clone(), value)),
+                (None, Some(value)) => return Ok(from_env(value)),
                 (None, None) => {}
                 (Some(key), Some(list)) => match list_value(&list, key).map_err(|why| {
                     format!("`inputs.{name}` reads `{key}` from `{variable}`, {why}")
                 })? {
-                    Some(value) => return Ok((value.clone(), from.clone(), value)),
+                    Some(value) => return Ok(from_env(value)),
                     None => unread = Some(format!("`{variable}` holds no value for `{key}`")),
                 },
                 (Some(key), None) => {
@@ -6883,7 +6937,10 @@ impl<S: Sources> Resolver<'_, S> {
                 ));
             }
             let (value, written) = self.find(name, search)?;
-            return Ok((value, "search".to_string(), written));
+            return Ok((
+                input(value, "search", suppliers(&declaration.searches)),
+                written,
+            ));
         }
         let defaults: Vec<(String, String)> = declaration
             .defaults_on(self.inputs.os)
@@ -6900,7 +6957,7 @@ impl<S: Sources> Resolver<'_, S> {
             ));
         };
         let value = self.text(&default, &format!("[inputs.{name}] default"), false)?;
-        Ok((value.clone(), "default".to_string(), value))
+        Ok((input(value.clone(), "default", suppliers(&defaults)), value))
     }
 
     /// The real file of the first `program` in the folders of `search` that the box can run.
@@ -8498,7 +8555,7 @@ mod tests {
         shelf.share(
             "settings",
             &format!(
-                "[tool.greet.env]\nSHIPPED = \"yes\"\n[agent.env]\nKEEP = \"yes\"\n\
+                "[tool.greet.env]\nSHIPPED = \"yes\"\nPATH = \"/opt/shipped\"\n[agent.env]\nKEEP = \"yes\"\n\
                  [tool.keep]\nprogram = \"keep\"\n[tool.keep.grammar]\n{}",
                 grammar("keep", "keep")
                     .replace("[shell.status]", "[tool.keep.grammar.shell.status]")
@@ -8506,7 +8563,7 @@ mod tests {
         );
         shelf.own(
             "manual",
-            "[tool.greet]\ncommand = [\"/opt/bin/greet\"]\n[tool.greet.env]\nOWN = \"yes\"",
+            "[tool.greet]\ncommand = [\"/opt/bin/greet\"]\n[tool.greet.env]\nOWN = \"yes\"\nPATH = \"/opt/manual\"",
         );
         for packs in [
             "[\"manual\", \"@box/greet\", \"@box/settings\"]",
@@ -8524,7 +8581,13 @@ mod tests {
                     command = ["/opt/bin/greet"]
                     [env]
                     OWN = "yes"
+                    PATH = "/opt/manual"
                 }),
+                "{packs}"
+            );
+            assert_eq!(
+                merged.origins.env["tool.greet.env.PATH"].supplied_by,
+                ["manual"],
                 "{packs}"
             );
             assert_eq!(merged.table["agent"]["env"]["KEEP"].as_str(), Some("yes"));

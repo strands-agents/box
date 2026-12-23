@@ -1674,16 +1674,33 @@ fn the_shipped_plugins_write_their_sources_into_box_toml() {
     let (resolved, compiled) = scene
         .compile_using(&profile(BOTH), &mut host, "/usr/bin:/bin")
         .expect("a compile");
-    let mut inputs: Vec<&str> = resolved
+    let mut inputs: Vec<_> = resolved
         .inputs
         .iter()
-        .map(|input| input.name.as_str())
+        .map(|input| {
+            (
+                input.name.as_str(),
+                input.source.as_str(),
+                &input.supplied_by,
+            )
+        })
         .collect();
     inputs.sort_unstable();
     assert_eq!(
         inputs,
-        ["aws-secrets-manager.path", "onepassword.path"],
-        "the program input that each plugin's README names"
+        [
+            (
+                "aws-secrets-manager.path",
+                "search",
+                &vec!["@box/aws-secrets-manager".to_string()]
+            ),
+            (
+                "onepassword.path",
+                "search",
+                &vec!["@box/1password".to_string()]
+            ),
+        ],
+        "each plugin supplies the search for the program its README names"
     );
     let expected: toml::Value = toml::from_str(&format!(
         r#"

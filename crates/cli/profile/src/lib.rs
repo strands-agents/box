@@ -16,6 +16,7 @@ pub mod mcp_config;
 pub mod plugin;
 pub mod profile;
 mod program;
+pub mod provenance;
 pub mod reference;
 pub mod render;
 pub mod storage_edit;
