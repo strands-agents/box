@@ -156,10 +156,16 @@ fn explicit_body_framing(headers: &HeaderMap) -> Result<Option<BodyFraming>> {
     })
 }
 
-/// The fields a `Connection` option never removes, because they describe the content or its length.
+/// The fields a `Connection` option never removes, because they describe the content, its length,
+/// or the range of it a reply holds.
 // RFC 9110 section 7.6.1 forbids a sender to nominate a field meant for every recipient, so keeping
 // one costs a conforming peer nothing.
-const NEVER_NOMINATED: [&str; 2] = ["content-encoding", "content-length"];
+const NEVER_NOMINATED: [&str; 4] = [
+    "content-encoding",
+    "content-length",
+    "content-range",
+    "content-type",
+];
 
 /// Parse the header names nominated by all `Connection` fields, less [`NEVER_NOMINATED`].
 fn connection_nominated_headers(headers: &HeaderMap) -> Result<Vec<String>> {
@@ -837,6 +843,41 @@ mod tests {
         }
         let reply = reply.body(Full::new(Bytes::new())).unwrap();
         read_response_head(reply, None).unwrap().0.headers
+    }
+
+    #[test]
+    fn a_reply_keeps_its_content_range_and_content_type_when_connection_names_them() {
+        for connection in [
+            &[("Connection", "close, Content-Range, Content-Type")][..],
+            &[
+                ("Connection", "Content-Range"),
+                ("Connection", "Content-Type"),
+            ],
+            &[("Connection", "CONTENT-RANGE, content-type, X-Hop")],
+        ] {
+            let mut headers = connection.to_vec();
+            headers.extend([
+                ("Content-Range", "bytes 0-9/40"),
+                ("Content-Type", "multipart/byteranges; boundary=part"),
+                ("Content-Length", "0"),
+                ("X-Hop", "1"),
+            ]);
+            let head = checked_reply_head(&headers);
+            assert_eq!(
+                head.get("content-range"),
+                Some("bytes 0-9/40"),
+                "{connection:?}"
+            );
+            assert_eq!(
+                head.get("content-type"),
+                Some("multipart/byteranges; boundary=part"),
+                "{connection:?}"
+            );
+            assert!(head.get("connection").is_none(), "{connection:?}");
+            if connection.iter().any(|(_, value)| value.contains("X-Hop")) {
+                assert!(head.get("x-hop").is_none(), "{connection:?}");
+            }
+        }
     }
 
     #[test]

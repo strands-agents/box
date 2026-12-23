@@ -1433,6 +1433,12 @@ const NAMED_ROWS_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Typ
 /// [`NAMED_ROWS_RESPONSE`] as the gateway delivers it, with the copy replaced.
 const NAMED_ROWS_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Range: posts 0-24/319\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
 
+/// [`PARTIAL_BY_CONTENT_RANGE`] with a `Connection` field that names `Content-Range`.
+const PARTIAL_BY_NAMED_CONTENT_RANGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Range: bytes 0-18/39\r\nContent-Length: 19\r\nConnection: close, Content-Range\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// [`PARTIAL_BY_MEDIA_TYPE`] with a `Connection` field that names `Content-Type`.
+const PARTIAL_BY_NAMED_MEDIA_TYPE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/byteranges; boundary=part\r\nContent-Length: 19\r\nConnection: close\r\nConnection: CONTENT-TYPE\r\n\r\n{\"echo\":\"Bearer fak";
+
 /// What the workload receives when the gateway refuses a partial reply.
 const PARTIAL_REPLY_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 34\r\n\r\nresponse blocked by egress control";
 
@@ -2078,6 +2084,14 @@ fn a_partial_reply_on_a_credential_route_is_refused() {
         ),
         ("media type", PARTIAL_BY_MEDIA_TYPE),
         ("status and content-range", PARTIAL_RESPONSE),
+        (
+            "content-range that Connection names",
+            PARTIAL_BY_NAMED_CONTENT_RANGE,
+        ),
+        (
+            "media type that Connection names",
+            PARTIAL_BY_NAMED_MEDIA_TYPE,
+        ),
     ] {
         let upstream = TlsUpstream::start_with_response(host, reply);
         let port = upstream.port();
