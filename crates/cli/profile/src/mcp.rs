@@ -6539,8 +6539,29 @@ mod tests {
             Some("user:ops_real")
         );
         assert_eq!(base64_decoded("Pz8_").as_deref(), Some("???"));
+        assert_eq!(base64_decoded("Pz8/").as_deref(), Some("???"));
+        assert_eq!(base64_decoded("Pj4-").as_deref(), Some(">>>"));
+        assert_eq!(base64_decoded("Pj4+").as_deref(), Some(">>>"));
         assert_eq!(base64_decoded("not base64!"), None);
         assert!(base64_words("Basic dXNlcjpvcHNfcmVhbA==").any(|word| word == "user:ops_real"));
+    }
+
+    /// A base64 word is read after white space and after each of `,`, `=`, `&`, `?`, and `;`, and
+    /// not after another sign, such as `:`.
+    #[test]
+    fn a_base64_word_is_read_after_each_separator() {
+        for separator in [' ', '\t', ',', '=', '&', '?', ';'] {
+            let text = format!("x{separator}dXNlcjpvcHNfcmVhbA");
+            assert_eq!(
+                base64_words(&text).collect::<Vec<_>>(),
+                ["user:ops_real"],
+                "after {separator:?}"
+            );
+        }
+        assert_eq!(
+            base64_words("x:dXNlcjpvcHNfcmVhbA").collect::<Vec<_>>(),
+            Vec::<String>::new()
+        );
     }
 
     /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
