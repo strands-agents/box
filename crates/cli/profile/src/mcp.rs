@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use strands_box::ReservedEnv;
 
 use crate::compile::authority;
-use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
+use crate::host::{canonical, is_executable_file, resolved, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
@@ -2627,7 +2627,9 @@ fn stdio(
         }
     }
     let chain = interpreters(&real, sources)?;
-    for env in chain.envs {
+    for path in chain.envs {
+        let env = resolved(&path);
+        stays(&path, &env, "its interpreter", context)?;
         if let Some(reason) = refuse("its interpreter", &env) {
             return Err(reason);
         }
@@ -2635,7 +2637,8 @@ fn stdio(
         helper_files.push(env);
     }
     let interpreters = chain.spellings;
-    for interpreter in chain.interpreters {
+    for (path, interpreter) in interpreters.iter().zip(chain.interpreters) {
+        stays(path, &interpreter, "its interpreter", context)?;
         if let Some(reason) = refuse("its interpreter", &interpreter) {
             return Err(reason);
         }
@@ -2998,8 +3001,9 @@ fn destination(url: &str) -> Result<String, String> {
     })
 }
 
-/// The `#!` chain of `program`: the real `env` file of each line that runs through it, and the real
-/// file of the interpreter, of its interpreter, and so on, with each interpreter as its line names it.
+/// The `#!` chain of `program`: the `env` of each line that runs through it, as its line names it, and
+/// the real file of the interpreter, of its interpreter, and so on, with each interpreter as its line
+/// names it.
 #[derive(Debug, Default, PartialEq)]
 struct Chain {
     envs: Vec<PathBuf>,
@@ -3026,8 +3030,8 @@ fn interpreters(program: &Path, sources: &mut impl Sources) -> Result<Chain, Str
     Ok(chain)
 }
 
-/// The real `env` file, when the `#!` line of `program` runs through it, and the interpreter that
-/// the line names, as named and as its real file, if it has one.
+/// The `env` file, when the `#!` line of `program` runs through it, and the interpreter that the line
+/// names, as named and as its real file, if it has one.
 fn interpreter(
     program: &Path,
     sources: &mut impl Sources,
@@ -3042,7 +3046,6 @@ fn interpreter(
         }
         Ok(Some(crate::program::Interpreter::Named(env, name))) => {
             let env = file(env.clone())
-                .map(real)
                 .ok_or_else(|| format!("starts with {}, which box cannot find", env.display()))?;
             let found = if name.contains('/') {
                 file(PathBuf::from(&name))
@@ -4700,25 +4703,37 @@ mod tests {
     #[test]
     fn a_program_deeper_in_the_chain_that_a_box_can_write_skips_the_server() {
         let host = Host::new();
-        let planted = host.root.join("home/shared/interp");
-        std::fs::create_dir_all(planted.parent().expect("a parent")).expect("a folder");
-        std::fs::write(&planted, "#!/bin/sh\n").expect("a program");
-        let mid = host.program("bin/mid", &planted.display().to_string());
-        host.program("bin/server", &mid.display().to_string());
-        let file = host.file(
-            ".claude.json",
-            r#"{"s": {"server": {"command": "server"}}}"#,
-        );
-        let mut mcp = toml::Table::new();
-        let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
-        assert!(!mcp.contains_key("server"), "{mcp:?}");
-        let skipped = reasons(&servers);
-        assert!(
-            skipped
-                .iter()
-                .any(|(name, reason)| *name == "server" && reason.contains("its interpreter")),
-            "{skipped:?}"
-        );
+        let shared = host.root.join("home/shared");
+        host.program("home/shared/interp", "/bin/sh");
+        let real = host.program("bin/real", "/bin/sh");
+        symlink(&real, shared.join("linked")).expect("a link");
+        symlink("/usr/bin/env", shared.join("env")).expect("a link");
+        host.link("outside", &shared.join("linked"));
+        let shared = shared.display();
+        let outside = host.root.join("bin/outside");
+        for line in [
+            format!("{shared}/interp"),
+            format!("{shared}/linked"),
+            format!("{shared}/env real"),
+            outside.display().to_string(),
+        ] {
+            let mid = host.program("bin/mid", &line);
+            host.program("bin/server", &mid.display().to_string());
+            let file = host.file(
+                ".claude.json",
+                r#"{"s": {"server": {"command": "server"}}}"#,
+            );
+            let mut mcp = toml::Table::new();
+            let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
+            assert!(!mcp.contains_key("server"), "{line}: {mcp:?}");
+            let skipped = reasons(&servers);
+            assert!(
+                skipped
+                    .iter()
+                    .any(|(name, reason)| *name == "server" && reason.contains("its interpreter")),
+                "{line}: {skipped:?}"
+            );
+        }
     }
 
     #[test]

@@ -81,7 +81,9 @@ to do. These don't:
   doesn't have it. The line for `node` says why it was skipped.
 - `lies in the workspace, which a box can write`: the toolchain is installed inside your project,
   where the agent could swap it out. Install it outside the project, or take it out of the
-  profile. The same goes for `the run's storage` and `the box home`.
+  profile. The same goes for `the run's storage` and `the box home`. When the path is not the
+  toolchain's own, a script outside the project names it in its first line, as a script installed
+  from the project's `.venv` does. Install that script with a Python or Node.js outside the project.
 - `which is the command of no tool table`: the toolchain is a script whose first line names a
   program that no toolchain in the profile runs, such as an npm from one Node.js install and a
   `node` from another. Put the two in the same install first on your `PATH`.

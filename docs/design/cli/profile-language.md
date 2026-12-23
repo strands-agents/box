@@ -414,7 +414,8 @@ A `search` entry is one of these:
 1. A candidate that does not exist is skipped.
 2. `box` follows each link to the real file.
 3. `box` passes over a candidate that is not an executable file, that is a script whose `#!` line
-   runs node, or that lies in the workspace, the run's storage, or `~/.strands/box`, as written or real.
+   runs node, or that lies in the workspace, the run's storage, or `~/.strands/box`, as written, as
+   real, or through a link on the way.
    With `installation = ["npm"]`, a node script that an npm global installation holds is replaced by
    the program it starts ([A layout that resolves the program](#a-layout-that-resolves-the-program)),
    and a launcher of another package manager is passed over with its manager's name.
@@ -839,9 +840,9 @@ Before it fills in placeholders, `box` does this for each tool table:
    the name of that real file, such as `npm-cli.js` for `npm`, whatever `PATH` finds first. On
    macOS, Apple's `/usr/bin/git` gives way to the `git` in the developer folder
    ([The developer folder](#the-developer-folder)).
-2. Refuses the program when it lies in the workspace, the run's storage, or `~/.strands/box`, as written
-   or real. The tool is then skipped. After the fill, a tool whose program or helper lies under a
-   write grant of the run is skipped too.
+2. Refuses the program when it lies in the workspace, the run's storage, or `~/.strands/box`, as written,
+   as real, or through a link on the way. The tool is then skipped. After the fill, a tool whose
+   program or helper lies under a write grant of the run is skipped too.
 3. Follows each link to the real file, which becomes `command`. Box Core picks a tool table by this
    file.
 4. Reads the `#!` line of the real file. `#!/usr/bin/env <name>` names the tool table whose
@@ -849,7 +850,10 @@ Before it fills in placeholders, `box` does this for each tool table:
    `--unset`, `--chdir`, and `--argv0`, and each `NAME=value`, so `#!/usr/bin/env -S node --flag`
    and `#!/usr/bin/env -u NODE_OPTIONS node` name `node`, as for an MCP server. A line with `-P`
    names no table, because `env -P` finds the program outside `PATH`. An absolute line names the tool table whose real file is the line's real
-   file. A tool whose line names no such table is skipped.
+   file. A tool whose line names no such table is skipped. The kernel follows the line each time the
+   tool starts, so each path that the line names, and each path that the line of a script behind it
+   names, passes both checks of step 2. A relative path counts as one in the workspace. The line of
+   a helper gets these checks too, and needs no tool table.
 5. Binds `tool.<name>.root` to the folder that holds the real file.
 6. Skips the tool, with a reason, when its program is absent, refused, or its interpreter's table
    is skipped. A skipped tool's table and its `dependency` entries leave the run.
@@ -876,8 +880,8 @@ After the fill, `box` composes each kept tool:
   each such line, as a file and never as its folder. This step gives the script no interpreter's `env`
   or `hosts`. When the script's tool pack extends the interpreter's tool pack, as `@box/pnpm`
   extends `@box/node`, the script gets the interpreter's `env` from that `extend`
-  ([Pack kinds](#pack-kinds)), and still not its `hosts`. A script whose `env` lies under a write grant, or whose interpreter table a `when`
-  dropped, is skipped.
+  ([Pack kinds](#pack-kinds)), and still not its `hosts`. A script whose interpreter table a `when`
+  dropped is skipped.
 - **Helpers.** Each helper adds its executable, and what the installation layouts find for it, to
   `read`.
   Its folder goes on `PATH` unless `PATH` holds it. Whole system trees are excluded from derived
@@ -906,8 +910,8 @@ After the fill, `box` composes each kept tool:
 ### Tools and agents
 
 A tool and a `program` input share one module, `program`: the check that refuses a program in the
-workspace, the run's storage, or `~/.strands/box` (as written or real), the dangling-link and executable
-checks, and one `#!` reader. They differ only where Box Core or the role of the program decides:
+workspace, the run's storage, or `~/.strands/box` (as written, as real, or through a link on the way),
+the dangling-link and executable checks, and one `#!` reader. They differ only where Box Core or the role of the program decides:
 
 | | Tool (`[tool.<name>] program`) | Agent or other `program` input |
 | --- | --- | --- |
@@ -1664,7 +1668,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A pack lets a tool bypass the gateway | Only a profile writes `[tool.<name>.network]`, which holds only `contain_egress`, and `box` passes it to Box Core as written. The load refuses `[network]` and `[tool.<name>.network]` in every pack ([decisions.md](decisions.md#only-a-profile-turns-off-a-tools-network-containment)). Box Core records `egress:native` each time the tool runs. |
 | Two packs disagree on an input | The value must satisfy each declaration, and a different default or source stops the run. |
 | A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The one host program `box` runs for a pack is the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
-| A box plants a tool for a later run | A tool's program or helper in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written or real, is skipped. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
+| A box plants a tool for a later run | A tool is skipped when its program, a helper, or a path that a `#!` line of them names lies in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written, as real, or through a link on the way. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
 | A script runs an interpreter with no grants | A `#!` line must name a tool table of the run, or the script is skipped. |
 | A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |
 | A path escapes its root | The rules under [Values](#values). |

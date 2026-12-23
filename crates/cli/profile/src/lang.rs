@@ -4643,13 +4643,15 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-/// Whether `path`, as written or through its links, lies in `root` or in the real `root`.
+/// Whether `path`, as written or real, or a link on the way to it, lies in `root` or in the real
+/// `root`.
 pub(crate) fn lies_under(path: &Path, root: &Path) -> bool {
-    let real = resolved(path);
     let real_root = resolved(root);
-    [root, real_root.as_path()]
+    let holders = links(path).into_iter().map(|(holder, _)| holder);
+    [path.to_path_buf(), resolved(path)]
         .into_iter()
-        .any(|root| within(path, root) || within(&real, root))
+        .chain(holders)
+        .any(|path| within(&path, root) || within(&path, &real_root))
 }
 
 fn is_one_name(name: &str) -> bool {

@@ -1937,8 +1937,8 @@ helps write, and it is Box Core's to change.
 <a id="a-write-grant-never-picks-the-program"></a>
 ### A write grant never changes which program runs
 
-When the program that `box` finds lies under a write grant, as written or real, `box` refuses
-it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
+When the program that `box` finds lies under a write grant, as written, as real, or through a link on
+the way, `box` refuses it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
 A grant says what the agent can write, so it never selects the program that runs.
 
 **Rejected.** Trying the next copy, with or without a message: a `write` entry would then decide
