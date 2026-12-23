@@ -1140,6 +1140,38 @@ fn generate_schema_sends_a_key_to_host_box_internal_spelled_in_upper_case() {
     );
 }
 
+/// **A remote MCP server at an IPv6 address stops `generate-schema` at the load checks**: the
+/// loader refuses the destination, with or without a key, before discovery connects.
+#[test]
+fn generate_schema_refuses_an_ipv6_remote_mcp_destination_before_discovery() {
+    // A machine with no IPv6 loopback has nothing to bind: the refusal is checked on a fixed port.
+    let listener = std::net::TcpListener::bind("[::1]:0").ok();
+    let port = listener.as_ref().map_or(4259, |listener| {
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking server");
+        listener.local_addr().expect("an address").port()
+    });
+    let destination = format!("[::1]:{port}");
+    for key in [SECRET_KEY, CREDENTIAL_KEY, ""] {
+        let (success, stderr) = generate_schema_with_a_remote_keyed_by(&destination, key);
+        assert!(!success, "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "invalid credential entry for host \"{destination}\""
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("cannot discover MCP server"), "{stderr}");
+    }
+    if let Some(listener) = listener {
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a refused server got a connection"
+        );
+    }
+}
+
 /// **A remote MCP server with no key follows a redirect**: a server on a custom port that answers
 /// with a redirect is reached at the URL it names.
 #[test]
