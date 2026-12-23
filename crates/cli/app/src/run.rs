@@ -29,6 +29,7 @@ use crate::profile::{
 };
 use crate::render::tool_rules;
 use crate::resources;
+use crate::shared::{Grants, Used, used_files};
 use crate::starter::{Menu, Starter, columns, short_name};
 use crate::storage_edit;
 use crate::storage_files::State;
@@ -44,9 +45,14 @@ mod completion_tests;
 mod context_tests;
 mod history;
 mod policy;
+mod shared;
+#[cfg(test)]
+mod shared_tests;
 mod startup;
 mod terminal;
 mod view;
+
+pub(crate) use shared::Shared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Display {
@@ -329,6 +335,8 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// What earlier boxes could write, for a run that asks before it uses such a file.
+    pub(crate) shared: Option<&'a Shared>,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -356,6 +364,7 @@ pub(crate) fn compile_run(
 ) -> Result<CompiledRun, Error> {
     refuse_home_workspace(&host.home, workspace)?;
     let mut sources = HostSources::new(host, workspace, env);
+    sources.shared = settings.shared;
     let profile_folder = source
         .profile
         .path
@@ -440,6 +449,23 @@ pub(crate) fn compile_run(
         resolve: &resolved_path,
         root: host.root,
     })?;
+    if let Some(shared) = settings.shared {
+        let own = Grants::of(&compiled.box_toml, &host.home, |path| resolved_path(path));
+        let mut started = resolved.clone();
+        started.agent.command.extend_from_slice(&shared.arguments);
+        let used = used_files(started, workspace, &host.home, &host.search_path, &own);
+        let policies = source.profile.policy_files()?.into_iter();
+        let read = std::iter::once((source.profile.path.clone(), Some(&*source.profile.text)))
+            .chain(policies.map(|file| (file, source.policy)))
+            .map(|(file, text)| Used {
+                text,
+                ..file.into()
+            });
+        shared.check(
+            read.chain(used)
+                .chain(sources.unread.into_iter().map(Used::from)),
+        )?;
+    }
     Ok(CompiledRun {
         compiled,
         resolved,
@@ -496,6 +522,8 @@ pub struct Launcher {
     display: Display,
     banner: Option<bool>,
     terminal: bool,
+    /// What follows `--` on `box run`, which the agent gets after its own arguments.
+    agent_arguments: Vec<String>,
 }
 
 /// One compiled run, ready to hand to the engine.
@@ -624,7 +652,15 @@ impl Launcher {
             display: Display::Direct,
             banner: None,
             terminal: false,
+            agent_arguments: Vec::new(),
         }
+    }
+
+    /// Compare the files that `arguments`, those after `--`, name with what an earlier box could write.
+    pub fn agent_arguments(mut self, arguments: &[OsString]) -> Self {
+        let text = |argument: &OsString| argument.to_string_lossy().into_owned();
+        self.agent_arguments = arguments.iter().map(text).collect();
+        self
     }
 
     /// Show the banner when all standard streams are terminals, as `flag` says, or else as
@@ -1187,6 +1223,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    shared: Some(&self.shared(name)?),
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1878,6 +1915,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                shared: None,
             },
         )?;
         let CopyLines {
@@ -2935,6 +2973,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    shared: None,
                 },
             )
             .unwrap()

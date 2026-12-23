@@ -259,6 +259,48 @@ has one. Then the message names the setting and ends `box runs no program from t
 stops before it runs the program at all. Set it to a program outside your project and outside every
 `write` folder.
 
+### An earlier box could write a file this run uses
+
+```text
+box: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first. Run `release` anyway?
+```
+
+Without a terminal, such as in CI, `box` can't ask, so the run stops:
+
+```text
+box: error: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes
+```
+
+Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
+agent in that box could have changed what `release` is about to run with its own keys. Read the file
+first, such as with `git diff`, then run the same command at a terminal and pick **Run**. `box`
+remembers your answer for this profile, and asks again when the file changes, whoever changed it.
+
+The question covers the programs that the run starts, the files that their arguments name, also
+after `--`, imported hook scripts, the MCP settings files it reads, and the profile file with its
+rule files. `box` can't tell a script from data, so it asks about both. The profile of the earlier
+box can be gone: `box` reads what each earlier box could write from its folder in
+`~/.strands/box/r/`. If that folder doesn't say whose box it was, the question says only `a box`.
+
+An argument doesn't ask when only boxes of the same profile could write it and the new box can too.
+Your profile already lets its own box change that file.
+
+If the file changes often, such as a database, or each run gets a new one, keep it in a folder of its
+own and close that folder to the other profile:
+
+```toml
+[filesystem]
+deny_write = ["${{ workspace }}/scripts"]
+```
+
+That goes in the `profile.toml` of `claude`. The boxes you ran before still count, so read the files
+one last time, then remove those boxes with `box profile clean claude`.
+
+[Limitations](limitations.md#box-run-asks-only-about-the-files-it-can-name) lists the files `box`
+doesn't ask about.
+
 ## A profile has a mistake
 
 When `box` can't use a profile, the message names the file and the line, then what's wrong:

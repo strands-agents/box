@@ -1647,6 +1647,43 @@ so `Compiled` holds the `@id` of each generated rule, and the refusal says which
 The combined policy is one program. Output order gives no rule priority. An applicable `forbid`
 wins over a `permit`. Box Core rejects duplicate `@id` values across authored and generated rules.
 
+## Files that an earlier box could write
+
+`box run` compares the files that it is about to use with what each earlier box could write, and asks
+once ([decisions.md](decisions.md#a-file-an-earlier-box-could-write-needs-a-yes)). It does so after the
+checks of the run's own grants, and before it writes the run's files. A no leaves nothing behind.
+
+`Launcher::shared` reads each `~/.strands/box/r/<box ID>/box.toml`, of every profile and every
+project. There the grants are already filled in. `Grants` holds, for the agent, each tool, and each
+stdio MCP server, its `write` and `write_file` entries, and its `deny` and `deny_write` entries. A
+process could write a file when the first list covers the real path and the second does not. The
+folder that holds a link on the way to the file counts like the file, because a box can turn that
+link. A link to the profile file that the operator names is not followed this way. A run folder with
+no `box.toml` counts for nothing, and neither does one that does not parse, because Box Core starts
+no box from it. One that `box` cannot read stops the run.
+
+`shared::used_files` names what the run uses, files only: the program of the agent, of each tool, of
+each stdio MCP server, and of each secret source, with its `#!` interpreters, each existing file in
+their arguments and in those after `--`, and each imported hook script. An argument counts whether it is
+a script or data: `box` cannot tell them apart, and a box that can write a file can change how it looks.
+It does not count against earlier boxes of the same profile when the run's own box can write it
+(`Used::own`): the profile accepts that its box changes its own arguments, such as a database, or the
+source of a server that the agent works on. A program always counts. `compile_run` adds the profile
+file, its policy files, and each MCP source that waits for an answer. `box` holds such a source back
+(`Sources::check_settings`), so its servers are known, and asked about, only after a yes. The arguments
+of a detected server that no profile extends are left out, as in [the run's own
+check](decisions.md#a-detected-servers-arguments-are-not-programs).
+
+An interpreter after an `env` line with a flag or an assignment, other than `env -S <program>`, is not
+followed. The interpreters before that line still count.
+
+The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
+profile's box can write: the real path of each file, and the SHA-256 of its contents. For the profile
+file it is the text that `box` parsed, and for each rule file the joined policy, so a box that runs
+meanwhile cannot change what the yes covers. After a yes, `box` prepares the run again and reads each
+file again, so a file that changed during the question asks again. A policy that `box` reloads during
+the run is not compared.
+
 ## Safety rules
 
 | Risk | Rule |
@@ -1673,6 +1710,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | The box rewrites what a later run trusts | The policy forbids writes, deletes, and moves in `~/.strands/box` except the run's own storage, and `box run` refuses a write grant there ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). |
 | A grant follows a link the box planted | A filesystem entry that resolves through a link stops the run when the link is inside a place a box can write: the workspace, the run's storage, `~/.strands/box`, or a write grant of the agent, a tool, or a stdio MCP server. `box` checks each entry after it fills in the profile, and it compares the real folder that holds the link. So a link above such a place is followed, such as `/tmp` on macOS or a home folder that is a link. |
 | A box plants an MCP configuration for a later run | A `[[mcp-servers]]` `file` that is, holds, or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, is not read ([decisions.md](decisions.md#no-file-a-box-can-write-is-an-input)). |
+| An earlier box of another profile or folder changed a file that this run uses | `box run` compares the file with the write grants in each run folder, and asks ([Files that an earlier box could write](#files-that-an-earlier-box-could-write)). |
 | A detected server runs what a box planted | A stdio server's program, its real file, its `#!` interpreter, and each full `PATH` directory must lie outside those places, or the server is skipped. A `[mcp.<name>]` table with no `type` counts as a write grant holder, so its `write` entries join the places checked. |
 | A stdio server finds a program a box planted through `PATH` | An entry of the operator's `PATH` that is not a full path (`.`, an empty part, or one that starts with `~`) finds programs in the workspace, where each server starts. It reaches no stdio server that inherits that `PATH`, whether `box` detects the server or the profile declares it. A table whose `env.PATH` the profile writes keeps it as written. |
 | A detected server's key reaches the agent | For a server declared from host settings, a remote key reaches `box.toml` only as `secret.ref = "env://<VAR>"`, and a header that holds a variable but is not exactly one, or a variable in its `url` other than a whole query value, prevents that declaration. A field `box` does not read, a plain header included, goes into no `box.toml` table ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). A stdio server's key is a value in its own `[mcp.<name>] env`, which only its own sandbox gets ([decisions.md](decisions.md#a-local-servers-key-is-in-box-toml)). An imported entry that a final stdio declaration matches keeps no environment fields, and neither does an imported stdio entry whose `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or that sets such a variable. An imported stdio entry with that value in an argument, as written, keeps no `args`. Other entries keep their original fields in the agent's settings, including literal keys ([MCP import](decisions.md#mcp-import-does-not-require-generated-policy)). A profile table with no `type` gives a detected server no key ([MCP servers](profiles.md#mcp-servers)). |

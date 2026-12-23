@@ -1,0 +1,160 @@
+//! What `box run` asks before it uses a file that an earlier box could write.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest as _, Sha256};
+
+use super::{Launcher, PROFILE_RECORD, Preparation, profile_of, replace};
+use crate::error::Error;
+use crate::files::{create_real_directory, io_error, open_regular};
+use crate::host::{box_home_base, resolved, tilde};
+use crate::shared::{Grants, SharedFiles, Used, places};
+
+/// The record of the operator's answers: in the profile's storage folder, beside its namespaces,
+/// where no box can write.
+const ANSWERS: &str = ".shared-files.json";
+
+/// What the earlier boxes could write, and what the operator answered.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    profile: String,
+    /// What follows `--` on `box run`.
+    pub(super) arguments: Vec<String>,
+    home: PathBuf,
+    /// The run folder of each box, with what one of its processes could write.
+    boxes: Vec<(PathBuf, Grants)>,
+    /// The SHA-256 that the operator answered yes to, by real path.
+    answers: BTreeMap<String, String>,
+}
+
+impl Shared {
+    /// Refuse the files of `used` that need an answer. The first use of a file decides its hash.
+    pub(crate) fn check<'t>(&self, used: impl IntoIterator<Item = Used<'t>>) -> Result<(), Error> {
+        let mut seen = BTreeSet::new();
+        let mut answers = self.answers.clone();
+        let mut text = Vec::new();
+        for used in used {
+            if used.text.is_none() && !used.file.is_file() {
+                continue;
+            }
+            let places = places(&used.file);
+            let boxes = self.boxes.iter();
+            let boxes = boxes.filter(|(_, grants)| grants.cover(&places));
+            let mut profiles = boxes
+                .map(|(run, _)| {
+                    let record = std::fs::read_to_string(run.join(PROFILE_RECORD)).ok()?;
+                    profile_of(&record).map(str::to_string)
+                })
+                .filter(|name| !used.own || name.as_ref() != Some(&self.profile))
+                .peekable();
+            if profiles.peek().is_none() || !seen.insert(places[0].clone()) {
+                continue;
+            }
+            let sha256 = sha256(&places[0], used.text)?;
+            if answers.insert(places[0].display().to_string(), sha256.clone()) == Some(sha256) {
+                continue;
+            }
+            let profiles: BTreeSet<String> =
+                profiles.flatten().map(|name| format!("`{name}`")).collect();
+            let of = if profiles.is_empty() { "" } else { " of " };
+            text.push(format!(
+                "a box{of}{} could write {:?}, which `{}` uses",
+                Vec::from_iter(profiles).join(" or "),
+                tilde(&self.home, &used.file),
+                self.profile
+            ));
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        Err(Error::SharedFiles(SharedFiles {
+            profile: self.profile.clone(),
+            text: text.join("\n"),
+            answers,
+        }))
+    }
+}
+
+fn sha256(path: &Path, read: Option<&str>) -> Result<String, Error> {
+    let mut hash = Sha256::new();
+    match read {
+        Some(text) => hash.update(text),
+        None => {
+            open_regular(path)
+                .and_then(|mut file| std::io::copy(&mut file, &mut hash))
+                .map_err(|source| io_error("read", path, source))?;
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl Launcher {
+    /// What each box with a `box.toml` could write, for a run of the profile `name`.
+    pub(super) fn shared(&self, name: &str) -> Result<Shared, Error> {
+        let known = RefCell::new(HashMap::new());
+        let real = |path: &PathBuf| {
+            let mut known = known.borrow_mut();
+            let real = known.entry(path.clone()).or_insert_with(|| resolved(path));
+            real.clone()
+        };
+        let mut boxes = Vec::new();
+        for run in self.runs()? {
+            let run = self.runs_root().join(run);
+            let config = run.join("box.toml");
+            match std::fs::read_to_string(&config) {
+                Ok(text) => boxes.extend(
+                    Grants::of(&text, &self.host.home, real)
+                        .into_iter()
+                        .map(|grants| (run.clone(), grants)),
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(io_error("read", &config, source)),
+            }
+        }
+        // an absent or unreadable record holds no answer
+        let answers = std::fs::read_to_string(self.storage_folder(name).join(ANSWERS)).ok();
+        Ok(Shared {
+            profile: name.to_string(),
+            arguments: self.agent_arguments.clone(),
+            home: self.host.home.clone(),
+            boxes,
+            answers: answers
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Prepare a run as [`Self::prepare_with_context`] does, where `ask` allows the files that an
+    /// earlier box could write, or fails.
+    pub fn prepare_asking(
+        &self,
+        name: &str,
+        workspace: &Path,
+        box_id: Option<&str>,
+        mut ask: impl FnMut(&SharedFiles) -> Result<(), Error>,
+    ) -> Preparation {
+        loop {
+            let prepared = self.prepare_with_context(name, workspace, box_id);
+            let Err(Error::SharedFiles(shared)) = &prepared.result else {
+                return prepared;
+            };
+            // The next pass reads the files again, so one that changed meanwhile asks again.
+            if let Err(error) = ask(shared).and_then(|()| self.allow(shared)) {
+                return Preparation {
+                    result: Err(error),
+                    ..prepared
+                };
+            }
+        }
+    }
+
+    /// Record the operator's yes to `shared`.
+    pub(super) fn allow(&self, shared: &SharedFiles) -> Result<(), Error> {
+        let folder = self.storage_folder(&shared.profile);
+        create_real_directory(&folder, box_home_base(&self.host.home, &self.host.box_home))?;
+        let text = serde_json::to_string_pretty(&shared.answers).expect("a map of strings");
+        replace(&folder.join(ANSWERS), &text)
+    }
+}

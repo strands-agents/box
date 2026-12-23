@@ -1,0 +1,534 @@
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::test_support::{FakeHost, link, operator_pack, script, script_with, write};
+
+const WRITES_PROJECT: &str = "[project]\naccess = \"write\"";
+
+/// Save the profile `name` with the lines `rest`, in place of an earlier one.
+fn profile(host: &FakeHost, name: &str, rest: &str) {
+    write(
+        &host
+            .home()
+            .join(format!(".strands/box/profiles/{name}/profile.toml")),
+        &format!("packs = [\"@box/base\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n{rest}\n"),
+    );
+}
+
+fn publish(command: &Path) -> String {
+    format!("[tool.publish]\ncommand = [\"{}\"]", command.display())
+}
+
+/// Run `name` in `workspace` with a yes to each question, and return the questions.
+fn asked_in(host: &FakeHost, workspace: &Path, name: &str) -> Vec<String> {
+    let mut questions = Vec::new();
+    host.launcher()
+        .prepare_asking(name, workspace, None, |shared| {
+            questions.push(shared.text.clone());
+            assert!(questions.len() < 9, "asks forever: {questions:?}");
+            Ok(())
+        })
+        .result
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    questions
+}
+
+/// Run `name` in the project with a yes to each question, and return the questions.
+fn asked(host: &FakeHost, name: &str) -> Vec<String> {
+    asked_in(host, &host.project(), name)
+}
+
+/// Run `name` in the project, where nothing needs an answer.
+fn run(host: &FakeHost, name: &str) {
+    assert_eq!(asked(host, name), [""; 0], "{name}");
+}
+
+/// The run folders.
+fn runs(host: &FakeHost) -> Vec<PathBuf> {
+    let launcher = host.launcher();
+    let names = launcher.runs().expect("the run folders");
+    let folder = |name| launcher.runs_root().join(name);
+    names.into_iter().map(folder).collect()
+}
+
+/// Run a box of `claude` that can write a script in the project, which `release` then runs.
+fn shared_script(host: &FakeHost) -> PathBuf {
+    let file = host.project().join("publish.sh");
+    script(&file, "echo v1");
+    profile(host, "claude", WRITES_PROJECT);
+    profile(host, "release", &publish(&file));
+    run(host, "release");
+    run(host, "claude");
+    file
+}
+
+#[test]
+fn a_yes_holds_until_the_script_changes() {
+    let host = FakeHost::new();
+    let file = shared_script(&host);
+    let question = |boxes: &str| {
+        format!("a box{boxes} could write \"~/project/publish.sh\", which `release` uses")
+    };
+    assert_eq!(asked(&host, "release"), [question(" of `claude`")]);
+    run(&host, "release");
+
+    profile(&host, "codex", WRITES_PROJECT);
+    run(&host, "codex");
+    run(&host, "release");
+    script(&file, "echo v2");
+    let both = " of `claude` or `codex`";
+    assert_eq!(asked(&host, "release"), [question(both)]);
+    run(&host, "release");
+
+    for run in runs(&host) {
+        std::fs::remove_file(run.join(PROFILE_RECORD)).expect("a profile name");
+    }
+    script(&file, "echo v3");
+    assert_eq!(asked(&host, "release"), [question("")], "no name to read");
+}
+
+#[test]
+fn a_no_starts_nothing_and_is_not_kept() {
+    let host = FakeHost::new();
+    shared_script(&host);
+    let storage = host.home().join(".strands/box/storage/release");
+    let before = runs(&host);
+    let error = host
+        .launcher()
+        .prepare_asking("release", &host.project(), None, |shared| {
+            Err(Error::SharedFiles(shared.clone()))
+        })
+        .result
+        .expect_err("a no");
+    assert!(matches!(error, Error::SharedFiles(_)), "{error}");
+    assert_eq!(runs(&host), before);
+    assert!(!storage.exists());
+}
+
+/// A file that changes while the question waits is not the file that the operator answered for.
+#[test]
+fn a_script_that_changes_during_the_question_asks_again() {
+    let host = FakeHost::new();
+    let file = shared_script(&host);
+    let mut questions = 0;
+    host.launcher()
+        .prepare_asking("release", &host.project(), None, |_| {
+            questions += 1;
+            if questions == 1 {
+                script(&file, "echo v2");
+            }
+            Ok(())
+        })
+        .result
+        .expect("a run");
+    assert_eq!(questions, 2);
+}
+
+/// What the record of the earlier box says about a script decides, whatever its profile says now.
+#[test]
+fn only_a_box_that_could_write_the_script_asks() {
+    let agent = |rest: &str| format!("{WRITES_PROJECT}\n{rest}");
+    let closed = "deny_write = [\"${{ workspace }}/scripts\"]";
+    let server = "[mcp.a]\ntype = \"stdio\"\ncommand = [\"/usr/bin/true\"]\n";
+    for (why, writer, reached) in [
+        ("no grant", "[project]\naccess = \"read\"".to_string(), None),
+        ("the project", agent(""), Some("scripts")),
+        (
+            "the file",
+            "filesystem.write_file = [\"~/project/scripts/publish.sh\"]".to_string(),
+            Some("scripts"),
+        ),
+        (
+            "a closed folder",
+            agent(&format!("[filesystem]\n{closed}")),
+            None,
+        ),
+        (
+            "a folder closed to the agent, not to a server",
+            format!(
+                "filesystem.{closed}\n{}",
+                agent(&format!("{server}filesystem.write = [\"~/project\"]"))
+            ),
+            Some("scripts"),
+        ),
+    ] {
+        let host = FakeHost::new();
+        let file = host.project().join("scripts/publish.sh");
+        script(&file, "echo v1");
+        let hidden = host.project().join(".box/publish.sh");
+        script(&hidden, "echo v1");
+        profile(&host, "writer", &writer);
+        run(&host, "writer");
+        std::fs::remove_dir_all(host.home().join(".strands/box/profiles/writer"))
+            .expect("the writer's profile");
+        for script in [&file, &hidden] {
+            profile(&host, "release", &publish(script));
+            let expected =
+                reached.is_some_and(|folder| script.starts_with(host.project().join(folder)));
+            assert_eq!(
+                asked(&host, "release").len(),
+                usize::from(expected),
+                "{why}: {}",
+                script.display()
+            );
+        }
+    }
+}
+
+/// The profile's own earlier box counts too, when it ran in another folder.
+#[test]
+fn a_script_from_the_same_profile_in_another_project_asks() {
+    let host = FakeHost::new();
+    let other = host.home().join("other");
+    let file = other.join("publish.sh");
+    script(&file, "echo v1");
+    profile(&host, "release", WRITES_PROJECT);
+    assert_eq!(asked_in(&host, &other, "release"), [""; 0]);
+    profile(&host, "release", &publish(&file));
+    assert_eq!(asked(&host, "release").len(), 1);
+}
+
+/// A `profile.toml` with one rule file, `rules.dw`.
+const BY_FILE: &str = "packs = [\"@box/base\"]\npolicies = [\"rules.dw\"]\n[agent]\n\
+                       command = [\"/usr/bin/true\"]\n[profile]\nname = \"byfile\"\n";
+
+/// Save `BY_FILE` in the `.box` of `~/src/app`, run a box in `~/<folder>`, and return the project.
+fn profile_file(host: &FakeHost, folder: &str) -> PathBuf {
+    let project = host.home().join("src/app");
+    write(&project.join(".box/profile.toml"), BY_FILE);
+    write(&project.join(".box/rules.dw"), "");
+    profile(host, "claude", WRITES_PROJECT);
+    asked_in(host, &host.home().join(folder), "claude");
+    project
+}
+
+/// A box that starts in the folder above is not denied the project's `.box`.
+#[test]
+fn a_profile_file_and_its_policy_ask_after_a_box_in_the_folder_above() {
+    for (folder, expected) in [("src/app", 0), ("src", 1)] {
+        let host = FakeHost::new();
+        let project = profile_file(&host, folder);
+        let argument = project.join(".box/profile.toml").display().to_string();
+        for rules in ["", "// new"] {
+            write(&project.join(".box/rules.dw"), rules);
+            let questions = asked_in(&host, &project, &argument);
+            assert_eq!(questions.len(), expected, "{folder}: {questions:?}");
+            let names_file = |question: &String| question.contains("app/.box/profile.toml\"");
+            let first = rules.is_empty();
+            assert!(
+                questions
+                    .iter()
+                    .all(|it| names_file(it) == first && it.contains("rules.dw\""))
+            );
+        }
+    }
+}
+
+/// A box that runs meanwhile can change a file after `box` has parsed it.
+#[test]
+fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
+    let host = FakeHost::new();
+    let project = profile_file(&host, "src");
+    let file = project.join(".box/profile.toml");
+    let rules = project.join(".box/rules.dw");
+    let argument = file.display().to_string();
+    let launcher = host.launcher();
+    let parsed = launcher
+        .locate(&argument, &project, |_| {})
+        .expect("a profile");
+    std::fs::remove_file(&file).expect("the profile file");
+    write(&rules, "// new");
+    let shared = launcher.shared("byfile").expect("the records");
+    let compiled = compile_run(
+        Loaded {
+            profile: &parsed.profile,
+            name: "byfile",
+            policy: parsed.policy.as_deref(),
+            trusted: &[],
+            by_path: true,
+        },
+        &launcher.host,
+        &project,
+        &preview_instance(&launcher.host.box_home),
+        &[],
+        &process_env,
+        RunSettings {
+            display: Display::Direct,
+            observations: None,
+            resources: None,
+            install: None,
+            shared: Some(&shared),
+        },
+    );
+    let Some(Error::SharedFiles(question)) = compiled.err() else {
+        panic!("no question");
+    };
+    launcher.allow(&question).expect("a yes");
+    write(&file, BY_FILE);
+    write(&rules, "");
+    assert_eq!(asked_in(&host, &project, &argument), [""; 0]);
+}
+
+/// Box Core starts no box from a `box.toml` that it cannot parse, so that box wrote nothing.
+#[test]
+fn a_record_without_a_readable_box_toml_asks_nothing() {
+    let host = FakeHost::new();
+    shared_script(&host);
+    for run in runs(&host) {
+        std::fs::write(run.join("box.toml"), "[agent").expect("a record");
+    }
+    run(&host, "release");
+    for run in runs(&host) {
+        std::fs::remove_file(run.join("box.toml")).expect("a record");
+    }
+    run(&host, "release");
+}
+
+#[test]
+fn a_record_that_box_cannot_read_stops_the_run() {
+    let host = FakeHost::new();
+    shared_script(&host);
+    let record = runs(&host)[0].join("box.toml");
+    std::fs::remove_file(&record).expect("a record");
+    std::fs::create_dir(&record).expect("a folder");
+    let run = host.launcher().prepare("release", &host.project(), None);
+    let error = run.expect_err("no record").to_string();
+    assert!(error.contains(&record.display().to_string()), "{error}");
+}
+
+#[test]
+fn a_link_that_a_box_could_turn_asks_for_each_target() {
+    let host = FakeHost::new();
+    let home = host.home();
+    script(&home.join("kept/one.sh"), "echo one");
+    script(&home.join("kept/two.sh"), "echo two");
+    let current = host.project().join("current.sh");
+    link(&home.join("kept/one.sh").display().to_string(), &current);
+    profile(&host, "claude", WRITES_PROJECT);
+    run(&host, "claude");
+    profile(&host, "release", &publish(&current));
+    assert_eq!(asked(&host, "release").len(), 1);
+    run(&host, "release");
+    std::fs::remove_file(&current).expect("unlink");
+    link(&home.join("kept/two.sh").display().to_string(), &current);
+    assert_eq!(asked(&host, "release").len(), 1);
+}
+
+/// Each way that a run starts a file in `~/shared` or passes it to a program.
+#[test]
+fn each_way_that_a_run_uses_a_file_asks_about_it() {
+    let host = FakeHost::new();
+    let home = host.home();
+    let shared = home.join("shared");
+    let at = |name: &str| shared.join(name).display().to_string();
+    for name in ["check", "python", "vault", "hook.sh"] {
+        script(&shared.join(name), "exit 0");
+    }
+    write(&shared.join("serve.sh"), "");
+    write(&shared.join("vault.conf"), "");
+    script_with(&home.join("kept/direct"), &format!("#!{}\n", at("python")));
+    script_with(&home.join("kept/named"), "#!/usr/bin/env python\n");
+    // the first `#!` line leads to one that box does not follow
+    script_with(&home.join("kept/chain"), &format!("#!{}\n", at("odd")));
+    script_with(&shared.join("odd"), "#!/usr/bin/env -i python\n");
+    write(
+        &home.join(".agent/hooks.json"),
+        &serde_json::json!({ "hooks": { "after": { "run": at("hook.sh") } } }).to_string(),
+    );
+    operator_pack(
+        &host,
+        "hooks",
+        "[storage]\ndirectories = [\"config\"]\n[[storage.hooks]]\n\
+         source = \"${{ home }}/.agent/hooks.json\"\ntarget = \"config/hooks.json\"\n\
+         kind = \"json\"\nkey = [\"hooks\", \"*\"]\ncommand = [\"run\"]\n\
+         [[storage.hooks.set]]\nkey = [\"run\"]\nvalue = \". ${{ script }}\"\n",
+    );
+    profile(&host, "writer", "filesystem.write = [\"~/shared\"]");
+    run(&host, "writer");
+    let server = "[mcp.server]\ntype = \"stdio\"\ncommand = ";
+    let source = "[secret-source.vault]\nprotocol = \"box.secret-source.v1\"\ncommand = ";
+    let search = format!("env.PATH = \"{}:/usr/bin:/bin\"", shared.display());
+    for (use_, lines, file) in [
+        ("program", publish(&shared.join("check")), "check"),
+        ("found", format!("{server}[\"check\"]\n{search}"), "check"),
+        ("interpreter", publish(&home.join("kept/direct")), "python"),
+        (
+            "interpreter with a line of its own",
+            publish(&home.join("kept/chain")),
+            "odd",
+        ),
+        (
+            "env interpreter",
+            format!("{server}[\"~/kept/named\"]\n{search}")
+                .replace('~', &home.display().to_string()),
+            "python",
+        ),
+        (
+            "argument",
+            format!("{server}[\"/usr/bin/true\", \"{}\"]", at("serve.sh")),
+            "serve.sh",
+        ),
+        (
+            "source",
+            format!("{source}[\"{}\", \"{{ref}}\"]", at("vault")),
+            "vault",
+        ),
+        (
+            "source argument",
+            format!(
+                "{source}[\"/usr/bin/true\", \"{}\", \"{{ref}}\"]",
+                at("vault.conf")
+            ),
+            "vault.conf",
+        ),
+        ("hook", String::new(), "hook.sh"),
+    ] {
+        profile(&host, "user", &lines);
+        if use_ == "hook" {
+            let file = home.join(".strands/box/profiles/user/profile.toml");
+            let text = std::fs::read_to_string(&file).expect("the profile");
+            write(
+                &file,
+                &text.replace("\"@box/base\"", "\"@box/base\", \"hooks\""),
+            );
+        }
+        let question =
+            format!("a box of `writer` could write \"~/shared/{file}\", which `user` uses");
+        assert_eq!(asked(&host, "user"), [question], "{use_}");
+        assert_eq!(asked(&host, "user"), [""; 0], "{use_}");
+        std::fs::remove_dir_all(home.join(".strands/box/storage/user")).expect("forget");
+    }
+}
+
+/// The settings file names a server that the box could write too, and only a run that has read the
+/// file can ask about that one.
+#[test]
+fn an_mcp_settings_file_is_not_read_before_the_yes() {
+    let host = FakeHost::new();
+    let shared = host.home().join("shared");
+    script(&shared.join("server"), "exit 0");
+    write(&shared.join("server.conf"), "");
+    operator_pack(
+        &host,
+        "servers",
+        "[[mcp-servers]]\nfile = \"${{ home }}/shared/agent.json\"\nkind = \"json\"\n\
+         key = [\"mcpServers\"]\n",
+    );
+    profile(&host, "writer", "filesystem.write = [\"~/shared\"]");
+    run(&host, "writer");
+    let user = |rest: &str| {
+        write(
+            &host.home().join(".strands/box/profiles/user/profile.toml"),
+            &format!(
+                "packs = [\"@box/base\", \"servers\"]\n[agent]\n\
+                 command = [\"/usr/bin/true\"]\n{rest}"
+            ),
+        );
+    };
+    user("");
+    run(&host, "user");
+
+    // the arguments of an imported server count once a profile extends it
+    user("[mcp.server]\nfilesystem.read = [\"~/shared\"]\n");
+    let server = serde_json::json!({
+        "command": shared.join("server"), "args": [shared.join("server.conf")],
+    });
+    let servers = serde_json::json!({ "mcpServers": { "server": server } });
+    write(&shared.join("agent.json"), &servers.to_string());
+    let question = |file: &str| {
+        format!("a box of `writer` could write \"~/shared/{file}\", which `user` uses")
+    };
+    let both = [question("server"), question("server.conf")].join("\n");
+    assert_eq!(asked(&host, "user"), [question("agent.json"), both]);
+    run(&host, "user");
+}
+
+/// `box` cannot tell a script from data. A profile accepts what its own box can do to its arguments,
+/// and not what the box of another profile can.
+#[test]
+fn an_argument_asks_unless_only_the_same_profile_could_write_it() {
+    let host = FakeHost::new();
+    let project = host.project();
+    for name in ["options", "started"] {
+        write(&project.join(name), "v1");
+    }
+    script(&project.join("program"), "v1");
+    let user = |command: &str, rest: &str| {
+        write(
+            &host.home().join(".strands/box/profiles/user/profile.toml"),
+            &format!("packs = [\"@box/base\"]\n[agent]\ncommand = [{command}]\n{rest}\n"),
+        );
+        asked(&host, "user")
+    };
+    let question = |box_: &str, file: &str| {
+        format!("a box of `{box_}` could write \"~/project/{file}\", which `user` uses")
+    };
+    let command = "\"/bin/bash\", \"--rcfile\", \"options\", \"started\"";
+    assert_eq!(user(command, WRITES_PROJECT), [""; 0]);
+    assert_eq!(user(command, WRITES_PROJECT), [""; 0], "its own box");
+    let both = ["options", "started"].map(|file| question("user", file));
+    assert_eq!(user(command, ""), [both.join("\n")], "out of its reach now");
+    let tool = publish(&project.join("program"));
+    let asks = user("\"/usr/bin/true\"", &tool);
+    assert_eq!(asks, [question("user", "program")], "a program");
+
+    profile(&host, "claude", WRITES_PROJECT);
+    run(&host, "claude");
+    for file in ["options", "started"] {
+        write(&project.join(file), "v2");
+    }
+    let both = ["options", "started"].map(|file| question("claude", file));
+    assert_eq!(user(command, WRITES_PROJECT), [both.join("\n")]);
+    assert_eq!(user(command, WRITES_PROJECT), [""; 0]);
+
+    for run in runs(&host) {
+        std::fs::remove_file(run.join(PROFILE_RECORD)).expect("a profile name");
+    }
+    write(&project.join("started"), "v3");
+    assert_eq!(user(command, WRITES_PROJECT).len(), 1, "no name to read");
+}
+
+/// A rule file has the hash of the joined policy, and an argument the hash of the file.
+#[test]
+fn a_rule_file_that_a_command_also_names_asks_once() {
+    let host = FakeHost::new();
+    let project = profile_file(&host, "src");
+    let file = project.join(".box/profile.toml");
+    let command = "\"/usr/bin/true\", \".box/rules.dw\"";
+    let text = BY_FILE.replace("\"/usr/bin/true\"", command);
+    let rules = "[\"rules.dw\", \"more.dw\"]";
+    write(&file, &text.replace("[\"rules.dw\"]", rules));
+    write(&project.join(".box/more.dw"), "// more");
+    let argument = file.display().to_string();
+    assert_eq!(asked_in(&host, &project, &argument).len(), 1);
+    assert_eq!(asked_in(&host, &project, &argument), [""; 0]);
+}
+
+/// The shipped starters all write their project, and none starts or reads a file from it.
+#[test]
+fn shipped_starters_share_a_project_without_a_question() {
+    let host = FakeHost::new();
+    for runtime in [".kiro-runtime", ".local/share/kiro-cli/runtime"] {
+        std::fs::create_dir_all(host.home().join(runtime)).expect("a Kiro runtime");
+    }
+    let starters = [
+        ("claude", "bedrock"),
+        ("codex", "bedrock-mantle"),
+        ("kiro", "base"),
+    ];
+    for (starter, provider) in starters {
+        host.profile()
+            .with(starter)
+            .with(provider)
+            .tools(["cargo", "git", "node", "npm"])
+            .policy("scoped")
+            .create()
+            .unwrap_or_else(|error| panic!("{starter}: {error}"))
+            .write(false)
+            .expect("written");
+        run(&host, starter);
+    }
+    for (starter, _) in starters {
+        run(&host, starter);
+    }
+}

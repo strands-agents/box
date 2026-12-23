@@ -53,6 +53,10 @@ box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [-- <agent argu
 | `--banner` | Show the banner, even when the profile or `~/.strands/box/config.toml` turns it off. |
 | `-- <agent arguments>` | Pass the rest of the line to the agent. `box run claude -- --continue` continues Claude Code's last conversation. |
 
+If an earlier box could write a file that this run uses, such as a script it runs or the profile file
+itself, `box` names the file and asks before it starts. Without a terminal it stops
+([An earlier box could write a file this run uses](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses)).
+
 Once the terminal session starts, with or without the banner, `box` shows recent Box errors on exit,
 then a short summary of the run:
 

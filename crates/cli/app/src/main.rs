@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use strands_box_cli::{
     CreatedProfile, Error, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Preparation,
-    RecordsOptions, Report, Terminal, is_profile_path, json_line, validate_name,
+    RecordsOptions, Report, SharedFiles, Terminal, is_profile_path, json_line, validate_name,
 };
 use strands_box_cli_telemetry::{
     COMPLETION_BUDGET, ExitOutcome, Invocation, LaunchOutcome, Session,
@@ -921,7 +921,7 @@ fn run(
     banner: Option<bool>,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let launcher = run_launcher(banner);
+    let launcher = run_launcher(banner).agent_arguments(args);
     let (launch, session) = prepare_run(
         name,
         box_id,
@@ -995,12 +995,29 @@ fn prepare_run(
     capture_preparation(
         || {
             workspace
-                .map(|workspace| launcher.prepare_with_context(name, &workspace, box_id))
+                .map(|workspace| launcher.prepare_asking(name, &workspace, box_id, ask_shared))
                 .unwrap_or_else(|error| launcher.failed_preparation(error))
         },
         started,
         capture,
     )
+}
+
+/// Ask at a terminal whether a run uses the files of `shared`, and refuse without one.
+fn ask_shared(shared: &SharedFiles) -> Result<(), Error> {
+    if !interactive() {
+        return Err(Error::SharedFiles(shared.clone()));
+    }
+    let question = format!(
+        "{}\nCheck each file first. Run `{}` anyway?",
+        shared.text, shared.profile
+    );
+    match Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
+        .pick(&question, &["Stop", "Run"])?
+    {
+        1 => Ok(()),
+        _ => Err(Error::StarterAborted { question }),
+    }
 }
 
 fn create_from_starter(name: &str) -> Result<(), Error> {

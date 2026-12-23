@@ -878,6 +878,11 @@ metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
 
+When an earlier box could write a program, a file in a command, an MCP settings file, or the profile
+file that a run uses, `box run` asks the operator, and stops without a terminal. Do not answer for the
+operator. To avoid the question in later runs, keep such files outside the writable locations of every
+profile.
+
 When investigating a runtime denial, use the action and resource in the run's `records.jsonl`:
 `fs:*` may need the relevant filesystem grant and shell rule, network calls need a route, and
 `shell:spawn` needs a tool declaration or authored spawn permit. Do not grant access merely to

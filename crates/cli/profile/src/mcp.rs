@@ -940,7 +940,10 @@ pub(crate) fn detect(
                 servers: Map::new(),
             });
         }
-        let entry = (row.file.clone(), read(row, &mut documents, &mut found));
+        let entry = (
+            row.file.clone(),
+            read(row, sources, &mut documents, &mut found),
+        );
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }
@@ -1550,11 +1553,15 @@ struct Found(
 /// file is read and parsed once, in `documents`.
 fn read(
     row: &Source,
+    sources: &mut impl Sources,
     documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
     found: &mut BTreeMap<String, Found>,
 ) -> Reading {
     if let Some(reason) = &row.refused {
         return Reading::NotRead(reason.clone());
+    }
+    if let Err(reason) = sources.check_settings(&row.file) {
+        return Reading::NotRead(reason);
     }
     let document = documents
         .entry((row.file.clone(), row.kind))

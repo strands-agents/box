@@ -4573,6 +4573,15 @@ fn tool_storage_directories(
 /// Every `write` and `write_file` entry of the agent, each tool, each stdio MCP server, and each
 /// `[mcp.<name>]` table with no `type`, which adds to a detected server.
 pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
+    process_paths(table, home, ["write", "write_file"]).concat()
+}
+
+/// Each full path in the two `lists` of each process that [`write_grants`] reads.
+pub(crate) fn process_paths(
+    table: &toml::Table,
+    home: &Path,
+    lists: [&str; 2],
+) -> Vec<Vec<PathBuf>> {
     let mut filesystems: Vec<&toml::Value> = Vec::new();
     filesystems.extend(table.get("agent").and_then(|agent| agent.get("filesystem")));
     for section in ["tool", "mcp"] {
@@ -4594,21 +4603,22 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
     }
     filesystems
         .into_iter()
-        .flat_map(|filesystem| {
-            ["write", "write_file"]
-                .into_iter()
+        .map(|filesystem| {
+            lists
+                .iter()
                 .filter_map(|list| filesystem.get(list).and_then(toml::Value::as_array))
                 .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(|entry| crate::host::expand_home(home, Path::new(entry)))
+                .filter(|path| path.is_absolute())
+                .collect()
         })
-        .filter_map(toml::Value::as_str)
-        .map(|entry| crate::host::expand_home(home, Path::new(entry)))
-        .filter(|grant| grant.is_absolute())
         .collect()
 }
 
 /// Each link that the resolution of `path` goes through, as the real folder that holds it and the
 /// path it leads to. A part of `path` that does not exist ends the list.
-fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+pub(crate) fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
     let mut remaining = path.to_path_buf();
     let mut current = PathBuf::new();

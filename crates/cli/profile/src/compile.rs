@@ -1093,23 +1093,23 @@ fn inherit_path(mcp: &mut toml::Table, servers: &Servers, search_path: &OsStr) -
 }
 
 /// One contained process, or the program of a secret source, as the reach check reads it.
-struct Reach {
+pub(crate) struct Reach {
     /// The table the process comes from, as `agent`, `tool.<name>`, or `mcp.<name>`.
     table: String,
-    command: Vec<String>,
+    pub(crate) command: Vec<String>,
     /// Each element of `command` that a reference completes, with that reference.
     completed: Vec<(String, String)>,
-    arguments: Vec<String>,
+    pub(crate) arguments: Vec<String>,
     exec: Vec<String>,
     receive_mounts: Vec<String>,
     write: Vec<String>,
     /// The `deny_write` folders that the process's own write grants cannot change.
     write_protected: Vec<String>,
-    search_path: Option<String>,
+    pub(crate) search_path: Option<String>,
     operator_path: bool,
 }
 
-fn reaches(profile: &mut Resolved) -> Vec<Reach> {
+pub(crate) fn reaches(profile: &mut Resolved) -> Vec<Reach> {
     let mut found: Vec<Reach> = profile
         .processes()
         .map(|(table, process)| Reach {
@@ -1309,22 +1309,30 @@ fn names_a_host_path(element: &str) -> bool {
 /// The search path that Box Core gives the program of a secret source.
 const SOURCE_PATH: [&str; 2] = ["/usr/bin", "/bin"];
 
-/// The `#!` interpreters that the program of a secret source starts, as each `#!` line writes
-/// them, the nearest first: a path, or `env` and the program that it finds on Box Core's fixed
-/// search path. A `#!` line that box cannot follow to a full path is an error: an `env` line
-/// other than `env <program>` or `env -S <program>` with the program's own arguments after it, a
-/// program that `env` does not find on that search path, or a relative path. So is a chain of more
-/// than 8 `#!` lines.
+/// The [`interpreters`] of the program of a secret source.
 fn source_interpreters(program: &Path) -> Result<Vec<PathBuf>, String> {
+    let (found, followed) = interpreters(program, &SOURCE_PATH.map(PathBuf::from));
+    followed.map(|()| found)
+}
+
+/// The `#!` interpreters that `program` starts, as each `#!` line writes them, the nearest first: a
+/// path, or `env` and the program that it finds in `folders`. A `#!` line that box cannot follow to
+/// a full path is an error beside the interpreters before it: an `env` line other than
+/// `env <program>` or `env -S <program>` with the program's own arguments after it, a program that
+/// `env` does not find in `folders`, or a relative path. So is a chain of more than 8 `#!` lines.
+pub(crate) fn interpreters(
+    program: &Path,
+    folders: &[PathBuf],
+) -> (Vec<PathBuf>, Result<(), String>) {
     use crate::program::Interpreter;
     let mut found: Vec<PathBuf> = Vec::new();
     let mut current = program.to_path_buf();
     for _ in 0..=8 {
         let Some(real) = crate::host::canonical(&current) else {
-            return Ok(found);
+            return (found, Ok(()));
         };
         let next = match crate::program::interpreter(&real) {
-            Ok(None) => return Ok(found),
+            Ok(None) => return (found, Ok(())),
             Ok(Some(Interpreter::Path(path))) if path.is_absolute() => path,
             Ok(Some(Interpreter::Named(env, name)))
                 if env.is_absolute()
@@ -1332,27 +1340,28 @@ fn source_interpreters(program: &Path) -> Result<Vec<PathBuf>, String> {
                     && crate::program::plain_env(&real).as_deref() == Some(name.as_str()) =>
             {
                 found.push(env);
-                match SOURCE_PATH
+                match folders
                     .iter()
-                    .map(|folder| Path::new(folder).join(&name))
+                    .map(|folder| folder.join(&name))
                     .find(|path| is_executable_file(path))
                 {
                     Some(path) => path,
-                    None => return Err(unfollowed(&real)),
+                    None => return (found, Err(unfollowed(&real))),
                 }
             }
-            _ => return Err(unfollowed(&real)),
+            _ => return (found, Err(unfollowed(&real))),
         };
         if found.contains(&next) {
-            return Ok(found);
+            return (found, Ok(()));
         }
         found.push(next.clone());
         current = next;
     }
-    Err(format!(
+    let many = format!(
         "{} starts more than 8 #! interpreters, which box does not follow",
         program.display()
-    ))
+    );
+    (found, Err(many))
 }
 
 /// The refusal of the program `real`, whose `#!` line box cannot follow to a full path.
@@ -1364,8 +1373,8 @@ fn unfollowed(real: &Path) -> String {
     )
 }
 
-/// Existing files named by an extended detected server's arguments.
-fn argument_files(arguments: &[String], run: &Run<'_>) -> Vec<PathBuf> {
+/// Each existing file that `arguments` names, from `workspace` when the path is relative.
+pub(crate) fn argument_files(arguments: &[String], workspace: &Path, home: &Path) -> Vec<PathBuf> {
     arguments
         .iter()
         .flat_map(|argument| {
@@ -1377,10 +1386,7 @@ fn argument_files(arguments: &[String], run: &Run<'_>) -> Vec<PathBuf> {
             path.into_iter().chain(value)
         })
         .filter(|value| !value.is_empty())
-        .map(|value| {
-            let path = expand_home(run.home, Path::new(value));
-            (run.resolve)(&run.workspace.join(path))
-        })
+        .map(|value| workspace.join(expand_home(home, Path::new(value))))
         .filter(|path| path.is_file())
         .collect()
 }
@@ -1498,7 +1504,11 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                     .filter(|entry| !receiving.contains(&expand(entry))),
             )
             .map(|entry| expand(entry))
-            .chain(argument_files(&reach.arguments, run))
+            .chain(
+                argument_files(&reach.arguments, run.workspace, run.home)
+                    .into_iter()
+                    .map(|path| (run.resolve)(&path)),
+            )
             .chain(
                 search_path
                     .filter(|directory| directory.is_absolute())

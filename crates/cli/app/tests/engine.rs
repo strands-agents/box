@@ -1253,6 +1253,107 @@ fn a_run_without_a_profile_asks_the_starter_and_without_a_terminal_creates_nothi
     assert!(scene.runs().is_empty());
 }
 
+/// The run stopped with no terminal to ask on, before it started a box or a program.
+fn stopped_to_ask(output: &Output, question: &str) {
+    let text = stderr(output);
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let message = format!("{question} Check each file first, then run this once at a terminal");
+    assert!(words.contains(&message), "{text}");
+    assert_eq!(stdout(output), "");
+}
+
+/// A `profile.toml` whose agent prints `ran`.
+const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
+                      [project]\naccess = \"read\"\n";
+
+#[test]
+fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
+    use std::io::{Read as _, Write as _};
+
+    let scene = Scene::new();
+    let script = scene.workspace().join("release.sh");
+    let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
+    scene.profile("release", &release, "");
+    let writes = |version: &str| {
+        let line = format!("echo 'echo released {version}' > release.sh");
+        succeeded(&scene.probe(&scene.workspace(), &line));
+    };
+    let command = || scene.command(&scene.workspace(), "release", &["release.sh"]);
+    let run = || command().output().expect("box runs");
+    let question = "a box of `probe` could write \"~/project/release.sh\", which `release` uses";
+    std::fs::write(&script, "echo no box yet\n").expect("a script");
+    assert_eq!(stdout(&run()), "no box yet\n");
+
+    writes("v1");
+    let before = scene.runs();
+    stopped_to_ask(&run(), question);
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
+        assert_eq!(scene.runs(), before);
+        let (child, mut terminal) = spawn_at_terminal(command());
+        let mut screen = Vec::new();
+        let mut bytes = [0; 4096];
+        while !String::from_utf8_lossy(&screen).contains("Run `release` anyway?") {
+            let count = terminal.read(&mut bytes).expect("the question");
+            assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
+            screen.extend_from_slice(&bytes[..count]);
+        }
+        terminal.write_all(keys.as_bytes()).expect("an answer");
+        // A closed terminal can end with EIO.
+        let _ = terminal.read_to_end(&mut screen);
+        let screen = String::from_utf8_lossy(&screen);
+        assert_eq!(wait_for_output(child).status.code(), Some(code), "{screen}");
+        for text in ["\n  Check each file first. Run `release` anyway?", last] {
+            assert!(screen.contains(text), "{screen}");
+        }
+    }
+    assert_eq!(stdout(&run()), "released v1\n");
+    writes("v2");
+    stopped_to_ask(&run(), question);
+}
+
+/// The new run's own grants and the saved profiles do not show the box that wrote the file.
+#[test]
+fn a_file_that_a_box_wrote_in_another_folder_asks() {
+    let scene = Scene::new();
+    let home = scene.home();
+    for folder in ["one", "two"] {
+        std::fs::create_dir_all(home.join(folder)).expect("a folder");
+    }
+    let tool = home.join("one/tool.sh");
+    std::fs::write(&tool, "#!/bin/bash\n").expect("a tool");
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("an executable tool");
+    scene.profile(
+        "release",
+        &format!("{PRINTS}[tool.publish]\ncommand = [{tool:?}]\n"),
+        "",
+    );
+    let writes_a_profile = format!("printf '{PRINTS}[profile]\nname = \"new\"\n' > profile.toml");
+    for (script, profile, name, file) in [
+        (
+            &*writes_a_profile,
+            "../one/profile.toml",
+            "new",
+            "profile.toml",
+        ),
+        (
+            "echo '#!/bin/bash' > tool.sh",
+            "release",
+            "release",
+            "tool.sh",
+        ),
+    ] {
+        scene.profile("probe", PROBE, PROBE_POLICY);
+        succeeded(&scene.probe(&home.join("one"), script));
+        std::fs::remove_dir_all(home.join(".strands/box/profiles/probe")).expect("a profile");
+        let output = scene.command(&home.join("two"), profile, &[]).output();
+        let question =
+            format!("a box of `probe` could write \"~/one/{file}\", which `{name}` uses");
+        stopped_to_ask(&output.expect("box runs"), &question);
+    }
+}
+
 #[test]
 fn a_placeholder_resolves_when_the_run_starts() {
     let scene = Scene::new();

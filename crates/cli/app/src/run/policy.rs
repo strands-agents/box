@@ -114,6 +114,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                shared: None,
             },
         )
         .map_err(|error| error.to_string())?;

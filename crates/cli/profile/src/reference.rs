@@ -38,6 +38,11 @@ pub trait Sources {
         Vec::new()
     }
 
+    /// Whether `box` reads the MCP settings `file` now, or why not.
+    fn check_settings(&mut self, _file: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Box Core's judgment of a read grant on `path`: whether it lies in a credential store, or
     /// why a box refuses it.
     fn read_grant(&self, path: &Path) -> Result<bool, (strands_box::GrantRefusal, String)> {

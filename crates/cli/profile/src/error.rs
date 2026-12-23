@@ -351,6 +351,13 @@ pub enum Error {
         /// `mcp.<name>`.
         writer: String,
     },
+    /// An earlier box could write a file that the run uses, and the operator has not answered for
+    /// it.
+    #[error(
+        "{}\nCheck each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes",
+        .0.text
+    )]
+    SharedFiles(crate::shared::SharedFiles),
     /// The program of a secret source, its `#!` interpreter, or a path in its `command`, lies under
     /// a write grant, where the workload can replace it, or holds one, where the workload can change
     /// what is in it. The path can be a file, a folder, or absent. A `deny_write` does not keep it,

@@ -100,6 +100,7 @@ pull request that changes what an entry says fixes that entry.
   - [`box` guards what it runs and reads, and warns about a host tool that trusts what a box writes](#a-host-tool-that-trusts-the-workspace-gets-a-warning)
   - [A write grant never changes which program runs](#a-write-grant-never-picks-the-program)
   - [No file that the profile's box can write is read as an MCP source or a starter source](#no-file-a-box-can-write-is-an-input)
+  - [`box run` asks once before it uses a file that an earlier box could write](#a-file-an-earlier-box-could-write-needs-a-yes)
 - **Commands**
   - [A command that removes state never also starts a box](#removing-state-never-starts-a-box)
   - [Each `box profile` removal command removes one kind of state, by name or `--all`](#reset-with-no-name-removes-every-profile)
@@ -1806,7 +1807,8 @@ zone, so while two runs share the copy, a live run can see a hook that the other
 A field that a row drops has no effect in the box. Each script runs in the box's shell, so a row
 states the one shell name that a hook can hold, and a hook that names another shell is refused. A `set` form with separate arguments needs a harness that honors it. The writable-place
 check knows only this run's workspace and this profile's write grants, so a script in another
-project's folder is imported, and that project's box can change it. A host file that sets the row's
+project's folder is imported, and `box run` asks about it when
+[an earlier box could write it](#a-file-an-earlier-box-could-write-needs-a-yes). A host file that sets the row's
 `disable-key` reaches the copy with the option off too, because the key only takes hooks away.
 
 <a id="a-run-cannot-write-what-a-later-run-trusts"></a>
@@ -1930,12 +1932,52 @@ the next run. A project file could become an input only if the box is denied wri
 **Cost.** A server that a repository ships in `.mcp.json` does not come into the box, and nothing
 brings it in yet. Other host files that `box` reads, such as a program's `#!` line, have no such
 check, and [the trusted-directory check](#a-run-cannot-write-what-a-later-run-trusts) refuses a
-program under a write grant. The check knows only this profile's write grants: a box of another
-profile that can write `~/.claude/settings.json` can choose what this profile reads. At create,
-the starter check also knows only the write grants that it can fill before the answers
+program under a write grant. The check knows only this profile's write grants. `box run` asks
+before it reads an MCP source that
+[an earlier box could write](#a-file-an-earlier-box-could-write-needs-a-yes), but a starter source
+and a copied file get no question, so a box of another profile that can write
+`~/.claude/settings.json` can choose a starter answer and a copied setting. At create, the starter check also knows only the write grants that it can fill before the answers
 ([detection](detection.md#what-detection-never-reads)), and detection reads a file under any other
 grant. If detection refused every source for such a grant, the operator would answer each question
 that the source answers.
+
+<a id="a-file-an-earlier-box-could-write-needs-a-yes"></a>
+### `box run` asks once before it uses a file that an earlier box could write
+
+A box can write a file that a later run uses with other keys and routes: a script that another profile
+runs, or a profile file that the operator runs by its path. The run's own grants do not show it, because
+the box had another profile or another folder. Each run folder holds the `box.toml` that its box ran
+with, and so the exact places that the box could write. Before `box run` starts a program, reads an MCP
+source, or uses its own profile file, it compares that file with each of those records. If one covers
+it, `box` names the file and asks. A yes holds until the contents change ([profile
+language](profile-language.md#files-that-an-earlier-box-could-write)). Without a terminal the run stops.
+An argument does not ask about earlier boxes of the same profile when the run's own box can write it
+too, because the profile already accepts that. The answer only starts or stops the run. It changes no
+grant, so two runs of one profile still get the same ones ([a run sets no
+input](#box-run-takes-no-option-values)).
+
+**Rejected.** A comparison with the saved profiles: it guesses which profile runs in which folder, so
+it misses a box that ran in the folder above, a profile file that runs by its path, and a profile that
+is gone. It also asks about a profile that never ran, which wrote nothing. A refusal with no question:
+two profiles that share a project on purpose, where one writes the release script and the other runs
+it, could then not work at all. A warning: it is easy to miss, and the program has started. A check
+when a profile is created: a profile runs in every project, so its project is known only at `box run`.
+A record of each file that a box wrote: Box Core does not see the writes of a program inside its
+sandbox. A rule that tells a script from data, by its `#!` line, its permissions or the program before
+it: the box that wrote the file controls the first two, and `bash --rcfile options script` shows that
+the third needs each program's own argument rules. An answer that holds for good: a box could then
+change the file with no question. The operator closes the folder to the other profile instead, with
+`deny_write`.
+
+**Cost.** Each start reads the `box.toml` of each run folder. When two profiles can write one project, a
+file argument there asks after each change, and a run with no terminal stops for each new one. A record
+says what a box could write, not what it wrote, so an edit by the operator asks too. `box profile clean`
+and `box profile delete` remove the records, so a file can outlive the answer to who wrote it, and a
+later run with `--box-id` replaces its record. A write that the policy permits outside the grant lists
+is in no record, and neither is a write of the Shell or Monty in a `deny_write` folder while [policy is
+off](#policy-off-keeps-the-forbids-box-writes). The check covers the files that `box` can name when the
+run starts: a file that a program loads by itself is not one of them, and neither is a file that a box
+changes after the check.
 
 ## Commands
 

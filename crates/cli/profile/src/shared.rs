@@ -1,0 +1,119 @@
+//! The files that a run starts or reads, and what a box could write.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use crate::compile::{argument_files, interpreters, reaches};
+use crate::host::{expand_home, is_executable_file, resolved, within};
+use crate::lang::{links, process_paths};
+use crate::profile::Resolved;
+use crate::program::candidates;
+
+/// The real paths that one process of a box could write, and those closed to it.
+#[derive(Debug)]
+pub struct Grants {
+    write: Vec<PathBuf>,
+    closed: Vec<PathBuf>,
+}
+
+impl Grants {
+    /// The grants of each process of `box_toml`, with each path as `real` resolves it.
+    pub fn of(box_toml: &str, home: &Path, real: impl Fn(&PathBuf) -> PathBuf) -> Vec<Self> {
+        // Box Core starts no box from a file that does not parse, so such a box wrote nothing
+        let table: toml::Table = toml::from_str(box_toml).unwrap_or_default();
+        let listed = |lists| {
+            let processes = process_paths(&table, home, lists).into_iter();
+            processes.map(|paths| paths.iter().map(&real).collect())
+        };
+        listed(["write", "write_file"])
+            .zip(listed(["deny", "deny_write"]))
+            .map(|(write, closed)| Self { write, closed })
+            .collect()
+    }
+
+    /// Whether the process could write one of `places`.
+    pub fn cover(&self, places: &[PathBuf]) -> bool {
+        let listed = |list: &[PathBuf], place| list.iter().any(|entry| within(place, entry));
+        places
+            .iter()
+            .any(|place| listed(&self.write, place) && !listed(&self.closed, place))
+    }
+}
+
+/// Where a box can change what `file` leads to: its real path, then the folder of each link to it.
+pub fn places(file: &Path) -> Vec<PathBuf> {
+    let holders = links(file).into_iter().map(|(holder, _)| holder);
+    std::iter::once(resolved(file)).chain(holders).collect()
+}
+
+/// A file that a run starts or reads.
+pub struct Used<'t> {
+    pub file: PathBuf,
+    /// Its text, when the run has read it.
+    pub text: Option<&'t str>,
+    /// Whether it is an argument that the run's own box can write, which its profile accepts.
+    pub own: bool,
+}
+
+impl From<PathBuf> for Used<'_> {
+    fn from(file: PathBuf) -> Self {
+        Self {
+            file,
+            text: None,
+            own: false,
+        }
+    }
+}
+
+/// Each program that a run of `profile` starts, with its `#!` interpreters, each imported hook
+/// script, and each file that a command names as an argument, where the run's box has the grants
+/// `own`.
+pub fn used_files(
+    mut profile: Resolved,
+    workspace: &Path,
+    home: &Path,
+    search_path: &OsStr,
+    own: &[Grants],
+) -> Vec<Used<'static>> {
+    let hooks = profile.storage.hook_scripts.clone();
+    let mut used: Vec<Used> = hooks.into_iter().map(Used::from).collect();
+    for mut reach in reaches(&mut profile) {
+        let path = reach.search_path.as_deref().map_or(search_path, OsStr::new);
+        let folders: Vec<PathBuf> = std::env::split_paths(path).collect();
+        let program = reach
+            .command
+            .first()
+            .and_then(|name| match name.contains('/') {
+                true => Some(workspace.join(expand_home(home, Path::new(name)))),
+                false => candidates(folders.clone(), name).find(|path| is_executable_file(path)),
+            });
+        if let Some(program) = program {
+            used.extend(
+                interpreters(&program, &folders)
+                    .0
+                    .into_iter()
+                    .map(Used::from),
+            );
+            used.push(program.into());
+        }
+        reach.arguments.extend(reach.command.into_iter().skip(1));
+        for file in argument_files(&reach.arguments, workspace, home) {
+            let places = places(&file);
+            let own = own.iter().any(|grants| grants.cover(&places));
+            used.push(Used { own, ..file.into() });
+        }
+    }
+    used
+}
+
+/// The files that need an answer before a run starts.
+#[derive(Debug, Clone)]
+pub struct SharedFiles {
+    /// The profile of the run.
+    pub profile: String,
+    /// Whose box could write each file, one line for each.
+    pub text: String,
+    /// The SHA-256 to keep on a yes, by real path, with each earlier answer.
+    pub answers: BTreeMap<String, String>,
+}
