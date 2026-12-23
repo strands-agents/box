@@ -26,6 +26,8 @@ pub struct Target {
 pub struct Config {
     pub target: Target,
     pub(crate) servers: Map<String, Value>,
+    /// Whether the import left a server of this target out as a whole.
+    pub(crate) withheld: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +215,8 @@ impl Config {
 
     /// Import only when the target's MCP key is absent.
     pub fn copy_if_absent(&self, base: &Path, run: &Path) -> Result<Import, Error> {
-        if self.servers.is_empty() {
+        let empty = self.servers.is_empty();
+        if empty && !self.withheld {
             return Ok(Import::Empty);
         }
         let path = &self.target.path;
@@ -227,6 +230,10 @@ impl Config {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| self.invalid("the target needs a file name"))?;
+        // An import with no server makes no folder and writes no file.
+        if empty && !parent.exists() {
+            return Ok(Import::Empty);
+        }
         create_real_directory(parent, base)?;
         let directory = self.open_parent(base, relative)?;
         let lock = std::fs::File::from(
@@ -272,6 +279,8 @@ impl Config {
             Err(error) => return Err(io_error("open", path, error)),
         };
         let text = match &previous {
+            Some((_, text)) if empty => return self.compare(text),
+            None if empty => return Ok(Import::Empty),
             Some((_, text)) => match self.insert(text)? {
                 Some(text) => text,
                 None => return self.compare(text),
@@ -407,6 +416,7 @@ mod tests {
                 "docs": {"url": "https://docs.example.com"}
             }))
             .unwrap(),
+            withheld: false,
         }
     }
 
@@ -689,6 +699,61 @@ command = "server"
                 Import::Empty
             );
             assert!(config.target.path.is_dir());
+        }
+    }
+
+    /// An import that left a server out and has no server left writes nothing, and compares the
+    /// settings that an earlier run saved.
+    #[test]
+    fn an_import_that_left_a_server_out_compares_saved_targets() {
+        for kind in [Format::Json, Format::Toml] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = config(root.path(), kind);
+            config.servers.clear();
+            config.withheld = true;
+            assert_eq!(
+                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                Import::Empty
+            );
+            assert!(!config.target.path.parent().unwrap().exists());
+            std::fs::create_dir(root.path().join("storage")).unwrap();
+            assert_eq!(
+                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                Import::Empty
+            );
+            assert!(!config.target.path.exists());
+            let saved_only = Import::Different {
+                missing: Vec::new(),
+                changed: Vec::new(),
+                extra: vec!["old".to_string()],
+            };
+            let documents = match kind {
+                Format::Json => [
+                    ("{}", Import::Empty),
+                    (r#"{"servers":{}}"#, Import::Kept),
+                    (
+                        r#"{"servers":{"old":{"url":"https://private.example.com"}}}"#,
+                        saved_only,
+                    ),
+                ],
+                Format::Toml => [
+                    ("model = 'saved'\n", Import::Empty),
+                    ("[servers]\n", Import::Kept),
+                    (
+                        "[servers.old]\nurl = 'https://private.example.com'\n",
+                        saved_only,
+                    ),
+                ],
+            };
+            for (text, expected) in documents {
+                std::fs::write(&config.target.path, text).unwrap();
+                assert_eq!(
+                    config.copy_if_absent(root.path(), root.path()).unwrap(),
+                    expected,
+                    "{text}"
+                );
+                assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), text);
+            }
         }
     }
 

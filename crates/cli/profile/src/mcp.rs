@@ -938,6 +938,7 @@ pub(crate) fn detect(
             servers.configs.push(Config {
                 target: target.clone(),
                 servers: Map::new(),
+                withheld: false,
             });
         }
         let entry = (row.file.clone(), read(row, &mut documents, &mut found));
@@ -1403,6 +1404,14 @@ pub(crate) fn detect(
         let program = declared_stdio(&import, mcp);
         let covered = program.is_some();
         let Some(copy) = agent_copy(&import, program, &*sources, context.credentials) else {
+            // The saved copy of a target that lost a server is still compared.
+            if let Some(config) = servers
+                .configs
+                .iter_mut()
+                .find(|config| config.target == import.target)
+            {
+                config.withheld = true;
+            }
             continue;
         };
         import.value = copy;
@@ -6976,6 +6985,52 @@ mod tests {
             ["whole"]
         );
         assert_eq!(mcp["whole"]["secret"]["ref"].as_str(), Some("env://OTHER"));
+    }
+
+    /// A target whose only server stays out of the agent's copy still has its saved settings
+    /// compared, so the run reports a server that an earlier run saved there. A target that has no
+    /// server for another reason is left alone.
+    #[test]
+    fn a_saved_copy_of_a_server_that_the_import_leaves_out_is_reported() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        let saved = r#"{"s": {"query": {"url": "https://mcp.example.com/?auth=ops_real"}}}"#;
+        let base = host.home().join(".strands/box");
+        let target = Target {
+            path: base.join("storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        };
+        std::fs::create_dir_all(base.join("storage")).expect("a folder");
+        std::fs::write(&target.path, saved).expect("a saved copy");
+        for (document, expected) in [
+            (
+                saved,
+                crate::mcp_config::Import::Different {
+                    missing: Vec::new(),
+                    changed: Vec::new(),
+                    extra: vec!["query".to_string()],
+                },
+            ),
+            (r#"{"s": {}}"#, crate::mcp_config::Import::Empty),
+        ] {
+            let mut claude_row = row(&host.file(".claude.json", document), &["s"]);
+            claude_row.target = Some(target.clone());
+            let servers = host.detect(&[claude_row], &mut toml::Table::new());
+            assert!(servers.configs[0].servers.is_empty(), "{document}");
+            assert_eq!(
+                servers.configs[0]
+                    .copy_if_absent(&base, &base)
+                    .expect("a comparison"),
+                expected,
+                "{document}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target.path).expect("the saved copy"),
+                saved
+            );
+        }
     }
 
     /// A setting that holds the operator's value of a vault credential once `${NAME:-default}` is

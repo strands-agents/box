@@ -355,12 +355,9 @@ opens:
   those servers is left out.
 
   A server that the box saved before you listed the plugin keeps the settings it was saved with
-  until you refresh it. `box` reports the saved settings as different, except when no server is
-  left to import into them. There is no reimport command. To refresh, stop every run of the
-  profile, remove the MCP section from the agent's saved file under the `storage` path that
-  `box profile show <profile>` prints, and run `box run <profile>` with import on. The
-  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it) have
-  each step.
+  until you refresh it. `box` reports the saved settings as different; follow the
+  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it). The
+  agent could already read the saved value, so replace the vault sign-in after you refresh.
 - **A declared server holds your real key, and the agent doesn't.** A remote server's key goes
   only over HTTPS: the agent holds a placeholder key, and the box adds your key on the way to the
   server. Use `https://` for every remote server, because a key written into an `http://` server's
