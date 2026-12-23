@@ -600,7 +600,8 @@ pub(crate) fn write_reach(
                     access: "",
                 });
             }
-            _ => {}
+            // Each list by name, so that a new one does not compile until it is decided here.
+            Grant::Read | Grant::ReadFile | Grant::List | Grant::Metadata | Grant::Exec => {}
         }
     }
     // `direct_grants` subtracts these from each tree that strictly holds one.
