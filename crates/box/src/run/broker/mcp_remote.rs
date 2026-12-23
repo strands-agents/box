@@ -35,15 +35,23 @@ const MAX_PAGES: usize = 100;
 /// `auth` is each `(header, value)` attached to every request, resolved by the caller from the
 /// server's credentials. Returns the aggregated response shaped as
 /// `{"result":{"tools":[...]}}`.
+/// A key goes only over HTTPS, or over plain HTTP to `host.box.internal` on this machine's
+/// loopback, and a request with a key follows no redirect, so a server cannot send a key on to
+/// another host. A request with no key follows redirects.
 pub(crate) async fn list_tools(url: &str, auth: Vec<(String, String)>) -> io::Result<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(DISCOVERY_TIMEOUT)
-        .build()
-        .map_err(other)?;
-    let auth = auth.as_slice();
+    let client = client(url, !auth.is_empty())?.build().map_err(other)?;
+    discover(&client, url, &auth).await
+}
 
+/// Run the discovery exchange on `client`: `initialize`, `notifications/initialized`, then every
+/// `tools/list` page.
+async fn discover(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &[(String, String)],
+) -> io::Result<Value> {
     let init = post(
-        &client,
+        client,
         url,
         PROTOCOL_VERSION,
         auth,
@@ -78,7 +86,7 @@ pub(crate) async fn list_tools(url: &str, auth: Vec<(String, String)>) -> io::Re
         .map_or_else(|| PROTOCOL_VERSION.to_string(), str::to_string);
 
     post(
-        &client,
+        client,
         url,
         &negotiated,
         auth,
@@ -94,7 +102,7 @@ pub(crate) async fn list_tools(url: &str, auth: Vec<(String, String)>) -> io::Re
             .as_ref()
             .map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
         let response = post(
-            &client,
+            client,
             url,
             &negotiated,
             auth,
@@ -120,6 +128,49 @@ pub(crate) async fn list_tools(url: &str, auth: Vec<(String, String)>) -> io::Re
     Err(invalid(format!(
         "MCP tools/list did not terminate within {MAX_PAGES} pages"
     )))
+}
+
+/// The builder of the discovery client for `url`. The host is read as `reqwest` will dial it, so the check and the
+/// connection see one host. With a key (`keyed`), the client follows no redirect, reaches
+/// `host.box.internal` only at `127.0.0.1` and never through a proxy, as in a box, and refuses
+/// plain HTTP to any other host. With no key, it is the client discovery has always used.
+fn client(url: &str, keyed: bool) -> io::Result<reqwest::ClientBuilder> {
+    let parsed = reqwest::Url::parse(url).map_err(other)?;
+    let mut builder = reqwest::Client::builder().timeout(DISCOVERY_TIMEOUT);
+    if keyed {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    // Keyed by the host exactly as the URL spells it, trailing dot included, so the override is
+    // the lookup `reqwest` makes.
+    let host_loopback = match parsed.host() {
+        Some(url::Host::Domain(domain)) if keyed && names_host_loopback(domain) => Some(domain),
+        _ => None,
+    };
+    if let (Some(domain), Some(port)) = (host_loopback, parsed.port_or_known_default()) {
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        // A proxy from the environment would receive the request, plain text and key included,
+        // instead of 127.0.0.1.
+        builder = builder.resolve(domain, address).no_proxy();
+    }
+    if keyed && parsed.scheme() != "https" && host_loopback.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{url} is plain HTTP, and the server's credential is sent only over HTTPS, or \
+                 over HTTP to {loopback}: write a server on this machine as {loopback}:<port>",
+                loopback = crate::record::config::egress::HOST_LOOPBACK_NAME
+            ),
+        ));
+    }
+    Ok(builder)
+}
+
+/// Whether `domain` is `host.box.internal`, in any letter case and with or without a trailing dot.
+fn names_host_loopback(domain: &str) -> bool {
+    domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .eq_ignore_ascii_case(crate::record::config::egress::HOST_LOOPBACK_NAME)
 }
 
 /// POST one JSON-RPC frame, carrying the negotiated protocol version, the session, and optional
@@ -191,4 +242,189 @@ fn other<E: std::fmt::Display>(error: E) -> io::Error {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(url: &str, keyed: bool) -> Option<String> {
+        client(url, keyed).err().map(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_key_goes_over_plain_http_only_to_host_box_internal() {
+        for url in [
+            "http://mcp.example.com:8080/mcp",
+            "http://mcp.example.com/mcp",
+            "HTTP://MCP.example.com:8080/mcp",
+            "http://10.0.0.5:8080/mcp",
+            "http://127.0.0.1:8080/mcp",
+            "http://[::1]:8080/mcp",
+            "http://localhost:8080/mcp",
+            "http://host.box.internal.example.com:8080/mcp",
+            "http://host.box.internal..:8080/mcp",
+        ] {
+            assert_eq!(
+                refusal(url, true).as_deref(),
+                Some(
+                    format!(
+                        "{url} is plain HTTP, and the server's credential is sent only over \
+                         HTTPS, or over HTTP to host.box.internal: write a server on this \
+                         machine as host.box.internal:<port>"
+                    )
+                    .as_str()
+                ),
+            );
+            assert_eq!(refusal(url, false), None, "no key, no refusal: {url}");
+        }
+        for url in [
+            "https://mcp.example.com:8443/mcp",
+            "https://127.0.0.1:8443/mcp",
+            "http://host.box.internal:4259/mcp",
+            "http://Host.Box.Internal.:4259/mcp",
+        ] {
+            assert_eq!(refusal(url, true), None, "{url}");
+        }
+    }
+
+    /// One request an HTTPS test server read: its JSON-RPC method and its `x-api-key` header.
+    #[cfg(feature = "test-support")]
+    struct Seen {
+        method: String,
+        key: Option<String>,
+    }
+
+    /// Read one HTTP/1.1 request from `stream`, or `None` once the client closed it.
+    #[cfg(feature = "test-support")]
+    fn read_request(stream: &mut impl std::io::BufRead) -> Option<Seen> {
+        let mut length = 0;
+        let mut key = None;
+        let mut first = true;
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end();
+            if line.is_empty() && !first {
+                break;
+            }
+            first = false;
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().ok()?;
+                } else if name.eq_ignore_ascii_case("x-api-key") {
+                    key = Some(value.trim().to_string());
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).ok()?;
+        let body: Value = serde_json::from_slice(&body).ok()?;
+        Some(Seen {
+            method: body["method"].as_str()?.to_string(),
+            key,
+        })
+    }
+
+    /// **A key reaches an HTTPS server on a custom port**: discovery with a key on
+    /// `https://<host>:<port>/mcp`, the URL a keyed destination off this machine gets, completes
+    /// over TLS, and each request carries the key.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_keyed_https_server_on_a_custom_port_is_discovered() {
+        use std::io::Write as _;
+        use std::sync::Arc;
+
+        let name = "mcp.example.test";
+        let leaf =
+            rcgen::generate_simple_self_signed(vec![name.to_string()]).expect("a certificate");
+        let root = reqwest::Certificate::from_der(leaf.cert.der()).expect("a root certificate");
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf.signing_key.serialize_der().into());
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.cert.der().clone()], key)
+                .expect("server TLS config"),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let address = listener.local_addr().expect("an address");
+        assert_ne!(address.port(), 443);
+        let (sender, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let config = Arc::clone(&config);
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    let tls = rustls::StreamOwned::new(
+                        rustls::ServerConnection::new(config).expect("a TLS server"),
+                        stream,
+                    );
+                    let mut tls = std::io::BufReader::new(tls);
+                    while let Some(request) = read_request(&mut tls) {
+                        let body = match request.method.as_str() {
+                            "initialize" => json!({"jsonrpc": "2.0", "id": 1, "result": {
+                                "protocolVersion": PROTOCOL_VERSION,
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "tls-test", "version": "0.1"}
+                            }})
+                            .to_string(),
+                            "tools/list" => json!({"jsonrpc": "2.0", "id": 2, "result": {
+                                "tools": [{"name": "lookup", "inputSchema": {"type": "object"}}]
+                            }})
+                            .to_string(),
+                            _ => String::new(),
+                        };
+                        let status = if body.is_empty() {
+                            "202 Accepted"
+                        } else {
+                            "200 OK"
+                        };
+                        sender.send(request).expect("report the request");
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let tls = tls.get_mut();
+                        tls.write_all(answer.as_bytes()).expect("write the answer");
+                        tls.flush().expect("flush the answer");
+                    }
+                });
+            }
+        });
+
+        let url = format!("https://{name}:{}/mcp", address.port());
+        let client = client(&url, true)
+            .expect("a key may go over HTTPS on any port")
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(root)
+            .resolve(name, address)
+            .no_proxy()
+            .build()
+            .expect("a client");
+        let auth = [("x-api-key".to_string(), "sk_test_custom_port".to_string())];
+        let tools = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(discover(&client, &url, &auth))
+            .expect("discovery over HTTPS on a custom port");
+
+        assert_eq!(tools["result"]["tools"][0]["name"], "lookup", "{tools}");
+        let seen: Vec<Seen> = seen.try_iter().collect();
+        assert_eq!(
+            seen.iter()
+                .map(|request| request.method.as_str())
+                .collect::<Vec<_>>(),
+            ["initialize", "notifications/initialized", "tools/list"]
+        );
+        assert!(
+            seen.iter()
+                .all(|request| request.key.as_deref() == Some("sk_test_custom_port")),
+            "every request carries the key"
+        );
+    }
 }

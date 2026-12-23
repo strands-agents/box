@@ -691,7 +691,14 @@ through the credentials backend at generation time, not through the runtime vaul
 because generation has no workload to protect and the egress gateway is not running. Generation
 makes a real network call to each remote server. Each server must be reachable and have credentials
 available at generation time. A credential placement that the discovery path does not support
-produces a named error.
+produces a named error. With a credential, the client follows no redirect and sends it over plain
+HTTP only to `host.box.internal`, which it resolves to `127.0.0.1` without a proxy, so the
+credential reaches only the host the operator named. Generation accepts no server that `box run`
+would refuse: at run time a credential goes over plain HTTP only to `host.box.internal`, so a
+server with a credential at `127.0.0.1:<port>` or `localhost:<port>` is refused here too, and the
+error says to write it `host.box.internal:<port>`. The reverse holds too: a server with a
+credential on another host is reached over HTTPS on every port, as `box run` carries the credential
+only over TLS there. A server with no credential keeps its scheme and follows redirects.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing
