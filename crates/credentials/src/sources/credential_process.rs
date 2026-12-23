@@ -3,14 +3,12 @@
 //! | Step | Owner |
 //! |---|---|
 //! | Put a Box provider where the SDK would run a profile's helper | [`profile_provider`] |
-//! | Fix the folders that a helper's programs come from, before the workload starts | [`search_path`] |
 //! | Run the helper under `/bin/sh` from `/`, with its time and output bounded | [`Helper::credentials`] |
 //! | Read the credentials that the helper printed | [`read`] |
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::ffi::OsString;
+use std::path::Path;
 use std::time::Duration;
 
 use aws_config::profile::{Profile, ProfileFileCredentialsProvider};
@@ -20,16 +18,13 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{self, ProvideCredentials, future};
 use serde_json::Value;
 
-use super::command::{Bounds, ChildVariable, FIXED_PATH, STDOUT_LIMIT, identity, run};
+use super::command::{Bounds, ChildVariable, FIXED_PATH, STDOUT_LIMIT, run};
 
 /// The shell that reads a `credential_process` value, as every AWS SDK has one read it.
 const SHELL: &str = "/bin/sh";
 
 /// A helper's stderr is shown as the AWS SDK shows it, because it says what the operator must do.
 const NOTHING_HIDDEN: [&[u8]; 0] = [];
-
-/// How many links the way to one `PATH` folder can have, as on Linux.
-const MOST_LINKS: usize = 40;
 
 /// The keys of a profile that the SDK reads credentials from before `credential_process`.
 const READ_FIRST: [&str; 8] = [
@@ -131,7 +126,7 @@ impl Helper {
         };
         let environment: Vec<_> = std::env::vars_os()
             .filter(|(name, _)| name != "PATH")
-            .chain([("PATH".into(), search_path().into())])
+            .chain([("PATH".into(), search_path())])
             .map(|(name, value)| ChildVariable {
                 name,
                 value,
@@ -170,83 +165,15 @@ impl ProvideCredentials for Helper {
     }
 }
 
-/// The `PATH` of every helper, fixed by the first call, which comes before the workload starts.
-pub(super) fn search_path() -> &'static OsStr {
-    static SEARCH_PATH: OnceLock<OsString> = OnceLock::new();
-    SEARCH_PATH.get_or_init(|| {
-        let home = std::env::var_os("HOME");
-        std::env::current_dir()
-            .ok()
-            .zip(std::env::var_os("PATH"))
-            .and_then(|(start, path)| {
-                folders_outside(&start, &path, home.as_deref().map(Path::new))
-            })
-            .unwrap_or_else(|| FIXED_PATH.into())
-    })
-}
-
-/// The real paths of the folders in `path` that [`real_path_outside`] finds outside the `start`
-/// folder, or `None` when no folder is left or `start` cannot be read.
+/// The full paths in the operator's `PATH`, or the system's folders when it holds none.
 ///
-/// The box starts in the project, which its processes can often write. A `start` that holds `home`
-/// is no project.
-fn folders_outside(start: &Path, path: &OsStr, home: Option<&Path>) -> Option<OsString> {
-    let start = identity(start.metadata())?;
-    let home = home
-        .and_then(|home| home.canonicalize().ok())
-        .unwrap_or_else(|| "/".into());
-    let holds_home = home
-        .ancestors()
-        .any(|above| identity(above.metadata()) == Some(start));
-    let project = (!holds_home).then_some(start);
-    let folders = std::env::split_paths(path)
-        .filter(|folder| folder.is_absolute())
-        .filter_map(|folder| real_path_outside(&folder, project))
-        // no `PATH` can name a folder with `:` in its name
-        .filter(|folder| std::env::join_paths([folder]).is_ok());
-    std::env::join_paths(folders)
+/// The helper starts in `/`, where a relative entry would name another folder.
+fn search_path() -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).filter(|folder| folder.is_absolute()))
         .ok()
         .filter(|folders| !folders.is_empty())
-}
-
-/// The path of `folder` with each link followed, or `None` when it cannot be read or when the way
-/// to it goes through the folder that `project` identifies.
-///
-/// A link in the project can point out of it, so each folder on the way counts, not only the last.
-fn real_path_outside(folder: &Path, project: Option<(u64, u64)>) -> Option<PathBuf> {
-    let mut real = PathBuf::new();
-    let mut ahead = folder.to_path_buf();
-    let mut links = 0;
-    loop {
-        let mut parts = ahead.components();
-        let Some(part) = parts.next() else {
-            return Some(real);
-        };
-        let rest = parts.as_path().to_path_buf();
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                real.pop();
-            }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                let next = real.join(part);
-                let found = next.symlink_metadata().ok()?;
-                if found.is_symlink() {
-                    links += 1;
-                    if links > MOST_LINKS {
-                        return None;
-                    }
-                    ahead = next.read_link().ok()?.join(rest);
-                    continue;
-                }
-                if project.is_some() && identity(Ok(found)) == project {
-                    return None;
-                }
-                real = next;
-            }
-        }
-        ahead = rest;
-    }
+        .unwrap_or_else(|| FIXED_PATH.into())
 }
 
 /// The credentials in the JSON object that a helper printed, whose keys match in any letter case.
@@ -286,16 +213,6 @@ fn read(stdout: &[u8]) -> std::result::Result<Credentials, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A relative entry of `PATH` is no folder of the helper, which starts in `/`. With a start folder
-    /// that cannot be read, no folder of `PATH` is known to be outside it.
-    #[test]
-    fn a_relative_entry_and_an_unreadable_start_folder_are_left_out() {
-        let folders = |start| folders_outside(Path::new(start), OsStr::new("src:/usr/bin"), None);
-        assert!(Path::new("src").is_dir());
-        assert_eq!(folders("/dev"), Some("/usr/bin".into()));
-        assert_eq!(folders("/dev/absent"), None);
-    }
 
     /// The command line can hold a secret argument, so no debug text shows it.
     #[test]

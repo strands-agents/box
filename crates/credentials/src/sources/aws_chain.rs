@@ -1217,9 +1217,6 @@ mod tests {
     /// Marks the child that [`Scene::resolve`] starts, and holds the profile it resolves.
     const CHILD_PROFILE: &str = "BOX_TEST_AWS_PROFILE";
 
-    /// Holds the folder that takes the place of the start folder after the vault opened.
-    const CHILD_REPLACEMENT: &str = "BOX_TEST_REPLACEMENT";
-
     /// Holds the seconds that the resolve can take. macOS checks each new script before its first run,
     /// one at a time, so a test about anything but the timeout allows more than a real box does.
     const CHILD_TIMEOUT: &str = "BOX_TEST_RESOLVE_TIMEOUT";
@@ -1230,13 +1227,6 @@ mod tests {
         let Ok(profile) = std::env::var(CHILD_PROFILE) else {
             return;
         };
-        // what a vault does when it opens
-        let _ = crate::sources::aws::default_aws_provider();
-        if let Some(replacement) = std::env::var_os(CHILD_REPLACEMENT) {
-            let start = std::env::current_dir().expect("the start folder");
-            std::fs::rename(&start, start.with_extension("moved")).expect("move the start folder");
-            std::fs::rename(replacement, start).expect("replace the start folder");
-        }
         let timeout = std::env::var(CHILD_TIMEOUT).expect("the scene sets a timeout");
         let timeout = Duration::from_secs(timeout.parse().expect("a number of seconds"));
         let mut resolve = real_setup(timeout).expect("the resolver builds");
@@ -1329,66 +1319,30 @@ mod tests {
     /// The expiry that [`Scene::helper`] prints, in seconds since the epoch.
     const HELPER_EXPIRY: &str = "Some(4102444800)";
 
-    /// No program in the folder where the box starts answers for the helper or for its shell,
-    /// however `PATH` spells that folder, where a link in it points, and what takes its place while
-    /// the box runs. The helper starts in `/`.
+    /// A helper starts in `/` under `/bin/sh`, and a relative `PATH` entry finds no program of it,
+    /// spelled from the start folder or from `/`.
     #[test]
     fn a_helper_is_found_outside_the_folder_where_the_box_starts() {
         let scene = Scene::new("start-folder");
-        let root = scene.root.display();
+        let root = scene.root.display().to_string();
         scene.helper("tools/helper", "TOOLS");
+        scene.helper("tools/sh", "ANOTHER_SHELL");
         scene.helper("project/named/helper", "PROJECT");
-        scene.helper("project/shell/sh", "PROJECT");
-        scene.helper("elsewhere/helper", "ELSEWHERE");
-        std::os::unix::fs::symlink("project/named", scene.root.join("linked")).unwrap();
-        std::os::unix::fs::symlink("../elsewhere", scene.root.join("project/out")).unwrap();
-        std::os::unix::fs::symlink("project/out", scene.root.join("chained")).unwrap();
-        std::os::unix::fs::symlink("loop", scene.root.join("loop")).unwrap();
-        std::fs::create_dir(scene.root.join("a:b")).unwrap();
-        std::os::unix::fs::symlink("a:b", scene.root.join("colon")).unwrap();
         let config = "[default]\ncredential_process = helper\n\
                       [profile dev]\ncredential_process = helper\n";
-        for entry in [
-            "named".to_string(),
-            "shell".to_string(),
-            format!("{root}/project/named"),
-            format!("{root}/linked"),
-            format!("{root}/project/out"),
-            format!("{root}/chained"),
-            format!("{root}/chained/../elsewhere"),
-            format!("{root}/loop"),
-            format!("{root}/colon"),
-            // the same folder on macOS, and no folder on Linux
-            format!("{root}/PROJECT/named"),
-            format!("/System/Volumes/Data{root}/project/named"),
-        ] {
-            for profile in ["dev", ""] {
-                let path = format!("{entry}:{root}/tools:/usr/bin:/bin");
-                assert_eq!(
-                    scene.resolve(config, profile, &path, &[]),
-                    format!("resolved TOOLS /| {HELPER_EXPIRY}"),
-                    "PATH starts with {entry}, profile {profile:?}"
-                );
-            }
+        let from_root = format!("{}/project/named", root.trim_start_matches('/'));
+        for (entry, profile) in [("named", "dev"), (&from_root, "")] {
+            let path = format!("{entry}:{root}/tools:/usr/bin:/bin");
+            assert_eq!(
+                scene.resolve(config, profile, &path, &[]),
+                format!("resolved TOOLS /| {HELPER_EXPIRY}"),
+                "PATH starts with {entry:?}, profile {profile:?}"
+            );
         }
-
-        scene.helper("replacement/named/helper", "REPLACEMENT");
-        let replacement = format!("{root}/replacement");
-        assert_eq!(
-            scene.resolve(
-                config,
-                "dev",
-                &format!("{root}/project/named:{root}/tools:/usr/bin:/bin"),
-                &[(CHILD_REPLACEMENT, &replacement)],
-            ),
-            format!("resolved TOOLS /| {HELPER_EXPIRY}"),
-            "another folder took the place of the start folder"
-        );
-        assert!(scene.root.join("project.moved").is_dir());
     }
 
     /// A helper starts by its full path, by `~`, and by a bare name on the operator's own `PATH`,
-    /// with the operator's variables, and also when the box starts in a folder that holds the home.
+    /// with the operator's variables.
     #[test]
     fn a_helper_keeps_the_operators_programs_and_variables() {
         let scene = Scene::new("operator");
@@ -1416,23 +1370,6 @@ mod tests {
             scene.resolve(&config, "full", "", &[]),
             format!("resolved PATHKEY /| {HELPER_EXPIRY}"),
             "a helper finds the system's programs with no usable PATH"
-        );
-
-        // The start folder holds the home here, so only its relative spelling is left out.
-        scene.helper("project/home/bin/by-name", "HOMEKEY");
-        let home = format!("{root}/project/home");
-        let from_home = |entry: &str| {
-            let path = format!("{entry}:/usr/bin:/bin");
-            scene.resolve(&config, "bare", &path, &[("HOME", home.as_str())])
-        };
-        assert_eq!(
-            from_home(&format!("{home}/bin")),
-            format!("resolved HOMEKEY /| {HELPER_EXPIRY}")
-        );
-        let relative = from_home("home/bin");
-        assert!(
-            relative.starts_with("refused ") && relative.contains("by-name"),
-            "{relative}"
         );
     }
 

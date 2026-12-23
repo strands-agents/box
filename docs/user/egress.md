@@ -396,11 +396,12 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
   `./bin/helper` or `--config ./helper.toml` is not found.
 - The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
-  `box run`. Box leaves out each `PATH` entry that is not a full path. It also leaves out each entry
-  that is in the folder where you run `box run`, such as the `.venv/bin` of the project, or that goes
-  through that folder by a link. When your home folder is in the folder where you run `box run`, Box
-  keeps the full paths there. When no entry is left, `PATH` is `/usr/bin:/bin`. Box reads `PATH` once,
-  before the workload starts.
+  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
+  full path.
+- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
+  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
+  To keep the grant, list that folder in [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem),
+  or leave it out of `PATH`. The Shell and Monty can't change it either, whatever policy permits.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
@@ -417,8 +418,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 > `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
 > next `aws://` request. This covers a named profile as much as the bare form, since both resolve
 > `credential_process`. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. Box does not check the helper's own file or the folders of your
-> `PATH` against your write grants, so keep both outside every write grant too.
+> can write there is trusted**. Box does not check the helper's own file against your write grants, so
+> keep that file, and each file that it links to, where no process of the box can write.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see
@@ -626,7 +627,7 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
-| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. The folder must be outside the folder where you run `box run`. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |

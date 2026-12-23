@@ -565,8 +565,6 @@ impl AwsCredentialProvider for DefaultAwsProvider {
 /// A handle to the production default provider, forwarding to the process-wide shared SDK worker.
 /// The vault stores this by default; a test stores a fake instead.
 pub(crate) fn default_aws_provider() -> Arc<dyn AwsCredentialProvider> {
-    // A vault opens before the workload starts, and the worker can start after it.
-    super::credential_process::search_path();
     Arc::new(DefaultAwsProvider)
 }
 

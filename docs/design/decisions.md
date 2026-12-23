@@ -2772,8 +2772,9 @@ trusted process runs outside the sandbox, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
-the bare form, but it does not gate a named profile that declares `credential_process`. The one
-mitigation that covers both is keeping `~/.aws` unwritable by the workload.
+the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
+operator keeps `~/.aws` and the program that it names unwritable by the workload. Box refuses a write
+grant over a folder on the operator's `PATH`, where a bare name finds that program.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom

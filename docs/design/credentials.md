@@ -403,11 +403,10 @@ in [the egress guide](../user/egress.md#credential-sources).
 **Box runs each `credential_process` helper itself**, with the runner of a
 [declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
 `sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
-project that the workload can write. Box starts `/bin/sh` in `/`, leaves the start folder out of the
-helper's `PATH`, and passes the operator's other variables. It composes that `PATH` once, when the
-vault opens, because the workload can rename the start folder before the first request. The credentials
-crate does not know which folders the box can write, so it can't refuse a helper file, or another
-`PATH` folder, that a grant covers.
+project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
+`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
+`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
+which file a profile names, so it can't refuse a grant over a helper file outside those folders.
 
 When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
 sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared
