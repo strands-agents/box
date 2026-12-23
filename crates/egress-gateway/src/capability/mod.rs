@@ -1182,8 +1182,8 @@ mod tests {
                 for (index, token) in tokens.into_iter().enumerate() {
                     let (mut stream, _) = listener.accept().unwrap();
                     let mut request = Vec::new();
-                    let _ = BufReader::new(stream.try_clone().unwrap())
-                        .read_until(b'\n', &mut request);
+                    let _ =
+                        BufReader::new(stream.try_clone().unwrap()).read_until(b'\n', &mut request);
                     let expires_at = if index == 0 {
                         let since_epoch = SystemTime::now()
                             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1275,7 +1275,10 @@ mod tests {
         /// token within its 30 seconds.
         #[test]
         fn a_kept_credsd_token_in_a_header_name_is_refused_on_both_paths() {
-            let (first, second) = ("fake-first-token-0123456789", "fake-second-token-0123456789");
+            let (first, second) = (
+                "fake-first-token-0123456789",
+                "fake-second-token-0123456789",
+            );
             let (set, store, placeholder) = token_route_set(first, second);
             let target = Target::new("api.example.com", 443);
             let (first_name, second_name) = (format!("x-{first}"), format!("X-{second}-Echo"));
@@ -1287,7 +1290,10 @@ mod tests {
             // The first token expires within three seconds, and a request then reads the second.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while attached_token(&store, &placeholder).as_deref() != Some(second) {
-                assert!(std::time::Instant::now() < deadline, "the second token is read");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the second token is read"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             assert_eq!(name_is_refused(&set, &target, &second_name), [true; 2]);
