@@ -1007,6 +1007,72 @@ fn a_fixed_secret_is_redacted_on_every_path_of_its_host_and_port() {
     clear_var("E2E_HOST_ROUTE_PORT");
 }
 
+/// A credential the box itself attaches is scanned for like any other fixed one: on every path
+/// of the host and port its route names, and not on another port or host.
+#[test]
+fn a_box_owned_secret_is_redacted_on_every_path_of_its_host_and_port() {
+    set_var("E2E_HOST_OWNED_PATH", "owned_path_value");
+    set_var("E2E_HOST_OWNED_PORT", "owned_port_value");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a")
+            .route(RouteSpec::box_owned(
+                DestinationPattern::parse("api.owned.example/v1/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_OWNED_PATH").unwrap(),
+                header("Bearer {}"),
+            ))
+            .route(RouteSpec::box_owned(
+                DestinationPattern::parse("api.owned.example:9000/v2/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_OWNED_PORT").unwrap(),
+                header("Bearer {}"),
+            )),
+    )
+    .unwrap();
+    let store = opened.into_vault();
+    let body = br#"{"a":"owned_path_value","b":"owned_port_value"}"#;
+    let scan = |host, port, path| {
+        store
+            .redact_leaks(credentials::Inbound {
+                destination: dest(host, port, path),
+                headers: &[],
+                body,
+            })
+            .map(|redactions| String::from_utf8(redactions.body().unwrap().to_vec()).unwrap())
+    };
+
+    for (port, path) in [(443, "/other"), (80, "/")] {
+        assert_eq!(
+            scan("api.owned.example", port, path).as_deref(),
+            Some(r#"{"a":"[REDACTED]","b":"owned_port_value"}"#),
+            "{port}{path}"
+        );
+        assert!(store.scans_host("api.owned.example", port), "{port}");
+    }
+    assert_eq!(
+        scan("api.owned.example", 9000, "/other").as_deref(),
+        Some(r#"{"a":"owned_path_value","b":"[REDACTED]"}"#)
+    );
+    assert_eq!(
+        store
+            .other_route_redactors(dest("api.owned.example", 443, "/other"))
+            .len(),
+        1
+    );
+    for (host, port) in [("api.owned.example", 8443), ("owned.example", 443)] {
+        assert_eq!(scan(host, port, "/"), None, "{host}:{port}");
+        assert!(!store.scans_host(host, port), "{host}:{port}");
+        assert!(
+            store
+                .other_route_redactors(dest(host, port, "/"))
+                .is_empty(),
+            "{host}:{port}"
+        );
+    }
+
+    clear_var("E2E_HOST_OWNED_PATH");
+    clear_var("E2E_HOST_OWNED_PORT");
+}
+
 /// A `query_param` credential echoed on another path of its host and port is replaced in each
 /// spelling the route's own response is scanned for, beside a header credential of another route,
 /// whichever route is listed first, in a response scanned whole and in one scanned in two parts at

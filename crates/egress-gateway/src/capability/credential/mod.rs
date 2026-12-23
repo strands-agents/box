@@ -703,12 +703,17 @@ pub(super) mod tests {
                 .is_empty()
         );
         assert!(!capability.scans_host(&Target::new("api.github.com", 8443)));
-        for host in ["api.github.com", "API.GitHub.com"] {
-            assert!(capability.scans_host(&Target::new(host, 80)), "{host}");
-            let mut target = Target::new(host, 443);
+        // A route with no port is scanned for on ports 443 and 80.
+        for (host, port) in [
+            ("api.github.com", 443),
+            ("api.github.com", 80),
+            ("API.GitHub.com", 443),
+        ] {
+            let mut target = Target::new(host, port);
             target.path = "/other".to_string();
+            assert!(capability.scans_host(&target), "{host}:{port}");
             let redactors = capability.host_redactors(&target, false);
-            assert_eq!(redactors.len(), 1, "{host}");
+            assert_eq!(redactors.len(), 1, "{host}:{port}");
             assert_eq!(
                 redactors[0].redact_header("echo real-secret").as_deref(),
                 Some("echo [REDACTED]")

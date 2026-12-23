@@ -1830,7 +1830,7 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
-/// The fixed credential the host-wide scrub tests bind.
+/// The fixed credential the host-and-port scrub tests bind.
 const ROUTE_VALUE: &str = "fake-route-value-0001";
 
 /// An upstream reply that returns [`ROUTE_VALUE`] in a header and in its body.

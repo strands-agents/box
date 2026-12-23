@@ -897,12 +897,14 @@ mod tests {
     #[test]
     fn every_path_of_a_bound_host_and_port_is_scrubbed() {
         let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
-        let set = CapabilitySet::new(vec![capability]);
+        let (ported, _) = header_capability("ported.echo.example:8443/v1/", "real-secret");
+        let set = CapabilitySet::new(vec![capability, ported]);
         for (host, port, path) in [
             ("api.echo.example", 443, "/v1/last"),
             ("api.echo.example", 443, "/headers"),
             ("api.echo.example", 80, "/last"),
             ("API.Echo.Example.", 443, "/headers"),
+            ("ported.echo.example", 8443, "/other"),
         ] {
             let mut headers = HeaderMap::new();
             headers.append("X-Last-Authorization", "Bearer real-secret");
@@ -1038,15 +1040,23 @@ mod tests {
     fn a_request_to_another_path_of_a_bound_host_asks_for_identity() {
         let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
         let set = CapabilitySet::new(vec![capability]);
-        let mut headers = HeaderMap::new();
-        headers.append("Accept-Encoding", "gzip, br");
-        let mut req = request("api.echo.example", headers);
-        req.target.path = "/headers".to_string();
+        // A route with no port matches both.
+        for port in [443, 80] {
+            let mut headers = HeaderMap::new();
+            headers.append("Accept-Encoding", "gzip, br");
+            let mut req = request("api.echo.example", headers);
+            req.target.port = port;
+            req.target.path = "/headers".to_string();
 
-        set.apply_to_request(&mut req).unwrap();
+            set.apply_to_request(&mut req).unwrap();
 
-        assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
-        assert_eq!(req.headers.iter().count(), 1, "nothing else is attached");
+            assert_eq!(
+                req.headers.get("accept-encoding"),
+                Some("identity"),
+                "{port}"
+            );
+            assert_eq!(req.headers.iter().count(), 1, "nothing else is attached");
+        }
     }
 
     /// A wildcard binding can send its secret to every subdomain, so each one's response is
@@ -1470,14 +1480,18 @@ mod tests {
         #[test]
         fn a_routes_credential_in_a_header_name_is_refused_on_its_host_and_port_only() {
             let (capability, _) = header_capability("api.echo.example/v1/", "Abc123xyz");
-            let set = CapabilitySet::new(vec![capability]);
-            for (port, path, refused) in [
-                (443, "/other", true),
-                (80, "/other", true),
-                (8443, "/v1/last", false),
-                (8443, "/other", false),
+            let (ported, _) = header_capability("ported.echo.example:8443/v1/", "Abc123xyz");
+            let set = CapabilitySet::new(vec![capability, ported]);
+            for (host, port, path, refused) in [
+                ("api.echo.example", 443, "/other", true),
+                ("api.echo.example", 80, "/other", true),
+                ("api.echo.example", 8443, "/v1/last", false),
+                ("api.echo.example", 8443, "/other", false),
+                ("ported.echo.example", 8443, "/other", true),
+                ("ported.echo.example", 443, "/other", false),
+                ("ported.echo.example", 80, "/other", false),
             ] {
-                let mut target = Target::new("api.echo.example", port);
+                let mut target = Target::new(host, port);
                 target.path = path.to_string();
                 let mut headers = HeaderMap::new();
                 headers.append("content-type", "text/plain");
@@ -1485,7 +1499,7 @@ mod tests {
                 let original = headers.clone();
                 let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
                 let whole = set.apply_to_response(&mut baseline, &target);
-                let mut req = request("api.echo.example", HeaderMap::new());
+                let mut req = request(host, HeaderMap::new());
                 req.target = target;
                 let streamed = set
                     .apply_exchange_request(&mut req)
@@ -1769,11 +1783,13 @@ mod tests {
         #[test]
         fn an_exchange_on_another_path_of_a_bound_host_is_scrubbed() {
             let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
-            let set = CapabilitySet::new(vec![capability]);
+            let (ported, _) = header_capability("ported.echo.example:8443/v1/", "real-secret");
+            let set = CapabilitySet::new(vec![capability, ported]);
             for (host, port, path) in [
                 ("api.echo.example", 443, "/headers"),
                 ("api.echo.example", 80, "/last"),
                 ("API.Echo.Example.", 443, "/headers"),
+                ("ported.echo.example", 8443, "/other"),
             ] {
                 let mut outbound = HeaderMap::new();
                 outbound.append("Accept-Encoding", "gzip");
@@ -1927,7 +1943,7 @@ mod tests {
         }
 
         /// A request that an optional credential skips carries no secret, and its response is
-        /// still scanned for that credential, as every response from the host is.
+        /// still scanned for that credential, as every response from its host and port is.
         #[test]
         fn a_response_to_a_request_an_optional_credential_skipped_is_scanned() {
             let (app, _) = credential(

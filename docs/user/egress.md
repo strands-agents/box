@@ -248,6 +248,8 @@ For each such request:
 - The gateway refuses a compressed response that has a body, with
   `response blocked by egress control`. A server that sends compressed files whatever the request
   asks for is refused on every path of that host and port.
+- The gateway refuses a response whose
+  [header name holds the credential](#a-credential-in-a-response-header-name).
 - A response with a body reaches the workload without the server's `Content-Length`: with
   `Transfer-Encoding: chunked` for an HTTP/1.1 request, and ended by the close of the connection
   for an HTTP/1.0 request.
