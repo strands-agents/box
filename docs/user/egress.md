@@ -93,6 +93,66 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
+`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
+every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
+writes it when it puts the URL it received inside another URL. A credential made only of letters,
+digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway looks for one spelling. For any
+other, it looks for up to four, and keeps back the end of a streamed response, up to five times
+the credential's length instead of its length, until more bytes arrive or the response ends.
+A response that sends a short event and then waits, such as a server-sent event or a long poll,
+delivers the end of that event late, when the next bytes arrive.
+
+These are selected spellings, not every one a server can write. The gateway does not match a
+credential that a server:
+
+- encodes in only some places, or with a different set of bytes left as they are. For example,
+  Java's `URLEncoder` writes `~` as `%7E` and leaves `*` as it is, and JavaScript's
+  `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
+- writes some spaces as `%20` and others as `+`.
+- encodes three or more times, or encodes once more after writing a space as `+`.
+- decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
+  `&amp;`). This applies to every placement.
+
+### A credential in a response header name
+
+The gateway replaces a credential in a response's header values and body. A header name can't hold
+`[REDACTED]`, so a response whose header name holds a credential the response is scanned for is
+refused with `403`. The name matches in any letter case, with or without other text around the
+credential. The body is `response blocked by egress control: a header name holds a credential`,
+and it does not name the header.
+
+The request has already been sent when the response is refused. A `POST` has taken effect on the
+server, and a retry sends it again.
+
+Names are checked for the same credentials as the values and the body of that response, in these
+forms:
+
+| Route | Forms a name is checked for |
+|---|---|
+| `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
+| `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
+| `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
+| `query_param` | The credential as stored and each encoded spelling that [Placement](#placement) lists for the values and the body: percent-encoded, with a space written as `+`, and encoded once more. |
+| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
+| Any other | The credential as stored. |
+
+Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
+or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
+not list, or for a credential the response is not scanned for.
+
+A credential that holds a character a header name can't, such as `:`, `/`, `=`, or a space, matches
+a name only in an encoded form from the table. The whole `user:password` text holds `:`, so a name
+never matches it, and a base64 value that ends in `=` never matches either.
+
+A response that splits a credential across two header names, or across a name and its value, is
+delivered.
+
+A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
+response on its route with such a name is refused. That includes a short key stored as `<key>:`
+or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
+
 ## Several credentials on one route
 
 An API that takes two keys on one request gets one route with a `credential` table. Each entry is
@@ -207,10 +267,10 @@ A route decides which requests carry a credential, not which hosts the workload 
 decides that. A policy that permits every host under `amazonaws.com` lets the workload send data to
 a host someone else created, with or without a credential.
 
-The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
-`api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
-[Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) shows rules for these
-paths in policy.
+A path prefix matches by whole segment: `api.example.com/v1` covers `/v1/chat` and not `/v10/chat`.
+When a route names a path, Box refuses a request to that host and port whose path servers split in
+more than one way, such as `/v1//chat` or `/v1%2Fchat`. A route that names only the host covers those
+paths. [Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) lists the forms.
 
 ## Backends
 
@@ -390,15 +450,38 @@ Naming a profile with `aws://PROFILE` pins *which* identity signs and does not w
 has no setting that refuses a bare `aws://` outright. It always signs with a warning. So a
 deployment that must pin the identity writes `aws://PROFILE` rather than a bare `aws://`.
 
+Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sandbox:
+
+- The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
+  with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
+  `./bin/helper` or `--config ./helper.toml` is not found.
+- The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
+  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
+  full path.
+- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
+  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
+  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
+  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
+  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
+  folder on that `PATH` either, whatever policy permits.
+- The helper gets your other environment variables. One of them can still name code in the project,
+  such as `PYTHONPATH`, and a helper that reads it loads that code.
+- The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
+  helper runs on. So when a sign-in takes longer, finish it and try again.
+- When the helper fails, the error on stderr holds the last words that the helper wrote to its own
+  stderr, as they are. The shell can also print a part of the `credential_process` line there. So keep
+  secrets out of both.
+
 > **Writable `~/.aws` is a remote-code-execution path.** Both `aws://` forms read the profile files,
-> which include the `credential_process` setting: a program the AWS SDK **executes** to obtain
-> credentials. That program runs inside the box's trusted process, **outside** the sandbox. So if a
+> which include the `credential_process` setting: a program that Box **executes** to obtain
+> credentials. That program runs as a child of the box's trusted process, **outside** the sandbox. So if a
 > filesystem list grants the workload (the agent, a tool, the interpreter, or the Shell) write
 > access to `~/.aws` or any parent of it, the workload can write
 > `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
 > next `aws://` request. This covers a named profile as much as the bare form, since both resolve
-> `credential_process` through the SDK. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. That is the box's only mitigation for either form.
+> `credential_process`. **Grant write access to `~/.aws` only when every process that
+> can write there is trusted**. Box does not check the helper's own file against your write grants, so
+> keep that file, and each file that it links to, where no process of the box can write.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see
@@ -606,6 +689,7 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |
@@ -623,11 +707,12 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A path that servers split in more than one way, such as one with `//`, `%2F`, or `;`, requires a path-dependent policy or credential decision. See [URL path rules](policy.md#forbid-one-url-path-on-a-host). A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

@@ -325,66 +325,54 @@ strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [po
 
 ### Forbid one URL path on a host
 
-Every request under `/v1/` on `api.example.com` is permitted, except the endpoints under
-`/v1/admin`.
-
-`context.input.path` is the exact path the gateway forwards. The gateway puts the path in canonical
-form first: it decodes the percent-escapes of unreserved characters, keeps `%2F` encoded with
-uppercase hex digits, and removes `.` and `..` segments. `/v1/./admin`, `/v1/%61dmin`, and
-`/v1/users/../admin` all reach policy as `/v1/admin`, and `/v1/admin%2fexport` reaches it as
-`/v1/admin%2Fexport`.
-
-The gateway keeps repeated slashes and `%2F`, and the server receives them. Servers disagree about
-such a path: some serve `/v1//admin` as `/v1/admin`, and others, such as S3, treat `a//b` and `a/b`
-as two different keys. A `forbid` on `/v1/admin` beside a permit on `/v1/*` therefore leaves
-`/v1//admin` and `/v1/admin%2Fexport` permitted. Add a second `forbid` that refuses both forms
-on that host:
+Use `context.input.path` in an HTTP rule to restrict which pages a workload can reach.
+For example, these rules let the workload read the catalog and its images, and reserve the drafts directory:
 
 ```text
-@id("api_connect")
 permit (principal, action == Box::Action::"net:connect", resource)
-when { context.input.host == "api.example.com" };
+when { context.input.host == "catalog.example.com" };
 
-@id("api_v1")
 permit (principal, action == Box::Action::"http:request", resource)
-when { context.input.host == "api.example.com" && context.input.path like "/v1/*" };
+when { context.input.host == "catalog.example.com" && context.input.path like "/catalog/*" };
 
-@id("no_admin")
 forbid (principal, action == Box::Action::"http:request", resource)
 when {
-  context.input.host == "api.example.com" &&
-  (context.input.path == "/v1/admin" || context.input.path like "/v1/admin/*")
-};
-
-@id("no_ambiguous_slash")
-forbid (principal, action == Box::Action::"http:request", resource)
-when {
-  context.input.host == "api.example.com" &&
-  (context.input.path like "*//*" || context.input.path like "*%2F*")
+  context.input.host == "catalog.example.com" &&
+  (context.input.path == "/catalog/drafts" || context.input.path like "/catalog/drafts/*")
 };
 ```
 
-| Request | Decision | Rule |
-|---|---|---|
-| `/v1/users` | Permitted | `api_v1` |
-| `/v1/administrator` | Permitted | `api_v1` |
-| `/v1/users?next=//login` | Permitted | `api_v1` |
-| `/v1/admin`, `/v1/./admin`, `/v1/%61dmin`, `/v1/users/../admin` | Refused | `no_admin` |
-| `/v1/admin/export` | Refused | `no_admin` |
-| `/v1//admin`, `/v1///admin/export` | Refused | `no_ambiguous_slash` |
-| `/v1/users//42`, `/v1/admin%2Fexport`, `/v1/admin%2fexport` | Refused | `no_ambiguous_slash` |
+Box normalizes the path before checking the rules. `context.input.path` excludes the query string.
+For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`.
 
-`context.input.path` holds no query, so the `//` in `?next=//login` is outside the path.
+Servers split some paths in more than one way. A server can treat a repeated slash (`//`), an
+encoded slash (`%2F`), or an encoded backslash (`%5C`) as a directory separator, and it can drop a
+`;` with the text after it. Box refuses a request with one of these forms, before attaching a
+credential, in three cases:
 
-```text
-http:request gate: policy denied this operation on 'api.example.com:443/v1//admin' [policy: no_ambiguous_slash].
-```
+- the decision on this request depends on its path;
+- a history rule on any action reads the recorded path of a request like this one;
+- a credential route names a path on this host and port.
 
-- `no_ambiguous_slash` refuses every path on the host that holds `//` or `%2F`, including paths the
-  server treats as distinct resources. Scope it to the hosts whose paths your rules forbid.
-- Write the forbid on the path and its children, as `no_admin` does. A pattern on the end of the
-  path, such as `context.input.path like "*/admin"`, refuses `/v1//admin` and also
-  `/v1/users/admin`, and it permits `/v1/admin/` and `/v1/admin/export`.
+In those cases it also refuses an encoded `%`, `;`, `?`, `#`, or control character, a segment that
+starts with `..`, and an escape that isn't UTF-8. Host-wide rules and host-wide credentials still
+support names that include these forms, except on a route whose [backend](egress.md#backends) adds a
+path prefix.
+
+A permit can't name one of these forms. With `context.input.path like "/projects/a%2Fb/*"` as the
+only permit, Box refuses `/projects/a%2Fb/issues`. npm needs such names: it asks the registry for
+`@types/node` as `/@types%2fnode`, so with a path rule on `registry.npmjs.org`, Box refuses each
+package that has a scope. Amazon Bedrock needs them for a model that you name by an ARN with a slash.
+For a server that needs such names, permit the host and the method instead.
+
+Write a forbid on the path and its children, as the example does. A pattern on the end of the path,
+such as `context.input.path like "*/drafts"`, permits `/catalog/drafts/` and
+`/catalog/drafts/export`.
+
+Box compares names exactly, letter case included. A server can be less strict, and serve
+`/catalog/drafts` for `/catalog/Drafts`, for `/catalog/drafts.json`, or for a name with a character
+that only looks like a slash. So permit the paths that the workload needs, rather than forbid the
+ones it doesn't.
 
 ### Bind a credential to one host and one method
 
@@ -451,14 +439,18 @@ when { context.input.host == "host.box.internal" && context.input.port == 4259 }
 ```
 
 The gateway decides `net:connect` on the name, then on the address it dials, `ip4 = "127.0.0.1"`.
-So a forbid on loopback addresses also refuses the name. To keep it, exclude the name:
+So a forbid on loopback addresses also refuses the name. To keep it, exclude the name. `0.0.0.0` and
+`::` reach the loopback too, and `localhost` can resolve to `::1`, so the rule names each address:
 
 ```text
 @id("no_loopback")
 forbid (principal, action == Box::Action::"net:connect", resource)
 when {
-  context.input has ip4 && context.input.ip4 like "127.*" &&
-  context.input.host != "host.box.internal"
+  context.input.host != "host.box.internal" && (
+    (context.input has ip4 && (
+      context.input.ip4 like "127.*" || context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 && (
+      context.input.ip6 == "::1" || context.input.ip6 == "::")))
 };
 ```
 
@@ -505,6 +497,8 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - a policy that isn't installed yet (`policy_pending`);
 - a rule that fails to evaluate (`internal_fault`);
 - an MCP tool whose rule can never validate;
+- an [HTTP path that servers split in more than one way](#forbid-one-url-path-on-a-host), where a
+  credential route names a path or a backend adds a path prefix;
 - the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later
@@ -926,6 +920,11 @@ below, and you need no clause per encoding.
 wrapped carries both fields, so `ip6 like "64:ff9b::*"` refuses every address routed through the
 well-known NAT64 translator, whatever IPv4 address each one carries. Use `ip6` when the route is
 what you care about and `ip4` when the endpoint is.
+
+**`host` matches one spelling of a destination**: the one that the client wrote, in lowercase and
+without a final dot. An address has many, and a name can resolve to it: `127.0.0.1`, `127.1` and
+`2130706433` are one address. So a `forbid` on `host == "127.0.0.1"` doesn't match the other two. To
+forbid an address, use `ip4` and `ip6`.
 
 **A dual-stack destination needs a clause per family.** A host that resolves to both an IPv4 and an
 IPv6 address raises one `net:connect` per pinned address, and each carries only the fields its own
