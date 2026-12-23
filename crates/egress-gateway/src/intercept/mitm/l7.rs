@@ -19,7 +19,7 @@ use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Ups
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
-    McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, mcp_denial_response,
+    McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, mcp_denial_data,
     normalize_path,
 };
 use crate::proxy::websocket::{self, Handshake};
@@ -781,7 +781,10 @@ pub(super) fn interceptor_error(error: &io::Error, mcp_request: Option<&[u8]>) -
         return WorkloadResponse::failure(502, b"effect interceptor unavailable");
     }
     let message = super::diagnostic::denial_message(error);
-    if let Some(response) = mcp_request.and_then(|request| mcp_denial_response(request, &message)) {
+    let data = mcp_denial_data(error);
+    if let Some(response) = mcp_request.and_then(|request| {
+        crate::mcp::mcp_denial_response_with_data(request, &message, data.as_ref())
+    }) {
         let mut refusal = WorkloadResponse::refusal(403, response.as_bytes());
         refusal
             .headers

@@ -635,10 +635,10 @@ impl PolicyEngine {
     ///
     /// Returns `Allow` when the composed schema declares no per-tool action for the tool (it rides
     /// the coarse grant) or when no rule forbids it, and, in log-only mode, for a recorded `forbid`
-    /// with `would_deny` set. Returns `Deny` on an explicit `forbid` when enforcing, an evaluation
-    /// fault, a degraded tool, or a tool whose schema is still pending. `arguments` is the raw
-    /// `params.arguments`, typed against the composed schema by the engine's request gate
-    /// (`context_for`'s `from_json`). The pending response is present only when the call goes ahead
+    /// with `would_deny` set. Returns `Deny` on an explicit `forbid` when enforcing, an
+    /// argument-schema refusal, an evaluation fault, a degraded tool, or a tool whose schema is
+    /// still pending. `arguments` is the raw `params.arguments`, typed against the composed schema
+    /// by the engine's request gate. The pending response is present only when the call goes ahead
     /// and its per-tool request was recorded.
     pub fn refine_tool_call(
         &self,
@@ -1689,6 +1689,53 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
         assert_eq!(seen[0].0, r#"issues_mcp::Action::"read""#);
         assert!(!seen[0].2);
         assert_eq!(seen[0].3, crate::RuleId::DEFAULT_DENY);
+    }
+
+    #[test]
+    fn invalid_arguments_stay_distinct_from_an_engine_fault() {
+        let history = tempfile::tempdir().expect("history directory");
+        let authority = PolicyEngine::open_with_mcp_schemas(
+            source(r#"permit(principal, action == Box::Action::"mcp:call", resource);"#),
+            &[mcp_fragment("issues-mcp", "read")],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("the policy opens");
+        let invalid = authority
+            .refine_tool_call(
+                &GovernedBox::assigned("test-box"),
+                &Principal::agent(),
+                "issues-mcp",
+                "read",
+                &serde_json::json!({"path": 7}),
+            )
+            .0;
+        assert!(matches!(
+            invalid,
+            Decision::Deny {
+                reason: crate::DenyReason::InvalidArguments,
+                ..
+            }
+        ));
+        assert!(invalid.argument_validation().is_some());
+
+        authority.authority.poison_live_for_test();
+        let fault = authority
+            .refine_tool_call(
+                &GovernedBox::assigned("test-box"),
+                &Principal::agent(),
+                "issues-mcp",
+                "read",
+                &serde_json::json!({"path": "/workspace/input"}),
+            )
+            .0;
+        assert!(matches!(
+            fault,
+            Decision::Deny {
+                reason: crate::DenyReason::InternalFault,
+                ..
+            }
+        ));
+        assert!(fault.argument_validation().is_none());
     }
 
     #[test]

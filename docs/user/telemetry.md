@@ -218,8 +218,9 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 | Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
 
-`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
-values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
+`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of seven
+values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `invalid_arguments`,
+`internal_fault`, and `enforcement`.
 
 In [log-only mode](policy.md#log-only-mode), a denial that Box let through keeps `verdict = deny` and
 the policy's own cause and rules, and also carries `strands.box.policy.enforced = false`. The run's
@@ -235,6 +236,11 @@ every would-deny, and `enforced` separates them from real blocks.
 
 A record whose cause is `internal_fault` also carries the key `error.type`, with the value
 `strands.box.policy.evaluation_error`.
+
+A record whose cause is `invalid_arguments` also carries `error.type` with the value
+`strands.box.mcp.argument_validation`, and the keys `strands.box.mcp.validation.kind`, `.path`,
+`.category`, and, when they apply, `.expected` and `.actual`. Those values name the schema check
+that failed. They do not include argument values or undeclared property names.
 
 The action value carries the vocabulary term alone, so a reader sees `fs:read` rather than
 `Box::Action::"fs:read"`. Every other value is reported as the enforcement point holds it. A spawn

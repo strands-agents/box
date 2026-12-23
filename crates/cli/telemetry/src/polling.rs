@@ -25,11 +25,12 @@ const ACTIONS: [&str; 12] = [
 const FS_OTHER: usize = 4;
 const MCP_TOOL: usize = 10;
 const UNKNOWN_ACTION: usize = ACTIONS.len() - 1;
-const OUTCOMES: [&str; 7] = [
+const OUTCOMES: [&str; 8] = [
     "permitted",
     "forbidden",
     "no_match",
     "policy_pending",
+    "invalid_arguments",
     "internal_fault",
     "enforcement",
     "unknown",
@@ -279,6 +280,7 @@ mod tests {
             Some("forbidden"),
             Some("no_match"),
             Some("policy_pending"),
+            Some("invalid_arguments"),
             Some("internal_fault"),
             Some("enforcement"),
             Some("new-cause"),
@@ -293,12 +295,12 @@ mod tests {
             }
         }
         let polling = interval.finish(start + POLLING_INTERVAL, true).unwrap();
-        assert_eq!(polling.decisions.len(), 7);
+        assert_eq!(polling.decisions.len(), 8);
         for ((row, outcome), count) in polling
             .decisions
             .iter()
             .zip(OUTCOMES)
-            .zip([8, 1, 2, 3, 4, 5, 21])
+            .zip([8, 1, 2, 3, 4, 5, 6, 24])
         {
             assert_eq!(row.action, "fs:read");
             assert_eq!(row.outcome, outcome);
@@ -336,13 +338,13 @@ mod tests {
         interval.counts.fill([MAX_INTEGER; OUTCOMES.len()]);
         interval.observe(decision("fs:read", "fs", Verdict::Permit, None));
         let polling = interval.finish(start, true).unwrap();
-        assert_eq!(polling.decisions.len(), 84);
+        assert_eq!(polling.decisions.len(), 96);
         let pairs: BTreeSet<_> = polling
             .decisions
             .iter()
             .map(|row| (row.action, row.outcome))
             .collect();
-        assert_eq!(pairs.len(), 84);
+        assert_eq!(pairs.len(), 96);
         assert!(polling.decisions.iter().all(|row| row.count == MAX_INTEGER));
         assert!(interval.finish(start, true).unwrap().decisions.is_empty());
     }

@@ -84,6 +84,8 @@ these shapes:
   being discovered. The call can be retried.
 - `because the request could not be evaluated.`: the engine hit an internal fault, and it denied
   the request.
+- `because the arguments did not match the tool schema.`: an MCP tool call's arguments failed the
+  generated schema. The JSON-RPC error carries `error.data` with the field path and types.
 
 A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
 on the path of the program. The decision log names the grammar action.
@@ -98,7 +100,8 @@ Each caller shows the text in its own form:
 - **An HTTP request** receives a `403` response whose body is the text. The request never leaves
   the box.
 - **An MCP call** receives a JSON-RPC error with code `-32001` and the text, followed by the method
-  in parentheses.
+  in parentheses. An argument-schema refusal also carries `error.data` with `kind`
+  `mcp_argument_validation`.
 
 Three refusals look like a denial, and no `permit` lifts them:
 
@@ -496,6 +499,7 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 
 - a policy that isn't installed yet (`policy_pending`);
 - a rule that fails to evaluate (`internal_fault`);
+- an MCP tool call whose arguments fail the generated schema (`invalid_arguments`);
 - an MCP tool whose rule can never validate;
 - an [HTTP path that servers split in more than one way](#forbid-one-url-path-on-a-host), where a
   credential route names a path or a backend adds a path prefix;

@@ -150,6 +150,8 @@ pub enum DecisionCause {
     NoMatch,
     /// The complete authored policy is not installed.
     PolicyPending,
+    /// MCP tool arguments failed the generated schema.
+    InvalidArguments,
     /// The request could not be evaluated.
     InternalFault,
     /// An enforcement gate decided, so no authored policy determined the result.
@@ -165,6 +167,7 @@ impl DecisionCause {
             Self::Forbidden => "forbidden",
             Self::NoMatch => "no_match",
             Self::PolicyPending => "policy_pending",
+            Self::InvalidArguments => "invalid_arguments",
             Self::InternalFault => "internal_fault",
             Self::Enforcement => "enforcement",
         }
@@ -184,6 +187,7 @@ impl DecisionCause {
             Self::Forbidden
                 | Self::NoMatch
                 | Self::PolicyPending
+                | Self::InvalidArguments
                 | Self::InternalFault
                 | Self::Enforcement
         )
@@ -515,7 +519,39 @@ pub struct DecisionRecord {
     first_flip: bool,
     /// Each rule that would have denied the action in log-only mode, across all its legs and gates.
     would_deny: Vec<String>,
+    /// Safe MCP argument-schema detail, present only for an `invalid_arguments` refusal.
+    validation: Option<ArgumentValidationRecord>,
     unix_nanos: u128,
+}
+
+/// Bounded MCP argument-schema detail a decision record may carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgumentValidationRecord {
+    kind: String,
+    path: String,
+    category: String,
+    expected: Option<String>,
+    actual: Option<String>,
+}
+
+impl ArgumentValidationRecord {
+    /// Hold one schema refusal's safe metadata.
+    #[must_use]
+    pub fn new(
+        kind: &str,
+        path: &str,
+        category: &str,
+        expected: Option<&str>,
+        actual: Option<&str>,
+    ) -> Self {
+        Self {
+            kind: bounded(kind),
+            path: bounded(path),
+            category: bounded(category),
+            expected: expected.map(bounded),
+            actual: actual.map(bounded),
+        }
+    }
 }
 
 impl DecisionRecord {
@@ -630,6 +666,13 @@ impl DecisionRecord {
         self
     }
 
+    /// Attach safe MCP argument-schema detail to an `invalid_arguments` refusal.
+    #[must_use]
+    pub fn with_validation(mut self, validation: ArgumentValidationRecord) -> Self {
+        self.validation = Some(validation);
+        self
+    }
+
     /// The signal this record arrives on.
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
@@ -711,8 +754,34 @@ impl DecisionRecord {
         if self.cause() == DecisionCause::InternalFault {
             pairs.push(("error.type", "strands.box.policy.evaluation_error".into()));
         }
+        if self.cause() == DecisionCause::InvalidArguments {
+            pairs.push(("error.type", "strands.box.mcp.argument_validation".into()));
+        }
         if let Some(reason) = self.reason() {
             pairs.push(("strands.box.policy.reason", reason.to_string().into()));
+        }
+        if let Some(validation) = &self.validation {
+            pairs.push((
+                "strands.box.mcp.validation.kind",
+                validation.kind.clone().into(),
+            ));
+            pairs.push((
+                "strands.box.mcp.validation.path",
+                validation.path.clone().into(),
+            ));
+            pairs.push((
+                "strands.box.mcp.validation.category",
+                validation.category.clone().into(),
+            ));
+            if let Some(expected) = &validation.expected {
+                pairs.push((
+                    "strands.box.mcp.validation.expected",
+                    expected.clone().into(),
+                ));
+            }
+            if let Some(actual) = &validation.actual {
+                pairs.push(("strands.box.mcp.validation.actual", actual.clone().into()));
+            }
         }
         // Only a denial log-only mode let through says so; an applied verdict carries neither.
         if !self.enforced {
@@ -810,6 +879,7 @@ impl DecisionRecord {
             enforced: true,
             first_flip: false,
             would_deny: Vec::new(),
+            validation: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1624,6 +1694,7 @@ mod tests {
             .described(Some("a policy that did not decide this"))];
         for cause in [
             DecisionCause::InternalFault,
+            DecisionCause::InvalidArguments,
             DecisionCause::PolicyPending,
             DecisionCause::NoMatch,
             DecisionCause::Enforcement,
@@ -2045,6 +2116,7 @@ mod tests {
             DecisionCause::Forbidden,
             DecisionCause::NoMatch,
             DecisionCause::PolicyPending,
+            DecisionCause::InvalidArguments,
             DecisionCause::InternalFault,
             DecisionCause::Enforcement,
         ] {
@@ -2100,6 +2172,7 @@ mod tests {
             DecisionCause::Forbidden,
             DecisionCause::NoMatch,
             DecisionCause::PolicyPending,
+            DecisionCause::InvalidArguments,
             DecisionCause::InternalFault,
             DecisionCause::Enforcement,
         ];
@@ -2108,6 +2181,47 @@ mod tests {
                 assert_ne!(one.as_str(), other.as_str());
             }
         }
+    }
+
+    #[test]
+    fn an_invalid_arguments_record_carries_safe_validation_detail() {
+        let secret = "sk-live-SECRET";
+        let attributes = DecisionRecord::deny(
+            r#"desk::Action::"login""#,
+            "desk/login",
+            "<default-deny>",
+            "the arguments did not match the tool schema, so the call was refused",
+        )
+        .caused_by(DecisionCause::InvalidArguments)
+        .with_validation(ArgumentValidationRecord::new(
+            "mcp_argument_validation",
+            "token",
+            "type_mismatch",
+            Some("string"),
+            Some("integer"),
+        ))
+        .attributes();
+        assert_eq!(
+            text_of(&attributes, "strands.box.policy.cause").as_deref(),
+            Some("invalid_arguments")
+        );
+        assert_eq!(
+            text_of(&attributes, "error.type").as_deref(),
+            Some("strands.box.mcp.argument_validation")
+        );
+        assert_eq!(
+            text_of(&attributes, "strands.box.mcp.validation.path").as_deref(),
+            Some("token")
+        );
+        assert_eq!(
+            text_of(&attributes, "strands.box.mcp.validation.category").as_deref(),
+            Some("type_mismatch")
+        );
+        let rendered = format!("{attributes:?}");
+        assert!(
+            !rendered.contains(secret),
+            "telemetry must not carry argument values: {rendered}"
+        );
     }
 
     fn text_of(attributes: &[(&'static str, AnyValue)], key: &str) -> Option<String> {

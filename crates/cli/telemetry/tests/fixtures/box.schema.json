@@ -221,7 +221,7 @@
     "outcome": {
       "description": "How the decision was resolved: permitted, or the cause of a denial. Every outcome other than permitted is a denial. Permits are not split by cause (an enforcement gate can also permit; those count as permitted). Unclassified denial causes map to unknown. Never send raw reason text.",
       "type": "string",
-      "enum": ["permitted", "forbidden", "no_match", "policy_pending", "internal_fault", "enforcement", "unknown"]
+      "enum": ["permitted", "forbidden", "no_match", "policy_pending", "invalid_arguments", "internal_fault", "enforcement", "unknown"]
     },
     "decision": {
       "description": "One nonzero counter: the number of decisions for one action with one outcome during the interval.",
@@ -305,7 +305,7 @@
           "items": {
             "$ref": "#/definitions/decision"
           },
-          "maxItems": 84
+          "maxItems": 96
         }
       }
     },

@@ -13,7 +13,7 @@ use policy::{
 };
 use serde_json::Value;
 
-use super::admission::{McpRequestAdmission, admit_tool_call, policy_denial_response};
+use super::admission::{McpRequestAdmission, admit_tool_call};
 use super::discovery::{CompletionOutcome, DiscoveryRegistry, StagedList, failure_response};
 use super::jsonrpc::{
     emit_request_error, emit_text, id_key, invalid_data, is_request_id, list_cursor,
@@ -1105,8 +1105,15 @@ async fn refuse_client_request(
     decision: EffectiveDecision,
     refusal: io::Error,
 ) -> io::Result<ClientRequestAdmission> {
+    let data = decision
+        .argument_validation()
+        .map(policy::ArgumentValidation::to_json);
     exchange.connection.recorder.record(decision);
-    match policy_denial_response(frame, &refusal.to_string()) {
+    match super::admission::policy_denial_response_with_data(
+        frame,
+        &refusal.to_string(),
+        data.as_ref(),
+    ) {
         Some(response) => {
             emit_text(exchange.frames, exchange.program, response.as_bytes(), None).await?;
             Ok(ClientRequestAdmission::Refused)
