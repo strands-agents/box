@@ -2175,9 +2175,10 @@ fn an_existing_profile_keeps_its_packs_when_the_default_tools_change() {
     );
 }
 
-/// The `TERM` that a run of the claude profile gives the agent, at a terminal, with `flag`, the
-/// profile's `[banner]` table `profile`, and the operator's `[banner]` table `user`.
-fn banner_term(flag: Option<bool>, profile: &str, user: &str) -> Option<String> {
+/// A run gives the agent the profile's `TERM`, since the terminal relay passes the agent's bytes
+/// through unchanged.
+#[test]
+fn a_run_keeps_the_profiles_term() {
     let host = FakeHost::new();
     host.profile()
         .with("claude")
@@ -2192,53 +2193,27 @@ fn banner_term(flag: Option<bool>, profile: &str, user: &str) -> Option<String> 
     let text = std::fs::read_to_string(&path).expect("the profile");
     crate::test_support::write(
         &path,
-        &format!("{text}\n[agent.env]\nTERM = \"profile-term\"\n\n{profile}"),
+        &format!("{text}\n[agent.env]\nTERM = \"profile-term\"\n"),
     );
-    crate::test_support::write(&host.home().join(".strands/box/config.toml"), user);
     let launch = host
         .launcher()
-        .banner(flag)
-        .at_terminal()
         .prepare("claude", &host.project(), None)
         .expect("a run");
     let config: toml::Table =
         toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml")).expect("TOML");
-    config
-        .get("agent")
-        .and_then(|agent| agent.get("env"))
-        .and_then(|env| env.get("TERM"))
-        .and_then(toml::Value::as_str)
-        .map(str::to_string)
+    assert_eq!(
+        config["agent"]["env"]["TERM"].as_str(),
+        Some("profile-term")
+    );
 }
 
 #[test]
-fn the_banner_follows_the_flag_then_the_profile_then_the_operators_config() {
-    let banner = Some("xterm-256color".to_string());
-    let direct = Some("profile-term".to_string());
-    let on = "[banner]\nenabled = true\n";
-    let off = "[banner]\nenabled = false\n";
-    assert_eq!(banner_term(None, "", ""), banner);
-    assert_eq!(banner_term(None, "", off), direct);
-    assert_eq!(banner_term(None, on, off), banner);
-    assert_eq!(banner_term(None, off, on), direct);
-    assert_eq!(banner_term(Some(true), off, off), banner);
-    assert_eq!(banner_term(Some(false), on, on), direct);
-}
-
-#[test]
-fn the_operators_config_refuses_a_banner_table_it_cannot_read() {
+fn the_operators_config_refuses_a_table_it_cannot_read() {
     for (user, reason) in [
         (
-            "[banner]\nenabled = \"off\"\n",
-            "`banner.enabled` is `true` or `false`",
-        ),
-        (
-            "[banner]\nenabled = false\nexpanded = true\n",
-            "`[banner]` holds the unknown key `expanded`",
-        ),
-        (
-            "banner = false\n",
-            "`[banner]` is a table with `enabled`, `true` or `false`",
+            "[banner]\nenabled = false\n",
+            "`config.toml` holds the unknown key `banner`; it holds `[starters]`, \
+             `[policy-starters]`, and `[key-bindings]`",
         ),
         (
             "[starters]\nonly = [\"@box/claude\"]\nadd = [\"x\"]\n",
@@ -2274,9 +2249,13 @@ fn the_operators_config_refuses_a_banner_table_it_cannot_read() {
             "`[policy-starters] default` is @box/nope, which is not in the list",
         ),
         (
+            "[key-bindings]\nactivity-view = \"ctrl+c\"\n",
+            "`key-bindings.activity-view`: `ctrl+c` is a key the shell or terminal needs",
+        ),
+        (
             "[run]\nbanner = false\n",
-            "`config.toml` holds the unknown key `run`; it holds `[starters]` and \
-             `[policy-starters]` and `[banner]`",
+            "`config.toml` holds the unknown key `run`; it holds `[starters]`, \
+             `[policy-starters]`, and `[key-bindings]`",
         ),
     ] {
         let host = FakeHost::new();
@@ -2288,21 +2267,15 @@ fn the_operators_config_refuses_a_banner_table_it_cannot_read() {
             .write(false)
             .expect("a write");
         crate::test_support::write(&host.home().join(".strands/box/config.toml"), user);
-        for flag in [None, Some(true), Some(false)] {
-            match host.launcher().banner(flag).at_terminal().prepare(
-                "claude",
-                &host.project(),
-                None,
-            ) {
-                Err(Error::Config {
-                    path,
-                    reason: found,
-                }) => {
-                    assert_eq!(path, host.home().join(".strands/box/config.toml"), "{user}");
-                    assert!(found.contains(reason), "{user} {flag:?}: {found}");
-                }
-                other => panic!("{user} {flag:?}: a refusal, not {:?}", other.map(|_| ())),
+        match host.launcher().prepare("claude", &host.project(), None) {
+            Err(Error::Config {
+                path,
+                reason: found,
+            }) => {
+                assert_eq!(path, host.home().join(".strands/box/config.toml"), "{user}");
+                assert!(found.contains(reason), "{user}: {found}");
             }
+            other => panic!("{user}: a refusal, not {:?}", other.map(|_| ())),
         }
     }
 }

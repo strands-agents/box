@@ -187,33 +187,31 @@ Its `box.toml` identifies the workspace, and its
 Give the agent a small task, for example "make a file hello.txt", and check the result in the
 workspace.
 
-Check that the startup indicator gives way to the agent and banner when the agent first draws.
-Check that the footer shows the profile name (for example, `claude`).
-Press **Ctrl+]** to expand the banner. Hover over each file path and check that it brightens like
-the buttons, with no underline. Click each path and check that its label shows `Copied path` in blue
-for two seconds, then returns to its file label without further input. Paste it into an editor. Check that
-the pasted path is complete, including when the banner shortens it. Use a terminal that supports
-clipboard writes and permits them. Click the activity heading to change its view, then minimize
-the banner again. Type and paste a prompt, and resize the terminal while the agent is active. Check that
-the cursor remains in the agent area and that pasted control characters do not toggle the banner.
-Press **Ctrl+\\** to turn policy off, then click `Ctrl+\ policy on/off` to restore it without restarting
-the agent. Check that `POLICY OFF` stays visible and `POLICY ON` disappears after five seconds.
-With policy off, run `bash -c 'echo >> ~/.strands/box/profiles/<profile>/policy.dw'` in the box and
-check that it is denied by `box_home_write`. Run again with `--no-banner`, press **Ctrl+\\**, and
-check that the agent gets the key and `box runs history` shows no `policy off` row.
-In the expanded banner, check that the activity heading and count stay aligned with the table
-through both toggles and notice expiry. Repeat the clicks and keyboard checks in both banner sizes
-and with `NO_COLOR=1`. The copy notice remains readable without color.
-Pasting Ctrl+\\ must not change policy.
-Drag across agent text while the agent updates, release, and paste into an editor.
-Check that the pasted text matches the selection, including wrapped lines and Unicode.
-Scroll to earlier agent output, select text there, and check the pasted text.
-Scroll back down, then scroll up and type or paste to return to the prompt.
+Check that the startup indicator gives way to the agent when the agent first draws, and that the
+terminal tab shows the agent's own title and icon.
+Press **Ctrl+]** to open the activity view. Check that it fills the terminal, shows the profile name
+(for example, `claude`), and lists more decisions as the terminal grows taller. Scroll the table
+with the arrows, Page Up and Page Down, Home and End, and the wheel, and press Tab to change its
+view. Hover over each file path and check that it brightens like the buttons, with no underline.
+Click each path and check that its label shows `Copied path` in blue for two seconds, then returns
+to its file label without further input. Paste it into an editor. Check that the pasted path is
+complete, including when the view shortens it. Use a terminal that supports clipboard writes and
+permits them. Press **Ctrl+]** again and check that the agent's screen comes back unchanged, with
+any output the agent wrote meanwhile. Repeat with the agent busy, with a full-screen program such
+as `vim` in the agent's shell, and while resizing the terminal. Check that keys typed while the
+view is open never reach the agent, and that a paste into the open view is dropped.
+In the view, press **Ctrl+\\** to turn policy off, then click `Ctrl+\ policy on/off` to restore it
+without restarting the agent. Check that `POLICY OFF` stays visible and `POLICY ON` disappears
+after five seconds. With policy off, run
+`bash -c 'echo >> ~/.strands/box/profiles/<profile>/policy.dw'` in the box and check that it is
+denied by `box_home_write`. With the view closed, press **Ctrl+\\** and check that the agent gets the
+key and `box runs history` shows no `policy off` row.
+Repeat the clicks and keyboard checks with `NO_COLOR=1`. The copy notice remains readable without
+color. Select agent text with the terminal's own selection and scroll back with its own scrollback.
 After exit, check that the shell accepts input and has its default cursor style and mouse behavior.
-
-Repeat with `--no-banner`. Neither display shows startup logs on a successful run. Then put
-`[banner]` with `enabled = false` in the profile and check that a run without a flag has no
-banner and that `--banner` brings it back.
+A successful run shows no startup logs. Then set `[key-bindings] activity-view = "ctrl+g"` in
+`config.toml` and check that **Ctrl+G** opens and closes the view, that the view says
+`Ctrl+G close`, and that **Ctrl+]** reaches the agent.
 
 After the run exits, run the same profile again. Use the same `BOX_HOME` setting for both runs
 and these listing commands:
@@ -356,7 +354,7 @@ box_telemetry_binary="$repo/target/debug/box"
 cd ~/scratch/box-try
 BOX_RESOURCES="$repo/resources" BOX_TELEMETRY=1 \
   BOX_TEST_TELEMETRY_ENDPOINT=http://127.0.0.1:8765/box/ping \
-  "$box_telemetry_binary" run claude --no-banner
+  "$box_telemetry_binary" run claude
 ```
 
 CLI telemetry goes to the local receiver, which does not forward it. Agent and Box Core telemetry

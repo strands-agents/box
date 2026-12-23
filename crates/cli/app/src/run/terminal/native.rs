@@ -1,46 +1,169 @@
 use alacritty_terminal::vte::{Params, Parser, Perform};
 
-use super::emulator::Osc;
+/// The mouse modes an agent can turn on, which the activity view replaces while it is open.
+const MOUSE_MODES: [u16; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
 
+/// The agent's output state that `box` needs before it writes its own bytes between the agent's.
 #[derive(Default)]
 pub(super) struct OutputState {
-    parser: Parser,
-    screen: ScreenMode,
-    osc: Osc,
+    sequence: Sequence,
+    parameters: Vec<u8>,
+    continuation: u8,
+    alternate: Option<u16>,
+    cursor_hidden: bool,
+    synchronized: bool,
+    mouse: [bool; MOUSE_MODES.len()],
+}
+
+#[derive(Default, PartialEq)]
+enum Sequence {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    String,
+    StringEscape,
 }
 
 impl OutputState {
     pub(super) fn process(&mut self, bytes: &[u8]) {
-        self.parser
-            .advance(&mut self.screen, &self.osc.process(bytes));
+        for &byte in bytes {
+            self.byte(byte);
+        }
+    }
+
+    /// Whether `box` can write here without splitting an escape sequence or a character.
+    pub(super) fn boundary(&self) -> bool {
+        self.sequence == Sequence::Ground && self.continuation == 0
+    }
+
+    /// Whether the agent is inside a synchronized update, which the host has not drawn yet.
+    pub(super) fn synchronized(&self) -> bool {
+        self.synchronized
+    }
+
+    /// Whether the agent asked for SGR mouse reports, the only form the host sends after the view.
+    pub(super) fn sgr_mouse(&self) -> bool {
+        self.mouse[..4].iter().any(|on| *on) && self.mouse[5]
     }
 
     pub(super) fn alternate(&self) -> Option<u16> {
-        self.screen.alternate
+        self.alternate
     }
-}
 
-#[derive(Default)]
-struct ScreenMode {
-    alternate: Option<u16>,
-}
+    /// The bytes that put the agent's cursor visibility and mouse modes back on the host.
+    pub(super) fn restore_modes(&self, output: &mut Vec<u8>) {
+        for mode in MOUSE_MODES {
+            output.extend_from_slice(format!("\x1b[?{mode}l").as_bytes());
+        }
+        for (mode, on) in MOUSE_MODES.iter().zip(self.mouse) {
+            if on {
+                output.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+            }
+        }
+        output.extend_from_slice(if self.cursor_hidden {
+            b"\x1b[?25l"
+        } else {
+            b"\x1b[?25h"
+        });
+    }
 
-impl Perform for ScreenMode {
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        if ignore || intermediates != b"?" || !matches!(action, 'h' | 'l') {
+    fn byte(&mut self, byte: u8) {
+        self.sequence = match std::mem::take(&mut self.sequence) {
+            Sequence::Ground => {
+                self.continuation = match byte {
+                    0x80..=0xbf => self.continuation.saturating_sub(1),
+                    0xc0..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf7 => 3,
+                    _ => 0,
+                };
+                if byte == 0x1b {
+                    Sequence::Escape
+                } else {
+                    Sequence::Ground
+                }
+            }
+            Sequence::Escape => match byte {
+                b'[' => {
+                    self.parameters.clear();
+                    Sequence::Csi
+                }
+                b']' | b'P' | b'X' | b'^' | b'_' => Sequence::String,
+                b'c' => {
+                    self.reset();
+                    Sequence::Ground
+                }
+                0x1b => Sequence::Escape,
+                0x20..=0x2f => Sequence::EscapeIntermediate,
+                _ => Sequence::Ground,
+            },
+            Sequence::EscapeIntermediate => match byte {
+                0x20..=0x2f => Sequence::EscapeIntermediate,
+                0x1b => Sequence::Escape,
+                _ => Sequence::Ground,
+            },
+            Sequence::Csi => match byte {
+                0x40..=0x7e => {
+                    self.csi(byte);
+                    Sequence::Ground
+                }
+                0x1b => Sequence::Escape,
+                0x18 | 0x1a => Sequence::Ground,
+                _ => {
+                    if self.parameters.len() < 64 {
+                        self.parameters.push(byte);
+                    }
+                    Sequence::Csi
+                }
+            },
+            Sequence::String => match byte {
+                0x07 | 0x18 | 0x1a => Sequence::Ground,
+                0x1b => Sequence::StringEscape,
+                _ => Sequence::String,
+            },
+            Sequence::StringEscape => match byte {
+                b'\\' => Sequence::Ground,
+                0x1b => Sequence::StringEscape,
+                _ => Sequence::String,
+            },
+        };
+    }
+
+    fn csi(&mut self, action: u8) {
+        let Some(modes) = self.parameters.strip_prefix(b"?") else {
+            return;
+        };
+        if !matches!(action, b'h' | b'l') {
             return;
         }
-        for mode in params {
-            if let &[mode @ (47 | 1047 | 1049)] = mode {
-                self.alternate = (action == 'h').then_some(mode);
+        let on = action == b'h';
+        for mode in modes.split(|&byte| byte == b';') {
+            let Some(mode) = std::str::from_utf8(mode)
+                .ok()
+                .and_then(|mode| mode.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            match mode {
+                47 | 1047 | 1049 => self.alternate = on.then_some(mode),
+                25 => self.cursor_hidden = !on,
+                2026 => self.synchronized = on,
+                _ => {
+                    if let Some(index) = MOUSE_MODES.iter().position(|&known| known == mode) {
+                        self.mouse[index] = on;
+                    }
+                }
             }
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        if !ignore && intermediates.is_empty() && byte == b'c' {
-            self.alternate = None;
-        }
+    fn reset(&mut self) {
+        self.alternate = None;
+        self.cursor_hidden = false;
+        self.synchronized = false;
+        self.mouse = Default::default();
     }
 }
 
@@ -160,6 +283,59 @@ impl Perform for FirstOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_state_finds_boundaries_outside_sequences_and_characters() {
+        let mut state = OutputState::default();
+        for (bytes, boundary) in [
+            (b"plain".as_slice(), true),
+            (b"\x1b", false),
+            (b"[31", false),
+            (b"m", true),
+            (b"\x1b]0;title", false),
+            (b"\x1b\\", true),
+            (b"\x1b]2;t\x07", true),
+            ("é".as_bytes()[..1].as_ref(), false),
+            (&"é".as_bytes()[1..], true),
+            (b"\x1bP1$r", false),
+            (b"\x18", true),
+            (b"\x1b(", false),
+            (b"B", true),
+        ] {
+            state.process(bytes);
+            assert_eq!(state.boundary(), boundary, "after {bytes:?}");
+        }
+        state.process(b"\x1b[?2026h");
+        assert!(state.synchronized());
+        state.process(b"\x1b[?2026l");
+        assert!(!state.synchronized());
+    }
+
+    #[test]
+    fn output_state_restores_the_agents_mouse_modes_and_cursor() {
+        let mut state = OutputState::default();
+        state.process(b"\x1b[?1006h");
+        assert!(!state.sgr_mouse(), "an encoding alone asks for no reports");
+        state.process(b"\x1b[?1002;1006h\x1b[?25l\x1b[?1000h\x1b[?1000l");
+        assert!(state.sgr_mouse());
+        let mut output = Vec::new();
+        state.restore_modes(&mut output);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.starts_with("\x1b[?9l"));
+        assert!(
+            text.ends_with("\x1b[?1002h\x1b[?1006h\x1b[?25l"),
+            "{text:?}"
+        );
+        state.process(b"\x1bc");
+        assert!(!state.sgr_mouse());
+        let mut output = Vec::new();
+        state.restore_modes(&mut output);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .ends_with("\x1b[?1016l\x1b[?25h")
+        );
+    }
 
     #[test]
     fn output_state_tracks_fragmented_alternate_modes_and_reset() {

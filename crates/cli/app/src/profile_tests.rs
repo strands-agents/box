@@ -2281,79 +2281,10 @@ fn a_profile_refuses_a_project_table_it_cannot_read() {
 }
 
 #[test]
-fn a_profile_reads_its_banner_setting_and_keeps_it_out_of_box_toml() {
+fn a_profile_refuses_the_retired_banner_table() {
     let scene = Scene::new();
-    for (text, expected) in [
-        (
-            format!("{MINIMAL}\n[banner]\nenabled = false\n"),
-            Some(false),
-        ),
-        (format!("{MINIMAL}\n[banner]\nenabled = true\n"), Some(true)),
-        (format!("{MINIMAL}\n[banner]\n"), None),
-        (MINIMAL.to_string(), None),
-    ] {
-        let profile = bare_profile(&text);
-        assert_eq!(profile.banner(), expected, "{text}");
-        let compiled = scene.compile(&profile, None).expect("a compile");
-        assert!(table(&compiled).get("banner").is_none(), "{text}");
-    }
-}
-
-#[test]
-fn a_profile_refuses_a_banner_table_it_cannot_read() {
-    let scene = Scene::new();
-    for (banner, reason, at) in [
-        (
-            "[banner]\nenabled = \"off\"\n",
-            "`banner.enabled` is `true` or `false`",
-            "enabled",
-        ),
-        (
-            "[banner]\nenabled = false\nexpanded = true\n",
-            "`[banner]` holds the unknown key `expanded`",
-            "expanded",
-        ),
-        (
-            "banner = false\n",
-            "`[banner]` is a table with `enabled`, `true` or `false`",
-            "banner =",
-        ),
-    ] {
-        let text = if banner.starts_with('[') {
-            format!("{MINIMAL}\n{banner}")
-        } else {
-            format!("{banner}{MINIMAL}")
-        };
-        let line = text
-            .lines()
-            .position(|line| line.starts_with(at))
-            .map(|index| index + 1);
-        match Profile::parse(&text, Path::new("test.toml"), crate::VERSION) {
-            Err(Error::Profile {
-                reason: found,
-                line: found_line,
-                ..
-            }) => {
-                assert!(found.contains(reason), "{banner}: {found}");
-                assert_eq!(found_line, line, "{banner}: {found}");
-            }
-            other => panic!("{banner}: a refusal, not {other:?}"),
-        }
-    }
-    for pack in [
-        "[run]\ncommand = [\"/usr/bin/true\"]\n[banner]\nenabled = false\n",
-        "[banner]\nenabled = false\n",
-        "kind = \"tool\"\n[inputs.wide.path]\ntype = \"program\"\nprogram = \"wide\"\n\
-         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.wide.path }}\"]\n\
-         [banner]\nenabled = false\n",
-    ] {
-        scene.share("wide", pack);
-        let refusal = scene.resolve_refusal("packs = [\"@box/wide\"]");
-        assert!(
-            refusal.contains("a pack holds no `banner`; `banner` belongs in a profile"),
-            "{pack}: {refusal}"
-        );
-    }
+    let refusal = scene.resolve_refusal(&format!("{MINIMAL}\n[banner]\nenabled = false\n"));
+    assert!(refusal.contains("`banner`"), "{refusal}");
 }
 
 #[test]
@@ -16509,15 +16440,15 @@ mod plugins;
 
 #[test]
 fn a_profile_requires_box_before_the_keys_that_parse_checks() {
-    // A later box added `style` to `[banner]`; this box names the version, not the key.
-    let reason = refusal("[requires]\nbox = \">=99.0.0\"\n[banner]\nstyle = \"compact\"\n");
+    // A later box let `policies` name one file; this box names the version, not the key.
+    let reason = refusal("policies = \"policy.dw\"\n[requires]\nbox = \">=99.0.0\"\n");
     assert!(
         reason.contains("this profile needs box >=99.0.0, and this is box"),
         "{reason}"
     );
-    let reason = refusal("[requires]\nbox = \">=0.0.1\"\n[banner]\nstyle = \"compact\"\n");
+    let reason = refusal("policies = \"policy.dw\"\n[requires]\nbox = \">=0.0.1\"\n");
     assert!(
-        reason.contains("`[banner]` holds the unknown key `style`"),
+        reason.contains("`policies` is not a list of file paths"),
         "{reason}"
     );
 }
