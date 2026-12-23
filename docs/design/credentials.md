@@ -391,8 +391,9 @@ identity). `aws://PROFILE` resolves only the named profile, through a profile-on
 reads that profile's static keys, `credential_process`, assume-role, or web identity, never the
 ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than falling
 through to the ambient identity. The worker owns a current-thread runtime and a refresh
-cache keyed by profile: it serves a cached credential while valid, resolves again near expiry, and
-on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
+cache keyed by profile: it serves a cached credential while valid and resolves again near expiry. A
+failed refresh serves the cached credential until it expires. A credential with no expiry is not
+cached: each request looks it up again, and a failed lookup refuses the request. When the host was
 restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
 again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
 by a timeout, so a stuck `credential_process` helper cannot wedge the worker. The identity each form

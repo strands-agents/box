@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::{AwsSessionCredentials, CredentialError, Result};
 
-/// When the cached credentials stop being valid. `None` is a credential the SDK gave no expiry for.
+/// When a resolved credential stops being valid. `None` is a credential the SDK gave no expiry for.
 type Expiry = Option<SystemTime>;
 
 /// A resolved credential and its expiry.
@@ -73,7 +73,7 @@ struct Resolution {
 /// A cached credential, its expiry, and the host state it was resolved in.
 struct Cached {
     credentials: Zeroizing<AwsSessionCredentials>,
-    expiry: Expiry,
+    expiry: SystemTime,
     resolution: Resolution,
 }
 
@@ -109,8 +109,9 @@ where
     /// Serve the cached credentials for `profile` while valid, and refresh inside the expiry buffer.
     /// A failed refresh, or a fresh resolve that is already expired, falls back to a still-valid
     /// cached credential; with none, a failed refresh returns the hard error and an expired fresh
-    /// resolve is served as-is. A credential resolved before the host was restored is dropped, so it
-    /// is never a fallback. Each `profile` key has its own slot.
+    /// resolve is served as-is. A credential with no expiry empties the slot instead of filling it, and
+    /// one resolved before the host was restored is dropped, so neither is ever a fallback. Each
+    /// `profile` key has its own slot.
     fn provide(&mut self, profile: Option<&str>) -> Result<AwsSessionCredentials> {
         let key: ProfileKey = profile.map(str::to_string);
         let resolution = Resolution {
@@ -125,10 +126,14 @@ where
             }
         }
         match (self.resolve)(profile) {
+            Ok((credentials, None)) => {
+                self.cached.remove(&key);
+                Ok(credentials)
+            }
             // A resolve can take real time (a `credential_process` helper, an STS round trip), so
             // read the clock again rather than reusing the pre-resolve instant. A freshly resolved
             // credential that is already expired must not displace a still-valid cached one.
-            Ok((credentials, expiry)) if still_valid((self.now)().wall, expiry) => {
+            Ok((credentials, Some(expiry))) if still_valid((self.now)().wall, expiry) => {
                 self.cached.insert(
                     key,
                     Cached {
@@ -159,12 +164,9 @@ where
     }
 }
 
-/// Whether a cached credential is still valid at `now`. A non-expiring credential is always valid.
-fn still_valid(now: SystemTime, expiry: Expiry) -> bool {
-    match expiry {
-        None => true,
-        Some(expiry) => now < expiry,
-    }
+/// Whether a credential is still valid at `now`.
+fn still_valid(now: SystemTime, expiry: SystemTime) -> bool {
+    now < expiry
 }
 
 /// Whether the host was restored from a snapshot or cloned between `then` and `now`: the generation
@@ -180,19 +182,14 @@ fn restored_since(then: Resolution, now: Resolution) -> bool {
     wall.saturating_sub(monotonic) > CLOCK_JUMP_TOLERANCE
 }
 
-/// Whether a resolve is due at `now`: a credential resolved at a later wall time than `now`, a
-/// credential inside its expiry buffer or expired, or any non-expiring credential (which re-resolves
-/// every call so a rotated one is not pinned).
-fn should_refresh(now: SystemTime, expiry: Expiry, resolution: Resolution) -> bool {
+/// Whether a resolve is due at `now`: the cached credential was resolved at a later wall time than
+/// `now`, or is inside its expiry buffer or expired.
+fn should_refresh(now: SystemTime, expiry: SystemTime, resolution: Resolution) -> bool {
     if now < resolution.at.wall {
         return true;
     }
-    match expiry {
-        None => true,
-        Some(expiry) => now
-            .checked_add(EXPIRY_BUFFER)
-            .is_none_or(|deadline| deadline >= expiry),
-    }
+    now.checked_add(EXPIRY_BUFFER)
+        .is_none_or(|deadline| deadline >= expiry)
 }
 
 // ===================================================================================================
@@ -961,6 +958,119 @@ mod tests {
         });
         assert_eq!(cache.provide(None).unwrap().access_key_id, "AKIA2");
         assert_eq!(calls.get(), 2);
+    }
+
+    /// A cache whose lookups return `results` in order, reading the wall clock from `clock`.
+    fn scripted_cache<'a, const N: usize>(
+        clock: &'a Cell<SystemTime>,
+        results: [Result<Resolved>; N],
+    ) -> TestCache<'a> {
+        let mut results = results.into_iter();
+        RefreshCache::new(
+            Box::new(move |_profile| results.next().expect("an unscripted lookup")),
+            Box::new(move || at(clock.get())),
+            Box::new(|| None),
+        )
+    }
+
+    fn lookup_failed() -> CredentialError {
+        CredentialError::KeystoreAccess("lookup failed".to_string())
+    }
+
+    #[test]
+    fn cache_refuses_after_a_credential_without_expiry_when_the_lookup_fails() {
+        let clock = Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000));
+        let mut cache = scripted_cache(&clock, [Ok((creds("AKIA1"), None)), Err(lookup_failed())]);
+
+        assert_eq!(cache.provide(None).unwrap().access_key_id, "AKIA1");
+        assert_eq!(
+            cache.provide(None).unwrap_err().to_string(),
+            lookup_failed().to_string()
+        );
+    }
+
+    #[test]
+    fn cache_serves_the_new_credential_without_expiry_once_the_lookup_works_again() {
+        let clock = Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000));
+        let mut cache = scripted_cache(
+            &clock,
+            [
+                Ok((creds("AKIA1"), None)),
+                Err(lookup_failed()),
+                Ok((creds("AKIA2"), None)),
+            ],
+        );
+
+        assert_eq!(cache.provide(None).unwrap().access_key_id, "AKIA1");
+        assert_eq!(
+            cache.provide(None).unwrap_err().to_string(),
+            lookup_failed().to_string()
+        );
+        assert_eq!(cache.provide(None).unwrap().access_key_id, "AKIA2");
+    }
+
+    #[test]
+    fn cache_serves_an_expired_fresh_resolve_over_an_earlier_credential_without_expiry() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let clock = Cell::new(base);
+        let mut cache = scripted_cache(
+            &clock,
+            [
+                Ok((creds("AKIA1"), None)),
+                Ok((creds("EXPIRED"), Some(base - Duration::from_secs(1)))),
+            ],
+        );
+
+        assert_eq!(cache.provide(None).unwrap().access_key_id, "AKIA1");
+        assert_eq!(cache.provide(None).unwrap().access_key_id, "EXPIRED");
+    }
+
+    #[test]
+    fn cache_drops_an_expiring_credential_when_a_lookup_returns_one_without_expiry() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let clock = Cell::new(base);
+        let mut cache = scripted_cache(
+            &clock,
+            [
+                Ok((creds("AKIA1"), Some(base + Duration::from_secs(3600)))),
+                Ok((creds("AKIA2"), None)),
+                Err(lookup_failed()),
+            ],
+        );
+
+        assert_eq!(cache.provide(Some("prod")).unwrap().access_key_id, "AKIA1");
+        // Inside the buffer, and before `AKIA1` expires.
+        clock.set(base + Duration::from_secs(3600) - Duration::from_secs(60));
+        assert_eq!(cache.provide(Some("prod")).unwrap().access_key_id, "AKIA2");
+        assert_eq!(
+            cache.provide(Some("prod")).unwrap_err().to_string(),
+            lookup_failed().to_string()
+        );
+    }
+
+    #[test]
+    fn cache_refuses_the_bare_slot_without_expiry_and_serves_a_named_slot_with_one() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let clock = Cell::new(base);
+        let mut cache = scripted_cache(
+            &clock,
+            [
+                Ok((creds("PROD"), Some(base + Duration::from_secs(3600)))),
+                Ok((creds("BARE"), None)),
+                Err(lookup_failed()),
+                Err(lookup_failed()),
+            ],
+        );
+
+        assert_eq!(cache.provide(Some("prod")).unwrap().access_key_id, "PROD");
+        assert_eq!(cache.provide(None).unwrap().access_key_id, "BARE");
+        // Inside the named credential's buffer, so both slots look up again and fail.
+        clock.set(base + Duration::from_secs(3600) - Duration::from_secs(60));
+        assert_eq!(
+            cache.provide(None).unwrap_err().to_string(),
+            lookup_failed().to_string()
+        );
+        assert_eq!(cache.provide(Some("prod")).unwrap().access_key_id, "PROD");
     }
 
     // --- SdkChainProvider (worker + channel; fake resolver, no SDK) ----------
