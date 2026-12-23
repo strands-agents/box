@@ -919,10 +919,14 @@ Box also refuses a request path that:
   as its UTF-8 escape, `%20`;
 - holds an escape with lowercase digits, such as `%c3`. Write `%C3`.
 
-The check also covers a request path that a `when temporal` clause compares. The path `"*"` loads,
-because an `OPTIONS *` request reports it. Two shapes load unjudged: a pattern whose `*` stands for
-the rest of an escape, such as `"/caf%c*"`, and a comparison that the check can't read, such as one
-on the result of an `if`.
+The path `"*"` loads, because an `OPTIONS *` request reports it. In a `when temporal` clause, the
+check covers a path that stands in the request's own predicate, such as
+`Box::Action::"http:request"::request{ input.path: "/@team" }`. Three shapes load unjudged:
+
+- a path that a `when temporal` clause compares outside that predicate, through a variable or
+  `context.input.path`;
+- a pattern whose `*` stands for the rest of an escape, such as `"/caf%c*"`;
+- a comparison that the check can't read, such as one on the result of an `if`.
 
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
@@ -1031,7 +1035,7 @@ that pattern misses the mapped addresses it looks aimed at. But `::ffff:a9fe:a9f
 address it does match, so the load cannot prove it inert. Check an `ip6` pattern against the table
 above.
 
-Apart from a request path, a `when temporal` clause is not judged either. History keeps the spelling
+Apart from that request path, a `when temporal` clause is not judged either. History keeps the spelling
 each event was recorded with, so a temporal clause can still need an older one. Earlier shell events
 can carry an absolute `cwd` below the operator's home. A predicate on `~/project` does not match
 those events, and Box does not translate their stored values.

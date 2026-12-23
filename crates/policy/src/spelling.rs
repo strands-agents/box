@@ -2242,9 +2242,8 @@ mod tests {
         }
     }
 
-    /// A URL path is not judged as a filesystem path.
     #[test]
-    fn a_network_scope_does_not_judge_a_url_path() {
+    fn a_url_path_is_not_judged_as_a_file_path() {
         let url = parsed(
             r#"permit(principal, action == Box::Action::"http:request", resource)
             when { context.input.path == "/v1/models/" || context.input.path == "/Users/me/api" };"#,

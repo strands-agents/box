@@ -482,44 +482,33 @@ fn a_request_path_rule_refuses_an_escape_only_of_a_character_a_path_holds_as_it_
 #[test]
 fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_write() {
     let home = Home::new();
-    let history = |clause: &str| format!("when temporal {{ formerly within 1h ( {clause} ) }}");
     for (index, (action, clause, write)) in [
         (
             "http:request",
-            r#"when { context.input.path == "/%40team/v1%3a0/a%2Fb%20c" }"#.to_string(),
+            r#"when { context.input.path == "/%40team/v1%3a0/a%2Fb%20c" }"#,
             r#""/@team/v1:0/a%2Fb%20c""#,
         ),
         (
             "http:request",
-            r#"when { context.input.path like "*/%40team/*/%2A\*%C3%A9" }"#.to_string(),
+            r#"when { context.input.path like "*/%40team/*/%2A\*%C3%A9" }"#,
             r#""*/@team/*/\*\*%C3%A9""#,
         ),
         (
             "websocket:connect",
-            r#"unless { ["/live", "/%40live"].contains(context.input.path) }"#.to_string(),
+            r#"unless { ["/live", "/%40live"].contains(context.input.path) }"#,
             r#""/@live""#,
         ),
         (
             "net:connect",
-            history(r#"Box::Action::"http:request"::response{ input.path: "/%40team" }"#),
+            r#"when temporal { formerly within 1h (
+                Box::Action::"websocket:connect"::response{
+                    input.host: "live.example.com", input.path: "/%40team" }) }"#,
             r#""/@team""#,
         ),
         (
             "net:connect",
-            history(
-                r#"exists (path: String). (
-                    Box::Action::"websocket:connect"::request{ input.path: path }
-                    && path == "/%40team"
-                )"#,
-            ),
-            r#""/@team""#,
-        ),
-        (
-            "http:request",
-            history(
-                r#"Box::Action::"net:connect"::request{ input.host: context.input.host }
-                && context.input.path == "/%40team""#,
-            ),
+            r#"when temporal { count_within(1h,
+                Box::Action::"http:request"::request{ input.path: "/%40team" }) >= 5 }"#,
             r#""/@team""#,
         ),
     ]
@@ -532,7 +521,7 @@ fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_w
                 {clause};"#
             )
         };
-        let reason = refusal(home.open(&format!("escaped-{index}"), &rule(&clause)));
+        let reason = refusal(home.open(&format!("escaped-{index}"), &rule(clause)));
         assert!(reason.contains(r#"rule @id("team")"#), "{clause}: {reason}");
         assert!(
             reason.contains(&format!("write {write}")),
@@ -648,9 +637,14 @@ fn an_escaped_character_in_a_path_that_is_no_request_path_loads() {
         when { context.input.path == "/srv/%40team" };"#,
         r#"forbid(principal, action == Box::Action::"fs:read", resource)
         when temporal { formerly within 1h (
-            Box::Action::"fs:read"::response{ input.path: "/srv/%40team" }
-            && context.input.path == "/srv/%40team"
-        ) };"#,
+            Box::Action::"fs:read"::response{ input.path: "/srv/%40team" }) };"#,
+        r#"forbid(principal, action == Box::Action::"net:connect", resource)
+        when temporal {
+            formerly within 1h (exists (p: String). (
+                Box::Action::"fs:read"::request{ input.path: p } && p == "~/notes"))
+            && formerly within 1h (exists (p: String). (
+                Box::Action::"http:request"::request{ input.path: p }))
+        };"#,
     ]
     .iter()
     .enumerate()

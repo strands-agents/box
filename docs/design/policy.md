@@ -400,8 +400,9 @@ The inert-rule check sorts each rule into one of three classes:
   `context.input.ip` under a network action, and path or host literals that cannot match any
   reported path or destination host. Under `mcp:call` it refuses a `uri` literal that is not the
   [normalized resource URI](mcp.md#policy-levels) a decision reads. Under `http:request` and
-  `websocket:connect` it refuses a `path` literal or pattern, in a temporal clause too, that no
-  [path in the form a decision reads](egress.md#tls-and-httprequest) can match. It also refuses
+  `websocket:connect` it refuses a `path` literal or pattern, and a literal `input.path` in a
+  temporal predicate, that no [path in the form a decision reads](egress.md#tls-and-httprequest)
+  can match. It also refuses
   address literals that cannot match a pinned destination or belong to the other address family,
   and `ip6` patterns with a dotted quad outside the `::ffff:` form. Two rules cannot share an
   `@id`. A cap written as a `permit` beside an unconditional `permit` for the same action is also
