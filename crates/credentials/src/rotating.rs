@@ -77,6 +77,13 @@ impl Deadline {
             wall: self.wall.min(other.wall),
         }
     }
+
+    fn later(self, other: Self) -> Self {
+        Self {
+            monotonic: self.monotonic.max(other.monotonic),
+            wall: self.wall.max(other.wall),
+        }
+    }
 }
 
 /// The time source a token reads its deadlines against.
@@ -294,11 +301,11 @@ impl TokenState {
     /// Keep `token` for redaction until its `forget` deadline, and say whether the kept tokens
     /// now number more than [`RETIRED_EXPECTED`] for the first time.
     fn retire(&mut self, token: CachedToken, now: Moment) -> bool {
-        let held = self.current.iter().chain(&self.retired);
-        if !held
-            .into_iter()
-            .any(|kept| kept.secret.as_str() == token.secret.as_str())
-        {
+        let same = |kept: &CachedToken| kept.secret.as_str() == token.secret.as_str();
+        if let Some(kept) = self.retired.iter_mut().find(|kept| same(kept)) {
+            // The daemon issued this token again, so it is kept until the later of its two graces.
+            kept.forget = kept.forget.later(token.forget);
+        } else if !self.current.iter().any(same) {
             self.retired.push(token);
         }
         self.prune(now);
@@ -460,9 +467,9 @@ impl RotatingToken {
         }
         if crowded {
             reports.push(format!(
-                "credsd credential {credential:?} was replaced while more than {RETIRED_EXPECTED} \
-                 of its earlier tokens were within {grace}s of their expiry; Box scans responses \
-                 on its routes for every one of them, which delays streamed responses",
+                "Box holds more than {RETIRED_EXPECTED} earlier tokens of credsd credential \
+                 {credential:?}, each until {grace}s past its expiry; it scans responses on the \
+                 credential's routes for every one of them, which delays streamed responses",
                 credential = self.source.credential,
                 grace = RETIRED_GRACE.as_secs()
             ));
@@ -617,6 +624,60 @@ pub(crate) mod tests {
         );
     }
 
+    fn no_token() -> TokenState {
+        TokenState {
+            current: None,
+            retired: Vec::new(),
+            refreshing: false,
+            attempts: 0,
+            failure: None,
+            retry: None,
+            backoff: REFRESH_RETRY,
+            reauth_reported: false,
+            crowded_reported: false,
+            reporting: false,
+        }
+    }
+
+    /// A token the daemon issues again is kept once, until the later of its graces; the held
+    /// token is not kept beside itself; and tokens past their grace do not count as kept.
+    #[test]
+    fn a_token_issued_again_is_kept_once_until_its_later_grace() {
+        let base = Instant::now();
+        let at = |seconds: u64| Moment {
+            monotonic: base + Duration::from_secs(seconds),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+        };
+        let token = |value: &str, expires: u64| {
+            let secret = Secret::new(zeroize::Zeroizing::new(value.into()), "credsd://t").unwrap();
+            let expires_at = format!("1970-01-01T00:{:02}:{:02}Z", expires / 60, expires % 60);
+            CachedToken::new(secret, &expires_at, at(0)).unwrap()
+        };
+        let kept = |state: &TokenState| -> Vec<String> {
+            let kept = state.retired.iter();
+            kept.map(|token| token.secret.as_str().to_owned()).collect()
+        };
+        let mut state = no_token();
+        state.current = Some(token("held", 900));
+        assert!(!state.retire(token("held", 900), at(0)));
+        assert!(kept(&state).is_empty(), "the held token is not kept again");
+
+        state.retire(token("again", 100), at(0));
+        state.retire(token("again", 500), at(0));
+        assert_eq!(kept(&state), ["again"]);
+        state.prune(at(100 + RETIRED_GRACE.as_secs()));
+        assert_eq!(kept(&state), ["again"], "kept past its first grace");
+        state.prune(at(500 + RETIRED_GRACE.as_secs()));
+        assert!(kept(&state).is_empty());
+
+        // Four tokens past their grace are dropped before the fifth is counted.
+        for (index, expires) in [100, 110, 120, 130].into_iter().enumerate() {
+            state.retire(token(&format!("early-{index}"), expires), at(0));
+        }
+        assert!(!state.retire(token("late", 1500), at(1000)));
+        assert_eq!(kept(&state), ["late"]);
+    }
+
     /// Every replaced token is kept until its grace ends, however many there are, and going past
     /// `RETIRED_EXPECTED` of them is reported once.
     #[test]
@@ -631,18 +692,7 @@ pub(crate) mod tests {
             let expires_at = format!("1970-01-01T00:{:02}:{:02}Z", expires / 60, expires % 60);
             CachedToken::new(secret, &expires_at, at(0)).unwrap()
         };
-        let mut state = TokenState {
-            current: None,
-            retired: Vec::new(),
-            refreshing: false,
-            attempts: 0,
-            failure: None,
-            retry: None,
-            backoff: REFRESH_RETRY,
-            reauth_reported: false,
-            crowded_reported: false,
-            reporting: false,
-        };
+        let mut state = no_token();
         let mut reported = Vec::new();
         for (index, expires) in [100, 200, 300, 400, 500, 600].into_iter().enumerate() {
             reported.push(state.retire(token(&format!("t{index}"), expires), at(0)));
@@ -679,6 +729,12 @@ pub(crate) mod tests {
         state.prune(Moment {
             monotonic: base + Duration::from_secs(grace_end - 1),
             wall: SystemTime::UNIX_EPOCH + Duration::from_secs(grace_end + 3600),
+        });
+        assert_eq!(kept(&state), ["t0", "t1", "t2", "t3", "t4", "t5"]);
+        // So does the monotonic clock alone running past it, as after a wall-clock step back.
+        state.prune(Moment {
+            monotonic: base + Duration::from_secs(grace_end + 3600),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(grace_end - 1),
         });
         assert_eq!(kept(&state), ["t0", "t1", "t2", "t3", "t4", "t5"]);
         state.prune(at(grace_end));

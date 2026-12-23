@@ -428,7 +428,25 @@ impl ResponseRedactor {
     /// Mask every wire form of every scrubber in `redactors` in one header value at once, returning
     /// `None` when it needs no edit.
     pub fn redact_header_all(redactors: &[Self], value: &str) -> Option<String> {
-        mask_in_str(value, redactors.iter().flat_map(Self::forms))
+        // A header is masked before the first body chunk, so a token read since the request is
+        // listed here rather than by `follow_rotation`.
+        let read_since: Vec<Spelling> = redactors.iter().flat_map(Self::followed_forms).collect();
+        let forms = redactors.iter().flat_map(Self::forms);
+        mask_in_str(value, forms.chain(read_since.iter().map(Spelling::parts)))
+    }
+
+    /// The wire forms of every token that a rotating token this chain follows now redacts.
+    fn followed_forms(&self) -> Vec<Spelling> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .filter_map(|redactor| redactor.rotation.as_deref())
+            .flat_map(|rotation| {
+                let redacted = rotation.token.redactable();
+                redacted
+                    .iter()
+                    .flat_map(|secret| crate::legs::spellings(&rotation.inject, secret.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The wire forms this scrubber and the ones it feeds search for, each with how many bytes
@@ -519,7 +537,9 @@ impl ResponseRedactor {
                 released.extend(next.push(&Zeroizing::new(output)));
                 released.extend(next.finish());
             }
-            None => released.extend(output),
+            None if released.is_empty() => released = output,
+            // The bytes can still hold a token of a scrubber that follows this one's chain.
+            None => released.extend_from_slice(&Zeroizing::new(output)),
         }
         released
     }
@@ -1047,8 +1067,8 @@ mod tests {
         assert_eq!(redactor.finish(), received[released..]);
     }
 
-    /// A scrubber, including one that follows a rotating token, stays `UnwindSafe` and
-    /// `RefUnwindSafe`, as it was before it could hold one.
+    /// A scrubber, including one that follows a rotating token, is `UnwindSafe` and
+    /// `RefUnwindSafe`.
     #[test]
     fn a_scrubber_is_unwind_safe() {
         fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
