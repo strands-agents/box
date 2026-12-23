@@ -156,10 +156,10 @@ fn explicit_body_framing(headers: &HeaderMap) -> Result<Option<BodyFraming>> {
     })
 }
 
-/// The fields a `Connection` option never removes, because they describe the content or its framing.
+/// The fields a `Connection` option never removes, because they describe the content or its length.
 // RFC 9110 section 7.6.1 forbids a sender to nominate a field meant for every recipient, so keeping
-// one costs a conforming peer nothing. `Transfer-Encoding` is removed anyway, as a hop-by-hop field.
-const NEVER_NOMINATED: [&str; 3] = ["content-encoding", "content-length", "transfer-encoding"];
+// one costs a conforming peer nothing.
+const NEVER_NOMINATED: [&str; 2] = ["content-encoding", "content-length"];
 
 /// Parse the header names nominated by all `Connection` fields, less [`NEVER_NOMINATED`].
 fn connection_nominated_headers(headers: &HeaderMap) -> Result<Vec<String>> {
