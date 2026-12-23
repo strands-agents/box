@@ -242,7 +242,7 @@ mod tests {
                     policy: None,
                     authority_directories: vec![],
                     upstream_trust: vec![],
-                    program_search_directories: vec![],
+                    search_path: crate::record::config::filesystem::SearchPath::default(),
                     source_paths: &[],
                 },
             )

@@ -48,8 +48,9 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   can miss short restores and can invalidate on sleep or clock correction.
 - Keep idle HTTP pooling disabled for credential resolution: snapshot restore can leave pooled
   metadata/STS connections attached to the old network while the monotonic timeout remains fresh.
-- Bound SDK resolution outside the SDK. `credential_process` has no SDK timeout; cancellation can
-  still leave the helper and its blocking worker alive. Preserve the caller and resolve deadlines.
+- Bound SDK resolution outside the SDK. Box, not the SDK, runs each `credential_process` helper and
+  waits `RESOLVE_TIMEOUT` for it. A slower helper keeps running, so a long sign-in can finish and the
+  next request succeeds. Preserve the caller and resolve deadlines.
 - Keep named-profile region resolution tied to that profile for STS, independently of the route's
   signing region. The current SDK feature selection excludes SSO and `aws login`.
 

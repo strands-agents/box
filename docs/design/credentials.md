@@ -253,12 +253,16 @@ flowchart TD
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
-   For an `env://` route, it replaces each copy of the real secret in the headers and the body with
-   `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
-   gateway replaces [each form the user page lists](../user/egress.md#placement). With
-   `query_param`, it also replaces
-   [the encoded spellings the user page lists](../user/egress.md#placement). A credsd token route
-   is scanned the same way.
+   For an `env://` route, it replaces each copy of the real secret in the header values and the body
+   with `[REDACTED]`. A header name can't hold the marker, so a response whose header name holds a
+   credential the response is scanned for, in any letter case, is refused with `403` after the
+   request was sent. Names are checked against the same list of scrubbers as the values and the
+   body, in the forms
+   [the user page lists](../user/egress.md#a-credential-in-a-response-header-name).
+   With `basic_auth`, the secret reaches the server in more than one form, so the gateway replaces
+   [each form the user page lists](../user/egress.md#placement). With `query_param`, it also
+   replaces [the encoded spellings the user page lists](../user/egress.md#placement). A credsd
+   token route is scanned the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key
    the request was signed with, which it keeps with the request until the response completes. In a
    response with status 400 or above it also replaces their percent-encoded forms and S3's
@@ -404,10 +408,26 @@ cache keyed by profile: it serves a cached credential while valid, resolves agai
 on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
 restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
 again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
-by a timeout, so a stuck `credential_process` helper cannot wedge the worker. The identity each form
+by a timeout, so a stuck request cannot wedge the worker. The identity each form
 signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
 [the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
 in [the egress guide](../user/egress.md#credential-sources).
+
+**Box runs each `credential_process` helper itself**, with the runner of a
+[declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
+`sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
+project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
+`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
+`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
+which file a profile names, so it can't refuse a grant over a helper file outside those folders.
+
+When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
+sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared
+secret source is stopped instead.
+
+The SDK still decides which profile answers: Box gives it one more profile file, in memory, that names
+a Box provider as the source of each profile with a helper. So a role that takes its first credentials
+from such a profile works as before.
 
 <a id="credentials-in-a-leaf-box"></a>
 
@@ -474,6 +494,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | Each request | A signed request to a host with no readable service and region, or an AWS profile that doesn't resolve | 403, `blocked by egress control` |
 | Each request | Policy refuses `http:request` | 403 that names the rule |
 | Response | A compressed response to a credentialed request | `response blocked by egress control` |
+| Response | A response header name that holds a credential the response is scanned for | 403, `response blocked by egress control: a header name holds a credential`, after the request was sent |
 
 ## Example: a coding agent with three credentials
 
