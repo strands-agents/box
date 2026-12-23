@@ -13,6 +13,7 @@ use crate::record::config::{
     read_mcp_servers, read_remote_mcp_servers, read_secret_sources, read_tool_grammars,
 };
 use crate::record::layout::operator_home_directory;
+use crate::run::broker::mcp::{RunningMcpServer, list_tools};
 use crate::run::secret_sources::{SchemaSecrets, SecretSources};
 
 const ACTION_SCHEMA_FILE: &str = "actions.cedarschema";
@@ -58,7 +59,7 @@ pub(crate) async fn generate_schema(
 
     let mut generated = Vec::with_capacity(servers.len());
     for server in &servers {
-        let response = crate::run::broker::mcp::list_tools(server, &home, &working)
+        let response = list_tools(async || RunningMcpServer::start(server, &home, &working).await)
             .await
             .map_err(|source| McpSchemaError::Discover {
                 server: server.name.clone(),

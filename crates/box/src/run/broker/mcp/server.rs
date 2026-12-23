@@ -68,12 +68,17 @@ pub(crate) enum McpToolDiscoveryError {
     Cleanup(io::Error),
 }
 
-/// Start one declared MCP server, initialize it, and return its `tools/list` response.
-pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) -> io::Result<Value> {
+/// A server that started, with its output.
+pub(crate) type StartedMcpServer = (RunningMcpServer, tokio::process::ChildStdout);
+
+/// Start one MCP server with `start`, initialize it, and return its `tools/list` response.
+///
+/// Discovery calls `start` a second time when the server needs a fresh process.
+pub(crate) async fn list_tools(
+    start: impl AsyncFn() -> io::Result<StartedMcpServer>,
+) -> io::Result<Value> {
     match list_tools_until_cancelled(
-        admitted,
-        home,
-        cwd,
+        start,
         std::future::pending(),
         MAXIMUM_DISCOVERY_RESPONSE_BYTES,
     )
@@ -91,22 +96,18 @@ pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) ->
 }
 
 async fn list_tools_until_cancelled(
-    admitted: &McpServer,
-    home: &Path,
-    cwd: &Path,
+    start: impl AsyncFn() -> io::Result<StartedMcpServer>,
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
 ) -> Result<Value, McpToolDiscoveryError> {
-    let (running, stdout) = RunningMcpServer::start(admitted, home, cwd)
-        .await
-        .map_err(McpToolDiscoveryError::Discovery)?;
+    let (running, stdout) = start().await.map_err(McpToolDiscoveryError::Discovery)?;
     list_tools_from_running_server_until_cancelled(
         running,
         stdout,
         cancellation,
         maximum_response_bytes,
         MCP_DISCOVERY_RESPONSE_TIMEOUT,
-        Some((admitted, home, cwd)),
+        &start,
     )
     .await
 }
@@ -117,7 +118,7 @@ async fn list_tools_from_running_server_until_cancelled(
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
     response_timeout: Duration,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> Result<Value, McpToolDiscoveryError> {
     let result = {
         let mut stdout = tokio::io::BufReader::new(stdout);
@@ -126,7 +127,7 @@ async fn list_tools_from_running_server_until_cancelled(
             () = cancellation => Err(McpToolDiscoveryError::Cancelled),
             result = tokio::time::timeout(
                 response_timeout,
-                list_tools_before_deadline(&mut running, &mut stdout, maximum_response_bytes, restart),
+                list_tools_before_deadline(&mut running, &mut stdout, maximum_response_bytes, start),
             ) => result.map_err(|_| McpToolDiscoveryError::Discovery(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -148,16 +149,17 @@ async fn list_tools_before_deadline(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     maximum_response_bytes: usize,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> io::Result<Value> {
-    let mut restart = restart;
+    // one fresh process at most
+    let mut restart = Some(start);
     let probe = match probe_modern(running, stdout).await {
         Ok(probe) => probe,
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            let Some(context) = restart.take() else {
+            let Some(start) = restart.take() else {
                 return Err(error);
             };
-            restart_server(running, stdout, context).await?;
+            restart_server(running, stdout, start).await?;
             DiscoveryProtocol::Legacy
         }
         Err(error) => return Err(error),
@@ -170,10 +172,10 @@ async fn list_tools_before_deadline(
             {
                 LegacyHandshake::Complete => false,
                 LegacyHandshake::LateModernDiscovery => {
-                    let context = restart.take().ok_or_else(|| {
+                    let start = restart.take().ok_or_else(|| {
                         invalid_data("late MCP discovery needs a fresh server process")
                     })?;
-                    restart_server(running, stdout, context).await?;
+                    restart_server(running, stdout, start).await?;
                     true
                 }
             }
@@ -290,10 +292,10 @@ enum LegacyHandshake {
 async fn restart_server(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
-    (admitted, home, cwd): (&McpServer, &Path, &Path),
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> io::Result<()> {
     running.stop_and_wait().await?;
-    let (replacement, output) = RunningMcpServer::start(admitted, home, cwd).await?;
+    let (replacement, output) = start().await?;
     *running = replacement;
     *stdout = tokio::io::BufReader::new(output);
     Ok(())
@@ -1131,10 +1133,9 @@ mod tests {
                 "while IFS= read -r request; do :; done".to_string(),
             ],
         };
-        let (mut running, stdout) =
-            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
-                .await
-                .expect("the silent server starts");
+        let directory = Path::new("/tmp");
+        let start = async || RunningMcpServer::start(&admitted, directory, directory).await;
+        let (mut running, stdout) = start().await.expect("the silent server starts");
         let reaped = running.observe_stop_and_wait_completion();
 
         let error = list_tools_from_running_server_until_cancelled(
@@ -1143,7 +1144,7 @@ mod tests {
             std::future::pending(),
             MAXIMUM_DISCOVERY_RESPONSE_BYTES,
             Duration::from_millis(10),
-            None,
+            &start,
         )
         .await
         .expect_err("silent discovery must time out");
@@ -1223,10 +1224,9 @@ done
             .iter()
             .map(|page| serde_json::to_vec(page).expect("the page serializes").len() + 1)
             .sum::<usize>();
+        let directory = Path::new("/tmp");
         let error = list_tools_until_cancelled(
-            &admitted,
-            Path::new("/tmp"),
-            Path::new("/tmp"),
+            async || RunningMcpServer::start(&admitted, directory, directory).await,
             std::future::pending(),
             page_bytes - 1,
         )
