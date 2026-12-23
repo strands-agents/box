@@ -1738,8 +1738,8 @@ fn request_line_echo_body(target: &str) -> String {
 }
 
 /// An upstream that echoes the request target it received as a redirect, and in the body
-/// [`request_line_echo_body`] builds, sent with a `Content-Length` or in two chunks that split it
-/// inside the first copy of the query value.
+/// [`request_line_echo_body`] builds, sent with a `Content-Length` or in two chunks, a moment
+/// apart, that split it four bytes before the end of the first copy of the query value.
 fn request_line_echo_upstream(host: &str, chunked: bool) -> TlsUpstream {
     TlsUpstream::start_custom(host, move |tls, request| {
         use std::io::Write as _;
@@ -1756,15 +1756,19 @@ fn request_line_echo_upstream(host: &str, chunked: bool) -> TlsUpstream {
         )
         .unwrap();
         if chunked {
-            let (first, rest) = body.split_at(body.find('=').map_or(0, |at| at + 8));
+            let value = target.split_once('=').map_or("", |(_, value)| value);
+            let split = body.find('=').map_or(0, |at| at + 1 + value.len() - 4);
+            let (first, rest) = body.split_at(split);
             write!(
                 tls,
-                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
-                 {:X}\r\n{first}\r\n{:X}\r\n{rest}\r\n0\r\n\r\n",
-                first.len(),
-                rest.len()
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{first}\r\n",
+                first.len()
             )
             .unwrap();
+            // The gateway reads the first chunk before the second is sent.
+            tls.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            write!(tls, "{:X}\r\n{rest}\r\n0\r\n\r\n", rest.len()).unwrap();
         } else {
             write!(
                 tls,

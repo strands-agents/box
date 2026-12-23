@@ -826,6 +826,70 @@ mod tests {
         );
     }
 
+    /// Bytes a `QueryParam` scrubber releases from `push` go through the scrubbers after it in
+    /// that same call, so a later form in them is replaced before the body ends.
+    #[test]
+    fn a_query_param_scrubber_passes_released_bytes_to_the_forms_after_it() {
+        let mut redactor = ResponseRedactor::new(
+            &secret("a b/c"),
+            &InjectMode::query_param("api_key").unwrap(),
+        )
+        .followed_by(ResponseRedactor::from_forms(forms(&["text"]), Vec::new()).unwrap());
+        // Longer than both held tails, so the start is released by this call.
+        let body = b"text a+b%2fc then forty more bytes of ordinary reply words";
+        let released = redactor.push(body);
+        assert!(
+            released.starts_with(b"[REDACTED] [REDACTED] then"),
+            "{:?}",
+            String::from_utf8_lossy(&released)
+        );
+        let mut all = released;
+        all.extend(redactor.finish());
+        assert_eq!(
+            all,
+            b"[REDACTED] [REDACTED] then forty more bytes of ordinary reply words"
+        );
+    }
+
+    /// A `QueryParam` scrubber of a one-byte credential holds no tail, so it counts as used once
+    /// it has released a byte, and the scrubbers beside it keep their error-only forms.
+    #[test]
+    fn a_query_param_scrubber_that_holds_no_tail_still_counts_as_used() {
+        let mut used = ResponseRedactor::from_forms(forms(&["t"]), forms(&["h"]))
+            .unwrap()
+            .followed_by(ResponseRedactor::new(
+                &secret("k"),
+                &InjectMode::query_param("api_key").unwrap(),
+            ));
+        assert_eq!(used.push(b"x"), b"x");
+        let used = used.for_status(200).unwrap();
+        assert_eq!(
+            scanned(used, b" t h k"),
+            b" [REDACTED] [REDACTED] [REDACTED]"
+        );
+    }
+
+    /// A form found inside a stretch another form covers adds no marker and uncovers nothing.
+    #[test]
+    fn a_form_inside_another_forms_stretch_is_masked_with_it() {
+        let spelling = |text: &str| Spelling {
+            text: Zeroizing::new(text.to_owned()),
+            hex_after_percent: 0,
+        };
+        let build = || ResponseRedactor::joint(vec![spelling("abcde"), spelling("c")]);
+        assert_eq!(
+            scanned(build(), b"x abcde y c z"),
+            b"x [REDACTED] y [REDACTED] z"
+        );
+        let mut redactor = build();
+        let mut actual = Vec::new();
+        for byte in b"x abcde y" {
+            actual.extend(redactor.push(std::slice::from_ref(byte)));
+        }
+        actual.extend(redactor.finish());
+        assert_eq!(actual, b"x [REDACTED] y");
+    }
+
     /// The `QueryParam` scrubber holds a fixed tail as long as its longest spelling less one byte,
     /// so a partial match never changes which bytes are released.
     #[test]
