@@ -2,6 +2,7 @@
 
 use std::net::Ipv6Addr;
 
+use fluent_uri::pct_enc::{EStr, encoder::Path};
 use fluent_uri::{ParseErrorKind, UriRef};
 use serde_json::Value;
 
@@ -412,6 +413,42 @@ pub fn canonicalize_request_path(path: &str) -> Result<String, String> {
     } else {
         normal
     })
+}
+
+/// What in a canonical path servers split in more than one way, or `None` when they agree on its segments.
+pub(crate) fn ambiguous_split(path: &str) -> Option<&'static str> {
+    if path.contains(';') {
+        return Some("a `;`, which a server can strip with the text after it");
+    }
+    if path.split('/').any(|segment| {
+        segment
+            .replace("%20", "")
+            .replace("%2B", "")
+            .replace('+', "")
+            .starts_with("..")
+    }) {
+        return Some("a segment that starts with `..`, which a server can fold to `..`");
+    }
+    let mut escapes = path.split('%').skip(1);
+    if escapes.any(|escape| {
+        let octet = escape
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        octet.is_none_or(|octet| {
+            matches!(octet, b'/' | b'\\' | b'%' | b';' | b'?' | b'#') || octet.is_ascii_control()
+        })
+    }) {
+        return Some(
+            "an encoded separator, delimiter, percent sign, or control octet, which a server can \
+             decode",
+        );
+    }
+    None
+}
+
+/// Whether the escapes of a canonical path decode to UTF-8.
+pub(crate) fn decodes_to_utf8(path: &str) -> bool {
+    EStr::<Path>::new(path).is_some_and(|path| path.decode().to_string().is_ok())
 }
 
 /// Every string up to four bytes over an escape-heavy alphabet, plus seeded longer ones.

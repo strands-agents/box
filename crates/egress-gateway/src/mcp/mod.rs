@@ -18,6 +18,7 @@ use serde_json::Value;
 
 #[cfg(all(test, feature = "tls-intercept"))]
 pub(crate) use uri::generated_spellings;
+pub(crate) use uri::{ambiguous_split, decodes_to_utf8};
 pub use uri::{canonicalize_request_path, canonicalize_resource_uri};
 
 /// The methods a stdio server receives undecided, because its connection cannot start without them.
