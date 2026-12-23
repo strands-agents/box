@@ -163,10 +163,12 @@ scrubbed with the token its request carried, even after another request has refr
 each token Box replaced or let expire, until both the monotonic and the wall clock pass 30 seconds
 after that token's expiry, because the issuer can still accept it. Box drops none of them before
 that, and warns once for a credential, with `B0602`, when it keeps more than four. A response that
-is still arriving when Box reads a new token is scrubbed for the new one from its next chunk. At
-that read it also stops scanning for each token that is past its 30 seconds, except the token its
-own request carried, so a response that stays open scans for the tokens Box still keeps and not for
-every token it ever held. Each token scanned for holds back the end of a streamed response, by the
+is still arriving when Box reads a new token is scrubbed for the new one from its next chunk, and
+its headers are masked for every token Box keeps when they arrive. At
+that read it also stops scanning for each token that is past its 30 seconds, except the first form
+it looked for when the response began, so a response that stays open scans for the tokens Box still
+keeps and not for every token it ever held. A token the daemon issues a second time is kept until
+the later of its two expiries plus 30 seconds. Each token scanned for holds back the end of a streamed response, by the
 token's length less one byte, or up to five times its length on a `query_param` route, until more
 bytes arrive or the response ends. A response to a request that
 carried no placeholder for an optional token route is scrubbed for the same tokens. Two

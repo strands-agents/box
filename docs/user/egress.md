@@ -355,8 +355,9 @@ length with `query_param`. A long event stream is delayed by that much for each 
 every earlier token for its 30 seconds, with no upper limit on their number, and warns once with
 `B0602` when it keeps more than four for one credential, which takes tokens that live for seconds.
 Each kept token adds one search and one kept-back end to every response of the route. A response
-looks for the token its own request carried until the response ends, also after that token's 30
-seconds, so text equal to that token stays replaced in it.
+looks for the first token it started with until the response ends, also after that token's 30
+seconds, so text equal to that token stays replaced in it. A response that is open when a token
+passes its 30 seconds stops looking for it when Box next reads a token.
 
 The gateway does not look for an earlier token after its 30 seconds. A server whose clock is more
 than 30 seconds behind the daemon's, or one that accepts a token past the expiry the daemon gave,
