@@ -1489,8 +1489,8 @@ imported command; Core supplies that declaration's environment. This also applie
 without its own generated declaration. A matching name or partial wildcard overlap is
 insufficient. They are also removed from a stdio entry whose `env`, as written, holds the
 operator's value of a variable that a `pass-secret-env` entry covers ([What stays on the host](plugins.md#what-stays-on-the-host)).
-Other entries retain those fields. An entry that is not a stdio server loses each field that, as
-written, holds such a value, and is left out when its `url` holds it. Each removal reaches only a section that the import writes, so
+Other entries retain those fields. An entry, stdio or not, loses each other field that
+holds such a value, and is left out when its `url` holds it. Each removal reaches only a section that the import writes, so
 a section that the box saved earlier keeps the `env` it holds, and the import reports it as
 different.
 A declared HTTP entry retains its URL, headers, and variable references, so the agent reads Box's runtime

@@ -461,16 +461,17 @@ work in this order:
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
    the `variable-names` role, so the agent cannot read their keys. The entry also loses `env` and those fields when its
    `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or sets
-   such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. An entry that is not a stdio server loses each field that, as written, holds that value, whatever skips its server. It is not written when its `url` holds the value, or when it is no table and holds it (`mcp::held_settings`, `mcp::bare_credential`). A profile table with a `type`
+   such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. An entry, stdio or not, loses each other field that holds that value, such as a header, `cwd`, or `command`, whatever skips its server. It is not written when its `url` holds the value, or when it is no table and holds it (`mcp::held_settings`, `mcp::bare_credential`). A profile table with a `type`
    that replaces an entry that keeps environment fields and does not match it adds that to the skip line.
 2. **Check each server.** `box` reads `type`, `command`, `args`, `env`, `url`, `enabled`,
    `disabled`, and each field the row's `env-var-locations` gives a role. Every other field passes
    through: it stays in the agent's configuration, `box.toml` never holds it, and it keeps no
    server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)), with
-   one exception. A server that is not stdio is skipped when a field of it, a field that `box`
-   reads included, holds, as written, the operator's value of a variable that a `pass-secret-env`
+   one exception. A server is skipped when a field of it, a field that `box`
+   reads included, holds the operator's value of a variable that a `pass-secret-env`
    entry covers, a prefix entry included: in its name, in a string, or in a key of a table, at
-   any depth, such as a header or the `url`. `mcp::holds_setting` makes this check after the
+   any depth, such as a header, the `url`, or a stdio server's `cwd`. The `args` and `env` of a
+   stdio server have the checks of the rows below instead. `mcp::holds_setting` makes this check after the
    checks of `enabled` and `disabled`, and before each check that names a value in its reason.
    The reason names the field and the key of the string that holds the value, such as
    `headers Authorization`, the variable, and the source, and never the value: a key that holds
@@ -481,7 +482,8 @@ work in this order:
    (`url` on stdio, `command`, `args`, or `env` on http), is skipped. A field with a local role on a remote server also
    skips it. `Role::is_local` identifies local roles. A field with a remote role on a stdio
    server skips it when `mcp::keys` reads a variable in that field or cannot read it. A field
-   with a remote role and no variable passes through
+   with a remote role and no variable passes through, unless it holds the value that the
+   exception above names
    ([decisions.md](decisions.md#a-detected-server-carries-no-credential)).
 3. **stdio.** The server's `env` and the variables in its fields follow this table, in order
    ([decisions.md](decisions.md#a-local-servers-key-is-in-box-toml)). Each rule that skips a
@@ -563,7 +565,8 @@ work in this order:
    `mcp::keys` reads each variable that a field with a role names
    ([profile-language.md](profile-language.md#mcp-servers) lists the roles). A
    `header-references` value with no variable is left to the agent, which sends it as on the
-   host ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
+   host, unless it holds the value that the exception of step 2 names
+   ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
    is not checked because it never becomes `secret.header`. Header names that carry a variable
    must be RFC 7230 tokens, the rule Core checks `secret.header` by: letters, digits, and
    `` !#$%&'*+-.^_`|~ ``, and not empty. A

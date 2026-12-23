@@ -2502,7 +2502,8 @@ fn base64_decoded(word: &str) -> Option<String> {
 
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
-/// variable, its source)`. A value holds it as written or in percent-encoded form.
+/// variable, its source)`. A value holds it as written, in percent-encoded form, or in a base64
+/// word, and in no other form.
 fn held_credential<'a>(
     env: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     sources: &impl Sources,
