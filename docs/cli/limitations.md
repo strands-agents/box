@@ -51,13 +51,13 @@ A run's records, in `~/.strands/box/r/<box ID>/`, are the box's own decisions fo
 stay until `box profile clean` removes the run. They're a plain file on your machine, not a tamper-proof
 audit log.
 
-## File rules decide only the box's shell
+<a id="file-rules-decide-only-the-boxs-shell"></a>
+## File rules and direct access
 
-A policy rule about files, such as one that forbids reading `.env` or forbids deletes, decides
+By default, a policy rule about files, such as one that forbids reading `.env` or forbids deletes, decides
 only what the box's shell and Python touch. The agent's own file tools, the tools the box starts,
-and MCP servers reach every file the profile grants them, and the run history doesn't show it.
-[Where file rules apply](file-rules.md) shows how to keep a file from every process, and what
-native filesystem policy will change.
+and local MCP servers use their sandbox grants for direct access. Those accesses produce no policy event by default.
+[Where file rules apply](file-rules.md) shows how to keep a file from every process, and which direct operations experimental native filesystem policy can check.
 
 ## Broad write rules reach past what box protects
 

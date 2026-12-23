@@ -38,13 +38,13 @@ through the box's trusted process: a command or file operation in Strands Shell,
 `os` call in Monty, the box's Python; an outbound connection or HTTP request through the egress
 gateway; and a message to an MCP server.
 
-Each tier covers its own route. When a list in `[agent.filesystem]` grants a path, the workload
+With native filesystem policy disabled, each tier covers its own route. When a list in `[agent.filesystem]` grants a path, the workload
 reaches it directly, and policy never sees that access. See [a direct grant replaces the policy
 decision](decisions.md#a-direct-grant-replaces-the-policy-decision). The same goes for what a tool
 or a local MCP server does on its own, inside its own sandbox. See [a tool reaches only the paths
 its own lists name](decisions.md#a-tool-reaches-only-the-paths-its-own-lists-name), [a stdio MCP
 server runs contained](decisions.md#a-stdio-mcp-server-runs-contained). In the other direction, a
-`permit` never changes what the workload's own system calls reach.
+`permit` never expands the OS sandbox grants. With [experimental native filesystem policy](../user/native-filesystem-policy.md) enabled for a process, selected direct operations also require a policy decision.
 
 Strands Shell and Monty can access anything under the operator's home when policy permits it. An
 `fs:read` permit without a path condition therefore exposes `~/.ssh` and `~/.aws` through either

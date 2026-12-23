@@ -32,15 +32,11 @@ Policy can make one decision depend on an earlier one. For example, a rule can m
 gateway refuse a connection after Strands Shell reads a private file. That only works when the
 earlier event reaches the policy engine and enters its history.
 
-These file operations do not enter policy history:
-
-- When the agent reads a file with its own system call, operating system enforcement decides,
-  and policy never sees it. The [two paths to a file](containment.md#two-kinds-of-enforcement)
-  show the difference.
-- A tool's or a local MCP server's file operations inside its sandbox produce no policy decision.
-
-So a history rule can't account for a read that took one of those routes. The
-[policy page](policy.md#durable-history) explains why policy history isn't a complete audit record.
+By default, the operating system checks direct file operations by the agent, tools, and local
+servers against their sandbox grants. These operations produce no policy event. If the operator
+enables [experimental native filesystem policy](../user/native-filesystem-policy.md) for a process,
+selected operations can enter policy history.
+A history rule can account only for events the engine records. See [durable history](policy.md#durable-history).
 
 Strands Shell and Monty run outside every sandbox, so a broad
 filesystem permit lets them reach paths the agent's own grants never could, including credential
@@ -55,7 +51,7 @@ access. Review each one before you run:
 | Choice | Why you'd make it | What it allows |
 |---|---|---|
 | Write access to `~/.aws` with any `aws://` route | Let a program manage its own AWS configuration. | **Remote code execution in the box's trusted process.** Both `aws://` forms read `~/.aws/config` through the SDK, which can name a `credential_process` program the trusted process then executes, outside the sandbox. A workload that can write `~/.aws` can run its own program there. A named `aws://PROFILE` resolves `credential_process` just as the bare form does, so it is not a way out. The shipped box has no setting to refuse the bare form, so grant write to `~/.aws` only when every writer is trusted. |
-| Read access to a directory tree | Read a project and its dependencies. | The program reads any file in the tree, with no policy decision for each read. |
+| Read access to a directory tree | Read a project and its dependencies. | By default, direct reads within the granted tree produce no policy decision. |
 | Write access to a directory tree | Produce build output or edit source. | The program changes any file in the tree, including inputs other programs use later. |
 | A filesystem permit that doesn't restrict paths | Let Strands Shell or Monty work across many paths. | The interpreters reach beyond the agent's own grants, with no credential floor beneath them. |
 | A tool, on macOS | Let a compiler or version control tool run its helpers. | Its sandbox runs any helper, loads code from its writable grants, and sees which paths exist across the home. See [a tool's sandbox](containment.md#a-tools-leaf-box). |
