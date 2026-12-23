@@ -386,10 +386,11 @@ finish staging the list, such as when it can't save the policy history. The reas
 server's refusal starts with the step that failed, such as `catalog capture` for a reply that holds
 no tool list.
 
-A list equal to the accepted one writes no record, and neither does a page that more pages follow. A
-`tools/list` that the policy denies has its decision record instead. Box writes the record just
-after the list takes effect, so the record of an http server's list can come after
-`discovery_complete`.
+A list equal to the accepted one writes no record. Neither does a page that more pages follow, or a
+readable page that [continues no list Box
+captures](../design/mcp-discovery.md#pages-limits-and-failures). A `tools/list` that the policy
+denies has its decision record instead. Box writes the record just after the list takes effect, so
+the record of an http server's list can come after `discovery_complete`.
 
 A `secret_fetched` record states one read of a secret through a
 [declared secret source](config.md#secret-sourcescheme), when the box starts. The subject is the

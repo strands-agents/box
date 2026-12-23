@@ -153,10 +153,9 @@ time remaining under the original deadline. Each modern page request carries its
 
 The catalogs keep the outcome of each list they accept, replace, or refuse, and the box takes it
 right after staging to write one [`schema_installed`
-record](../user/telemetry.md#a-control-plane-record). An unchanged list, a page that more pages
-follow, and a readable page of no captured list leave no outcome. The record is written after the
-result is decided and is queued without waiting, so a lost or slow record changes no staging result
-and delays no response.
+record](../user/telemetry.md#a-control-plane-record). The record is written after the result is
+decided and is queued without waiting, so a lost or slow record changes no staging result and delays
+no response.
 
 The gateway reports completion before writing the last response. Unlike the broker, it does not
 wait until the harness has the tools. On failure, it withdraws the accepted tools for that address
