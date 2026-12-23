@@ -1757,6 +1757,55 @@ fn a_gzip_echo_of_the_real_secret_is_refused_not_delivered() {
 }
 
 #[test]
+fn a_gzip_echo_is_refused_when_connection_names_its_content_encoding() {
+    let sized = format!("Content-Length: {}\r\n", GZIP_ECHO_BODY.len());
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    for (framing, connection) in [
+        (sized.as_str(), "Connection: close, Content-Encoding\r\n"),
+        (sized.as_str(), "Connection: Content-Encoding\r\n"),
+        (
+            sized.as_str(),
+            "Connection: close\r\nConnection: CONTENT-ENCODING\r\n",
+        ),
+        (chunked, "Connection: close, Content-Encoding\r\n"),
+    ] {
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\
+             {framing}{connection}\r\n"
+        )
+        .into_bytes();
+        if framing == chunked {
+            reply.extend_from_slice(format!("{:x}\r\n", GZIP_ECHO_BODY.len()).as_bytes());
+            reply.extend_from_slice(GZIP_ECHO_BODY);
+            reply.extend_from_slice(b"\r\n0\r\n\r\n");
+        } else {
+            reply.extend_from_slice(GZIP_ECHO_BODY);
+        }
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(host, Box::leak(reply.into_boxed_slice()));
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-token-value");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+
+        assert_eq!(
+            client.read_response(),
+            "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\n\
+             content-length: 34\r\n\r\nresponse blocked by egress control",
+            "{framing:?} {connection:?}: only the refusal may reach the workload"
+        );
+    }
+}
+
+#[test]
 fn a_plain_echo_of_the_real_secret_is_redacted() {
     let host = "api.echo.test";
     let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
