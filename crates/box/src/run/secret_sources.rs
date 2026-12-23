@@ -219,14 +219,15 @@ impl SecretSources {
 
     /// Refuse each process table in `tables` that lets a workload go around a source, so that
     /// no source program starts in that configuration: a grant that reaches a path that a
-    /// source protects, and a write grant that can change the program of a source.
+    /// source protects, and a write grant that can change the program of a source, or which
+    /// program answers for the `credential_process` of an AWS profile.
     fn refuse_exposure(
         &self,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
     ) -> Result<(), BoxError> {
-        // A configuration that declares no source has nothing to judge a table against.
-        if !self.commands.has_sources() {
+        // Nothing to judge a table against: no source program, and no AWS profile to sign with.
+        if !self.commands.has_sources() && !tables.signs_with_aws {
             return Ok(());
         }
         for table in &tables.tables {

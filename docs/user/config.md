@@ -552,9 +552,10 @@ the project, and the `list` entry below is what lets the CLI see the names in it
 `env.PATH` contains full directory paths separated by `:`. Box uses these entries as written, so `~` stays literal.
 For example, use `/home/alex/.local/bin:/usr/bin:/bin` instead of `~/.local/bin:/usr/bin:/bin`.
 
-When the box declares an MCP server, it also protects directories on the `PATH` of the shell that starts Box.
-Keep those directories and their parents outside filesystem write grants.
-For example, a search directory `/work/tools/bin` prevents a write grant for `/work/tools`.
+When the box declares an MCP server, or a secret that names `aws://`, it also protects directories on the `PATH` of the shell that starts Box.
+Keep those directories, their parents, and each link on the way to them outside filesystem write grants, or list the directory itself, not a link to it, in `deny_write` or `deny`.
+A `write_file` grant for a file in such a directory is refused too, and the Shell and Monty can't change the directory, whatever policy permits.
+For example, a search directory `/work/tools/bin` prevents a write grant for `/work/tools` without `deny_write = ["/work/tools/bin"]`.
 Changing `env.PATH` in `box.toml` does not change this protection.
 
 `env` is literal. Four kinds of name have their own rule:
@@ -1108,7 +1109,7 @@ happen after the box directory is created and before the workload starts.
 | A grant wholly inside a `deny` entry or the directory that holds `box.toml` and `policy.dw` | `<path> is at or inside <path>, which no grant reaches. The grant would render and reach nothing, so it is refused rather than left enforcing nothing` |
 | A writable grant that reaches the policy file without subtracting it | ``` `write` reaches this box's policy file, <path>. A grant may enclose it only when it is subtracted, and nothing subtracts it here``` |
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
-| A writable grant at or above a directory on the operator's `PATH` | `<path> is at or above <path>, which is on the search path this box resolves a bare-name MCP program against` (excerpt). Keep the directory and its parents outside write grants. |
+| A writable grant that reaches a directory on the operator's `PATH` | ``` `write` lets a process change <path>, which is on the search path where this box finds the program of an MCP server or of an AWS `credential_process` by name``` (excerpt). Leave the directory out of `PATH`, or keep it outside write grants. Under a `write` grant, `deny_write` keeps it too. |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
 | With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes`, `limits.memory`, and `limits.cpu` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |

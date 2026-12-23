@@ -17,7 +17,9 @@ use containment::{ContainmentConfig, Network, Operation, Scope};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
-use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
+use crate::record::config::filesystem::{
+    self, DirectGrant, DirectReach, FilesystemContext, SearchPath,
+};
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
@@ -198,17 +200,20 @@ pub(crate) fn judge_lists(
         policy: policy.as_deref(),
         authority_directories,
         upstream_trust: upstream_trust().to_vec(),
-        // Only when the box declares a server at all: the search path matters because
-        // `broker/mcp` execs the declared name against the operator's own `PATH`, outside
-        // containment, and every declared name is bare.
-        program_search_directories: if tables.declares_stdio_mcp {
-            program_search_directories(&std::env::var_os("PATH").unwrap_or_default())
-        } else {
-            Vec::new()
-        },
+        search_path: search_path(tables),
         source_paths: &tables.source_paths,
     };
     Ok(filesystem::direct_grants(&spec.filesystem, &context)?)
+}
+
+/// The operator's `PATH`, when the configuration of `tables` finds a program there: a stdio MCP
+/// server's, or a `credential_process` helper's, which runs outside containment.
+pub(crate) fn search_path(tables: &ProcessTables) -> SearchPath {
+    if tables.declares_stdio_mcp || tables.signs_with_aws {
+        places_of(&std::env::var_os("PATH").unwrap_or_default())
+    } else {
+        SearchPath::default()
+    }
 }
 
 /// The host trust the egress gateway reads this run, judged once for every table and interpreter.
@@ -368,40 +373,15 @@ pub(crate) struct Boundary {
     ingress: Vec<(std::net::SocketAddr, u16)>,
 }
 
-/// Every absolute directory the operator's own `PATH` names.
-///
-/// `broker/mcp` execs a bare-name MCP program with that `PATH`, outside containment, so these are
-/// the directories a writable entry may not reach.
-fn program_search_directories(search_path: &OsStr) -> Vec<PathBuf> {
-    let mut directories: Vec<PathBuf> = Vec::new();
-    for entry in std::env::split_paths(search_path).filter(|directory| directory.is_absolute()) {
-        for spelling in search_directory_spellings(&entry) {
-            if !directories.contains(&spelling) {
-                directories.push(spelling);
-            }
-        }
+/// The places that decide which program a bare name finds in the absolute directories of `path`.
+fn places_of(path: &OsStr) -> SearchPath {
+    let mut places = SearchPath::default();
+    for entry in std::env::split_paths(path).filter(|entry| entry.is_absolute()) {
+        let (end, way) = crate::record::layout::end_and_way(&entry);
+        places.directories.push(end);
+        places.names.extend(way);
     }
-    directories
-}
-
-/// Every spelling of one search directory that a writable entry could enclose.
-fn search_directory_spellings(path: &Path) -> Vec<PathBuf> {
-    let mut spellings =
-        vec![crate::record::layout::resolved_to_its_deepest_existing_ancestor(path)];
-    // A dangling link fails to resolve AT the link, so the walk above answers the link's own path and
-    // never reads the target, which is where the workload would plant the program.
-    if let Ok(target) = std::fs::read_link(path) {
-        let joined = if target.is_absolute() {
-            target
-        } else {
-            path.parent().unwrap_or(Path::new("/")).join(target)
-        };
-        let resolved = crate::record::layout::resolved_to_its_deepest_existing_ancestor(&joined);
-        if !spellings.contains(&resolved) {
-            spellings.push(resolved);
-        }
-    }
-    spellings
+    places
 }
 
 impl Boundary {
@@ -5641,6 +5621,39 @@ write = ["/Users/example/box-demo/aws-tmp"]
                     .is_none_or(Vec::is_empty),
                 "{table} carries no credential-store exception"
             );
+        }
+    }
+
+    /// **Each place that decides what a bare name finds counts, not only the folder that `PATH`
+    /// names**: each link on the way there, a folder that a `..` leaves, and a target that is missing.
+    #[test]
+    fn each_place_on_the_way_to_a_search_directory_is_listed() {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir().expect("a folder");
+        let root = folder.path().canonicalize().expect("a real path");
+        std::fs::create_dir_all(root.join("tools/bin")).expect("a folder of PATH");
+        std::fs::create_dir_all(root.join("project/src")).expect("a project");
+        symlink(root.join("tools/bin"), root.join("project/current")).expect("a link out");
+        symlink(root.join("project/current"), root.join("entry")).expect("a link in");
+        symlink(root.join("project/later"), root.join("dangling")).expect("a dangling link");
+        symlink(root.join("loop"), root.join("loop")).expect("a link to itself");
+        for (entry, names, directory) in [
+            ("entry", &["entry", "project/current"][..], "tools/bin"),
+            ("loop", &["loop"], "loop"),
+            ("dangling", &["dangling"], "project/later"),
+            (
+                "project/src/../../tools/bin",
+                &["project/src", "project"],
+                "tools/bin",
+            ),
+        ] {
+            let path = format!("relative:{}", root.join(entry).display());
+            let expected: Vec<_> = names.iter().map(|name| root.join(name)).collect();
+            let mut places = places_of(OsStr::new(&path));
+            // a link loop repeats its link
+            places.names.dedup();
+            assert_eq!(places.names, expected, "{entry}");
+            assert_eq!(places.directories, [root.join(directory)], "{entry}");
         }
     }
 

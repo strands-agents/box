@@ -187,6 +187,8 @@ pub(crate) struct ProcessTables {
     pub(crate) policy: Option<PathBuf>,
     /// Whether the configuration declares a stdio MCP server.
     pub(crate) declares_stdio_mcp: bool,
+    /// Whether the configuration signs with an AWS profile, which can name a `credential_process`.
+    pub(crate) signs_with_aws: bool,
     /// Each path that a secret source of the configuration keeps from each workload.
     pub(crate) source_paths: Vec<ProtectedPath>,
 }
@@ -198,6 +200,7 @@ impl ProcessTables {
         contained_mcp: &'a BTreeMap<String, ContainedMcp>,
         policy: Option<PathBuf>,
         declares_stdio_mcp: bool,
+        signs_with_aws: bool,
         secret_source: &BTreeMap<String, SecretSourceEntry>,
     ) -> Self {
         let agent = agent
@@ -221,6 +224,7 @@ impl ProcessTables {
                 .collect(),
             policy,
             declares_stdio_mcp,
+            signs_with_aws,
             source_paths: secret_source::protected_paths(secret_source),
         }
     }
@@ -239,6 +243,8 @@ pub(crate) fn read_secret_sources(
         &contained,
         file.policy_path(path),
         !contained.is_empty(),
+        // schema discovery refuses an `aws://` secret
+        false,
         &file.secret_source,
     );
     Ok((file.secret_source, tables))
@@ -1470,8 +1476,22 @@ impl Record {
             &self.contained_mcp,
             self.policy.clone(),
             self.declares_stdio_mcp(),
+            self.signs_with_aws(),
             &self.secret_source,
         )
+    }
+
+    /// Whether a route, a backend, or a telemetry target of this record names an `aws://` secret.
+    fn signs_with_aws(&self) -> bool {
+        let routes = self.egress.values().chain(self.remote_mcp.values());
+        let telemetry = self.telemetry.values();
+        routes
+            .flat_map(|entry| entry.secrets().map(|secret| &secret.reference))
+            .chain(telemetry.filter_map(|target| Some(&target.secret.as_ref()?.reference)))
+            .any(|reference| {
+                secret_source::routed_scheme(reference.trim())
+                    .is_ok_and(|scheme| scheme == AWS_SCHEME)
+            })
     }
 
     /// Whether this record declares a stdio MCP server.
@@ -4821,6 +4841,27 @@ env = {}
                 ..
             })
         ));
+    }
+
+    /// An `aws://` secret counts wherever a configuration names one, and no other scheme does.
+    #[test]
+    fn a_configuration_signs_with_aws_wherever_it_names_an_aws_secret() {
+        const ROUTE: &str = "[egress.r]\ndestinations = [\"sts.amazonaws.com\"]\n";
+        const SERVER: &str = "[mcp.r]\ntype = \"http\"\ndestinations = [\"api.example.com\"]\n";
+        const BACKEND: &str = ".r.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth.ref = \"aws://\"\nauth.aws.service = \"sts\"\nauth.aws.region = \"us-east-1\"\n";
+        const TARGET: &str = "[telemetry.t]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
+             log_group = \"g\"\nlog_stream = \"s\"\n";
+        let signs = |body: &str| pinned_record(body).process_tables().signs_with_aws;
+        for body in [
+            format!("{ROUTE}secret.ref = \"aws://\"\n"),
+            format!("{ROUTE}[[egress{BACKEND}"),
+            format!("{SERVER}[[mcp{BACKEND}"),
+            format!("{TARGET}secret.ref = \" aws://dev\"\n"),
+        ] {
+            assert!(signs(&body), "{body}");
+        }
+        assert!(!signs(&format!("{ROUTE}secret.ref = \"credsd://dev\"\n")));
     }
 
     /// **The process tables of a configuration are `[agent]`, each `[tool.<name>]`, and each

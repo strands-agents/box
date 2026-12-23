@@ -109,6 +109,7 @@ fn no_tables() -> ProcessTables {
         tables: Vec::new(),
         policy: None,
         declares_stdio_mcp: false,
+        signs_with_aws: false,
         source_paths: Vec::new(),
     }
 }
@@ -759,6 +760,7 @@ fn agent_writes(folder: &Path) -> ProcessTables {
         }],
         policy: None,
         declares_stdio_mcp: false,
+        signs_with_aws: false,
         source_paths: Vec::new(),
     }
 }
@@ -895,6 +897,7 @@ fn agent_beside(body: &str, entries: &BTreeMap<String, SecretSourceEntry>) -> Pr
         }],
         policy: None,
         declares_stdio_mcp: false,
+        signs_with_aws: false,
         source_paths: crate::record::config::secret_source::protected_paths(entries),
     }
 }
