@@ -1711,9 +1711,16 @@ fn a_gzip_echo_is_refused_when_connection_names_its_content_encoding() {
             response.starts_with("HTTP/1.1 403"),
             "{connection:?}: the encoded echo must be refused: {response:?}"
         );
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("{connection:?}: no response head: {response:?}"));
+        assert_eq!(
+            body, "response blocked by egress control",
+            "{connection:?}: only the refusal text may reach the workload"
+        );
         assert!(
-            !response.contains("\u{1f}\u{8b}"),
-            "{connection:?}: the encoded body must not reach the workload: {response:?}"
+            !response.contains('\u{FFFD}'),
+            "{connection:?}: no bytes of the encoded body may reach the workload: {response:?}"
         );
     }
 }
