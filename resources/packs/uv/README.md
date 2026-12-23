@@ -16,6 +16,14 @@ where `uv auth login` keeps each login as plain text
 ([uv's credentials store](https://docs.astral.sh/uv/concepts/authentication/http/#the-uv-credentials-store)):
 `uv/credentials/credentials.toml` in `XDG_DATA_HOME`, or in `~/.local/share`.
 
+It also refuses two files that can hold a login:
+
+- `uv/uv.toml` in `XDG_CONFIG_HOME`, or in `~/.config`. An index URL there can carry a user name
+  and password ([uv's settings files](https://docs.astral.sh/uv/concepts/configuration-files/)).
+- `~/.netrc`, which uv reads for each host's login
+  ([netrc files](https://docs.astral.sh/uv/concepts/authentication/http/#netrc-files)). A file
+  that `NETRC` names in another place isn't covered.
+
 A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
 when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
 any listed file in that folder is absent, which is the usual case. When every one of them exists,

@@ -122,6 +122,7 @@ the files.
 - `@box/cargo-denials`: with `@box/cargo`
 - `@box/gh-denials`: with `@box/gh`
 - `@box/git-denials`: with `@box/git`, and so with `@box/gh` and `@box/go`
+- `@box/go-denials`: with `@box/go`
 - `@box/node-denials`: with `@box/node`, and so with `@box/npm`, `@box/npx`, `@box/pnpm`, `@box/pnpx`, `@box/yarn`, and `@box/bunx`
 - `@box/uv-denials`: with `@box/uv` and `@box/uvx`
 

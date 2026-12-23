@@ -324,7 +324,15 @@ a folder that holds the file, such as `~/.team-cli`: always on Linux, and on mac
 is absent, or any other optional entry in that folder is ([A pack's `deny` entry stops a run](troubleshooting.md#a-packs-deny-entry-stops-a-run)). The
 shipped tool packs do this for their own tools, in packs named `@box/<tool>-denials`.
 
-List only what you know about your tool, and say where each path comes from in a comment. The
+List two kinds of file, and say where each path comes from in a comment:
+
+- A file where the tool saves a login, or reads one from, such as the file its sign-in command
+  writes.
+- A settings file in the user's home where the tool's documentation gives a setting that can hold
+  a login, such as a token, a header, or a URL with a password.
+
+The tool's own documentation is the source for both. A file outside these two kinds is the
+operator's to check, because any file can hold a login that someone put there. The
 entries are for programs in the box, not for the box's shell or Python, which follow the policy
 ([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)). The
 entries cover the agent and the local MCP servers that `box` declares from its settings, not a

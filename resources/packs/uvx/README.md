@@ -5,7 +5,7 @@ its package in the box.
 
 ## Files the agent can't reach
 
-The pack brings `@box/uv-denials` with it, which refuses the agent uv's login file
+The pack brings `@box/uv-denials` with it, which refuses the agent uv's login and settings files
 ([`@box/uv`](../uv/README.md#files-the-agent-cant-reach)).
 
 ## Limitations
