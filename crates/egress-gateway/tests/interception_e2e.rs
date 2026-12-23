@@ -2168,6 +2168,56 @@ fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
     }
 }
 
+/// A request on another path of a host whose route places its credential in the query attaches
+/// nothing, and a response that returns the credential there in its encoded spellings has each one
+/// replaced, in a header and in a body sent whole or in chunks.
+#[test]
+fn a_percent_encoded_echo_of_a_query_param_secret_on_another_path_is_redacted() {
+    let host = "api.query-echo.test";
+    let secret = "q+secret/with=chars and space";
+    let encoded = "q%2Bsecret%2Fwith%3Dchars%20and%20space";
+    for chunked in [false, true] {
+        let upstream = request_line_echo_upstream(host, chunked);
+        let port = upstream.port();
+        let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(
+                pattern.clone(),
+                env_locator(secret),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            ),
+        ))
+        .unwrap();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        // The route does not bind `/last`, so the upstream's copy of the value comes from the
+        // target this request names, in the spelling a request on the route carries.
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/last?seen={encoded}"), &[], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request().raw;
+        assert!(
+            seen.starts_with(&format!("GET /last?seen={encoded} ")),
+            "the request goes out as sent, with nothing attached: {seen:?}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+        assert_eq!(
+            harness::header_value(head, "location"),
+            Some("/last?seen=[REDACTED]"),
+            "chunked {chunked}: {head:?}"
+        );
+        assert_eq!(
+            body,
+            request_line_echo_body("/last?seen=[REDACTED]"),
+            "chunked {chunked}"
+        );
+    }
+}
+
 /// A route with a header credential and a query-parameter credential: an upstream that echoes the
 /// request target with both hex cases in one value, next to the header credential, has both
 /// replaced in a header and in the body.

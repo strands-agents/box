@@ -93,7 +93,8 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
-With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form
+in a response from [the route's hosts](#responses-from-a-routes-host),
 because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
 `.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
 every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
@@ -211,8 +212,10 @@ For each such request:
   for an HTTP/1.0 request.
 - A streamed response holds back its last bytes until more bytes or the end of the response
   arrive: one byte fewer than the credential's length, for each credential the host is scanned
-  for, and for each of its forms under `basic_auth`. A stream that sends one short event and then
-  waits, such as a server-sent event or a long poll, delivers the end of that event late.
+  for, and for each of its forms under `basic_auth`. For a `query_param` credential, it is the
+  amount [Placement](#placement) gives, once for all its spellings. A stream that sends one short
+  event and then waits, such as a server-sent event or a long poll, delivers the end of that event
+  late.
 
 The gateway does not scan for:
 
@@ -220,8 +223,8 @@ The gateway does not scan for:
   another DNS name, an IP address, or a [backend](#backends) reached by its own name.
 - A credsd token, or the credentials of a signed request, in a response on another route of the
   host. The gateway replaces each of these only in the response to the request that carried it.
-- A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms under
-  [Placement](#placement).
+- A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms and the
+  `query_param` spellings under [Placement](#placement).
 - A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
 - A copy that arrives in parts, when requests ask for ranges of a response. This holds for a
   request on the route as well as for one to another port or path of the host. The gateway passes
