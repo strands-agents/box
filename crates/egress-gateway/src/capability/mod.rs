@@ -161,6 +161,40 @@ impl CapabilitySet {
         }
     }
 
+    /// Check path scope before any credential lookup, signing or edits for this exchange.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn prepare_http_request(
+        &self,
+        request: &mut InterceptedRequest,
+        body_bytes: usize,
+        intercepted: bool,
+        websocket: bool,
+        check_policy: impl FnOnce(crate::HttpPathContext<'_>) -> std::io::Result<()>,
+    ) -> std::result::Result<ExchangeResponse, String> {
+        let dest = request.target.as_destination();
+        if let Some(spelling) = crate::HttpPathContext::ambiguous_spelling(dest.path) {
+            if self
+                .credentials
+                .iter()
+                .any(|credential| credential.restricts_path_on(&dest))
+            {
+                return Err(format!(
+                    "credential selection depends on the request path, which holds {spelling}"
+                ));
+            }
+            check_policy(crate::HttpPathContext {
+                host: dest.host,
+                port: dest.port,
+                method: &request.method,
+                body_bytes,
+                intercepted,
+                websocket,
+            })
+            .map_err(|reason| format!("{reason}, which holds {spelling}"))?;
+        }
+        self.apply_exchange_request(request)
+    }
+
     /// Whether any credential matches `destination`, that is, whether a secret would be attached.
     /// The plain-HTTP path uses this to refuse a request a credential would fire on: a secret must
     /// only ever ride TLS (docs/design/decisions.md#a-secret-rides-only-tls), never a cleartext
@@ -661,6 +695,109 @@ mod tests {
             .map(|host| CredentialCapability::new(pattern(host), vault.clone()))
             .collect();
         (capabilities, phantoms)
+    }
+
+    #[cfg(feature = "tls-intercept")]
+    #[test]
+    fn http_path_scope_precedes_credential_edits_and_ignores_the_query() {
+        let (credentials, phantoms) = shared_vault(&["labels.example"], "sample-label");
+        let set = CapabilitySet::new(credentials);
+        let mut headers = HeaderMap::new();
+        let placeholder = format!("Bearer {}", phantoms[0]);
+        headers.append("Authorization", placeholder.clone());
+        let mut req = request("labels.example", headers);
+        req.target.path = "/labels/blue%2Fgreen".into();
+        set.prepare_http_request(&mut req, 0, true, false, |context| {
+            assert_eq!(context.host, "labels.example");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+        .err()
+        .expect("policy requires a plain path");
+        assert_eq!(req.headers.get("Authorization"), Some(placeholder.as_str()));
+        set.prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+            .expect("host-wide access");
+        assert_eq!(
+            req.headers.get("Authorization"),
+            Some("Bearer sample-label")
+        );
+
+        req.headers.set("Authorization", placeholder);
+        req.target.path = "/labels/blue".into();
+        req.target.query = "label=blue%2Fgreen".into();
+        set.prepare_http_request(&mut req, 0, true, false, |_| panic!("ordinary path"))
+            .unwrap();
+        assert_eq!(
+            req.headers.get("Authorization"),
+            Some("Bearer sample-label")
+        );
+    }
+
+    #[cfg(feature = "tls-intercept")]
+    #[test]
+    fn http_path_scope_respects_credential_host_port_and_pattern() {
+        for route in [
+            "*.catalog.example:8443/cards",
+            "*.catalog.example:8443/*.svg",
+        ] {
+            let (credentials, _) = shared_vault(&[route], "sample-card");
+            let set = CapabilitySet::new(credentials);
+            for (host, port, restricted) in [
+                ("en.catalog.example", 8443, true),
+                ("en.catalog.example", 443, false),
+                ("paper.example", 8443, false),
+            ] {
+                let mut req = request(host, HeaderMap::new());
+                req.target.port = port;
+                req.target.path = "/labels//blue".into();
+                assert_eq!(
+                    set.prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+                        .is_err(),
+                    restricted,
+                    "{route} on {host}:{port}"
+                );
+            }
+        }
+        for route in ["labels.example/", "labels.example/*"] {
+            let (credentials, phantoms) = shared_vault(&[route], "sample-label");
+            let mut req = request("labels.example", HeaderMap::new());
+            req.headers
+                .set("Authorization", format!("Bearer {}", phantoms[0]));
+            req.target.path = "/labels//blue".into();
+            CapabilitySet::new(credentials)
+                .prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+                .unwrap();
+            assert_eq!(
+                req.headers.get("Authorization"),
+                Some("Bearer sample-label")
+            );
+        }
+    }
+
+    #[cfg(feature = "tls-intercept")]
+    #[test]
+    fn http_path_scope_honors_the_binding_inside_a_host_wide_capability() {
+        let restricted = DestinationPattern::parse("labels.example/cards").unwrap();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "labels").route(
+            RouteSpec::opaque(
+                restricted,
+                env_locator("sample-card"),
+                InjectMode::header("Bearer {}", None).unwrap(),
+            ),
+        ))
+        .unwrap();
+        let host = DestinationPattern::parse("labels.example").unwrap();
+        let set = CapabilitySet::new(vec![CredentialCapability::new(
+            host,
+            Arc::new(opened.into_vault()),
+        )]);
+        let mut req = request("labels.example", HeaderMap::new());
+        req.target.path = "/labels//blue".into();
+        let reason = set
+            .prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+            .err()
+            .expect("vault checks its binding");
+        assert!(reason.contains("credential selection depends on the request path"));
+        assert!(req.headers.is_empty());
     }
 
     /// Only the credential whose pattern matches applies, and its edits land on the request. Over a

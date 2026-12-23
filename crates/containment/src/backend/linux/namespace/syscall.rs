@@ -692,14 +692,6 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         number: libc::SYS_setns,
     },
     PermittedSyscall {
-        name: "umount2",
-        number: libc::SYS_umount2,
-    },
-    PermittedSyscall {
-        name: "pivot_root",
-        number: libc::SYS_pivot_root,
-    },
-    PermittedSyscall {
         name: "chroot",
         number: libc::SYS_chroot,
     },
@@ -1541,10 +1533,10 @@ mod tests {
     #[test]
     fn permit_filter_has_the_expected_workload_and_installer_entries() {
         let x86_entries = usize::from(cfg!(target_arch = "x86_64"));
-        assert_eq!(WORKLOAD_PERMITTED.len(), 128 + 19 * x86_entries);
+        assert_eq!(WORKLOAD_PERMITTED.len(), 126 + 19 * x86_entries);
         let rules =
             build_permit_rules(WORKLOAD_PERMITTED, true).expect("the permit table must be unique");
-        assert_eq!(rules.len(), 132 + 20 * x86_entries);
+        assert_eq!(rules.len(), 130 + 20 * x86_entries);
         assert!(rules.contains_key(&libc::SYS_seccomp));
         // `0` or `-1` in each of three positions.
         assert_eq!(rules[&libc::SYS_setresuid].len(), 8);
@@ -1737,15 +1729,7 @@ mod tests {
 
     #[test]
     fn accepted_namespace_and_root_calls_are_permitted() {
-        for required in [
-            "clone",
-            "clone3",
-            "unshare",
-            "setns",
-            "umount2",
-            "pivot_root",
-            "chroot",
-        ] {
+        for required in ["clone", "clone3", "unshare", "setns", "chroot"] {
             assert!(
                 WORKLOAD_PERMITTED
                     .iter()
@@ -2044,15 +2028,7 @@ mod tests {
 
     #[test]
     fn accepted_namespace_calls_are_not_restricted() {
-        for required in [
-            "unshare",
-            "clone",
-            "clone3",
-            "setns",
-            "umount2",
-            "pivot_root",
-            "chroot",
-        ] {
+        for required in ["unshare", "clone", "clone3", "setns", "chroot"] {
             assert!(!MEDIATED.iter().any(|entry| entry.name == required));
         }
     }
