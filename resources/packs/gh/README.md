@@ -20,6 +20,24 @@ such as a fine-grained token with read access to one repository. This is the sam
 [Give the agent a token for another service](../../../docs/cli/profiles.md#give-the-agent-a-token-for-another-service)
 shows.
 
+## Files the agent can't reach
+
+The pack brings `@box/gh-denials` with it, which refuses the agent `hosts.yml` in gh's settings
+folder: `GH_CONFIG_DIR`, or `gh` in `XDG_CONFIG_HOME`, or `~/.config/gh`. gh writes your token
+there as plain text when it finds no system credential store, or when you sign in with
+`gh auth login --insecure-storage`
+([gh auth login](https://cli.github.com/manual/gh_auth_login)). It also brings git's entries
+([`@box/git`](../git/README.md#files-the-agent-cant-reach)).
+
+A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
+when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
+the file is absent. Once the file is there, the grant loads and the agent still can't reach the
+file. Grant the subfolder the agent needs instead.
+
+The entries are on the agent only, and `box` doesn't check your project folder against them. If
+you run `box` in a folder that holds one of these files, a file that appears during the run is
+the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
+
 ## What gh can reach
 
 `github.com`, `api.github.com`, and the hosts that GitHub sends gh on to:

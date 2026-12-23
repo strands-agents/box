@@ -9,6 +9,22 @@ box cannot write `~/.cache/uv` or `~/.local/share/uv/python`. The commands of th
 `uv tool install` adds go in `.cache/uv/bin`. The tools themselves go in `.cache/uvx/tools`, which
 uv already git-ignores.
 
+## Files the agent can't reach
+
+The pack brings `@box/uv-denials` with it, and so does `@box/uvx`. It refuses the agent the file
+where `uv auth login` keeps each login as plain text
+([uv's credentials store](https://docs.astral.sh/uv/concepts/authentication/http/#the-uv-credentials-store)):
+`uv/credentials/credentials.toml` in `XDG_DATA_HOME`, or in `~/.local/share`.
+
+A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
+when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
+the file is absent. Once the file is there, the grant loads and the agent still can't reach the
+file. Grant the subfolder the agent needs instead.
+
+The entries are on the agent only, and `box` doesn't check your project folder against them. If
+you run `box` in a folder that holds one of these files, a file that appears during the run is
+the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
+
 ## Limitations
 
 ### A command that `uv tool install` adds runs through uv

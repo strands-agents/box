@@ -9,6 +9,24 @@ instead. A remote such as `git@github.com:owner/repo.git` or
 `ssh://git@github.com/owner/repo.git` works as `https://github.com/owner/repo.git`. Your
 project's `.git/config` doesn't change.
 
+## Files the agent can't reach
+
+The pack brings `@box/git-denials` with it, and so do `@box/gh` and `@box/go`, which build on
+`@box/git`. It refuses the agent the two files where git's `store` helper keeps each login as
+plain text ([git-credential-store](https://git-scm.com/docs/git-credential-store#FILES)):
+
+- `~/.git-credentials`
+- `git/credentials` in `XDG_CONFIG_HOME`, or in `~/.config`
+
+A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
+when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
+the file is absent. Once the file is there, the grant loads and the agent still can't reach the
+file. Grant the subfolder the agent needs instead.
+
+The entries are on the agent only, and `box` doesn't check your project folder against them. If
+you run `box` in a folder that holds one of these files, a file that appears during the run is
+the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
+
 ## Homebrew
 
 On a Mac, `@box/git` reads Homebrew's `Cellar` and `opt` folders, where git finds its own commands

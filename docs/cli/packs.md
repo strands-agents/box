@@ -291,6 +291,44 @@ destinations = ["api.example.com"]   # the box can reach this host
 secret.ref = "env://TEAM_API_TOKEN"  # the agent sees a placeholder key, not the token
 ```
 
+### Keep a tool's own files from the agent
+
+A tool often keeps a file the agent should never read, such as the login it saves in your home
+folder. A tool pack's `[filesystem]` is the tool's own, so it can't say that. Put the paths in a
+support pack's `[agent.filesystem] deny`, and have the tool pack extend it:
+
+```toml
+[pack]
+name = "team-cli-denials"
+version = 1
+kind = "support"
+
+[agent.filesystem]
+deny = [
+    # Where `team-cli login` saves the token.
+    { path = "${{ home }}/.team-cli/token", optional = true },
+]
+```
+
+```toml
+[pack]
+name = "team-cli"
+version = 1
+kind = "tool"
+extend = ["team-cli-denials"]
+```
+
+Every profile that uses `team-cli` now refuses the agent that file. Mark each entry `optional`,
+because the file is absent until someone signs in. A run then also stops when an agent grant names
+a folder that holds the file, such as `~/.team-cli`: always on Linux, and on macOS while the file
+is absent ([A pack's `deny` entry stops a run](troubleshooting.md#a-packs-deny-entry-stops-a-run)). The
+shipped tool packs do this for their own tools, in packs named `@box/<tool>-denials`.
+
+List only what you know about your tool, and say where each path comes from in a comment. The
+entries cover the agent, not another tool or an MCP server, and they don't stop an operator who
+grants the file by its exact path in a `[tool.<name>]` table
+([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)).
+
 ### Write a provider pack
 
 A provider pack is a support pack with the route to a model host and the credential for it. This

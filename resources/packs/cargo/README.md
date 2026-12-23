@@ -16,6 +16,24 @@ and `rust.cargo_home` options, which `box profile show` lists. In the box, rustu
 the pack's own storage, which links to your toolchains and `settings.toml`
 ([Limitations](#limitations) says what that means).
 
+## Files the agent can't reach
+
+The pack brings `@box/cargo-denials` with it, which refuses the agent cargo's login file in your
+`CARGO_HOME`, under both names cargo uses
+([cargo's reference](https://doc.rust-lang.org/cargo/reference/config.html#credentials)):
+
+- `~/.cargo/credentials.toml`
+- `~/.cargo/credentials`
+
+A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
+when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
+the file is absent. Once the file is there, the grant loads and the agent still can't reach the
+file. Grant the subfolder the agent needs instead, such as `~/.cargo/registry`.
+
+The entries are on the agent only, and `box` doesn't check your project folder against them. If
+you run `box` in a folder that holds one of these files, a file that appears during the run is
+the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
+
 ## Linking on Linux
 
 cargo links with `cc`, which runs `ld` and `as`. Build scripts that compile C also run `ar`. The pack
