@@ -205,8 +205,14 @@ impl CapabilitySet {
         let target = req.target.clone();
         let mut response = self.apply_request_edits(req, RequestMode::Paired)?;
         self.prepare_scanned_request(&target, &mut req.headers);
-        // A paired attachment comes with the scrubber for its route's own fixed secret.
-        let scanned = self.matching(&target.as_destination());
+        // A paired attachment comes with the scrubber for its route's own fixed secret. Under
+        // another spelling of the host it may have matched another route, so the host's list
+        // then leaves nothing out.
+        let scanned = if normalize_host(&target.host) == target.host {
+            self.matching(&target.as_destination())
+        } else {
+            Vec::new()
+        };
         response.extend(self.host_scrubbers(&target, &scanned));
         Ok(response)
     }
@@ -1427,6 +1433,36 @@ mod tests {
             headers.append("X-Echo", "key app-real");
             let controls = response.controls(200, &mut headers).unwrap();
             assert_eq!(headers.get("x-echo"), Some("key [REDACTED]"));
+            assert_eq!(controls.redactors.len(), 1);
+        }
+
+        /// A request that names the host with a trailing dot matches a credential registered on
+        /// every host, whose vault's route for the plain name attaches nothing to it: the
+        /// response is still scanned for that route's secret.
+        #[test]
+        fn a_host_named_with_a_trailing_dot_is_scanned_under_a_credential_for_every_host() {
+            let vault = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+                RouteSpec::opaque(
+                    DestinationPattern::parse("api.echo.example").unwrap(),
+                    env_locator("real-secret"),
+                    InjectMode::header("Bearer {}".to_string(), None).unwrap(),
+                ),
+            ))
+            .unwrap()
+            .into_vault();
+            let every_host =
+                CredentialCapability::new(DestinationPattern::parse("*").unwrap(), Arc::new(vault));
+            let set = CapabilitySet::new(vec![every_host]);
+            let mut req = request("api.echo.example.", HeaderMap::new());
+
+            let response = set.apply_exchange_request(&mut req).unwrap();
+
+            assert_eq!(req.headers.get("authorization"), None);
+            assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
+            let mut headers = HeaderMap::new();
+            headers.append("X-Echo", "Bearer real-secret");
+            let controls = response.controls(200, &mut headers).unwrap();
+            assert_eq!(headers.get("x-echo"), Some("Bearer [REDACTED]"));
             assert_eq!(controls.redactors.len(), 1);
         }
 
