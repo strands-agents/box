@@ -104,7 +104,10 @@ An empty list is refused, and so is a repeated word.
 
 An endpoint target sends each batch from the box itself, over OTLP/HTTP with protobuf. The batch
 does not go through the egress gateway, and policy makes no decision for it. The workload never
-holds the target's credential.
+holds the target's credential. A `forbid` on `net:connect` and `http:request` therefore does not
+stop it: the endpoint still receives the workload's own spans, log records, or metrics, whichever it
+takes, as the workload exports them. Box sends no batch over the network for a box that declares only
+`file` targets, or no target.
 
 Write the vendor's kind, and Box sets the vendor's path, headers, and credential placement:
 
