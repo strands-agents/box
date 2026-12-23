@@ -266,7 +266,7 @@ flowchart TD
    `SignatureDoesNotMatch` error. A success response is scanned for the text forms only, so that a
    streamed reply waits for a tail of about 1 KB rather than about 10 KB.
    It scans body chunks before delivery, retaining a trailing window bounded by the credential
-   length across chunks. The window's size doesn't depend on the bytes, so its release can't tell
+   length, or under `query_param` by the length of its longest spelling, across chunks. The window's size doesn't depend on the bytes, so its release can't tell
    the workload how much of a secret a chunk ended with. Every response from such a host, on any
    route, waits for that window: a stream that sends one short event and then waits, such as a
    server-sent event or a long poll, holds the event's last bytes until more bytes or the end of

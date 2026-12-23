@@ -230,7 +230,7 @@ The gateway does not scan for:
   request on the route as well as for one to another port or path of the host. The gateway passes
   `Range` to the server unchanged and scans each part on its own.
 - Part of a credential in a body, when two credentials of one host overlap: one ends with the text
-  that the other starts with. A header value has no such gap.
+  that the other starts with, or one contains the other. A header value has no such gap.
 
 ## Destinations
 

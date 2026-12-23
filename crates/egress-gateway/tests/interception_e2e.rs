@@ -2169,8 +2169,8 @@ fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
 }
 
 /// A request on another path of a host whose route places its credential in the query attaches
-/// nothing, and a response that returns the credential there in its encoded spellings has each one
-/// replaced, in a header and in a body sent whole or in chunks.
+/// nothing, and a response that returns the credential there has it replaced: the spelling the
+/// request carried in a header, and each encoded spelling in a body sent whole or in chunks.
 #[test]
 fn a_percent_encoded_echo_of_a_query_param_secret_on_another_path_is_redacted() {
     let host = "api.query-echo.test";
