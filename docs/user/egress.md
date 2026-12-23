@@ -229,10 +229,10 @@ A route decides which requests carry a credential, not which hosts the workload 
 decides that. A policy that permits every host under `amazonaws.com` lets the workload send data to
 a host someone else created, with or without a credential.
 
-The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
-`api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
-[Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) shows rules for these
-paths in policy.
+A path prefix matches by whole segment: `api.example.com/v1` covers `/v1/chat` and not `/v10/chat`.
+When a route names a path, Box refuses a request to that host and port whose path servers split in
+more than one way, such as `/v1//chat` or `/v1%2Fchat`. A route that names only the host covers those
+paths. [Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) lists the forms.
 
 ## Backends
 
@@ -673,7 +673,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A path that servers split in more than one way, such as one with `//`, `%2F`, or `;`, requires a path-dependent policy or credential decision. See [URL path rules](policy.md#forbid-one-url-path-on-a-host). A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
