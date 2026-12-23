@@ -197,8 +197,9 @@ The gateway does not scan for:
 - A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms under
   [Placement](#placement).
 - A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
-- A copy that arrives in parts, when a request to another port or path of the host asks for a
-  range of the response. The gateway scans each part on its own.
+- A copy that arrives in parts, when requests ask for ranges of a response. This holds for a
+  request on the route as well as for one to another port or path of the host. The gateway passes
+  `Range` to the server unchanged and scans each part on its own.
 - Part of a credential in a body, when two credentials of one host overlap: one ends with the text
   that the other starts with. A header value has no such gap.
 
