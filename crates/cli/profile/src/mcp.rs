@@ -3282,7 +3282,8 @@ pub(crate) fn check_links(
     Ok(())
 }
 
-/// The `host[:port]` destination of an `http://` or `https://` URL, or why it has none.
+/// The `host[:port]` destination of an `http://` or `https://` URL, or why it has none, in a
+/// reason that prints no part of the URL.
 fn destination(url: &str) -> Result<String, String> {
     if has_variable(url, None) {
         return Err(VARIABLE_IN_URL.into());
@@ -3290,7 +3291,7 @@ fn destination(url: &str) -> Result<String, String> {
     let (rest, plain) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
         (Some(rest), _) => (rest, false),
         (None, Some(rest)) => (rest, true),
-        (None, None) => return Err(format!("its url {url:?} is not an http:// or https:// URL")),
+        (None, None) => return Err("its url is not an http:// or https:// URL".into()),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.contains('@') {
@@ -3300,7 +3301,7 @@ fn destination(url: &str) -> Result<String, String> {
         Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
             (host, Some(port))
         }
-        Some(_) => return Err(format!("its url {url:?} has no valid port")),
+        Some(_) => return Err("its url has no valid port".into()),
         None => (authority, None),
     };
     if host.is_empty()
@@ -3308,7 +3309,7 @@ fn destination(url: &str) -> Result<String, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
     {
-        return Err(format!("its url {url:?} names no host name"));
+        return Err("its url names no host name".into());
     }
     let host = host.to_ascii_lowercase();
     Ok(match (port, plain) {
@@ -5565,7 +5566,11 @@ mod tests {
             ),
             (
                 "https://[::1]:443",
-                Err("its url \"https://[::1]:443\" names no host name".to_string()),
+                Err("its url names no host name".to_string()),
+            ),
+            (
+                "https://api.example.com:80a/mcp?key=typed-in-key",
+                Err("its url has no valid port".to_string()),
             ),
             (
                 "https://${HOST}/mcp",
@@ -5573,7 +5578,7 @@ mod tests {
             ),
             (
                 "ws://x",
-                Err("its url \"ws://x\" is not an http:// or https:// URL".to_string()),
+                Err("its url is not an http:// or https:// URL".to_string()),
             ),
             (
                 "http://mcp.example.com/x",
