@@ -4272,47 +4272,51 @@ done"#
     fn a_refused_server_message_answers_each_waiting_call_once() {
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
-            let fixture = fixture(PERMIT_ALL_MCP);
-            let script = format!(
-                r#"while IFS= read -r frame; do
+            // Each line as `printf` spells it: one that is not JSON, and one that is not UTF-8.
+            for line in ["{not-json", r"\377"] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let script = format!(
+                    r#"while IFS= read -r frame; do
 case "$frame" in
   *'"method":"initialize"'*) printf '%s\n' '{INITIALIZE_REPLY}' ;;
-  *'"id":3'*) printf '%s\n' '{{not-json' ;;
+  *'"id":3'*) printf '{line}\n' ;;
 esac
 done"#
-            );
-            let (mut program, mut output) = exchange(shell_server(&script), &fixture).await;
-            initialize(&program, &mut output).await;
-            for id in [2, 3] {
-                send(
-                    &program,
-                    json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
-                )
-                .await;
-            }
+                );
+                let (mut program, mut output) = exchange(shell_server(&script), &fixture).await;
+                initialize(&program, &mut output).await;
+                for id in [2, 3] {
+                    send(
+                        &program,
+                        json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+                    )
+                    .await;
+                }
 
-            let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
-                .await
-                .expect("the exchange ends after the refused message")
-                .expect_err("the refused message fails the exchange");
-            assert!(
-                error.to_string().contains("invalid MCP server frame"),
-                "{error}"
-            );
-            assert!(!is_server_stop(&error), "{error}");
-            let frames = remaining_outputs(&mut output);
-            assert_eq!(frames.len(), 2, "{frames:?}");
-            for id in [2, 3] {
-                let answers = answers_to(&frames, id);
-                assert_eq!(answers.len(), 1, "{frames:?}");
-                assert_eq!(
-                    answers[0]["error"]["code"], SERVER_STOPPED_CODE,
-                    "{frames:?}"
+                let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+                    .await
+                    .expect("the exchange ends after the refused message")
+                    .expect_err("the refused message fails the exchange");
+                assert!(
+                    error.to_string().contains("invalid MCP server frame"),
+                    "{line}: {error}"
                 );
-                assert_eq!(
-                    answers[0]["error"]["message"],
-                    "Box closed the connection to MCP server \"issues-mcp\" before this request was answered"
-                );
+                assert!(!is_server_stop(&error), "{line}: {error}");
+                let frames = remaining_outputs(&mut output);
+                assert_eq!(frames.len(), 2, "{line}: {frames:?}");
+                for id in [2, 3] {
+                    let answers = answers_to(&frames, id);
+                    assert_eq!(answers.len(), 1, "{line}: {frames:?}");
+                    assert_eq!(
+                        answers[0]["error"]["code"], SERVER_STOPPED_CODE,
+                        "{line}: {frames:?}"
+                    );
+                    assert_eq!(
+                        answers[0]["error"]["message"],
+                        "Box closed the connection to MCP server \"issues-mcp\" before this request was answered",
+                        "{line}"
+                    );
+                }
             }
         }));
     }
