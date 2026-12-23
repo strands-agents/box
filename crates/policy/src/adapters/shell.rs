@@ -152,11 +152,8 @@ fn denied(decision: &Decision) -> io::Error {
 }
 
 /// The denial for a spawn, which names the program by the word the command used.
-fn denied_spawn(mut decision: Decision, program: &str) -> io::Error {
-    if let Decision::Deny { resource, .. } = &mut decision {
-        *resource = program.to_string();
-    }
-    denied(&decision)
+fn denied_spawn(decision: Decision, program: &str) -> io::Error {
+    denied(&decision.naming(program.to_string()))
 }
 
 /// The denial for a spawn that Box refuses before any policy decides it.
