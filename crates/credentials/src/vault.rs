@@ -666,10 +666,42 @@ impl Vault {
         }
     }
 
-    /// Scan for the fixed secret bound to this destination, if any.
+    /// Scan for every fixed secret this vault can send to the response's host, on any port or path.
+    ///
+    /// A server that received a secret on one route can echo it on another, so the scan follows the
+    /// host the response came from, not the binding of its own path and port.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        let (secret, inject) = self.response_secret(&res.destination)?;
-        Redactions::scan(&res, secret, inject)
+        Redactions::scan_all(&res, self.host_secrets(res.destination.host))
+    }
+
+    /// One scrubber per fixed secret this vault can send to `host`, on any port or path. A rotating
+    /// token is not included: only the request that carried it knows its value
+    /// ([`Self::attach_with_redactor`]).
+    pub fn host_redactors(&self, host: &str) -> Vec<ResponseRedactor> {
+        self.host_secrets(host)
+            .map(|(secret, inject)| ResponseRedactor::new(secret, inject))
+            .collect()
+    }
+
+    /// The fixed secrets of every binding whose host half names `host`, whatever its port or path.
+    fn host_secrets<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> impl Iterator<Item = (&'a Secret, &'a InjectMode)> + 'a {
+        let box_owned = self
+            .box_owned
+            .iter()
+            .filter(move |(pattern, _)| pattern.names_host(host))
+            .map(|(_, owner)| (&owner.secret, &owner.inject));
+        let opaque = self
+            .opaque
+            .iter()
+            .filter(move |(pattern, _)| pattern.names_host(host))
+            .filter_map(|(_, binding)| match &binding.secret {
+                BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
+                BoundSecret::Rotating(_) => None,
+            });
+        box_owned.chain(opaque)
     }
 
     /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.

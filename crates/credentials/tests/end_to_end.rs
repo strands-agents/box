@@ -919,6 +919,64 @@ fn a_leaked_secret_is_redacted_out_of_the_response() {
     clear_var("E2E_LEAKBACK_TOKEN");
 }
 
+/// A server can echo on any route of its host a secret it got on one, so the scan follows the host:
+/// another path, another port, and a sibling under a wildcard are all scanned, the apex and other
+/// hosts are not.
+#[test]
+fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
+    set_var("E2E_HOST_LEAK_PATH", "path_scoped_secret");
+    set_var("E2E_HOST_LEAK_WILD", "wildcard_scoped_secret");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a")
+            .route(RouteSpec::opaque(
+                DestinationPattern::parse("api.echo.example/v1/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_LEAK_PATH").unwrap(),
+                header("Bearer {}"),
+            ))
+            .route(RouteSpec::opaque(
+                DestinationPattern::parse("*.wild.example:8443").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_LEAK_WILD").unwrap(),
+                header("Bearer {}"),
+            )),
+    )
+    .unwrap();
+    let store = opened.into_vault();
+    let body = br#"{"a":"path_scoped_secret","b":"wildcard_scoped_secret"}"#;
+    let scan = |host, port, path| {
+        store
+            .redact_leaks(credentials::Inbound {
+                destination: dest(host, port, path),
+                headers: &[],
+                body,
+            })
+            .map(|redactions| String::from_utf8(redactions.body().unwrap().to_vec()).unwrap())
+    };
+
+    let scrubbed = r#"{"a":"[REDACTED]","b":"wildcard_scoped_secret"}"#;
+    for (port, path) in [
+        (443, "/v1/last"),
+        (443, "/headers"),
+        (8443, "/v1/last"),
+        (80, "/"),
+    ] {
+        assert_eq!(
+            scan("api.echo.example", port, path).as_deref(),
+            Some(scrubbed)
+        );
+    }
+    let scrubbed = r#"{"a":"path_scoped_secret","b":"[REDACTED]"}"#;
+    for host in ["api.wild.example", "sibling.wild.example"] {
+        assert_eq!(scan(host, 443, "/").as_deref(), Some(scrubbed), "{host}");
+    }
+    for host in ["echo.example", "wild.example", "api.other.example"] {
+        assert_eq!(scan(host, 443, "/"), None, "{host}");
+    }
+
+    clear_var("E2E_HOST_LEAK_PATH");
+    clear_var("E2E_HOST_LEAK_WILD");
+}
+
 /// A `cmd://` route is refused at open, naming the destination.
 ///
 /// Registering it was the fail-open: it loaded clean, nothing dispatched it, and the request went

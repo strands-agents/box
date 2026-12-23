@@ -1702,6 +1702,62 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
+/// A server can echo on any route of its host the secret it received on one. A request on another
+/// path or another port of a bound host attaches nothing, asks for an unencoded response, and its
+/// echo of the secret is redacted.
+#[test]
+fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
+    let host = "api.echo.test";
+    // Another path of the bound port, then another port of the bound host.
+    for (other_port, path) in [(false, "/last"), (true, "/v1/echo")] {
+        let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
+        let port = upstream.port();
+        let pattern = if other_port {
+            format!("{host}:{}", port.wrapping_add(1))
+        } else {
+            format!("{host}:{port}/v1/")
+        };
+        let pattern = DestinationPattern::parse(&pattern).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), "sk_live_REALSECRET");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", path, &[("Accept-Encoding", "gzip")], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        assert_eq!(seen.header("authorization"), None, "{path}");
+        assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+        assert!(
+            !response.contains("sk_live_REALSECRET") && response.contains("[REDACTED]"),
+            "the echo on another route must be redacted: {response:?}"
+        );
+    }
+}
+
+/// An encoded reply on another route of a bound host is refused, as on the bound route.
+#[test]
+fn a_gzip_echo_on_another_route_of_a_bound_host_is_refused() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, GZIP_ECHO_RESPONSE);
+    let port = upstream.port();
+    let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), "sk_live_REALSECRET");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/last", &[], b"");
+    let response = client.read_response();
+
+    assert!(
+        !response.starts_with("HTTP/1.1 200") && !response.contains("\u{1f}\u{8b}"),
+        "the encoded reply must be refused, not delivered: {response:?}"
+    );
+}
+
 /// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
 /// the text the second starts with.
 const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";

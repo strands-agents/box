@@ -9,7 +9,7 @@ use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
 /// The `accept-encoding` every credentialed request carries.
-const IDENTITY_ENCODING: &str = "identity";
+pub(super) const IDENTITY_ENCODING: &str = "identity";
 
 /// The credential-injection capability.
 pub struct CredentialCapability {
@@ -155,25 +155,34 @@ impl CredentialCapability {
         }
     }
 
-    /// The scrubber for the fixed secret this credential attaches for `target`, when it matches.
-    pub(super) fn response_redactor(&self, target: &Target) -> Option<ResponseRedactor> {
-        let destination = target.as_destination();
-        if !self.pattern.matches(&destination) {
-            return None;
-        }
-        self.store.response_redactor(destination)
+    /// Whether this credential can send a secret to `host` on some port and path.
+    pub(super) fn names_host(&self, host: &str) -> bool {
+        self.pattern.names_host(host)
     }
 
-    /// The body scrub of `res`, the response to a request for `target`, rewritten in place, or why
-    /// it must not reach the workload. The set masks headers across all its credentials at once.
+    /// Whether `other` resolves against the same vault, so its secrets are already scanned for.
+    pub(super) fn shares_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
+    /// One scrubber per fixed secret this credential can send to `host`, on any port or path.
+    pub(super) fn host_redactors(&self, host: &str) -> Vec<ResponseRedactor> {
+        if !self.names_host(host) {
+            return Vec::new();
+        }
+        self.store.host_redactors(host)
+    }
+
+    /// The body scrub of `res`, the response from `target`'s host, rewritten in place, or why it
+    /// must not reach the workload. The set masks headers across all its credentials at once.
     pub(super) fn on_response(
         &self,
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        // Off-route → no scrub, so another destination's credential under a shared store cannot
-        // rewrite the governing one's response.
-        if !self.pattern.matches(&target.as_destination()) {
+        // A credential that never reaches this host has nothing to scan for. One that does scans
+        // every route of the host, because a server can echo on one route a secret it got on another.
+        if !self.names_host(&target.host) {
             return Ok(());
         }
         if !res.body.is_empty()
@@ -184,8 +193,8 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
-        // The request's destination resolves the same binding whose secret to scan for. Headers are
-        // the set's to mask, so none are copied here.
+        // The vault scans for every fixed secret it can send to this host. Headers are the set's to
+        // mask, so none are copied here.
         let inbound = Inbound {
             destination: target.as_destination(),
             headers: &[],
@@ -672,29 +681,27 @@ pub(super) mod tests {
         );
     }
 
-    /// A matching credential hands the set a scrubber for its secret; an off-route one hands none.
+    /// A credential hands the set a scrubber for its secret on every port and path of its host; a
+    /// credential for another host hands none.
     #[test]
-    fn a_matching_credential_gives_a_header_scrubber() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
+    fn a_credential_gives_a_header_scrubber_for_its_host() {
+        let (capability, _) = header_capability("api.github.com/v1/", "real-secret");
 
-        let redactor = capability
-            .response_redactor(&Target::new("api.github.com", 443))
-            .expect("the route has a fixed secret");
-
-        assert_eq!(
-            redactor.redact_header("echo real-secret").as_deref(),
-            Some("echo [REDACTED]")
-        );
-        // The vault holds a secret for the target, but the capability's own pattern does not match.
+        for host in ["api.github.com", "API.GitHub.com"] {
+            let redactors = capability.host_redactors(host);
+            assert_eq!(redactors.len(), 1, "{host}");
+            assert_eq!(
+                redactors[0].redact_header("echo real-secret").as_deref(),
+                Some("echo [REDACTED]")
+            );
+        }
+        // The vault holds a secret for the host, but the capability's own pattern never reaches it.
         let narrower = CredentialCapability::new(
             DestinationPattern::parse("api.stripe.com").unwrap(),
             Arc::clone(&capability.store),
         );
-        assert!(
-            narrower
-                .response_redactor(&Target::new("api.github.com", 443))
-                .is_none()
-        );
+        assert!(narrower.host_redactors("api.github.com").is_empty());
+        assert!(capability.host_redactors("github.com").is_empty());
     }
 
     /// A clean response is left alone.

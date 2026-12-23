@@ -127,6 +127,13 @@ A capability returns either its mutations — empty when it does not apply to th
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
+The response leg follows the host, not the route. A server can echo on one route a secret it
+received on another, so every response from a host is scanned for each fixed secret a capability
+can send to that host, on any port or path, and each request to that host asks for
+`accept-encoding: identity`. An encoded response from such a host is refused, as on the bound
+route. A rotating token, and the credentials a signed request carried, are scanned for only in the
+response to the request that carried them.
+
 The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
 signed AWS request carried, with the request through response delivery. The separate
 `apply_to_request` and `apply_to_response` calls cannot carry that state.
@@ -157,9 +164,9 @@ enter `ResponseRelease` before workload delivery.
 A capability governs the requests its `credentials::DestinationPattern` matches.
 This crate adds no matcher of its own: `Target::as_destination()` borrows a
 `Target` as a `credentials::Destination` (`host`, `port`, `path`), and a
-capability whose pattern does not match returns no mutations on either leg. On
-the response leg the caller passes the request's target to `apply_to_response`,
-because a response has no target of its own.
+capability whose pattern does not match returns no request mutations. On the
+response leg the caller passes the request's target to `apply_to_response`, because
+a response has no target of its own; the scrub follows that target's host.
 
 `DestinationPattern::parse` reads `host[:port][/path]`:
 

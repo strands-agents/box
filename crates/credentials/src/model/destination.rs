@@ -244,8 +244,15 @@ impl DestinationPattern {
     /// Host+port match: suffix-or-exact with a label-boundary check, and an **exact** port
     /// (an unset pattern port infers the standard web ports 443/80). Hosts are case-insensitive.
     pub(crate) fn host_matches(&self, host: &str, port: u16) -> bool {
+        self.names_host(host) && self.port_matches(port)
+    }
+
+    /// Whether this pattern's host half matches `host` on some port and path, so a request this
+    /// pattern binds can reach that server. Case-insensitive, with the same label-boundary check as
+    /// [`matches`](Self::matches).
+    pub fn names_host(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
-        let host_ok = match &self.host {
+        match &self.host {
             HostPattern::Any => true,
             HostPattern::Exact(h) => *h == host,
             // `host` must be strictly longer than `.suffix`, so the leading dot guarantees a real
@@ -253,8 +260,7 @@ impl DestinationPattern {
             HostPattern::Suffix(suffix) => {
                 host.len() > suffix.len() && host.ends_with(suffix.as_str())
             }
-        };
-        host_ok && self.port_matches(port)
+        }
     }
 
     /// Exact port comparison; an unset pattern port matches only the standard web defaults.

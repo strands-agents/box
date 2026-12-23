@@ -69,13 +69,14 @@ signed route the call is accepted and changes nothing, because there is no injec
 |---|---|
 | `attach_with_redactor(req)` | The request edits and the optional response scrubber for this exchange. Returns `Ok(None)` if no route matches. |
 | `attach_for(req)` | The request edits alone. Refuses routes with rotating tokens. |
-| `redact_leaks(res)` | Edits for echoes of a fixed secret in a complete response. |
+| `redact_leaks(res)` | Edits for echoes, in a complete response, of each fixed secret a route can send to the response's host on any port or path. |
+| `host_redactors(host)` | One owned scrubber per fixed secret a route can send to `host` on any port or path, for a streamed response. |
 | `response_redactor(destination)` | An owned scrubber for a fixed secret in a streamed response. |
 
 Use `attach_with_redactor` for expiring tokens and for signed AWS routes. Keep the returned
 scrubber with the request until its response completes. Looking up the destination again cannot
-identify which token an earlier request sent, or which credentials signed it. Neither
-destination-based response method handles rotating tokens or signed routes.
+identify which token an earlier request sent, or which credentials signed it. No destination- or
+host-based response method handles rotating tokens or signed routes.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
 `[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`

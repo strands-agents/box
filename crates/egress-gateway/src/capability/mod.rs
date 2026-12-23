@@ -50,6 +50,18 @@ impl ExchangeResponse {
         }
     }
 
+    /// Add the scrubbers for the secrets the set can send to the request's host, skipping one the
+    /// matched route already scans for.
+    #[cfg(feature = "tls-intercept")]
+    fn extend_for_host(&mut self, redactors: Vec<ResponseRedactor>) {
+        for redactor in redactors {
+            let scanned = matches!(self, Self::Matched(kept) if kept.iter().any(|kept| kept.scans_like(&redactor)));
+            if !scanned {
+                self.capture(Some(redactor));
+            }
+        }
+    }
+
     /// Add the response checks of a request edit made after the request leg, such as the backend
     /// signature of a re-route.
     #[cfg(feature = "tls-intercept")]
@@ -174,17 +186,61 @@ impl CapabilitySet {
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<(), String> {
-        self.apply_request_edits(req, RequestMode::Unpaired)
-            .map(|_| ())
+        self.apply_request_edits(req, RequestMode::Unpaired)?;
+        self.force_identity_for_host(req);
+        Ok(())
     }
 
-    /// Apply the request edits and retain the response checks from the matched capabilities.
+    /// Apply the request edits and retain the response checks from the matched capabilities, plus
+    /// a scrubber for every fixed secret the set can send to the request's host.
     #[cfg(feature = "tls-intercept")]
     pub(crate) fn apply_exchange_request(
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<ExchangeResponse, String> {
-        self.apply_request_edits(req, RequestMode::Paired)
+        let mut response = self.apply_request_edits(req, RequestMode::Paired)?;
+        let host_redactors = self.host_redactors(&req.target.host);
+        if !host_redactors.is_empty() {
+            req.headers
+                .set("accept-encoding", credential::IDENTITY_ENCODING);
+            response.extend_for_host(host_redactors);
+        }
+        Ok(response)
+    }
+
+    /// One scrubber per fixed secret any credential of the set can send to `host`, on any port or
+    /// path. A server that received a secret on one route can echo it on another, so the response
+    /// of every route of that host is scanned for it, whichever route the request matched.
+    fn host_redactors(&self, host: &str) -> Vec<ResponseRedactor> {
+        let host = normalize_host(host);
+        let mut redactors = Vec::new();
+        for credential in self.reaching(&host) {
+            redactors.extend(credential.host_redactors(&host));
+        }
+        redactors
+    }
+
+    /// The credentials that can send a secret to `host`, one per vault, so a vault registered on
+    /// several patterns is scanned for once.
+    fn reaching(&self, host: &str) -> Vec<&CredentialCapability> {
+        let mut reaching: Vec<&CredentialCapability> = Vec::new();
+        for credential in &self.credentials {
+            if credential.names_host(host)
+                && !reaching.iter().any(|seen| seen.shares_store(credential))
+            {
+                reaching.push(credential);
+            }
+        }
+        reaching
+    }
+
+    /// Ask `req`'s host for an unencoded response when the set holds a secret for that host, so
+    /// the scrub can read the response on any route.
+    fn force_identity_for_host(&self, req: &mut InterceptedRequest) {
+        if !self.reaching(&normalize_host(&req.target.host)).is_empty() {
+            req.headers
+                .set("accept-encoding", credential::IDENTITY_ENCODING);
+        }
     }
 
     fn apply_request_edits(
@@ -311,15 +367,15 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        let matching = self.matching(&target.as_destination());
-        let redactors: Vec<ResponseRedactor> = matching
-            .iter()
-            .filter_map(|credential| credential.response_redactor(target))
-            .collect();
+        // Every route of the host is scanned for every secret the set can send there.
+        let mut host = target.clone();
+        host.host = normalize_host(&target.host);
+        let reaching = self.reaching(&host.host);
+        let redactors = self.host_redactors(&host.host);
         let edits = header_edits(&redactors, &res.headers);
-        let outcomes = matching
+        let outcomes = reaching
             .into_iter()
-            .map(|credential| credential.on_response(res, target).map(|()| Vec::new()))
+            .map(|credential| credential.on_response(res, &host).map(|()| Vec::new()))
             .chain(std::iter::once(Ok(edits)))
             .collect::<Vec<_>>();
         // Response edits only touch headers, so a throwaway target absorbs path and query edits.
@@ -609,6 +665,128 @@ mod tests {
 
         assert_eq!(res.headers.get("x-echo"), Some("[REDACTED]"));
         assert_eq!(res.body, b"[REDACTED]");
+    }
+
+    /// A server can echo on any route of its host a secret it got on one, so a response from
+    /// another path, another port, or another spelling of the host is scrubbed too.
+    #[test]
+    fn every_route_of_a_bound_host_is_scrubbed() {
+        let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
+        let set = CapabilitySet::new(vec![capability]);
+        for (host, port, path) in [
+            ("api.echo.example", 443, "/v1/last"),
+            ("api.echo.example", 443, "/headers"),
+            ("api.echo.example", 8443, "/v1/last"),
+            ("api.echo.example", 80, "/last"),
+            ("API.Echo.Example.", 443, "/headers"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append("X-Last-Authorization", "Bearer real-secret");
+            let mut res = InterceptedResponse::http(200, headers, b"Bearer real-secret".to_vec());
+            let mut target = Target::new(host, port);
+            target.path = path.to_string();
+
+            set.apply_to_response(&mut res, &target).unwrap();
+
+            assert_eq!(
+                res.headers.get("x-last-authorization"),
+                Some("Bearer [REDACTED]"),
+                "{host}:{port}{path}"
+            );
+            assert_eq!(res.body, b"Bearer [REDACTED]", "{host}:{port}{path}");
+        }
+    }
+
+    /// A response from a host no credential reaches is left alone, and its request keeps its own
+    /// `accept-encoding`.
+    #[test]
+    fn a_host_no_credential_reaches_is_not_scrubbed() {
+        let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
+        let set = CapabilitySet::new(vec![capability]);
+        for host in ["echo.example", "other.example", "api.echo.example.evil"] {
+            let mut res = InterceptedResponse::http(200, HeaderMap::new(), b"real-secret".to_vec());
+            set.apply_to_response(&mut res, &Target::new(host, 443))
+                .unwrap();
+            assert_eq!(res.body, b"real-secret", "{host}");
+
+            let mut headers = HeaderMap::new();
+            headers.append("Accept-Encoding", "gzip");
+            let mut req = request(host, headers);
+            set.apply_to_request(&mut req).unwrap();
+            assert_eq!(req.headers.get("accept-encoding"), Some("gzip"), "{host}");
+        }
+    }
+
+    /// A request to a bound host on a route no binding matches asks for an unencoded response, so
+    /// the scrub can read it.
+    #[test]
+    fn a_request_to_another_route_of_a_bound_host_asks_for_identity() {
+        let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
+        let set = CapabilitySet::new(vec![capability]);
+        let mut headers = HeaderMap::new();
+        headers.append("Accept-Encoding", "gzip, br");
+        let mut req = request("api.echo.example", headers);
+        req.target.path = "/headers".to_string();
+
+        set.apply_to_request(&mut req).unwrap();
+
+        assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
+        assert_eq!(req.headers.iter().count(), 1, "nothing else is attached");
+    }
+
+    /// A wildcard binding can send its secret to every subdomain, so each one's response is
+    /// scrubbed. The apex is not under the wildcard and is left alone.
+    #[test]
+    fn every_host_under_a_wildcard_binding_is_scrubbed() {
+        let (capability, _) = header_capability("*.echo.example/v1/", "real-secret");
+        let set = CapabilitySet::new(vec![capability]);
+        for (host, scrubbed) in [
+            ("api.echo.example", true),
+            ("sibling.echo.example", true),
+            ("echo.example", false),
+        ] {
+            let mut res = InterceptedResponse::http(200, HeaderMap::new(), b"real-secret".to_vec());
+            set.apply_to_response(&mut res, &Target::new(host, 8443))
+                .unwrap();
+            assert_eq!(res.body == b"[REDACTED]", scrubbed, "{host}");
+        }
+    }
+
+    /// Two routes of one host with different secrets: the response to a request on one route is
+    /// scrubbed of the other route's secret too.
+    #[test]
+    fn a_response_on_one_route_is_scrubbed_of_another_routes_secret() {
+        let (first, _) = header_capability("api.echo.example/v1/", "first-secret");
+        let (second, _) = header_capability("api.echo.example/v2/", "second-secret");
+        let set = CapabilitySet::new(vec![first, second]);
+        let mut target = Target::new("api.echo.example", 443);
+        target.path = "/v1/last".to_string();
+        let mut res = InterceptedResponse::http(
+            200,
+            HeaderMap::new(),
+            b"first-secret second-secret".to_vec(),
+        );
+
+        set.apply_to_response(&mut res, &target).unwrap();
+
+        assert_eq!(res.body, b"[REDACTED] [REDACTED]");
+    }
+
+    /// The response from another route of a bound host is refused when it arrives encoded, as on
+    /// the bound route, rather than delivered unscanned.
+    #[test]
+    fn an_encoded_response_from_another_route_of_a_bound_host_is_refused() {
+        let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
+        let set = CapabilitySet::new(vec![capability]);
+        let mut headers = HeaderMap::new();
+        headers.append("Content-Encoding", "gzip");
+        let mut res = InterceptedResponse::http(200, headers, vec![0x1f, 0x8b]);
+        let mut target = Target::new("api.echo.example", 8443);
+        target.path = "/headers".to_string();
+
+        let refusal = set.apply_to_response(&mut res, &target).unwrap_err();
+
+        assert!(refusal.contains("Content-Encoding gzip"), "{refusal}");
     }
 
     /// Two controls in one set that both attach to a request refuse it as a collision, so neither
@@ -940,6 +1118,94 @@ mod tests {
             assert_eq!(controls.redactors.len(), 1);
             assert!(controls.requires_empty_body);
             assert_eq!(headers, baseline.headers);
+        }
+
+        /// The exchange of a request on another path or port of a bound host scrubs the secret
+        /// from the response headers and body, asks for an unencoded response, and refuses an
+        /// encoded one.
+        #[test]
+        fn an_exchange_on_another_route_of_a_bound_host_is_scrubbed() {
+            let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
+            let set = CapabilitySet::new(vec![capability]);
+            for (port, path) in [(443, "/headers"), (8443, "/v1/last"), (80, "/last")] {
+                let mut outbound = HeaderMap::new();
+                outbound.append("Accept-Encoding", "gzip");
+                let mut req = request("api.echo.example", outbound);
+                req.target.port = port;
+                req.target.path = path.to_string();
+                let response = set.apply_exchange_request(&mut req).unwrap();
+                assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
+                assert!(req.headers.get("authorization").is_none());
+
+                let mut headers = HeaderMap::new();
+                headers.append("X-Last-Authorization", "Bearer real-secret");
+                let controls = response.controls(200, &mut headers).unwrap();
+                assert_eq!(
+                    headers.get("x-last-authorization"),
+                    Some("Bearer [REDACTED]")
+                );
+                assert!(!controls.requires_empty_body);
+                assert_eq!(controls.redactors.len(), 1);
+                // Split across chunks, the echo is still found.
+                let mut body = Vec::new();
+                for mut redactor in controls.redactors {
+                    body = redactor.push(b"{\"last\":\"Bearer real-");
+                    body.extend(redactor.push(b"secret\"}"));
+                    body.extend(redactor.finish());
+                }
+                assert_eq!(body, b"{\"last\":\"Bearer [REDACTED]\"}", "{port}{path}");
+
+                let mut req = request("api.echo.example", HeaderMap::new());
+                req.target.port = port;
+                req.target.path = path.to_string();
+                let mut encoded = HeaderMap::new();
+                encoded.append("Content-Encoding", "gzip");
+                let controls = set
+                    .apply_exchange_request(&mut req)
+                    .unwrap()
+                    .controls(200, &mut encoded)
+                    .unwrap();
+                assert!(controls.requires_empty_body, "{port}{path}");
+            }
+        }
+
+        /// The bound route's exchange scans for its secret once, not again for the host.
+        #[test]
+        fn the_bound_route_scans_for_its_secret_once() {
+            let (capability, phantom) = header_capability("api.echo.example/v1/", "real-secret");
+            let (other, _) = header_capability("api.echo.example/v2/", "other-secret");
+            let set = CapabilitySet::new(vec![capability, other]);
+            let mut outbound = HeaderMap::new();
+            outbound.append("Authorization", format!("Bearer {phantom}"));
+            let mut req = request("api.echo.example", outbound);
+            req.target.path = "/v1/chat".to_string();
+            let controls = set
+                .apply_exchange_request(&mut req)
+                .unwrap()
+                .controls(200, &mut HeaderMap::new())
+                .unwrap();
+            assert_eq!(req.headers.get("authorization"), Some("Bearer real-secret"));
+            assert_eq!(
+                controls.redactors.len(),
+                2,
+                "its own secret and the other route's"
+            );
+        }
+
+        /// One vault registered on two patterns of one host is scanned for once.
+        #[test]
+        fn a_vault_on_two_patterns_of_one_host_is_scanned_once() {
+            let (credentials, _) =
+                shared_vault(&["api.echo.example/v1/", "api.echo.example:8443"], "real");
+            let set = CapabilitySet::new(credentials);
+            let mut req = request("api.echo.example", HeaderMap::new());
+            req.target.path = "/headers".to_string();
+            let controls = set
+                .apply_exchange_request(&mut req)
+                .unwrap()
+                .controls(200, &mut HeaderMap::new())
+                .unwrap();
+            assert_eq!(controls.redactors.len(), 1);
         }
 
         #[test]
