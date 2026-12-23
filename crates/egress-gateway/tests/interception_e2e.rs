@@ -1329,6 +1329,31 @@ const PARTIAL_BY_CONTENT_RANGE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-range: byte
 /// A partial reply marked by its `multipart/byteranges` media type alone.
 const PARTIAL_BY_MEDIA_TYPE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: Multipart/Byteranges; boundary=part\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
 
+/// A partial reply whose `Content-Range` names bytes in another letter case, with `=` after it.
+const PARTIAL_BY_CONTENT_RANGE_OTHER_CASE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Range: BYTES=0-18/39\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply that says so by status, with an empty `Content-Range`.
+const PARTIAL_BY_STATUS_EMPTY_CONTENT_RANGE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: \r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A whole listing of rows, `200` with a `Content-Range` that has no unit, as a server that
+/// pages by rows sends on every read. The body returns [`WHOLE_VALUE`].
+const ROWS_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRange-Unit: items\r\nContent-Range: 0-14/*\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// [`ROWS_RESPONSE`] as the gateway delivers it, with the copy replaced.
+const ROWS_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nRange-Unit: items\r\nContent-Range: 0-14/*\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// A page of rows with a known total: `206` with a `Content-Range` that has no unit.
+const ROWS_PAGE_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/json\r\nContent-Range: 0-24/3573458\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// [`ROWS_PAGE_RESPONSE`] as the gateway delivers it, with the copy replaced.
+const ROWS_PAGE_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Range: 0-24/3573458\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// A page of rows whose `Content-Range` unit is the name of the listing.
+const NAMED_ROWS_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/json\r\nContent-Range: posts 0-24/319\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// [`NAMED_ROWS_RESPONSE`] as the gateway delivers it, with the copy replaced.
+const NAMED_ROWS_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Range: posts 0-24/319\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
 /// What the workload receives when the gateway refuses a partial reply.
 const PARTIAL_REPLY_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 34\r\n\r\nresponse blocked by egress control";
 
@@ -1964,6 +1989,14 @@ fn a_partial_reply_on_a_credential_route_is_refused() {
     for (marked, reply) in [
         ("status", PARTIAL_BY_STATUS),
         ("content-range", PARTIAL_BY_CONTENT_RANGE),
+        (
+            "content-range in another case",
+            PARTIAL_BY_CONTENT_RANGE_OTHER_CASE,
+        ),
+        (
+            "status and an empty content-range",
+            PARTIAL_BY_STATUS_EMPTY_CONTENT_RANGE,
+        ),
         ("media type", PARTIAL_BY_MEDIA_TYPE),
         ("status and content-range", PARTIAL_RESPONSE),
     ] {
@@ -1995,6 +2028,47 @@ fn a_partial_reply_on_a_credential_route_is_refused() {
     }
 }
 
+/// A reply whose `Content-Range` counts rows, with no unit or with a unit other than bytes, is a
+/// whole body: it is delivered on a credential route, scanned as one, with status `200` or
+/// `206`. A `Range` on the request is still removed, and `Range-Unit` stays.
+#[test]
+fn a_reply_whose_range_counts_rows_is_delivered_on_a_credential_route() {
+    let host = "api.echo.test";
+    for (reply, delivered) in [
+        (ROWS_RESPONSE, ROWS_DELIVERED),
+        (ROWS_PAGE_RESPONSE, ROWS_PAGE_DELIVERED),
+        (NAMED_ROWS_RESPONSE, NAMED_ROWS_DELIVERED),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for with_range in [true, false] {
+            let authorization = format!("Bearer {phantom}");
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if with_range {
+                headers.push(("Range-Unit", "items"));
+                headers.push(("Range", "0-24"));
+            }
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request("GET", "/rows?limit=25", &headers, b"");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            for field in RANGE_FIELDS {
+                assert_eq!(seen.header(field), None, "{field}");
+            }
+            assert_eq!(
+                seen.header("range-unit").as_deref(),
+                with_range.then_some("items")
+            );
+            assert_eq!(response, delivered, "with a range field: {with_range}");
+        }
+    }
+}
+
 /// The response check a library caller runs without the gateway refuses a partial reply on a
 /// credential route, and passes one on a signed route.
 #[test]
@@ -2012,7 +2086,7 @@ fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route()
         set.apply_to_response(&mut reply, &Target::new(host, 443))
             .unwrap_err(),
         "credential denied: the response to a request sent without its range fields is partial \
-         (status 206); it is refused rather than delivered in part"
+         (status 206 with no Content-Range field); it is refused rather than delivered in part"
     );
 
     let signed_host = "s3.us-west-2.amazonaws.com";

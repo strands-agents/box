@@ -3,7 +3,7 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A response is scanned as one body, so a request whose response is scanned leaves without its range fields, and a partial response to it is refused; a request that only a signer edits keeps its fields and its partial response, because the signature covers them | `credential::whole_response_edits` removes the fields before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a partial response; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
+//! | A response is scanned as one body, so a request whose response is scanned leaves without its range fields, and a partial response to it is refused; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
 
 mod credential;
 mod host;
@@ -985,12 +985,17 @@ mod tests {
             let set = CapabilitySet::new(vec![capability]);
             for with_range in [true, false] {
                 for (status, name, value, what) in [
-                    (206, "X-Other", "1", "status 206"),
+                    (
+                        206,
+                        "X-Other",
+                        "1",
+                        "status 206 with no Content-Range field",
+                    ),
                     (
                         200,
                         "Content-Range",
                         "bytes 0-9/40",
-                        "a Content-Range field",
+                        "a Content-Range field in bytes",
                     ),
                     (
                         200,
@@ -1016,12 +1021,33 @@ mod tests {
                         "with a range field: {with_range}"
                     );
                 }
-                // A whole response is delivered.
-                let mut headers = HeaderMap::new();
-                headers.append("Authorization", format!("Bearer {phantom}"));
-                let mut req = request("api.example.com", headers);
-                let response = set.apply_exchange_request(&mut req).unwrap();
-                assert!(response.controls(200, &mut HeaderMap::new()).is_ok());
+                // A whole response is delivered, and so is one whose range counts rows.
+                for (status, content_range) in [
+                    (200, None),
+                    (200, Some("0-14/*")),
+                    (206, Some("0-24/3573458")),
+                    (206, Some("posts 0-24/319")),
+                ] {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Authorization", format!("Bearer {phantom}"));
+                    if with_range {
+                        headers.append("Range", "0-24");
+                        headers.append("Range-Unit", "items");
+                    }
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None);
+                    assert_eq!(req.headers.get("range-unit"), with_range.then_some("items"));
+
+                    let mut reply = HeaderMap::new();
+                    if let Some(value) = content_range {
+                        reply.append("Content-Range", value);
+                    }
+                    assert!(
+                        response.controls(status, &mut reply).is_ok(),
+                        "{status} {content_range:?}"
+                    );
+                }
             }
         }
 

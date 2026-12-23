@@ -23,27 +23,47 @@ pub(super) fn whole_response_edits() -> impl Iterator<Item = Mutation> {
     })
 }
 
-/// What marks a response with `status` and `headers` as part of a larger one, the response half of
-/// the whole-response rule: a `206` status, a `Content-Range` field, or a `multipart/byteranges`
-/// media type.
+/// Whether a `Content-Range` value gives its range in bytes. The unit is the letters the value
+/// starts with, so `bytes 0-9/40`, `BYTES\t0-9/40` and `bytes=0-9/40` are in bytes, and
+/// `items 0-9/40` and a bare `0-9/40` are not.
+fn in_bytes(content_range: &str) -> bool {
+    let value = content_range.trim_start();
+    let unit = value
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .map_or(value, |end| &value[..end]);
+    unit.eq_ignore_ascii_case("bytes")
+}
+
+/// What marks a response with `status` and `headers` as a range of bytes of a larger body, the
+/// response half of the whole-response rule: a `Content-Range` field in bytes, a
+/// `multipart/byteranges` media type, or a `206` status with no `Content-Range` field to say in
+/// which unit. A `Content-Range` in another unit, or with none, counts whole items (rows of a
+/// listing), so the body is all of what the server chose to send and is scanned as one.
 pub(super) fn partial_response(
     status: u16,
     headers: &crate::boundary::HeaderMap,
 ) -> Option<&'static str> {
-    if status == 206 {
-        return Some("status 206");
+    let content_ranges = || {
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+            .map(|(_, value)| value)
+    };
+    if content_ranges().any(in_bytes) {
+        return Some("a Content-Range field in bytes");
     }
-    if headers.contains("content-range") {
-        return Some("a Content-Range field");
-    }
-    headers
+    if headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .any(|(_, value)| {
             let media_type = value.split(';').next().unwrap_or(value).trim();
             media_type.eq_ignore_ascii_case("multipart/byteranges")
         })
-        .then_some("a multipart/byteranges body")
+    {
+        return Some("a multipart/byteranges body");
+    }
+    (status == 206 && content_ranges().all(|value| value.trim().is_empty()))
+        .then_some("status 206 with no Content-Range field")
 }
 
 /// Why a partial response to a request that left without its range fields is not delivered.
@@ -137,8 +157,9 @@ impl CredentialCapability {
 
     /// Convert the vault attachment into staged request edits.
     fn edits_for(&self, outbound: Outbound<'_>, mode: RequestMode) -> Result<RequestEdits, String> {
-        // A signed request is signed over its headers as they arrive, so removing one afterwards
-        // would void the signature. See `whole_response_edits` for the rule.
+        // A request that only a signer edits keeps its range fields, so a ranged read on a signed
+        // route still works. The signature is made over the headers as they arrive here, so the
+        // fields are not removed after it. See `whole_response_edits` for the rule.
         let signs = self.store.signs(&outbound.destination);
         let attachment = match mode {
             RequestMode::Unpaired => self
@@ -236,7 +257,8 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
-        // A request on this route left without its range fields, unless it was signed.
+        // A request on this route left without its range fields, unless it was signed. A signed
+        // route's response is scanned below in the parts the server sends.
         if !self.store.signs(&target.as_destination())
             && let Some(what) = partial_response(res.status, &res.headers)
         {
@@ -714,6 +736,30 @@ pub(super) mod tests {
         );
     }
 
+    /// A `Range` in a unit other than bytes is removed like any other, and `Range-Unit`, which
+    /// asks for nothing alone, stays.
+    #[test]
+    fn a_range_in_another_unit_is_removed_from_a_request_on_a_credential_route() {
+        let (capability, phantom) = header_capability("api.github.com", "fake-value-0001");
+        for value in ["0-24", "items=0-24", "posts=0-24"] {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            headers.append("Range", value);
+            headers.append("Range-Unit", "items");
+            let req = request("api.github.com", headers);
+            assert_eq!(
+                edited_headers(&capability, &req),
+                [
+                    ("accept-encoding", "identity"),
+                    ("authorization", "Bearer fake-value-0001"),
+                    ("range-unit", "items"),
+                ]
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+                "{value}"
+            );
+        }
+    }
+
     /// A request off the route keeps its range fields.
     #[test]
     fn a_request_off_the_route_keeps_its_range_fields() {
@@ -737,59 +783,112 @@ pub(super) mod tests {
         headers
     }
 
-    /// Each mark of a partial response is recognised alone: the status, the field, and the media
-    /// type, in any letter case, with parameters, and on a repeated header.
+    /// The table of cases for [`partial_response`]: a response is partial when a `Content-Range`
+    /// field gives a range in bytes, when its media type is `multipart/byteranges`, or when its
+    /// status is `206` and no `Content-Range` field says in which unit.
     #[test]
-    fn each_mark_of_a_partial_response_is_recognised_alone() {
-        assert_eq!(partial_response(206, &HeaderMap::new()), Some("status 206"));
-        for name in ["Content-Range", "content-range", "CONTENT-RANGE"] {
-            assert_eq!(
-                partial_response(200, &headers_of(&[(name, "bytes 0-9/40")])),
-                Some("a Content-Range field"),
-                "{name}"
-            );
-        }
-        // A 416 that says how long the resource is carries the field too.
-        assert_eq!(
-            partial_response(416, &headers_of(&[("Content-Range", "bytes */40")])),
-            Some("a Content-Range field")
+    fn a_response_is_partial_only_when_it_is_a_range_of_bytes() {
+        const BYTES: Option<&str> = Some("a Content-Range field in bytes");
+        const MULTIPART: Option<&str> = Some("a multipart/byteranges body");
+        const UNMARKED: Option<&str> = Some("status 206 with no Content-Range field");
+        type Case = (
+            u16,
+            &'static [(&'static str, &'static str)],
+            Option<&'static str>,
         );
-        for value in [
-            "multipart/byteranges",
-            "Multipart/ByteRanges; boundary=part",
-            " multipart/byteranges ;boundary=part",
-        ] {
-            assert_eq!(
-                partial_response(200, &headers_of(&[("Content-Type", value)])),
-                Some("a multipart/byteranges body"),
-                "{value}"
-            );
-        }
-        assert_eq!(
-            partial_response(
+        let cases: &[Case] = &[
+            // The unit `bytes`, in any letter case and with any separator after it.
+            (200, &[("Content-Range", "bytes 0-9/40")], BYTES),
+            (206, &[("Content-Range", "bytes 0-9/40")], BYTES),
+            (200, &[("content-range", "bytes 0-9/*")], BYTES),
+            (200, &[("CONTENT-RANGE", "BYTES 0-9/40")], BYTES),
+            (200, &[("Content-Range", "Bytes  0-9/40")], BYTES),
+            (200, &[("Content-Range", " bytes 0-9/40")], BYTES),
+            (200, &[("Content-Range", "bytes\t0-9/40")], BYTES),
+            (200, &[("Content-Range", "bytes=0-9/40")], BYTES),
+            (200, &[("Content-Range", "bytes0-9/40")], BYTES),
+            (200, &[("Content-Range", "bytes")], BYTES),
+            // A 416 that says how long the resource is.
+            (416, &[("Content-Range", "bytes */40")], BYTES),
+            // One field in bytes beside one that is not.
+            (
+                206,
+                &[
+                    ("Content-Range", "items 0-9/40"),
+                    ("content-range", "bytes 0-9/40"),
+                ],
+                BYTES,
+            ),
+            // The media type, in any letter case, with parameters, and on a repeated header.
+            (200, &[("Content-Type", "multipart/byteranges")], MULTIPART),
+            (
                 200,
-                &headers_of(&[
+                &[("Content-Type", "Multipart/ByteRanges; boundary=part")],
+                MULTIPART,
+            ),
+            (
+                206,
+                &[("Content-Type", " multipart/byteranges ;boundary=part")],
+                MULTIPART,
+            ),
+            (
+                200,
+                &[
                     ("Content-Type", "text/plain"),
                     ("content-type", "multipart/byteranges; boundary=part"),
-                ])
+                ],
+                MULTIPART,
             ),
-            Some("a multipart/byteranges body")
-        );
-    }
-
-    /// A whole response is not taken for a partial one.
-    #[test]
-    fn a_whole_response_is_not_partial() {
-        for headers in [
-            headers_of(&[]),
-            headers_of(&[("Accept-Ranges", "bytes")]),
-            headers_of(&[("Content-Type", "multipart/form-data; boundary=part")]),
-            headers_of(&[("Content-Type", "text/plain; note=multipart/byteranges")]),
-            headers_of(&[("X-Note", "multipart/byteranges")]),
-        ] {
-            for status in [200, 204, 304, 416] {
-                assert_eq!(partial_response(status, &headers), None, "{status}");
-            }
+            (
+                206,
+                &[
+                    ("Content-Range", "items 0-9/40"),
+                    ("Content-Type", "multipart/byteranges; boundary=part"),
+                ],
+                MULTIPART,
+            ),
+            // A 206 that names no unit at all.
+            (206, &[], UNMARKED),
+            (206, &[("Accept-Ranges", "bytes")], UNMARKED),
+            (206, &[("Content-Range", "")], UNMARKED),
+            (206, &[("Content-Range", "  ")], UNMARKED),
+            // A range counted in another unit is a whole body of that many items.
+            (200, &[("Content-Range", "items 0-24/319")], None),
+            (206, &[("Content-Range", "items 0-24/319")], None),
+            (206, &[("Content-Range", "posts 0-24/319")], None),
+            (200, &[("Content-Range", "posts 0-24/319")], None),
+            (206, &[("Content-Range", "bytesets 0-24/319")], None),
+            // A range with no unit, as some servers that page by rows send it.
+            (200, &[("Content-Range", "0-14/*")], None),
+            (206, &[("Content-Range", "0-24/3573458")], None),
+            (200, &[("Content-Range", "*/0")], None),
+            (206, &[("content-range", "0-24/3573458")], None),
+            // A whole response.
+            (200, &[], None),
+            (204, &[], None),
+            (304, &[], None),
+            (416, &[], None),
+            (200, &[("Accept-Ranges", "bytes")], None),
+            (200, &[("Range-Unit", "bytes")], None),
+            (
+                200,
+                &[("Content-Type", "multipart/form-data; boundary=part")],
+                None,
+            ),
+            (
+                200,
+                &[("Content-Type", "text/plain; note=multipart/byteranges")],
+                None,
+            ),
+            (200, &[("X-Note", "multipart/byteranges")], None),
+            (200, &[("X-Note", "bytes 0-9/40")], None),
+        ];
+        for (status, pairs, expected) in cases {
+            assert_eq!(
+                partial_response(*status, &headers_of(pairs)),
+                *expected,
+                "{status} {pairs:?}"
+            );
         }
     }
 
@@ -800,11 +899,11 @@ pub(super) mod tests {
         let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
         let on_route = Target::new("api.github.com", 443);
         for (status, pairs, what) in [
-            (206, vec![], "status 206"),
+            (206, vec![], "status 206 with no Content-Range field"),
             (
                 200,
                 vec![("Content-Range", "bytes 0-9/40")],
-                "a Content-Range field",
+                "a Content-Range field in bytes",
             ),
             (
                 200,
@@ -826,9 +925,18 @@ pub(super) mod tests {
                 .unwrap();
             assert_eq!(res.body, b"part");
         }
-        let mut whole = InterceptedResponse::http(200, HeaderMap::new(), b"whole".to_vec());
-        capability.on_response(&mut whole, &on_route).unwrap();
-        assert_eq!(whole.body, b"whole");
+        // A whole response is delivered, and so is one whose range counts rows.
+        for (status, pairs) in [
+            (200, vec![]),
+            (200, vec![("Content-Range", "0-14/*")]),
+            (206, vec![("Content-Range", "0-24/3573458")]),
+            (206, vec![("Content-Range", "posts 0-24/319")]),
+        ] {
+            let mut whole =
+                InterceptedResponse::http(status, headers_of(&pairs), b"whole".to_vec());
+            capability.on_response(&mut whole, &on_route).unwrap();
+            assert_eq!(whole.body, b"whole", "{status} {pairs:?}");
+        }
     }
 
     /// An off-route request is not rewritten, so its encoding is left to the workload.
