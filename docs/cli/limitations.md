@@ -307,7 +307,7 @@ opens:
   header, or `${GITHUB_TOKEN}` in `env`. For a local server, put keys in `env`, not in arguments:
   `box` fills in `env` from your shell, but a variable in an argument reaches the server as
   literal text.
-- **The sign-in of your vault stays out, with two gaps.** With a
+- **The sign-in of your vault stays out, with some gaps.** With a
   [plugin](plugins.md) in the profile, `box` leaves out a server that reads or sets
   a variable that the plugin keeps from the agent, such as `OP_SERVICE_ACCOUNT_TOKEN`, and a server
   whose settings hold your value of it: the `env` of a local server, its variable names
@@ -321,7 +321,7 @@ opens:
   the value encoded twice, such as `%252F` or base64 inside base64, in hex or another encoding, in
   base64 that is split over lines or joined to other text by `/`, `:`, or a quote, in JSON text
   that a setting holds as a string, where `\/` stands for `/`, with `+` for a space, or split
-  across two settings. It doesn't read the name of the server itself, and it doesn't
+  across two settings. It doesn't read a number that isn't in quotes or the name of the server itself, and it doesn't
   read a file that a setting names, such as an env file, so a value in that file stays where the
   server can read it. So don't paste the value there in another form. `box` compares your whole
   value as text, whatever its length, so a value of only a few characters is found in many

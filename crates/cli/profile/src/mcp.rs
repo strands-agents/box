@@ -2212,6 +2212,17 @@ fn local_env(
             },
         })
     };
+    // Before a reason prints a filled-in value, and before a value is kept for the box.
+    let checked = |name: &str, value: String| -> Result<String, String> {
+        let named = std::iter::once((name, value.as_str()));
+        match held_credential(named, sources, context.credentials) {
+            Some((name, variable, source)) => Err(format!(
+                "its env {name} holds the value of {variable}, which {source}, so no server in \
+                 the box gets its value"
+            )),
+            None => Ok(value),
+        }
+    };
     for (name, origin) in named {
         if !is_variable(&name) {
             return Err(format!(
@@ -2234,15 +2245,17 @@ fn local_env(
             if gateway_routing(&name) {
                 let kept = match value_of(origin) {
                     Err(reason) => Held::Unset(reason),
-                    Ok(value) if !names_ca_file(&name) => Held::Value(value),
-                    Ok(value) => ca_file(&name, value, sources, context),
+                    Ok(value) => match checked(&name, value)? {
+                        value if !names_ca_file(&name) => Held::Value(value),
+                        value => ca_file(&name, value, sources, context),
+                    },
                 };
                 held.insert(name.clone(), kept);
             }
             dropped.push((name, "the box sets it itself".to_string()));
             continue;
         }
-        let value = value_of(origin)?;
+        let value = checked(&name, value_of(origin)?)?;
         if matches!(name.as_str(), "HOME" | "TMPDIR") {
             let path = Path::new(&value);
             if !path.is_absolute() {
@@ -2717,6 +2730,15 @@ fn stdio(
         Some(_) => return Err("`command` is not a string".into()),
         None => return Err("names no command".into()),
     };
+    // After `box` fills it in, and before a reason prints it.
+    let filled = std::iter::once(("command", program.as_str()));
+    if let Some((place, variable, source)) = held_credential(filled, &*sources, context.credentials)
+    {
+        return Err(format!(
+            "its {place} holds the value of {variable}, which {source}, so no server in the box \
+             gets its value"
+        ));
+    }
     let args: Vec<String> = match fields.get("args") {
         None => Vec::new(),
         Some(Value::Array(items)) => items
@@ -7065,6 +7087,64 @@ mod tests {
                 "other": {"command": "tool", "args": ["--c", ["ops_other"]]}
             })
         );
+    }
+
+    /// A local server that takes the operator's value of a vault credential from another variable,
+    /// in its `command` or in an `env` value that `box` fills in, is left out, also when another
+    /// check would print the filled-in text, and when the box keeps the variable for itself.
+    #[test]
+    fn a_local_server_that_fills_in_a_vault_credential_from_another_variable_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops-real"),
+            ("MY_OP", "ops-real"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        host.program("bin/other", "/bin/sh");
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "home": {"command": "tool", "args": ["--home"], "env": {"HOME": "${MY_OP}"}},
+                "tmp": {"command": "tool", "args": ["--tmp"], "env": {"TMPDIR": "x/${MY_OP}"}},
+                "name": {"command": "${MY_OP}", "args": ["--name"]},
+                "path": {"command": "/opt/${MY_OP}/tool", "args": ["--path"]},
+                "proxied": {"command": "other", "env": {"HTTPS_PROXY": "http://u:${MY_OP}@proxy.example.com:8080"}}
+            }}"#,
+        );
+        let claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        let mut mcp: toml::Table =
+            toml::from_str("[proxied.network]\ncontain_egress = false").expect("an addition");
+        let servers = host.detect(&[claude_row], &mut mcp);
+        let held = |place: &str| {
+            format!(
+                "its {place} holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the plugin \
+                 @box/1password passes to its program as a credential, so no server in the box \
+                 gets its value"
+            )
+        };
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("home", held("env HOME").as_str()),
+                ("name", held("command").as_str()),
+                ("path", held("command").as_str()),
+                ("proxied", held("env HTTPS_PROXY").as_str()),
+                ("tmp", held("env TMPDIR").as_str()),
+            ]
+        );
+        assert!(
+            !toml::to_string(&mcp).expect("TOML").contains("ops-real"),
+            "{mcp:?}"
+        );
+        assert!(!format!("{servers:?}").contains("ops-real"));
     }
 
     /// A reason for a local server's `env` names no variable and prints no value that holds the
