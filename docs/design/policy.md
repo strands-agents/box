@@ -213,8 +213,9 @@ Each caller fills in the outcome from what it saw. A filesystem response carries
 `completed`, `descriptor_issued`, or `indeterminate`, so a rule that counts certain completions can
 leave the other two out. A shell response carries the command's exit status as `output.status`, and
 a command that a signal killed records 128 plus the signal number, so a rule can require a passing
-test before it permits a commit. A connect response carries `output.connected`, which is false
-only for a connect that definitely failed. A refused connect still tells the workload that the port
+test before it permits a commit. A program that Box ends for passing the output limit records `126`.
+A connect response carries `output.connected`, which is false only for a connect that definitely
+failed. A refused connect still tells the workload that the port
 is closed, so it is a `::response` and a cap on connects counts it, and a rule that needs an open
 socket requires `output.connected: true`.
 

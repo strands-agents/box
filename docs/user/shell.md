@@ -130,7 +130,7 @@ command substitution, `eval`, `source`, `find -exec`, `xargs`, or Lua's `io.pope
 | `context.input.arg1`, `arg2` | String | When the command has that many arguments | The first and second arguments. Test each with `has` first. |
 | `context.input.arg_count` | Long | Always | The number of arguments. |
 | `context.input.cwd` | String | Always | The Shell's working directory: `~` for the operator's home, `~/…` below it, and an absolute path elsewhere. |
-| `context.output.status` | Long | On a `::response` event | The command's exit status. A program that a signal ends records 128 plus the signal number. |
+| `context.output.status` | Long | On a `::response` event | The command's exit status. A program that a signal ends records 128 plus the signal number. A program that Box ends for passing the output limit records `126`. |
 
 ```cedar
 @id("read_only_commands")
@@ -405,6 +405,7 @@ its effect at the server stays.
 | `126` | Policy permitted a program that a `[tool.<name>]` table names, and its arguments match no table's fixed arguments. | ``strands-shell: <program>: no tool runs <path>: no `[tool.<name>] command` matches this program and its leading arguments`` |
 | `126` | Policy permitted a program that no `[tool.<name>]` table names, and no `exec` entry covers it, for example a program the agent installed during the run. | ``strands-shell: <program>: no tool runs <path>: no `[tool.<name>] command` matches this program and its leading arguments. The `[tool.<name>]` tables are fixed when the box starts, so a program created during the run runs only under an `[agent.filesystem] exec` entry`` |
 | `126` | The launch directory differs from the directory policy checked. Run the command again. | `strands-shell: <program>: the tool working directory does not match the policy-approved directory` |
+| `126` | The program wrote more than 64 MiB to stdout or to stderr, so Box ended it and returned none of its output. What it did before then stays. To produce more, have the tool write the file itself. See [the limit](config.md#limits). | `strands-shell: <program>: workload wait failed: <stdout or stderr> exceeded the 67108864-byte limit, so Box ended the program` |
 | `127` | The program is not in the Shell, and not on the `PATH`. A `PATH` set inside the box does not change where the box looks. | `strands-shell: <program>: command not found`. For a bare name, then ``strands-shell: <program>: no tool in this box has this name, and no file of this name is on the PATH that `box run` started with. A PATH set inside the box does not change where the box looks`` |
 | Any other | The command's own status. A refused file operation fails the command that made it, for example `cat` with `1`. | `policy denied this operation on '<path>'`, then `[policy: <id>]` or `[default-deny]` |
 | Any other | The path changed between the check and the operation, for example a directory was swapped for a symlink. The Shell refuses rather than act on a file policy didn't judge. Run the command again. | `strands-shell: <command>: filesystem identity changed during effect admission` |

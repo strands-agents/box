@@ -17,6 +17,9 @@ use crate::run::contain::trampoline::{self, Trampoline};
 /// How long a signalled group may take to leave before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
+/// The most bytes kept from each of a captured program's stdout and stderr.
+const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
 /// Prepare and start one contained workload after its required registration.
 async fn spawn_registered(
     boundary: &Boundary,
@@ -254,8 +257,9 @@ impl ProcessGroup {
             .map_err(|source| SuperviseError::Wait { source }.into())
     }
 
-    /// Wait for the leader and collect its piped stdout and stderr.
-    async fn wait_with_output(&mut self) -> std::io::Result<std::process::Output> {
+    /// Wait for the leader and collect its piped stdout and stderr, ending the group when either
+    /// stream passes `limit` bytes.
+    async fn wait_with_output(&mut self, limit: usize) -> std::io::Result<std::process::Output> {
         let stdout = self.child.stdout.take();
         let stderr = self.child.stderr.take();
         let stopped = async {
@@ -263,21 +267,33 @@ impl ProcessGroup {
             self.release().await.map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(status)
         };
-        let (status, stdout, stderr) = tokio::try_join!(stopped, drain(stdout), drain(stderr))?;
-        Ok(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
+        let captured = tokio::try_join!(
+            stopped,
+            drain_within(stdout, limit, "stdout"),
+            drain_within(stderr, limit, "stderr")
+        );
+        match captured {
+            Ok((status, stdout, stderr)) => Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            Err(error) => {
+                // A stream can fail while the program still runs.
+                let _ = self.stop().await;
+                Err(error)
+            }
+        }
     }
 
     /// End the whole group and reap the leader: `SIGTERM`, a bounded wait, then `SIGKILL`.
     pub(crate) async fn stop(&mut self) -> Result<ExitStatus, BoxError> {
-        Ok(self.stop_with_output().await?.status)
+        Ok(self.stop_with_output(OUTPUT_LIMIT).await?.status)
     }
 
-    /// [`stop`](Self::stop), collecting the leader's piped stdout and stderr with its status.
-    async fn stop_with_output(&mut self) -> Result<std::process::Output, BoxError> {
+    /// [`stop`](Self::stop), collecting the leader's status and the first `limit` bytes of its piped
+    /// stdout and of its stderr.
+    async fn stop_with_output(&mut self, limit: usize) -> Result<std::process::Output, BoxError> {
         let stdout = self.child.stdout.take();
         let stderr = self.child.stderr.take();
         #[cfg(unix)]
@@ -298,7 +314,7 @@ impl ProcessGroup {
         self.release().await?;
         // Every writer is gone, so the pipes close; the bound covers a writer that left the group.
         let (stdout, stderr) = tokio::time::timeout(STOP_GRACE, async {
-            tokio::join!(drain(stdout), drain(stderr))
+            tokio::join!(drain(stdout, limit), drain(stderr, limit))
         })
         .await
         .unwrap_or_else(|_| (Ok(Vec::new()), Ok(Vec::new())));
@@ -368,11 +384,29 @@ impl ProcessGroup {
     }
 }
 
-/// Everything a piped stream still holds, or nothing for an absent stream.
-async fn drain(stream: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+/// The first `most` bytes a piped stream still holds, or nothing for an absent stream.
+async fn drain(
+    stream: Option<impl tokio::io::AsyncRead + Unpin>,
+    most: usize,
+) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if let Some(mut stream) = stream {
-        stream.read_to_end(&mut bytes).await?;
+    if let Some(stream) = stream {
+        stream.take(most as u64).read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+/// Everything a piped stream still holds, or an error that names `limit` when it holds more.
+async fn drain_within(
+    stream: Option<impl tokio::io::AsyncRead + Unpin>,
+    limit: usize,
+    name: &str,
+) -> std::io::Result<Vec<u8>> {
+    let bytes = drain(stream, limit + 1).await?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::other(format!(
+            "{name} exceeded the {limit}-byte limit, so Box ended the program"
+        )));
     }
     Ok(bytes)
 }
@@ -867,7 +901,7 @@ impl LeafBox {
                     // A trampoline that refused its config never sends the descriptor, so its own
                     // refusal, not the missing route, is the failure to report.
                     trampoline.close_setup_writer();
-                    let output = group.stop_with_output().await;
+                    let output = group.stop_with_output(OUTPUT_LIMIT).await;
                     if let Ok(Some(stage)) = trampoline.setup_failure() {
                         let stderr = output.map(|output| output.stderr).unwrap_or_default();
                         return Err(TrampolineError::SetupFailed {
@@ -928,7 +962,7 @@ impl LeafBox {
         .await?;
         // The boundary keeps all launch inputs alive until the child exits.
         trampoline.close_setup_writer();
-        let output = group.wait_with_output().await;
+        let output = group.wait_with_output(OUTPUT_LIMIT).await;
         let termination_result = group.release().await;
         let setup_result = trampoline.setup_failure();
 
@@ -1403,7 +1437,7 @@ fn refuse_a_held_workload_port(port: u16) -> Result<(), BoxError> {
 mod tests {
     use super::*;
     use crate::error::SetupStage;
-    use crate::test_support::{HELD_GROUP, SIGNALS, processes_exit, wait_for_pids};
+    use crate::test_support::{HELD_GROUP, SIGNALS, process_exists, processes_exit, wait_for_pids};
     use std::os::unix::process::ExitStatusExt as _;
 
     /// **The relay holds an eighth of the descriptor limit in callers**, within its floor and
@@ -1919,7 +1953,9 @@ mod tests {
             .stderr(Stdio::piped());
         let mut group = ProcessGroup::spawn(command).await.expect("spawn");
         let pids = wait_for_pids(&path, 2).await.expect("both pids");
-        let result = tokio::time::timeout(Duration::from_secs(4), group.wait_with_output()).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(4), group.wait_with_output(OUTPUT_LIMIT))
+                .await;
         drop(group);
         assert!(processes_exit(&pids).await, "all children stop: {pids:?}");
         let output = result
@@ -1930,13 +1966,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn captured_output_at_the_limit_returns_whole() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf %04096d 0; printf %04096d 0 >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        let output = tokio::time::timeout(Duration::from_secs(10), group.wait_with_output(4096))
+            .await
+            .expect("capture is bounded")
+            .expect("output at the limit is accepted");
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!((output.stdout.len(), output.stderr.len()), (4096, 4096));
+    }
+
+    /// The program never stops writing, and it and its descendant ignore `SIGTERM` and `SIGPIPE`.
+    #[tokio::test]
+    async fn captured_output_past_the_limit_ends_every_member() {
+        for (stream, redirect) in [("stdout", ""), ("stderr", ">&2")] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let path = directory.path().join("pids");
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!(
+                    r#"trap '' TERM PIPE; sleep 3600 & printf '%s %s' "$$" "$!" > "$1"; while :; do echo more; done {redirect}"#
+                ))
+                .arg("group")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+            let pids = wait_for_pids(&path, 2).await.expect("both pids");
+            let error = tokio::time::timeout(Duration::from_secs(4), group.wait_with_output(4096))
+                .await
+                .expect("the program is ended promptly")
+                .expect_err("output past the limit fails");
+            assert!(!process_exists(pids[0]), "the program is reaped first");
+            // Checked while `group` is held, so its drop is not what ended them.
+            assert!(processes_exit(&pids).await, "all children stop: {pids:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("{stream} exceeded the 4096-byte limit, so Box ended the program")
+            );
+            drop(group);
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_program_cuts_its_output_without_an_error() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("pids");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"printf %08192d 0; printf %08192d 0 >&2; printf %s "$$" > "$1"; exec sleep 3600"#,
+                "program",
+            ])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        wait_for_pids(&path, 1)
+            .await
+            .expect("the output is written");
+        let output = tokio::time::timeout(Duration::from_secs(4), group.stop_with_output(4096))
+            .await
+            .expect("stop is bounded")
+            .expect("output past the limit is not an error");
+        assert_eq!((output.stdout.len(), output.stderr.len()), (4096, 4096));
+    }
+
+    #[tokio::test]
     async fn cancelling_a_captured_wait_ends_every_member() {
         let directory = tempfile::tempdir().expect("a directory");
         let (mut group, pids) = group_ignoring_sigterm(&directory.path().join("pids")).await;
         let (started, waiting) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             started.send(()).expect("waiting receiver");
-            group.wait_with_output().await
+            group.wait_with_output(OUTPUT_LIMIT).await
         });
         waiting.await.expect("capture starts");
         task.abort();
@@ -1949,7 +2062,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("a directory");
         let (mut group, pids) = group_ignoring_sigterm(&directory.path().join("pids")).await;
         let result = tokio::time::timeout(Duration::from_millis(20), async move {
-            group.wait_with_output().await
+            group.wait_with_output(OUTPUT_LIMIT).await
         })
         .await;
         assert!(result.is_err(), "the workload outlives the timeout");
