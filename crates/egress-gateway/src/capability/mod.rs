@@ -168,8 +168,8 @@ impl CapabilitySet {
                 .all(|credential| written_host(credential.pattern()) == host)
     }
 
-    /// The credentials whose pattern matches `destination`. Only these act, so an off-route
-    /// credential never adds an edit that collides with the governing one's.
+    /// The credentials whose pattern matches `destination`. Only these edit a request, so an
+    /// off-route credential never adds an edit that collides with the governing one's.
     fn matching(&self, destination: &credentials::Destination<'_>) -> Vec<&CredentialCapability> {
         self.credentials
             .iter()
@@ -179,7 +179,8 @@ impl CapabilitySet {
 
     /// Apply the edits of every credential that matches `req` in place, or return why the request
     /// must not go out. Cedar already authorized the request at the effect seam, so a request no
-    /// credential matches goes out unedited.
+    /// credential matches goes out with no secret; it asks for an unencoded response when its
+    /// host's responses are scanned.
     ///
     /// Rotating credentials require the gateway's paired request and response legs and are refused
     /// by this method before the request edits are applied.
@@ -741,6 +742,79 @@ mod tests {
             let mut req = request(host, headers);
             set.apply_to_request(&mut req).unwrap();
             assert_eq!(req.headers.get("accept-encoding"), Some("gzip"), "{host}");
+
+            let mut encoded = HeaderMap::new();
+            encoded.append("Content-Encoding", "gzip");
+            let mut res = InterceptedResponse::http(200, encoded, vec![0x1f, 0x8b]);
+            set.apply_to_response(&mut res, &Target::new(host, 443))
+                .unwrap();
+            assert_eq!(res.body, [0x1f, 0x8b], "{host}");
+            assert_eq!(res.headers.get("content-encoding"), Some("gzip"), "{host}");
+        }
+    }
+
+    /// One vault with two routes on one host, each with its own secret: a response from any route
+    /// of the host is scanned for both, on both response paths.
+    #[test]
+    fn a_vault_with_two_secrets_for_one_host_scans_for_both() {
+        let route = |pattern: &str, secret: &str| {
+            RouteSpec::opaque(
+                DestinationPattern::parse(pattern).unwrap(),
+                env_locator(secret),
+                InjectMode::header("Bearer {}".to_string(), None).unwrap(),
+            )
+        };
+        let vault = Arc::new(
+            Vault::open(
+                VaultConfig::new(Backend::local(), "tenant")
+                    .route(route("api.echo.example/v1/", "first-secret"))
+                    .route(route("api.echo.example:8443/v2/", "second-secret")),
+            )
+            .unwrap()
+            .into_vault(),
+        );
+        let set = CapabilitySet::new(vec![
+            CredentialCapability::new(
+                DestinationPattern::parse("api.echo.example/v1/").unwrap(),
+                Arc::clone(&vault),
+            ),
+            CredentialCapability::new(
+                DestinationPattern::parse("api.echo.example:8443/v2/").unwrap(),
+                vault,
+            ),
+        ]);
+        let mut target = Target::new("api.echo.example", 9000);
+        target.path = "/other".to_string();
+        let mut headers = HeaderMap::new();
+        headers.append("X-Echo", "second-secret first-secret");
+        let mut res =
+            InterceptedResponse::http(200, headers, b"first-secret second-secret".to_vec());
+
+        set.apply_to_response(&mut res, &target).unwrap();
+
+        assert_eq!(res.body, b"[REDACTED] [REDACTED]");
+        assert_eq!(res.headers.get("x-echo"), Some("[REDACTED] [REDACTED]"));
+
+        #[cfg(feature = "tls-intercept")]
+        {
+            let mut req = request("api.echo.example", HeaderMap::new());
+            req.target = target;
+            let mut headers = HeaderMap::new();
+            headers.append("X-Echo", "second-secret first-secret");
+            let controls = set
+                .apply_exchange_request(&mut req)
+                .unwrap()
+                .controls(200, &mut headers)
+                .unwrap();
+            assert_eq!(headers.get("x-echo"), Some("[REDACTED] [REDACTED]"));
+            assert_eq!(controls.redactors.len(), 2);
+            let mut body = b"first-secret second-secret".to_vec();
+            for mut redactor in controls.redactors {
+                let mut scrubbed = redactor.push(&body);
+                scrubbed.extend(redactor.finish());
+                body = scrubbed;
+            }
+            assert_eq!(body, b"[REDACTED] [REDACTED]");
         }
     }
 
@@ -833,7 +907,12 @@ mod tests {
 
         let refusal = set.apply_to_response(&mut res, &target).unwrap_err();
 
-        assert!(refusal.contains("Content-Encoding gzip"), "{refusal}");
+        assert_eq!(
+            refusal,
+            "credential denied: the response to a credentialed request arrived with \
+             Content-Encoding gzip, which the \
+             leak-back scrub cannot read; it is refused rather than delivered unscanned"
+        );
     }
 
     /// Two controls in one set that both attach to a request refuse it as a collision, so neither
@@ -1175,10 +1254,15 @@ mod tests {
         fn an_exchange_on_another_route_of_a_bound_host_is_scrubbed() {
             let (capability, _) = header_capability("api.echo.example/v1/", "real-secret");
             let set = CapabilitySet::new(vec![capability]);
-            for (port, path) in [(443, "/headers"), (8443, "/v1/last"), (80, "/last")] {
+            for (host, port, path) in [
+                ("api.echo.example", 443, "/headers"),
+                ("api.echo.example", 8443, "/v1/last"),
+                ("api.echo.example", 80, "/last"),
+                ("API.Echo.Example.", 443, "/headers"),
+            ] {
                 let mut outbound = HeaderMap::new();
                 outbound.append("Accept-Encoding", "gzip");
-                let mut req = request("api.echo.example", outbound);
+                let mut req = request(host, outbound);
                 req.target.port = port;
                 req.target.path = path.to_string();
                 let response = set.apply_exchange_request(&mut req).unwrap();
@@ -1201,9 +1285,12 @@ mod tests {
                     body.extend(redactor.push(b"secret\"}"));
                     body.extend(redactor.finish());
                 }
-                assert_eq!(body, b"{\"last\":\"Bearer [REDACTED]\"}", "{port}{path}");
+                assert_eq!(
+                    body, b"{\"last\":\"Bearer [REDACTED]\"}",
+                    "{host}:{port}{path}"
+                );
 
-                let mut req = request("api.echo.example", HeaderMap::new());
+                let mut req = request(host, HeaderMap::new());
                 req.target.port = port;
                 req.target.path = path.to_string();
                 let mut encoded = HeaderMap::new();
@@ -1213,7 +1300,7 @@ mod tests {
                     .unwrap()
                     .controls(200, &mut encoded)
                     .unwrap();
-                assert!(controls.requires_empty_body, "{port}{path}");
+                assert!(controls.requires_empty_body, "{host}:{port}{path}");
             }
         }
 
@@ -1233,6 +1320,8 @@ mod tests {
                 .controls(200, &mut HeaderMap::new())
                 .unwrap();
             assert_eq!(req.headers.get("authorization"), Some("Bearer real-secret"));
+            // One tail for the route's own secret and one for the other route's.
+            assert_eq!(controls.redactors.len(), 2);
             let mut body = b"real-secret other-secret".to_vec();
             for mut redactor in controls.redactors {
                 let mut scrubbed = redactor.push(&body);
@@ -1320,6 +1409,28 @@ mod tests {
                 assert!(set.apply_to_response(&mut res, &target).is_err(), "{host}");
                 assert!(controls.requires_empty_body, "{host}");
             }
+        }
+
+        /// A request that an optional credential skips carries no secret, and its response is
+        /// still scanned for that credential, as every response from the host is.
+        #[test]
+        fn a_response_to_a_request_an_optional_credential_skipped_is_scanned() {
+            let (app, _) = credential(
+                "DD-APPLICATION-KEY",
+                "app-real",
+                credentials::PhantomCheck::Optional,
+            );
+            let set = CapabilitySet::new(vec![app]);
+            let mut req = request("api.datadoghq.com", HeaderMap::new());
+
+            let response = set.apply_exchange_request(&mut req).unwrap();
+
+            assert_eq!(req.headers.get("dd-application-key"), None);
+            let mut headers = HeaderMap::new();
+            headers.append("X-Echo", "key app-real");
+            let controls = response.controls(200, &mut headers).unwrap();
+            assert_eq!(headers.get("x-echo"), Some("key [REDACTED]"));
+            assert_eq!(controls.redactors.len(), 1);
         }
 
         /// One vault registered on two patterns of one host is scanned for once.

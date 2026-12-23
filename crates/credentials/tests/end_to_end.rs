@@ -926,12 +926,18 @@ fn a_leaked_secret_is_redacted_out_of_the_response() {
 fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
     set_var("E2E_HOST_LEAK_PATH", "path_scoped_secret");
     set_var("E2E_HOST_LEAK_WILD", "wildcard_scoped_secret");
+    set_var("E2E_HOST_LEAK_PORT", "port_scoped_secret");
 
     let opened = Vault::open(
         VaultConfig::new(Backend::local(), "tenant-a")
             .route(RouteSpec::opaque(
                 DestinationPattern::parse("api.echo.example/v1/").unwrap(),
                 Locator::parse_uri("env://E2E_HOST_LEAK_PATH").unwrap(),
+                header("Bearer {}"),
+            ))
+            .route(RouteSpec::opaque(
+                DestinationPattern::parse("api.echo.example:9000/v2/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_LEAK_PORT").unwrap(),
                 header("Bearer {}"),
             ))
             .route(RouteSpec::opaque(
@@ -942,7 +948,8 @@ fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
     )
     .unwrap();
     let store = opened.into_vault();
-    let body = br#"{"a":"path_scoped_secret","b":"wildcard_scoped_secret"}"#;
+    let body =
+        br#"{"a":"path_scoped_secret","b":"wildcard_scoped_secret","c":"port_scoped_secret"}"#;
     let scan = |host, port, path| {
         store
             .redact_leaks(credentials::Inbound {
@@ -953,11 +960,13 @@ fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
             .map(|redactions| String::from_utf8(redactions.body().unwrap().to_vec()).unwrap())
     };
 
-    let scrubbed = r#"{"a":"[REDACTED]","b":"wildcard_scoped_secret"}"#;
+    // Both secrets of the host's two routes are replaced, on a route of either or of neither.
+    let scrubbed = r#"{"a":"[REDACTED]","b":"wildcard_scoped_secret","c":"[REDACTED]"}"#;
     for (port, path) in [
         (443, "/v1/last"),
         (443, "/headers"),
         (8443, "/v1/last"),
+        (9000, "/v2/last"),
         (80, "/"),
     ] {
         assert_eq!(
@@ -965,7 +974,7 @@ fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
             Some(scrubbed)
         );
     }
-    let scrubbed = r#"{"a":"path_scoped_secret","b":"[REDACTED]"}"#;
+    let scrubbed = r#"{"a":"path_scoped_secret","b":"[REDACTED]","c":"port_scoped_secret"}"#;
     for host in ["api.wild.example", "sibling.wild.example", "wild.example"] {
         assert_eq!(scan(host, 443, "/").as_deref(), Some(scrubbed), "{host}");
         assert!(store.scans_host(host), "{host}");
@@ -983,6 +992,7 @@ fn a_leaked_secret_is_redacted_on_every_route_of_its_host() {
 
     clear_var("E2E_HOST_LEAK_PATH");
     clear_var("E2E_HOST_LEAK_WILD");
+    clear_var("E2E_HOST_LEAK_PORT");
 }
 
 /// A `cmd://` route is refused at open, naming the destination.
