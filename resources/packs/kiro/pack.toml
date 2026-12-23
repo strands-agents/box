@@ -228,7 +228,8 @@ key = ["chat.disableTrustAllConfirmation"]
 value = true
 
 # Kiro CLI reads its sign-in portal and auth service from this file. Each run starts with Kiro's own
-# two addresses.
+# two addresses. Without these rows, an address set in one run stays for the next. A change made
+# during a run lasts until the next start.
 [[storage.files.set]]
 key = ["auth.portalUrl"]
 value = "https://app.kiro.dev"
