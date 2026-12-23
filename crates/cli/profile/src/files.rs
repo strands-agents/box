@@ -472,7 +472,12 @@ mod tests {
     fn links_are_read_made_and_removed_in_the_open_directory_after_its_path_is_replaced() {
         let (_directory, root) = root();
         let (path, moved, other) = (root.join("a"), root.join("moved"), root.join("other"));
-        let odd = OsStr::from_bytes(b"odd\xff");
+        // macOS refuses a file name that is not UTF-8.
+        let odd = if cfg!(target_os = "macos") {
+            OsStr::new("odd")
+        } else {
+            OsStr::from_bytes(b"odd\xff")
+        };
         std::fs::create_dir(&path).expect("a folder");
         std::fs::create_dir(&other).expect("another folder");
         std::fs::write(path.join("file"), "").expect("a file");
