@@ -959,10 +959,6 @@ gains through executable attributes, and device-node use. Keep publishing under 
 Box prints the selected paths and this whole-directory permission contract at startup, including
 local servers that start on demand.
 
-A process that selects a directory cannot call `pivot_root` or `umount2`; both fail with a
-permission error. A program that needs either call, such as a nested sandbox that switches to its
-own root, must run in a process that selects no directory.
-
 Paths must be absolute and literal, other than `/`. They cannot be home-relative, contain patterns,
 control characters, or `..`. Within one process, selections cannot repeat or contain one another:
 `/mnt/data` and `/mnt/data/child` conflict. Different processes may select the same directory.

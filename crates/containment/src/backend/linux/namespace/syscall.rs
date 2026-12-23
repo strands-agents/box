@@ -7,9 +7,7 @@ use seccompiler::{
     SeccompRule, TargetArch,
 };
 
-use crate::ContainmentConfig;
 use crate::error::ContainmentError;
-#[cfg(test)]
 use crate::model::Network;
 
 use super::MECHANISM;
@@ -694,21 +692,10 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         number: libc::SYS_setns,
     },
     PermittedSyscall {
-        name: "umount2",
-        number: libc::SYS_umount2,
-    },
-    PermittedSyscall {
-        name: "pivot_root",
-        number: libc::SYS_pivot_root,
-    },
-    PermittedSyscall {
         name: "chroot",
         number: libc::SYS_chroot,
     },
 ];
-
-/// The permitted calls that replace a mount namespace's root or detach a mount from it.
-const ROOT_REPLACING: &[libc::c_long] = &[libc::SYS_pivot_root, libc::SYS_umount2];
 
 /// Every syscall the namespace launcher mediates.
 pub(crate) const MEDIATED: &[MediatedSyscall] = &[
@@ -1014,27 +1001,14 @@ pub(crate) struct SyscallFilters {
 /// The static system-call policy for one containment request.
 #[derive(Debug)]
 pub(crate) struct SyscallPolicy {
-    /// Whether the process keeps receiving mounts after it starts.
-    receives_mounts: bool,
     #[cfg(feature = "native-filesystem-policy")]
     native_filesystem: bool,
 }
 
 impl SyscallPolicy {
-    /// Derive the policy for a process that receives no mounts; a launch uses `for_request`.
-    #[cfg(test)]
+    /// Derive the policy from one request.
     pub(crate) fn for_config(_network: &Network) -> Self {
         Self {
-            receives_mounts: false,
-            #[cfg(feature = "native-filesystem-policy")]
-            native_filesystem: false,
-        }
-    }
-
-    /// Derive the policy from one request, including its incoming mount selections.
-    pub(crate) fn for_request(config: &ContainmentConfig) -> Self {
-        Self {
-            receives_mounts: !config.receiving_mounts().is_empty(),
             #[cfg(feature = "native-filesystem-policy")]
             native_filesystem: false,
         }
@@ -1048,14 +1022,7 @@ impl SyscallPolicy {
 
     /// Compile both filters before containment starts.
     pub(crate) fn compile(&self) -> Result<SyscallFilters, ContainmentError> {
-        let mut permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
-        if self.receives_mounts {
-            // Mounts keep arriving after startup, so the view Box built must stay attached in
-            // every mount namespace this process creates.
-            for number in ROOT_REPLACING {
-                permit_rules.remove(number);
-            }
-        }
+        let permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
         #[cfg(feature = "native-filesystem-policy")]
         let permit_rules = {
             let mut rules = permit_rules;
@@ -1566,10 +1533,10 @@ mod tests {
     #[test]
     fn permit_filter_has_the_expected_workload_and_installer_entries() {
         let x86_entries = usize::from(cfg!(target_arch = "x86_64"));
-        assert_eq!(WORKLOAD_PERMITTED.len(), 128 + 19 * x86_entries);
+        assert_eq!(WORKLOAD_PERMITTED.len(), 126 + 19 * x86_entries);
         let rules =
             build_permit_rules(WORKLOAD_PERMITTED, true).expect("the permit table must be unique");
-        assert_eq!(rules.len(), 132 + 20 * x86_entries);
+        assert_eq!(rules.len(), 130 + 20 * x86_entries);
         assert!(rules.contains_key(&libc::SYS_seccomp));
         // `0` or `-1` in each of three positions.
         assert_eq!(rules[&libc::SYS_setresuid].len(), 8);
@@ -1762,15 +1729,7 @@ mod tests {
 
     #[test]
     fn accepted_namespace_and_root_calls_are_permitted() {
-        for required in [
-            "clone",
-            "clone3",
-            "unshare",
-            "setns",
-            "umount2",
-            "pivot_root",
-            "chroot",
-        ] {
+        for required in ["clone", "clone3", "unshare", "setns", "chroot"] {
             assert!(
                 WORKLOAD_PERMITTED
                     .iter()
@@ -2069,15 +2028,7 @@ mod tests {
 
     #[test]
     fn accepted_namespace_calls_are_not_restricted() {
-        for required in [
-            "unshare",
-            "clone",
-            "clone3",
-            "setns",
-            "umount2",
-            "pivot_root",
-            "chroot",
-        ] {
+        for required in ["unshare", "clone", "clone3", "setns", "chroot"] {
             assert!(!MEDIATED.iter().any(|entry| entry.name == required));
         }
     }
