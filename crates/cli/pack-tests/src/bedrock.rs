@@ -76,3 +76,46 @@ fn a_new_bedrock_profile_saves_its_sign_in_so_a_later_default_does_not_move_it()
         );
     }
 }
+
+fn egress(host: &FakeHost, agent: &str, pack: &str, auth: Option<&str>) -> toml::Table {
+    let mut trial = host.trial().with(agent).with(pack);
+    if agent == "codex" && pack == "bedrock" {
+        trial = trial.option("codex.host", "amazon-bedrock-runtime");
+    }
+    if let Some(auth) = auth {
+        trial = trial.option("bedrock.sign-in", auth);
+    }
+    let generated = trial.generate().expect("a configuration");
+    box_toml(&generated)["egress"]
+        .as_table()
+        .expect("egress")
+        .clone()
+}
+
+#[test]
+fn bedrock_signs_with_the_default_aws_identity_unless_the_profile_picks_a_key() {
+    let host = FakeHost::new();
+    for (agent, pack, endpoint) in AGENTS {
+        let signed = egress(&host, agent, pack, None);
+        assert_eq!(
+            signed["bedrock"]["secret"]["ref"].as_str(),
+            Some("aws://"),
+            "{agent} {pack}: {signed:?}"
+        );
+        assert_eq!(strings(&signed["bedrock"]["destinations"]), [endpoint]);
+        assert!(!signed.contains_key("bedrock-api-key"), "{signed:?}");
+        assert_eq!(egress(&host, agent, pack, Some("aws")), signed);
+
+        let keyed = egress(&host, agent, pack, Some("api-key"));
+        assert_eq!(
+            keyed["bedrock-api-key"]["secret"]["ref"].as_str(),
+            Some("env://AWS_BEARER_TOKEN_BEDROCK"),
+            "{agent} {pack}: {keyed:?}"
+        );
+        assert_eq!(
+            strings(&keyed["bedrock-api-key"]["destinations"]),
+            [endpoint]
+        );
+        assert!(!keyed.contains_key("bedrock"), "{keyed:?}");
+    }
+}
