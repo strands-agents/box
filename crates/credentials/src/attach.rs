@@ -490,6 +490,27 @@ mod tests {
         );
     }
 
+    /// A `QueryParam` secret repeated with both hex cases in one value, or encoded once more, is
+    /// replaced in a header and in the body of a response scanned whole.
+    #[test]
+    fn scan_redacts_a_query_param_secret_in_mixed_hex_case_or_encoded_twice() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret("q+s/x=1");
+        for echoed in ["q%2bs%2Fx%3d1", "q%252Bs%252fx%253D1"] {
+            let headers = vec![("Location".to_string(), format!("/cb?api_key={echoed}"))];
+            let body = format!("{{\"url\":\"/cb?api_key={echoed}\"}}");
+            let redactions =
+                Redactions::scan(&inbound(&headers, body.as_bytes()), &secret, &inject).unwrap();
+            let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+            assert_eq!(set, [("Location", "/cb?api_key=[REDACTED]")], "{echoed}");
+            assert_eq!(
+                String::from_utf8(redactions.body().unwrap().to_vec()).unwrap(),
+                "{\"url\":\"/cb?api_key=[REDACTED]\"}",
+                "{echoed}"
+            );
+        }
+    }
+
     #[test]
     fn scan_returns_none_when_nothing_leaked() {
         assert!(

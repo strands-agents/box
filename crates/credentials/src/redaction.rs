@@ -135,12 +135,7 @@ impl JointScan {
                 }
                 let (text, hex_after_percent) = form.needle.parts();
                 if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
-                    let range = (end - length as u64, end);
-                    if range.0 < self.masked_to {
-                        self.masked_to = self.masked_to.max(range.1);
-                    } else {
-                        self.covered.push(range);
-                    }
+                    self.covered.push((end - length as u64, end));
                 }
             }
         }
@@ -198,10 +193,7 @@ impl ResponseRedactor {
     /// that scans them together when the placement asks for it.
     pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
         if crate::legs::scans_forms_together(inject) {
-            let forms = crate::legs::spellings(inject, secret.as_str());
-            if forms.len() > 1 {
-                return Self::joint(forms);
-            }
+            return Self::joint(crate::legs::spellings(inject, secret.as_str()));
         }
         let forms = crate::legs::wire_forms(inject, secret.as_str());
         Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form")
@@ -767,7 +759,8 @@ mod tests {
         ] {
             assert_query_param_scrub("q+s/x y", body, "next=%2Fcb%3Fapi_key%3D[REDACTED] end");
         }
-        // Two copies of one spelling that share a byte.
+        // Two copies of one spelling that share a byte, with and without an encoded spelling.
+        assert_query_param_scrub("aba", "x ababa y", "x [REDACTED] y");
         assert_query_param_scrub("a a", "x a+a+a y", "x [REDACTED] y");
         assert_query_param_scrub("a/a", "x a%2fa%2Fa y", "x [REDACTED] y");
         // Overlapping the once-encoded spelling, and next to it.
