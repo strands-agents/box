@@ -297,6 +297,57 @@ fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
     }
 }
 
+/// A row that copies to the same target while `claude.import-agents` is off keeps that copy
+/// current, so the run does not call it left behind.
+#[test]
+fn a_claude_run_names_no_left_copy_when_another_row_copies_to_the_same_target() {
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "team-agents",
+        "[[storage.files]]\nsource = '${{ home }}/team-agents'\ntarget = 'config/agents'\n\
+         optional = true\nsync = true\n\
+         when = { variable = 'inputs.claude.import-agents', equals = 'false' }\n",
+    );
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join(".claude/agents/db-analyst.md"),
+        SUBAGENT,
+    );
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join("team-agents/reviewer.md"),
+        "---\nname: reviewer\n---\n",
+    );
+    let mut launches = Vec::new();
+    for (answer, force) in [("true", false), ("false", true)] {
+        host.profile()
+            .with("claude")
+            .with("bedrock")
+            .with("team-agents")
+            .option("claude.import-agents", answer)
+            .create()
+            .expect("a profile")
+            .write(force)
+            .expect("a write");
+        launches.push(
+            host.launcher()
+                .prepare("claude", &host.project(), None)
+                .expect("a launch"),
+        );
+    }
+    let launch = launches.pop().expect("the second launch");
+    assert!(
+        !launch
+            .not_copied()
+            .iter()
+            .any(|(source, _)| source == "~/.claude/agents"),
+        "{:?}",
+        launch.not_copied()
+    );
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/agents");
+    assert!(copy.join("reviewer.md").exists(), "the other row copied");
+}
+
 #[test]
 fn a_claude_run_with_import_agents_copies_each_subagent_whole() {
     // A folder copy cannot drop keys: this is the trade-off that the input's warning states.
