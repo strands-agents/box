@@ -8,7 +8,6 @@ mod cargo;
 mod claude;
 mod claude_subscription;
 mod codex;
-mod denials;
 mod git;
 mod go;
 mod kiro;
