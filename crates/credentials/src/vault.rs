@@ -1950,6 +1950,82 @@ mod tests {
         );
     }
 
+    /// A token that expired with no read since is scanned for until its grace ends, and not after.
+    #[test]
+    fn a_held_token_past_its_grace_with_no_read_is_no_longer_scanned_for() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, _) = rotating_vault("rotate-unread", PhantomCheck::Optional);
+        let destination = dest("first.example.com", 443, "/");
+        clock.set(100 + crate::rotating::RETIRED_GRACE.as_secs() - 1);
+        let held = vault.response_redactor(destination).unwrap();
+        assert_eq!(scrubbed(held, b"first-token"), b"[REDACTED]");
+        clock.set(100 + crate::rotating::RETIRED_GRACE.as_secs());
+        assert!(vault.response_redactor(destination).is_none());
+    }
+
+    /// A token read after the last chunk of a response is still found in the bytes the scrubber
+    /// holds when the response ends.
+    #[test]
+    fn a_token_read_before_a_response_ends_is_hidden_in_the_held_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-finish",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token-that-is-longer"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "tok-2"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        // Shorter than the first token, so the scrubber holds every byte.
+        let mut body = redactor.push(b"now tok-2 end");
+        assert!(body.is_empty());
+        clock.set(85);
+        assert_eq!(
+            attached(&vault, request),
+            "Bearer first-token-that-is-longer"
+        );
+        rotating_token(&vault, "first.example.com").wait_settled();
+        assert_eq!(attached(&vault, request), "Bearer tok-2");
+        body.extend(redactor.finish());
+        assert_eq!(body, b"now [REDACTED] end");
+    }
+
+    /// A response open across a read holds back one tail for each token, and a token it already
+    /// scans for is not added again.
+    #[test]
+    fn a_response_open_across_a_read_holds_back_one_tail_for_each_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-tails", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let chunk = [b'x'; 100];
+        assert_eq!(redactor.push(&chunk).len(), 100 - ("first-token".len() - 1));
+        rotate(&vault, &clock, request);
+        // The second token's tail is held from here on, and the first token's only once.
+        assert_eq!(
+            redactor.push(&chunk).len(),
+            100 - ("second-token".len() - 1)
+        );
+        assert_eq!(redactor.push(&chunk).len(), 100);
+        assert_eq!(
+            redactor.finish().len(),
+            ("first-token".len() - 1) + ("second-token".len() - 1)
+        );
+    }
+
     #[test]
     fn an_optional_token_is_redacted_from_a_response_to_a_request_without_it() {
         let clock = crate::rotating::tests::ManualClock::install();
