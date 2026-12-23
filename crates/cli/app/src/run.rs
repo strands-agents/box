@@ -19,7 +19,9 @@ use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, remove_if_present};
-use crate::host::{Host, box_home_base, canonical, default_box_home, resolved, tilde};
+use crate::host::{
+    Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
+};
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
@@ -759,7 +761,7 @@ impl Launcher {
             path: PathBuf::from(argument),
             source,
         };
-        let file = std::fs::canonicalize(argument).map_err(unreadable)?;
+        let file = canonicalize(Path::new(argument)).map_err(unreadable)?;
         let text = std::fs::read_to_string(&file).map_err(unreadable)?;
         observe(text.as_bytes());
         let profile = Profile::parse(&text, &file, crate::VERSION)?;
