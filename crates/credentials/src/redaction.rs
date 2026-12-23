@@ -129,10 +129,11 @@ impl ResponseRedactor {
     /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
     /// password of a `basic_auth` pair that has a user name.
     pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
-        // Compare in place, so no case-folded copy of a credential is made. A form is never empty.
+        // Compare in place, so no case-folded copy of a credential is made. An empty form is
+        // skipped: it would match every name, and `windows` refuses a width of zero.
         let mut name_forms = redactors.iter().flat_map(|redactor| {
             std::iter::successors(Some(redactor), |node| node.next.as_deref())
-                .filter(|node| node.in_names)
+                .filter(|node| node.in_names && !node.secret.is_empty())
                 .map(|node| node.secret.as_str())
         });
         name_forms.any(|form| {
@@ -591,6 +592,35 @@ mod tests {
             ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
             Some("[REDACTED]")
         );
+    }
+
+    /// A scrubber never holds an empty form today. One that did must not match every name.
+    #[test]
+    fn a_header_name_is_not_searched_for_an_empty_form() {
+        let empty = ResponseRedactor {
+            secret: Zeroizing::new(String::new()),
+            fallback: Zeroizing::new(Vec::new()),
+            matched: 0,
+            pending: Zeroizing::new(Vec::new()),
+            error_only: false,
+            in_names: true,
+            next: Some(Box::new(ResponseRedactor::new(
+                &secret("fake_Token42"),
+                &bearer(),
+            ))),
+        };
+        let redactors = [empty];
+        for name in ["x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // The form after the empty one is still searched for.
+        assert!(ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-fake_token42"
+        ));
     }
 
     /// A name is searched for every scrubber passed, not only the first.
