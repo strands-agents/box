@@ -324,7 +324,9 @@ opens:
   - In base64, such as the `user:password` of an `Authorization: Basic` header, a query value, a
     part of a URL path, or one part of a dotted token.
   - In an `env` value, a `command`, or the key of a remote server after `box` fills in a variable,
-    such as `ops_${TAIL}` in a header.
+    such as `ops_${TAIL}` in a header. The agent's copy keeps that setting as you wrote it, with
+    the variable and not its value. A variable that the box sets itself, such as `USER`, is
+    dropped instead, and its server comes in.
   - In any setting with each `${NAME:-default}` or `{env:NAME:-default}` read as `default`, such
     as `ops_${TAIL:-real}`.
 
