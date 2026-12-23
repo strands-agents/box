@@ -240,7 +240,8 @@ fn a_claude_run_leaves_the_hosts_subagents_out_unless_import_agents_is_on() {
 }
 
 /// A profile that copied the host's subagents and then turns `claude.import-agents` off keeps
-/// that copy, and each run names the option that copies it again and the folder to delete. With the input still on, the
+/// that copy, and each run and `box profile show` name the option that copies it again and the
+/// folder to delete. With the input still on, the
 /// run copies and says nothing. Files that the agent wrote there itself, which box never copied,
 /// bring no notice.
 #[test]
@@ -290,6 +291,18 @@ fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
             named,
             "{first} then {then}: {:?}",
             launch.not_copied()
+        );
+        let preview = host
+            .launcher()
+            .preview("claude", &host.project())
+            .expect("a preview");
+        assert_eq!(
+            preview
+                .links
+                .contains(&(notice.0.clone(), format!("not copied: {}", notice.1))),
+            named,
+            "{first} then {then}: `box profile show` says the same: {:?}",
+            preview.links
         );
         assert!(
             copy.exists(),
