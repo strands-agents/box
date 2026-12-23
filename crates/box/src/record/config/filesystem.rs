@@ -484,8 +484,8 @@ pub(crate) fn write_grant_that_changes<'a>(
             .any(|tree| name.starts_with(tree))
     };
     let kept = keeps(folder);
-    // A separate entry can reach a kept folder under another name. It counts, unless a tree keeps
-    // the folder under that name too.
+    // A separate entry can name a kept folder, or a folder above it, by another name. It counts,
+    // unless a tree keeps the folder under the name that this entry gives it.
     reach.grants.iter().find(|grant| {
         grant.operation == Operation::Write
             && grant.scope == Scope::Root
