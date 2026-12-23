@@ -111,6 +111,8 @@ fn a_kiro_run_brings_in_the_model_but_not_the_engine_and_turns_off_updates_and_t
             "chat.enableContextUsageIndicator": true,
             "app.disableAutoupdates": true,
             "chat.disableTrustAllConfirmation": true,
+            "auth.portalUrl": "https://app.kiro.dev",
+            "api.kiroauth.service": "https://prod.us-east-1.auth.desktop.kiro.dev",
         }))
     );
 }
@@ -210,6 +212,8 @@ fn a_kiro_run_with_import_agents_copies_each_agent_whole_and_keeps_the_default_a
             "chat.defaultAgent": "team-agent",
             "app.disableAutoupdates": true,
             "chat.disableTrustAllConfirmation": true,
+            "auth.portalUrl": "https://app.kiro.dev",
+            "api.kiroauth.service": "https://prod.us-east-1.auth.desktop.kiro.dev",
         }))
     );
 }
@@ -862,4 +866,58 @@ prefix = "Bearer "
         toml::from_str(&std::fs::read_to_string(off.config()).expect("box.toml")).expect("TOML");
     assert!(compiled.get("mcp").is_none(), "off by default");
     assert!(!target.exists(), "off by default writes no mcp.json");
+}
+
+/// Prepares a launch, writes a made-up address under both sign-in keys in the stored `cli.json`,
+/// prepares a second launch, and asserts that both keys hold what the first launch gave them.
+fn sign_in_addresses_do_not_last(host: &FakeHost) {
+    host.launcher()
+        .prepare("kiro", &host.project(), None)
+        .expect("a launch");
+    let copy = storage_root(&host.home().join(".strands/box"), "kiro")
+        .join("agent/home/.kiro/settings/cli.json");
+    let made_up = "https://portal.example.test";
+    let first: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&copy).expect("the copy")).expect("JSON");
+    let mut settings = first.clone();
+    for key in ["auth.portalUrl", "api.kiroauth.service"] {
+        settings[key] = serde_json::Value::String(made_up.into());
+    }
+    std::fs::write(&copy, settings.to_string()).expect("the edited copy");
+    host.launcher()
+        .prepare("kiro", &host.project(), None)
+        .expect("a second launch");
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&copy).expect("the copy")).expect("JSON");
+    for key in ["auth.portalUrl", "api.kiroauth.service"] {
+        assert_eq!(settings[key], first[key], "{key}: {settings}");
+    }
+}
+
+/// Each start puts Kiro's own sign-in addresses back: Kiro CLI reads where to sign in from
+/// `auth.portalUrl` and `api.kiroauth.service` in the stored `cli.json`.
+#[test]
+fn a_kiro_run_does_not_keep_a_sign_in_address_from_an_earlier_run() {
+    let host = kiro_host();
+    host.profile()
+        .with("kiro")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    sign_in_addresses_do_not_last(&host);
+}
+
+/// The same, through the pack's `cli.json` row for `kiro.import-agents = true`.
+#[test]
+fn a_kiro_run_with_import_agents_does_not_keep_a_sign_in_address_from_an_earlier_run() {
+    let host = kiro_host();
+    host.profile()
+        .with("kiro")
+        .option("kiro.import-agents", "true")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    sign_in_addresses_do_not_last(&host);
 }
