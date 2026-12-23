@@ -67,6 +67,12 @@ struct Bounds {
     stdout: usize,
 }
 
+/// The bounds of a declared source's program.
+const BOUNDS: Bounds = Bounds {
+    timeout: TIMEOUT,
+    stdout: STDOUT_LIMIT,
+};
+
 /// One variable of a program's environment.
 struct ChildVariable {
     name: OsString,
@@ -118,6 +124,18 @@ impl Failure {
             stderr: None,
         }
     }
+
+    /// The reason, then the end of the program's stderr with each of `hidden` replaced.
+    fn describe(self, hidden: &[impl AsRef<[u8]>]) -> String {
+        let said = self
+            .stderr
+            .map(|said| excerpt(&said, hidden))
+            .filter(|said| !said.is_empty());
+        match said {
+            Some(said) => format!("{}: {said}", self.reason),
+            None => self.reason,
+        }
+    }
 }
 
 /// Reads secrets for one declared scheme by running its program, once for each secret.
@@ -139,39 +157,25 @@ impl CommandSource {
             declaration,
             program,
             environment: Box::new(|| std::env::vars_os().collect()),
-            bounds: Bounds {
-                timeout: TIMEOUT,
-                stdout: STDOUT_LIMIT,
-            },
+            bounds: BOUNDS,
             held: Mutex::new(Some(HashMap::new())),
         }
     }
 
     /// Whether the declared path names the program file that the caller checked.
     fn program_is_unchanged(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let identity = |metadata: std::io::Result<std::fs::Metadata>| {
-            metadata
-                .ok()
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-        };
         let checked = identity(self.program.metadata());
         checked.is_some() && checked == identity(std::fs::metadata(self.declaration.program()))
     }
 
-    /// What went wrong, with the scheme, the program, and the redacted reference.
-    fn describe(&self, reference: &str, reason: &str) -> String {
-        format!(
+    /// A hard error that names the scheme, the program, and the redacted reference.
+    fn refusal(&self, reference: &str, reason: &str) -> CredentialError {
+        CredentialError::Credential(format!(
             "the secret source {:?} ({:?}) for {} {reason}",
             self.declaration.scheme(),
             self.declaration.program(),
             redact_credential_ref(reference)
-        )
-    }
-
-    /// A hard error that names the scheme, the program, and the redacted reference.
-    fn refusal(&self, reference: &str, reason: &str) -> CredentialError {
-        CredentialError::Credential(self.describe(reference, reason))
+        ))
     }
 
     /// Run the program for `name` and read the secret from its stdout.
@@ -196,15 +200,10 @@ impl CommandSource {
             self.bounds,
         )
         .map_err(|failure| {
-            let described = self.describe(reference, &failure.reason);
-            let said = failure
-                .stderr
-                .map(|said| excerpt(&said, &hidden_values(name, &environment)))
-                .filter(|said| !said.is_empty());
-            CredentialError::Credential(match said {
-                Some(said) => format!("{described}: {said}"),
-                None => described,
-            })
+            self.refusal(
+                reference,
+                &failure.describe(&hidden_values(name, &environment)),
+            )
         })?;
         // No call starts a program by an open file on macOS, so the path is compared on each side
         // of the run.
@@ -394,6 +393,14 @@ fn reader(
         });
     });
     receiver
+}
+
+/// The device and inode that `metadata` holds, which name one file however its path is spelled.
+fn identity(metadata: std::io::Result<std::fs::Metadata>) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    metadata
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// Stop a program that the runner gives up on.
