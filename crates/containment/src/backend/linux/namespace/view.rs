@@ -12,7 +12,7 @@ use crate::model::{ObjectIdentity, ObjectPin, Operation, Scope};
 
 use super::MECHANISM;
 use crate::backend::dependencies::{
-    MissingReads, folded, require_not_refused, workload_writable,
+    MissingReads, folded, link_leaves_its_directory, require_not_refused, workload_writable,
     workload_writable_with_alias_check,
 };
 
@@ -2005,14 +2005,25 @@ fn require_loadable(
         },
     )?;
     require_not_refused(config, &granted, MECHANISM)?;
-    if restricted
-        && !inside_loader_directory(&granted.resolved)
-        && !stated_grant_reaches(config, &granted.resolved)
-    {
+    let reached = inside_loader_directory(&granted.resolved)
+        || stated_grant_reaches(config, &granted.resolved);
+    if restricted && !reached {
         missing.add(&granted.resolved, image);
         return Ok(None);
     }
+    // A library found in one directory may link elsewhere only where the loader or a grant reaches.
+    if !reached && link_leaves_its_directory(library, &granted.resolved) {
+        return Err(refusal(format!(
+            "'{}' needs '{}', a link that leaves its directory for {:?}. \
+             No system library directory or filesystem grant reaches that file. \
+             Install the library in the directory that names it, or grant read access to the file.",
+            image.display(),
+            library.display(),
+            granted.resolved
+        )));
+    }
     let file = Rc::new(open_dependency(&granted.resolved)?);
+    require_shared_object(image, &granted.resolved, &file)?;
     if !config.broad_exec()
         && !config.authorizations().iter().any(|grant| {
             grant.operation == Operation::Exec
@@ -2040,6 +2051,38 @@ fn require_loadable(
         )));
     }
     Ok(Some((granted.resolved, file, restricted)))
+}
+
+/// Whether `file` starts with the header of a 64-bit little-endian ELF shared object.
+fn is_shared_object(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::FileExt as _;
+
+    const ET_DYN: u16 = 3;
+    // `e_ident` holds the magic, class, and byte order; `e_type` follows it at byte 16.
+    let mut header = [0u8; 18];
+    file.read_exact_at(&mut header, 0).is_ok()
+        && &header[..4] == b"\x7fELF"
+        && header[4] == 2
+        && header[5] == 1
+        && u16::from_le_bytes([header[16], header[17]]) == ET_DYN
+}
+
+/// Refuse a dependency that is not a 64-bit little-endian ELF shared object.
+fn require_shared_object(
+    image: &Path,
+    library: &Path,
+    file: &std::fs::File,
+) -> Result<(), ContainmentError> {
+    if is_shared_object(file) {
+        return Ok(());
+    }
+    Err(refusal(format!(
+        "'{}' needs {:?}, which is not a shared library. \
+         Only a 64-bit little-endian ELF shared object is mounted as a dependency. \
+         Correct the program's library list or search path.",
+        image.display(),
+        library
+    )))
 }
 
 fn inside_loader_directory(identity: &Path) -> bool {
@@ -2086,7 +2129,21 @@ fn resolve_needed(name: &str, search: Option<&LibrarySearch>) -> Option<PathBuf>
         .flat_map(|entry| entry.directories.iter().map(PathBuf::as_path))
         .chain(LIBRARY_DIRECTORIES.iter().map(Path::new))
         .map(|directory| folded(&directory.join(name)))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| candidate.is_file() && !is_foreign_elf(candidate))
+}
+
+/// Whether `candidate` is an ELF of another word size or byte order, which the loader passes over.
+fn is_foreign_elf(candidate: &Path) -> bool {
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+
+    let mut ident = [0u8; 6];
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(candidate)
+        .is_ok_and(|file| file.read_exact_at(&mut ident, 0).is_ok())
+        && &ident[..4] == b"\x7fELF"
+        && (ident[4] != 2 || ident[5] != 1)
 }
 
 /// Whether `resolved` is one of the directories the loader maps code from.
@@ -5260,7 +5317,7 @@ mod tests {
     fn dependency_cycles_and_repeated_interpreters_terminate_without_duplicate_images() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let interpreter = planted_image(root, "loader", b"loader");
+        let interpreter = planted_image(root, "loader", &synthetic_elf(None, &[], None));
         let interpreter = interpreter.to_str().unwrap();
         let first = planted_image(
             root,
@@ -5363,7 +5420,11 @@ mod tests {
                 "program",
                 &synthetic_elf(None, &["fixture.so"], Some("$ORIGIN")),
             );
-            planted_image(directory.path(), "fixture.so", b"library");
+            planted_image(
+                directory.path(),
+                "fixture.so",
+                &synthetic_elf(None, &[], None),
+            );
             assert_eq!(
                 elf_dependencies(&program, &ContainmentConfig::new())
                     .unwrap()

@@ -413,6 +413,7 @@ fn stated_byte_grants_admit_only_immutable_dependency_bytes() {
         for operation in [Operation::Read, Operation::Write, Operation::Exec] {
             for scope in [Scope::File, Scope::Root] {
                 let (_directory, program, note, config) = fixture();
+                std::fs::write(&note, synthetic_elf(None, &[], None)).unwrap();
                 let grant = if scope == Scope::Root {
                     note.parent().unwrap()
                 } else {
@@ -456,7 +457,7 @@ fn dependency_mounts_refuse_leaf_or_parent_replacement() {
             for parent in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
                 let home = directory.path().canonicalize().unwrap();
-                let library = planted_image(&home, "deps/library", b"admitted dependency bytes");
+                let library = planted_image(&home, "deps/library", &synthetic_elf(None, &[], None));
                 let note = planted_image(&home, "outside/library", b"ungranted operator bytes");
                 let image = if interpreter {
                     synthetic_elf(Some(library.to_str().unwrap()), &[], None)
@@ -511,7 +512,7 @@ fn race_dependency_replacement(parent: bool) {
 
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().canonicalize().unwrap();
-    let library = planted_image(&home, "deps/library", b"admitted dependency bytes");
+    let library = planted_image(&home, "deps/library", &synthetic_elf(None, &[], None));
     let note = planted_image(&home, "outside/library", b"ungranted operator bytes");
     let program = planted_image(
         &home,
@@ -577,7 +578,9 @@ fn race_dependency_replacement(parent: bool) {
             let established = establish_every_entry(&view, root.path());
             let inside = root.path().join(library.strip_prefix("/").unwrap());
             match std::fs::read(inside) {
-                Ok(bytes) if bytes == b"admitted dependency bytes" && established => admitted += 1,
+                Ok(bytes) if bytes == synthetic_elf(None, &[], None) && established => {
+                    admitted += 1
+                }
                 Err(_) if !established => refused += 1,
                 _ => leaked += 1,
             }
@@ -606,13 +609,21 @@ fn race_dependency_replacement(parent: bool) {
 #[test]
 fn startup_groups_missing_reads_across_executables_without_inspecting_them() {
     let (_directory, program, note, config) = fixture();
-    let hidden = planted_image(note.parent().unwrap(), "hidden", b"private bytes");
+    let hidden = planted_image(
+        note.parent().unwrap(),
+        "hidden",
+        &synthetic_elf(None, &[], None),
+    );
     std::fs::write(
         &note,
         synthetic_elf(None, &[hidden.to_str().unwrap()], None),
     )
     .unwrap();
-    let second = planted_image(note.parent().unwrap(), "second", b"private bytes");
+    let second = planted_image(
+        note.parent().unwrap(),
+        "second",
+        &synthetic_elf(None, &[], None),
+    );
     std::fs::write(
         &program,
         synthetic_elf(None, &[note.to_str().unwrap()], None),
@@ -798,4 +809,96 @@ fn a_writable_hard_link_restricts_an_image_selected_through_another_path() {
         .allow(&installed, Operation::Exec, Scope::File)
         .unwrap();
     refuses_ungranted(&config, &note);
+}
+
+#[test]
+fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let note = planted_image(&home, "notes/operator.txt", b"synthetic operator bytes\n");
+    let library = planted_image(&home, "vendor/libreal.so", &synthetic_elf(None, &[], None));
+    let note_link = home.join("bin/libnote.so");
+    let library_link = home.join("bin/libreal.so");
+    std::fs::create_dir(home.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&note, &note_link).unwrap();
+    std::os::unix::fs::symlink(&library, &library_link).unwrap();
+    let plan = |needed: &Path, read: Option<&Path>| {
+        let program = planted_image(
+            &home,
+            "bin/tool",
+            &synthetic_elf(None, &[needed.to_str().unwrap()], None),
+        );
+        let mut config = ContainmentConfig::new()
+            .allow(&program, Operation::Exec, Scope::File)
+            .unwrap()
+            .anchored_at(&home);
+        if let Some(read) = read {
+            config = config.allow(read, Operation::Read, Scope::File).unwrap();
+        }
+        MountView::plan(&config).map(|view| {
+            view.entries()
+                .iter()
+                .filter(|entry| entry.origin == MountOrigin::Library)
+                .map(|entry| entry.target.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // The control: a shared library where the program names it is planned.
+    assert_eq!(
+        plan(&library, None).unwrap(),
+        std::slice::from_ref(&library)
+    );
+    assert_eq!(
+        plan(&library_link, Some(&library)).unwrap(),
+        std::slice::from_ref(&library_link)
+    );
+
+    let altered = |name: &str, offset: usize, value: u8| {
+        let mut image = synthetic_elf(None, &[], None);
+        image[offset] = value;
+        planted_image(&home, name, &image)
+    };
+    // Byte 4 holds the word size and byte 16 the object type.
+    let narrow = altered("first/libreal.so", 4, 1);
+    let program_image = altered("vendor/program", 16, 2);
+
+    // A search passes over a library of another word size and takes the next directory's.
+    let searching = planted_image(
+        &home,
+        "bin/searching",
+        &synthetic_elf(
+            None,
+            &["libreal.so"],
+            Some("$ORIGIN/../first:$ORIGIN/../vendor"),
+        ),
+    );
+    let config = ContainmentConfig::new()
+        .allow(&searching, Operation::Exec, Scope::File)
+        .unwrap()
+        .anchored_at(&home);
+    let view = MountView::plan(&config).unwrap();
+    assert!(
+        view.entries()
+            .iter()
+            .all(|entry| !entry.target.starts_with(home.join("first")))
+            && view.entries().iter().any(|entry| entry.target == library),
+        "{:#?}",
+        view.entries()
+    );
+
+    for (needed, read, expected) in [
+        (&note, None, "not a shared library"),
+        (&note, Some(&note), "not a shared library"),
+        (&narrow, None, "not a shared library"),
+        (&program_image, None, "not a shared library"),
+        (&note_link, Some(&note), "not a shared library"),
+        (&note_link, None, "leaves its directory"),
+        (&library_link, None, "leaves its directory"),
+    ] {
+        let error = plan(needed, read.map(PathBuf::as_path))
+            .expect_err("the dependency must be refused")
+            .to_string();
+        assert!(error.contains(expected), "{needed:?}: {error}");
+    }
 }

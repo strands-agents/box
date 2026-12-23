@@ -561,6 +561,24 @@ checks above remain unchanged. Read access cannot authorize execution of writabl
 immutable dependency of a writable program retains its existing read checks without an additional
 Exec requirement.
 
+Discovery grants a dependency only as a shared library. Linux requires a 64-bit little-endian ELF
+header of type `ET_DYN`, and macOS requires a 64-bit Mach-O header of type `MH_DYLIB`, in a universal
+file or alone. Box refuses startup for any other file that a library list, a search path, or a Linux
+program's interpreter entry resolves to, including a file that a Read grant reaches. The search
+follows the platform loader in what it passes over: a Linux search skips an ELF of another word
+size or byte order, and a macOS run-path search skips a file that is not a dynamic library. The
+executable itself is exempt, so a script or a static binary still starts. The check reads the
+file's header after the read checks above pass. It does not validate the remaining contents, and
+it accepts a library for another processor architecture.
+
+A dependency reached through a symbolic link must resolve inside the canonical directory that
+holds the link. A link can leave that directory only for a system library directory or a file that
+a stated grant reaches: any Read, Write, or Exec grant on Linux, and a Read grant on macOS. Box
+refuses startup otherwise. A package manager that fills one library directory with links into
+per-package directories therefore needs a Read grant over those directories. Linked directories
+earlier in the path do not count, because the search path can name their targets directly. On a
+restricted branch, the missing-read report above takes precedence over this refusal.
+
 A read-only dependency mount does not freeze the file's contents through another writable mount. The
 retained descriptor fixes the file identity, while the execution check prevents implicit admission
 of workload-modifiable libraries. Explicit Exec and Write overlap retains its warning and permitted

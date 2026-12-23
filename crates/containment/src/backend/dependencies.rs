@@ -213,6 +213,14 @@ pub(super) fn workload_writable_with_alias_check(
     Ok(false)
 }
 
+/// Whether the link at `found` resolves to a file outside the directory that holds it.
+pub(super) fn link_leaves_its_directory(found: &Path, resolved: &Path) -> bool {
+    found
+        .parent()
+        .and_then(|directory| directory.canonicalize().ok())
+        .is_none_or(|directory| !resolved.starts_with(directory))
+}
+
 pub(super) fn folded(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {

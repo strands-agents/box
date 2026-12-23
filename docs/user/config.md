@@ -1145,6 +1145,22 @@ Remapped ownership, nested mounts, unrecognized filesystem types, and inconclusi
 Tools and local MCP servers retain their broader execution permission for their own filesystem grants.
 Their filesystem tables reject `exec`; only `[agent.filesystem]` accepts that list.
 
+<a id="dependency-must-be-a-library"></a>
+
+Box grants an automatically discovered dependency only when the file is a shared library.
+Linux accepts a 64-bit little-endian ELF shared object, and macOS accepts a 64-bit Mach-O dynamic library.
+For any other file, startup fails with `<program> needs <path>, which is not a shared library` on Linux
+or `<program> loads <path>, which is not a shared library` on macOS.
+A `read` or `read_file` entry does not resolve this error.
+Correct the program's library list or its search path.
+
+A dependency found through a symbolic link must resolve inside the directory that holds the link.
+A link can also resolve to a system library directory or to a file that a filesystem grant already reaches.
+On macOS, that grant must be a `read` or `read_file` entry.
+Otherwise, startup fails with `a link that leaves its directory for <path>`.
+Install the library in the directory that names it, or add the reported path to `read_file`.
+When a package manager links one library directory into per-package directories, add a `read` entry for the directory that holds the packages.
+
 ## `[tool.<name>]` selection
 
 A tool table applies when a program the agent's shell starts begins with the tool's `command`: the
