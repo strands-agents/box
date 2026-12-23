@@ -402,7 +402,8 @@ impl ConfiguredCommands {
                     reason: format!(
                         "this write grant can change {} command {} or its path, at {}. Keep the \
                          program of each stdio MCP server, and each link on the way to it, outside \
-                         every process's write grants{or_keep}",
+                         every process's write grants{or_keep}, or give `command` the full \
+                         path of a program outside them",
                         server.table,
                         server.program,
                         place.display(),

@@ -5755,6 +5755,19 @@ write = ["/Users/example/box-demo/aws-tmp"]
             writing(&fixture, [&["project"], &[]]),
         )
         .expect("the program is outside the project");
+        // what the refusal says about a link in the search path that leads out of the grant
+        std::os::unix::fs::symlink(&program, bin.join("linked")).expect("a link to the program");
+        let refused = judge_a_server(
+            &fixture,
+            "linked",
+            &search,
+            writing(&fixture, [&["project"], &[]]),
+        )
+        .expect_err("the link is in the project");
+        assert!(
+            refused.contains("the full path of a program outside them"),
+            "{refused}"
+        );
 
         // a file grant reaches the program by a second name, although `deny_write` keeps the first
         let copy = fixture.path("vendor/copy");
