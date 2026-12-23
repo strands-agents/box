@@ -2026,6 +2026,71 @@ mod tests {
         );
     }
 
+    /// A token that expired and could not be read again is still scanned for until its grace ends.
+    #[test]
+    fn a_token_whose_next_read_failed_is_still_redacted_within_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-failed",
+            [token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token")],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        // The daemon answers no second read, so the expired token is refused and set aside.
+        clock.set(100);
+        assert!(vault.attach_with_redactor(request).is_err());
+        rotating_token(&vault, "first.example.com").wait_settled();
+        let held = vault.response_redactor(request.destination).unwrap();
+        assert_eq!(scrubbed(held, b"old first-token"), b"old [REDACTED]");
+    }
+
+    /// A read that returns the token Box already holds adds no scrubber, and the bytes held by
+    /// the scrubber of a token past its grace still come out, in order.
+    #[test]
+    fn a_read_of_the_same_token_releases_the_bytes_a_removed_scrubber_held() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-same",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:05:00Z""#, "second-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // The chain is [second-token, first-token], and the first token's scrubber is its end.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(b"a first-token b first-toward-and-on");
+        clock.set(260);
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        rotating_token(&vault, "first.example.com").wait_settled();
+        body.extend(redactor.push(b" c first-token d second-token"));
+        body.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "a [REDACTED] b first-toward-and-on c first-token d [REDACTED]"
+        );
+    }
+
     #[test]
     fn an_optional_token_is_redacted_from_a_response_to_a_request_without_it() {
         let clock = crate::rotating::tests::ManualClock::install();

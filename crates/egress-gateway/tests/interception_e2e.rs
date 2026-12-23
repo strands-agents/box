@@ -2242,7 +2242,8 @@ mod rotating_credsd {
                 .unwrap();
                 tls.flush().unwrap();
                 held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
-                let closing = format!("then {REFRESHED}");
+                // Text follows the new token, so it is past the held tail before the reply ends.
+                let closing = format!("then {REFRESHED}, and the reply goes on after it");
                 write!(tls, "{:X}\r\n{closing}\r\n0\r\n\r\n", closing.len()).unwrap();
             } else {
                 let body = format!("now {token}, earlier {INITIAL}");
@@ -2285,7 +2286,10 @@ mod rotating_credsd {
         let response = first.read_response();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert_eq!(body, "opened with [REDACTED], then [REDACTED]");
+        assert_eq!(
+            body,
+            "opened with [REDACTED], then [REDACTED], and the reply goes on after it"
+        );
 
         let response = second.read_response();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
