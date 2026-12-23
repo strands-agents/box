@@ -110,6 +110,7 @@ forms:
 | Route | Forms a name is checked for |
 |---|---|
 | `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
+| `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
 | Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
 | Any other | The credential as stored. |
 
@@ -117,9 +118,16 @@ Names are not checked for any other spelling of a credential, such as a percent-
 or hex form of a `header` or `query_param` credential, or for a credential the response is not
 scanned for.
 
-A credential of three characters or fewer can sit inside an ordinary header name, such as
-`x-request-id`, and every response on its route with such a name is refused. The gateway does not
-warn about a short credential at startup. Use a longer one.
+A credential that holds a character a header name can't, such as `:`, `/`, `=`, or a space, matches
+a name only in an encoded form from the table. The whole `user:password` text holds `:`, so a name
+never matches it, and a base64 value that ends in `=` never matches either.
+
+A response that splits a credential across two header names, or across a name and its value, is
+delivered.
+
+A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
+response on its route with such a name is refused. That includes a short user name stored as
+`<key>:`. The gateway does not warn about a short credential at startup. Use a longer one.
 
 ## Several credentials on one route
 
