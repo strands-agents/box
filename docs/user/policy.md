@@ -376,8 +376,11 @@ policy: warning[P0105]: rule @id("no_drafts") compares context.input.path with "
 
 The warning gives a reason and names no spelling in two cases: the literal can be no request path,
 such as one that does not start with `/`, or its normalized form holds one of the forms above that
-servers split in more than one way. A literal that is already in normalized form loads with no
-warning, whatever it holds: `"/catalog/a%2Fb"` is silent, and `"/catalog/a%2fb"` warns.
+servers split in more than one way. The load judges how a literal is spelled, and not whether Box
+forwards a request for its path. So a literal that is already in normalized form loads with no
+warning, also when it holds one of those forms: `"/catalog/a%2Fb"` is silent, and
+`"/catalog/a%2fb"` warns. Where access depends on the path, Box refuses a request for that path,
+whichever spelling the rule uses.
 
 Write a forbid on the path and its children, as the example does. A pattern on the end of the path,
 such as `context.input.path like "*/drafts"`, permits `/catalog/drafts/` and
