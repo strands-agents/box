@@ -250,7 +250,7 @@ impl DestinationPattern {
     /// Whether this pattern's host half matches `host` on some port and path, so a request this
     /// pattern binds can reach that server. Case-insensitive, with the same label-boundary check as
     /// [`matches`](Self::matches).
-    pub fn names_host(&self, host: &str) -> bool {
+    pub(crate) fn names_host(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
         match &self.host {
             HostPattern::Any => true,

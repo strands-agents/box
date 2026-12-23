@@ -131,8 +131,11 @@ The response leg follows the host, not the route. A server can echo on one route
 received on another, so every response from a host is scanned for each fixed secret a capability
 can send to that host, on any port or path, and each request to that host asks for
 `accept-encoding: identity`. An encoded response from such a host is refused, as on the bound
-route. A rotating token, and the credentials a signed request carried, are scanned for only in the
-response to the request that carried them.
+route, so a host that sends pre-compressed objects whatever the request asks for is refused on
+every route once a route binds a fixed secret there. Every streamed response from such a host
+waits for the scrubber's fixed tail. The host is the name the request used: the same server under
+another name or address is not scanned. A rotating token, and the credentials a signed request
+carried, are scanned for only in the response to the request that carried them.
 
 The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
 signed AWS request carried, with the request through response delivery. The separate

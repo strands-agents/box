@@ -155,36 +155,33 @@ impl CredentialCapability {
         }
     }
 
-    /// Whether this credential can send a secret to `host` on some port and path.
-    pub(super) fn names_host(&self, host: &str) -> bool {
-        self.pattern.names_host(host)
-    }
-
     /// Whether `other` resolves against the same vault, so its secrets are already scanned for.
     pub(super) fn shares_store(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
     }
 
-    /// One scrubber per fixed secret this credential can send to `host`, on any port or path.
-    pub(super) fn host_redactors(&self, host: &str) -> Vec<ResponseRedactor> {
-        if !self.names_host(host) {
-            return Vec::new();
+    /// One scrubber per fixed secret this credential's vault can send to `target`'s host, on any
+    /// port or path. The vault's own routes decide which hosts those are. With `attached`, the
+    /// request's own attachment already scans for the secret bound to `target`, so it is left out
+    /// and the stream holds no second tail for it.
+    pub(super) fn host_redactors(&self, target: &Target, attached: bool) -> Vec<ResponseRedactor> {
+        let destination = target.as_destination();
+        let mut redactors = self.store.other_route_redactors(destination);
+        if !attached {
+            redactors.extend(self.store.response_redactor(destination));
         }
-        self.store.host_redactors(host)
+        redactors
     }
 
     /// The body scrub of `res`, the response from `target`'s host, rewritten in place, or why it
-    /// must not reach the workload. The set masks headers across all its credentials at once.
+    /// must not reach the workload. The set masks headers across all its credentials at once, and
+    /// calls this only for a credential whose route matched the request or whose vault holds a
+    /// fixed secret for the host: a server can echo on one route a secret it got on another.
     pub(super) fn on_response(
         &self,
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        // A credential that never reaches this host has nothing to scan for. One that does scans
-        // every route of the host, because a server can echo on one route a secret it got on another.
-        if !self.names_host(&target.host) {
-            return Ok(());
-        }
         if !res.body.is_empty()
             && let Some(encoding) = content_encoding(&res.headers)
         {
@@ -681,27 +678,42 @@ pub(super) mod tests {
         );
     }
 
-    /// A credential hands the set a scrubber for its secret on every port and path of its host; a
-    /// credential for another host hands none.
+    /// A credential hands the set a scrubber for its secret on every port and path of the host its
+    /// vault's route names; a host the vault binds nothing on gets none.
     #[test]
     fn a_credential_gives_a_header_scrubber_for_its_host() {
         let (capability, _) = header_capability("api.github.com/v1/", "real-secret");
 
         for host in ["api.github.com", "API.GitHub.com"] {
-            let redactors = capability.host_redactors(host);
+            let mut target = Target::new(host, 8443);
+            target.path = "/other".to_string();
+            let redactors = capability.host_redactors(&target, false);
             assert_eq!(redactors.len(), 1, "{host}");
             assert_eq!(
                 redactors[0].redact_header("echo real-secret").as_deref(),
                 Some("echo [REDACTED]")
             );
         }
-        // The vault holds a secret for the host, but the capability's own pattern never reaches it.
-        let narrower = CredentialCapability::new(
-            DestinationPattern::parse("api.stripe.com").unwrap(),
+        // The vault's route decides the host, whatever pattern the capability is registered on.
+        let wider = CredentialCapability::new(
+            DestinationPattern::parse("*.github.com").unwrap(),
             Arc::clone(&capability.store),
         );
-        assert!(narrower.host_redactors("api.github.com").is_empty());
-        assert!(capability.host_redactors("github.com").is_empty());
+        assert!(
+            wider
+                .host_redactors(&Target::new("cdn.github.com", 443), false)
+                .is_empty()
+        );
+        assert!(
+            capability
+                .host_redactors(&Target::new("github.com", 443), false)
+                .is_empty()
+        );
+        // On the bound route itself the attachment scans for the secret, so the host adds none.
+        let mut bound = Target::new("api.github.com", 443);
+        bound.path = "/v1/x".to_string();
+        assert!(capability.host_redactors(&bound, true).is_empty());
+        assert_eq!(capability.host_redactors(&bound, false).len(), 1);
     }
 
     /// A clean response is left alone.

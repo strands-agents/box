@@ -50,18 +50,6 @@ impl ExchangeResponse {
         }
     }
 
-    /// Add the scrubbers for the secrets the set can send to the request's host, skipping one the
-    /// matched route already scans for.
-    #[cfg(feature = "tls-intercept")]
-    fn extend_for_host(&mut self, redactors: Vec<ResponseRedactor>) {
-        for redactor in redactors {
-            let scanned = matches!(self, Self::Matched(kept) if kept.iter().any(|kept| kept.scans_like(&redactor)));
-            if !scanned {
-                self.capture(Some(redactor));
-            }
-        }
-    }
-
     /// Add the response checks of a request edit made after the request leg, such as the backend
     /// signature of a re-route.
     #[cfg(feature = "tls-intercept")]
@@ -198,60 +186,74 @@ impl CapabilitySet {
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<ExchangeResponse, String> {
-        let mut response = self.apply_request_edits(req, RequestMode::Paired)?;
-        let host_redactors = self.host_redactors(&req.target.host);
+        // The route the request matched, before an edit can rewrite its path.
+        let target = req.target.clone();
+        let (mut response, scanned) = self.apply_request_edits(req, RequestMode::Paired)?;
+        let host_redactors: Vec<ResponseRedactor> = self
+            .holding(&target, &scanned)
+            .into_iter()
+            .flat_map(|(_, redactors)| redactors)
+            .collect();
         if !host_redactors.is_empty() {
             req.headers
                 .set("accept-encoding", credential::IDENTITY_ENCODING);
-            response.extend_for_host(host_redactors);
+            response.extend(host_redactors);
         }
         Ok(response)
     }
 
-    /// One scrubber per fixed secret any credential of the set can send to `host`, on any port or
-    /// path. A server that received a secret on one route can echo it on another, so the response
-    /// of every route of that host is scanned for it, whichever route the request matched.
-    fn host_redactors(&self, host: &str) -> Vec<ResponseRedactor> {
-        let host = normalize_host(host);
-        let mut redactors = Vec::new();
-        for credential in self.reaching(&host) {
-            redactors.extend(credential.host_redactors(&host));
-        }
-        redactors
-    }
-
-    /// The credentials that can send a secret to `host`, one per vault, so a vault registered on
-    /// several patterns is scanned for once.
-    fn reaching(&self, host: &str) -> Vec<&CredentialCapability> {
-        let mut reaching: Vec<&CredentialCapability> = Vec::new();
+    /// The credentials whose vault holds a fixed secret for `target`'s host, each with one scrubber
+    /// per secret, on any port or path: a server that received a secret on one route can echo it
+    /// on another. One entry per vault, so a vault registered on several patterns is scanned for
+    /// once. A vault one of `scanned` attached from leaves out the secret bound to `target`, which
+    /// that attachment's own scrubber already scans for, so the stream holds no second tail for
+    /// it. Both request paths and both response paths use this one predicate.
+    fn holding(
+        &self,
+        target: &Target,
+        scanned: &[&CredentialCapability],
+    ) -> Vec<(&CredentialCapability, Vec<ResponseRedactor>)> {
+        let mut target = target.clone();
+        target.host = normalize_host(&target.host);
+        let mut holding: Vec<(&CredentialCapability, Vec<ResponseRedactor>)> = Vec::new();
+        let mut seen: Vec<&CredentialCapability> = Vec::new();
         for credential in &self.credentials {
-            if credential.names_host(host)
-                && !reaching.iter().any(|seen| seen.shares_store(credential))
-            {
-                reaching.push(credential);
+            if seen.iter().any(|seen| seen.shares_store(credential)) {
+                continue;
+            }
+            seen.push(credential);
+            let attached = scanned.iter().any(|done| done.shares_store(credential));
+            let redactors = credential.host_redactors(&target, attached);
+            if !redactors.is_empty() {
+                holding.push((credential, redactors));
             }
         }
-        reaching
+        holding
     }
 
     /// Ask `req`'s host for an unencoded response when the set holds a secret for that host, so
     /// the scrub can read the response on any route.
     fn force_identity_for_host(&self, req: &mut InterceptedRequest) {
-        if !self.reaching(&normalize_host(&req.target.host)).is_empty() {
+        if !self.holding(&req.target, &[]).is_empty() {
             req.headers
                 .set("accept-encoding", credential::IDENTITY_ENCODING);
         }
     }
 
-    fn apply_request_edits(
-        &self,
+    fn apply_request_edits<'s>(
+        &'s self,
         req: &mut InterceptedRequest,
         mode: RequestMode,
-    ) -> std::result::Result<ExchangeResponse, String> {
+    ) -> std::result::Result<(ExchangeResponse, Vec<&'s CredentialCapability>), String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
-        let mut evaluate = |credential: &CredentialCapability, req: &InterceptedRequest| {
+        // The credentials whose attachment came with a scrubber for this response.
+        let mut scanned: Vec<&'s CredentialCapability> = Vec::new();
+        let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req, mode)?;
+            if edits.redactor.is_some() {
+                scanned.push(credential);
+            }
             response.capture(edits.redactor);
             advisory.extend(edits.advisory);
             Ok(edits.mutations)
@@ -296,7 +298,7 @@ impl CapabilitySet {
         if !advisory.is_empty() {
             req.advisory_note = Some(advisory.join("; "));
         }
-        Ok(response)
+        Ok((response, scanned))
     }
 
     /// Sign a re-routed request for its backend, AFTER the gateway has rewritten the `Host` to the
@@ -367,13 +369,23 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        // Every route of the host is scanned for every secret the set can send there.
+        // Every route of the host is scanned for every fixed secret the set can send there, and
+        // the credentials of the matched route still refuse an encoded response.
         let mut host = target.clone();
         host.host = normalize_host(&target.host);
-        let reaching = self.reaching(&host.host);
-        let redactors = self.host_redactors(&host.host);
+        let holding = self.holding(&host, &[]);
+        let mut scanning: Vec<&CredentialCapability> = self.matching(&target.as_destination());
+        for (credential, _) in &holding {
+            if !scanning.iter().any(|seen| std::ptr::eq(*seen, *credential)) {
+                scanning.push(credential);
+            }
+        }
+        let redactors: Vec<ResponseRedactor> = holding
+            .into_iter()
+            .flat_map(|(_, redactors)| redactors)
+            .collect();
         let edits = header_edits(&redactors, &res.headers);
-        let outcomes = reaching
+        let outcomes = scanning
             .into_iter()
             .map(|credential| credential.on_response(res, &host).map(|()| Vec::new()))
             .chain(std::iter::once(Ok(edits)))
@@ -1115,6 +1127,7 @@ mod tests {
                 .unwrap()
                 .controls(200, &mut headers)
                 .unwrap();
+            // The matched route's own scrubber only: the host adds no second one for its secret.
             assert_eq!(controls.redactors.len(), 1);
             assert!(controls.requires_empty_body);
             assert_eq!(headers, baseline.headers);
@@ -1169,9 +1182,9 @@ mod tests {
             }
         }
 
-        /// The bound route's exchange scans for its secret once, not again for the host.
+        /// The bound route's exchange still scrubs its own secret, and the other route's secret too.
         #[test]
-        fn the_bound_route_scans_for_its_secret_once() {
+        fn the_bound_route_scrubs_its_own_and_the_other_routes_secret() {
             let (capability, phantom) = header_capability("api.echo.example/v1/", "real-secret");
             let (other, _) = header_capability("api.echo.example/v2/", "other-secret");
             let set = CapabilitySet::new(vec![capability, other]);
@@ -1185,11 +1198,93 @@ mod tests {
                 .controls(200, &mut HeaderMap::new())
                 .unwrap();
             assert_eq!(req.headers.get("authorization"), Some("Bearer real-secret"));
-            assert_eq!(
-                controls.redactors.len(),
-                2,
-                "its own secret and the other route's"
+            let mut body = b"real-secret other-secret".to_vec();
+            for mut redactor in controls.redactors {
+                let mut scrubbed = redactor.push(&body);
+                scrubbed.extend(redactor.finish());
+                body = scrubbed;
+            }
+            assert_eq!(body, b"[REDACTED] [REDACTED]");
+        }
+
+        /// A stream on another route of a bound host is released at once, except a tail as long as
+        /// the secret less one byte, whatever the bytes are, so a release never shows how much of a
+        /// secret a chunk ended with. The tail follows when more bytes or the end arrive.
+        #[test]
+        fn a_stream_on_another_route_holds_a_fixed_tail_whatever_its_bytes() {
+            let secret = "sk-proj-0123456789";
+            let (capability, _) = header_capability("api.echo.example/v1/", secret);
+            let set = CapabilitySet::new(vec![capability]);
+            let held = secret.len() - 1;
+            let event = b"data: {\"type\":\"done\"}\n\ndata: {\"type\":\"more\"}\n\n";
+            let prefix_ending = b"data: {\"type\":\"done\"}\n\ndata: sk-proj-0123\n\n";
+            for chunk in [event.as_slice(), prefix_ending.as_slice()] {
+                let mut req = request("api.echo.example", HeaderMap::new());
+                req.target.path = "/events".to_string();
+                let controls = set
+                    .apply_exchange_request(&mut req)
+                    .unwrap()
+                    .controls(200, &mut HeaderMap::new())
+                    .unwrap();
+                let [mut redactor] = <[ResponseRedactor; 1]>::try_from(controls.redactors)
+                    .unwrap_or_else(|_| panic!("one scrubber"));
+                let released = redactor.push(chunk);
+                assert_eq!(released, chunk[..chunk.len() - held]);
+                let mut rest = redactor.push(b"\n");
+                rest.extend(redactor.finish());
+                assert_eq!([released, rest].concat(), [chunk, b"\n"].concat());
+            }
+        }
+
+        /// The request paths and the response paths agree on which hosts count: a host where a
+        /// vault holds a fixed secret. A capability registered on a wider pattern than its vault's
+        /// route adds nothing on a host the vault binds nothing on.
+        #[test]
+        fn both_paths_agree_on_which_hosts_hold_a_secret() {
+            let vault = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+                RouteSpec::opaque(
+                    DestinationPattern::parse("api.echo.example/v1/").unwrap(),
+                    env_locator("real-secret"),
+                    InjectMode::header("Bearer {}".to_string(), None).unwrap(),
+                ),
+            ))
+            .unwrap()
+            .into_vault();
+            let wider = CredentialCapability::new(
+                DestinationPattern::parse("*.echo.example").unwrap(),
+                Arc::new(vault),
             );
+            let set = CapabilitySet::new(vec![wider]);
+            for (host, held) in [("api.echo.example", true), ("cdn.echo.example", false)] {
+                let mut headers = HeaderMap::new();
+                headers.append("Accept-Encoding", "gzip");
+                let mut unpaired = request(host, headers.clone());
+                unpaired.target.path = "/other".to_string();
+                set.apply_to_request(&mut unpaired).unwrap();
+                let mut paired = request(host, headers);
+                paired.target.path = "/other".to_string();
+                let response = set.apply_exchange_request(&mut paired).unwrap();
+                assert_eq!(
+                    unpaired.headers.get("accept-encoding"),
+                    paired.headers.get("accept-encoding"),
+                    "{host}"
+                );
+                assert_eq!(
+                    paired.headers.get("accept-encoding"),
+                    Some(if held { "identity" } else { "gzip" }),
+                    "{host}"
+                );
+                let mut encoded = HeaderMap::new();
+                encoded.append("Content-Encoding", "gzip");
+                let controls = response.controls(200, &mut encoded.clone()).unwrap();
+                let mut res = InterceptedResponse::http(200, encoded, vec![0x1f, 0x8b]);
+                let mut target = Target::new(host, 443);
+                target.path = "/other".to_string();
+                // The capability's own pattern matches both hosts, so both paths refuse an encoded
+                // response on both, as before.
+                assert!(set.apply_to_response(&mut res, &target).is_err(), "{host}");
+                assert!(controls.requires_empty_body, "{host}");
+            }
         }
 
         /// One vault registered on two patterns of one host is scanned for once.

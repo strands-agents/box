@@ -674,20 +674,27 @@ impl Vault {
         Redactions::scan_all(&res, self.host_secrets(res.destination.host))
     }
 
-    /// One scrubber per fixed secret this vault can send to `host`, on any port or path. A rotating
-    /// token is not included: only the request that carried it knows its value
-    /// ([`Self::attach_with_redactor`]).
-    pub fn host_redactors(&self, host: &str) -> Vec<ResponseRedactor> {
-        self.host_secrets(host)
+    /// One scrubber per fixed secret this vault can send to `destination`'s host on any port or
+    /// path, except the one [`Self::response_redactor`] returns for `destination` itself, which the
+    /// request's own attachment already scans for. A rotating token is not included: only the
+    /// request that carried it knows its value ([`Self::attach_with_redactor`]).
+    pub fn other_route_redactors(&self, destination: Destination<'_>) -> Vec<ResponseRedactor> {
+        let own = self.response_secret(&destination);
+        self.host_secrets(destination.host)
+            .into_iter()
+            .filter(|(secret, inject)| {
+                !own.is_some_and(|(own, placed)| {
+                    own.as_str() == secret.as_str() && placed == *inject
+                })
+            })
             .map(|(secret, inject)| ResponseRedactor::new(secret, inject))
             .collect()
     }
 
     /// The fixed secrets of every binding whose host half names `host`, whatever its port or path.
-    fn host_secrets<'a>(
-        &'a self,
-        host: &'a str,
-    ) -> impl Iterator<Item = (&'a Secret, &'a InjectMode)> + 'a {
+    ///
+    /// A secret two routes share under one placement is listed once, so it is scanned for once.
+    fn host_secrets<'a>(&'a self, host: &'a str) -> Vec<(&'a Secret, &'a InjectMode)> {
         let box_owned = self
             .box_owned
             .iter()
@@ -701,7 +708,16 @@ impl Vault {
                 BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
                 BoundSecret::Rotating(_) => None,
             });
-        box_owned.chain(opaque)
+        let mut secrets: Vec<(&Secret, &InjectMode)> = Vec::new();
+        for (secret, inject) in box_owned.chain(opaque) {
+            if !secrets
+                .iter()
+                .any(|(seen, placed)| seen.as_str() == secret.as_str() && *placed == inject)
+            {
+                secrets.push((secret, inject));
+            }
+        }
+        secrets
     }
 
     /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.

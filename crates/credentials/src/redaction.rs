@@ -115,17 +115,6 @@ impl ResponseRedactor {
         mask_in_str(value, redactors.iter().flat_map(Self::forms))
     }
 
-    /// Whether `other` searches for exactly the forms this scrubber does, in the same order, so
-    /// running both scans for nothing the first does not.
-    pub fn scans_like(&self, other: &Self) -> bool {
-        fn tags(redactor: &ResponseRedactor) -> Vec<(&str, bool)> {
-            std::iter::successors(Some(redactor), |node| node.next.as_deref())
-                .map(|node| (node.secret.as_str(), node.error_only))
-                .collect()
-        }
-        tags(self) == tags(other)
-    }
-
     /// The wire forms this scrubber and the ones it feeds search for.
     fn forms(&self) -> impl Iterator<Item = &str> {
         std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
