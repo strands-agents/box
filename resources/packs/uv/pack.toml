@@ -5,6 +5,7 @@
 name = "@box/uv"
 version = 1
 kind = "tool"
+extend = ["@box/uv-denials"]
 
 [inputs.uv.path]
 description = "The uv program."

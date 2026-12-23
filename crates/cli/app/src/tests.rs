@@ -2173,7 +2173,7 @@ fn an_existing_profile_keeps_its_packs_when_the_default_tools_change() {
         .expect("a preview");
     assert_eq!(
         preview.pack_list(),
-        "@box/claude 1, @box/base 1, @box/anthropic 1, @box/git 1"
+        "@box/claude 1, @box/base 1, @box/anthropic 1, @box/git 1, @box/git-denials 1"
     );
 }
 
