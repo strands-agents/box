@@ -93,6 +93,50 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+## Ranged requests on a credential route
+
+The gateway scans a response on a credential route as one whole body. So on these routes it asks
+the server for the whole response, and it refuses a response that is only a part.
+
+| Request | What the gateway does |
+|---|---|
+| A route matches it, and it gets a credential or an [optional credential skips it](#a-credential-that-some-requests-skip) | Removes the `Range`, `If-Range`, `Request-Range`, and `x-ms-range` headers before the request leaves. The server then answers `200` with the whole response. |
+| The same request, when the server still answers with a part | Refuses the response with `response blocked by egress control`. A response is a part when its status is `206`, when it has a `Content-Range` header, or when its `Content-Type` is `multipart/byteranges`. This applies whether or not the request carried one of the four headers. The request has already reached the server. |
+| Only an `aws://` route signs it | Keeps all four headers and delivers a partial response, so S3 ranged reads work. The signature covers the headers, so the gateway can't remove one. |
+| An `aws://` route signs it and another credential of the route goes on it | Removes the four headers before it signs, and refuses a partial response. |
+| No route matches it | Changes nothing. |
+
+The first time a request loses one of these headers, Box prints one warning for the route's host.
+It names the headers and never a value:
+
+```text
+strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
+```
+
+What this costs on a credential route:
+
+- A resumed download, such as `curl -C -` or `wget -c`, starts again from the first byte: curl
+  stops with exit code 33, and wget downloads the whole file again.
+- A download tool that fetches one file in parallel ranges gets the whole file for each range.
+- A tool that reads part of a remote file with a token, such as fsspec, DuckDB `httpfs`, pyarrow,
+  zarr, or a media or PDF reader, gets the whole file for each read. Some of these tools stop with
+  an error instead.
+- A large download with a token, such as a model file, a container registry layer, or a Git LFS
+  object, can't resume. An interrupted download starts again.
+- On a route with a header credential beside an `aws://` signer, an S3 ranged read gets the whole
+  object.
+
+A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
+that an API redirects a download to.
+
+What this does not cover:
+
+- A request that only an `aws://` route signs. Its response is scanned in the parts the server
+  sends.
+- A server that returns part of a resource chosen by a query or body parameter, or by a header
+  other than the four above, and marks the response in none of the three ways above. The gateway
+  can't tell that response from a whole one.
+
 ## Several credentials on one route
 
 An API that takes two keys on one request gets one route with a `credential` table. Each entry is
@@ -627,7 +671,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
