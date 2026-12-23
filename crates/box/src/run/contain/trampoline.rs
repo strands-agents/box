@@ -13,9 +13,9 @@ use std::io::{Read as _, Seek as _};
 use std::os::fd::{AsRawFd, FromRawFd as _};
 #[cfg(any(target_os = "macos", test))]
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 // macOS stages the trampoline as a private mode-0700 copy, and the tests below set modes on every
 // unix — hence `any(macos, test)`.
-use std::os::unix::fs::MetadataExt as _;
 #[cfg(any(target_os = "macos", test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};

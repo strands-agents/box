@@ -1346,7 +1346,7 @@ fn new_box_identity() -> Result<String, BoxError> {
     Ok(text)
 }
 
-/// Write `contents` to `path` at `mode`, replacing whatever was there.
+/// Open `path` for reading, refusing a symbolic link in its last component.
 pub(crate) fn open_without_following(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
