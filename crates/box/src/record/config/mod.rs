@@ -137,6 +137,13 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
     // as a run judges it.
     let remote_mcp = remote_mcp_entries(remote_mcp);
     validate_egress_and_remote(&file.egress, &remote_mcp, &file.declared_sources()?)?;
+    // Discovery sends a credential to `host.box.internal` over plain HTTP, so the port it names is
+    // judged as a run judges it too.
+    validate_host_loopback_secrets(
+        &file.egress,
+        &remote_mcp,
+        agent_ingress(file.agent.as_ref()),
+    )?;
     let mut servers = Vec::new();
     for (name, remote) in remote_mcp {
         // A re-routed server is reachable only through the backend, and that re-route — with its
@@ -159,9 +166,25 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
         let Some(destination) = remote.destinations.first() else {
             continue;
         };
+        let keyed = remote.secret.is_some() || !remote.credential.is_empty();
+        let url = remote_mcp_url(destination, keyed);
+        // Refused here, by name, so the run stops before a stdio server starts or a secret is
+        // read; the discovery client refuses the same URL again.
+        if keyed && url.starts_with("http://") && !names_host_loopback(host_of(destination)) {
+            return Err(ConfigError::Mcp {
+                name,
+                reason: format!(
+                    "destination {destination:?} is reached over plain HTTP, and generate-schema \
+                     sends a credential only over HTTPS, or over plain HTTP to `{loopback}`; \
+                     write a server on this machine as \"{loopback}:<port>\"",
+                    loopback = egress::HOST_LOOPBACK_NAME
+                ),
+            }
+            .into());
+        }
         servers.push(RemoteMcpServer {
             name,
-            url: remote_mcp_url(destination),
+            url,
             credentials: remote
                 .secret
                 .into_iter()
@@ -273,8 +296,11 @@ fn remote_mcp_entries(servers: Vec<mcp::HttpMcp>) -> BTreeMap<String, EgressEntr
 
 /// Derive the Streamable-HTTP endpoint from an egress destination: `scheme://host[:port]/mcp`.
 /// No port or port 443 is HTTPS; port 80 or any other explicit port is plain HTTP, which is how a
-/// local fixture on a custom port is reached. `/mcp` is the de-facto endpoint for these servers.
-fn remote_mcp_url(destination: &str) -> String {
+/// local fixture on a custom port is reached. A server with a credential (`keyed`) on a host that
+/// is not loopback is HTTPS on every port, as `box run` carries a credential only over TLS there;
+/// on a loopback host it keeps plain HTTP, and discovery sends the credential only to
+/// `host.box.internal`. `/mcp` is the de-facto endpoint for these servers.
+pub(crate) fn remote_mcp_url(destination: &str, keyed: bool) -> String {
     let after_scheme = destination
         .split_once("://")
         .map_or(destination, |(_, rest)| rest);
@@ -284,11 +310,30 @@ fn remote_mcp_url(destination: &str) -> String {
         .strip_prefix(host)
         .and_then(|rest| rest.strip_prefix(':'))
         .and_then(|port| port.parse::<u16>().ok());
+    let tls = keyed && !loopback_host(host);
     match port {
         None | Some(443) => format!("https://{host}/mcp"),
+        Some(other) if tls => format!("https://{host}:{other}/mcp"),
         Some(80) => format!("http://{host}/mcp"),
         Some(other) => format!("http://{host}:{other}/mcp"),
     }
+}
+
+/// Whether `host` names this machine's loopback: a loopback address, `localhost`, or
+/// `host.box.internal`, in any letter case and with or without a trailing dot.
+fn loopback_host(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+        || name.eq_ignore_ascii_case("localhost")
+        || names_host_loopback(host)
+}
+
+/// Whether `host` is `host.box.internal`, in any letter case and with or without a trailing dot.
+fn names_host_loopback(host: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case(egress::HOST_LOOPBACK_NAME)
 }
 
 /// One loaded authority source and the filesystem identity that supplied its bytes.
@@ -2100,6 +2145,82 @@ fn validate_tool_label(label: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A remote MCP URL with no credential keeps the scheme it had, and one with a credential is
+    /// HTTPS off this machine**: with no key, no port or port 443 is HTTPS and any other port plain
+    /// HTTP, on every host; with a key, a host that is not loopback is HTTPS on every port, and a
+    /// loopback host keeps plain HTTP, which discovery sends a key over only to `host.box.internal`.
+    #[test]
+    fn a_remote_mcp_url_is_https_for_a_key_off_this_machine_and_keeps_its_scheme_without_one() {
+        for (destination, keyless, keyed) in [
+            (
+                "mcp.example.com",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/mcp",
+            ),
+            (
+                "mcp.example.com:443",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/mcp",
+            ),
+            (
+                "mcp.example.com:80",
+                "http://mcp.example.com/mcp",
+                "https://mcp.example.com:80/mcp",
+            ),
+            (
+                "mcp.example.com:8443",
+                "http://mcp.example.com:8443/mcp",
+                "https://mcp.example.com:8443/mcp",
+            ),
+            (
+                "10.0.0.5:8080",
+                "http://10.0.0.5:8080/mcp",
+                "https://10.0.0.5:8080/mcp",
+            ),
+            (
+                "127.0.0.1.example.com:8080",
+                "http://127.0.0.1.example.com:8080/mcp",
+                "https://127.0.0.1.example.com:8080/mcp",
+            ),
+            (
+                "127.0.0.1:8080",
+                "http://127.0.0.1:8080/mcp",
+                "http://127.0.0.1:8080/mcp",
+            ),
+            (
+                "127.9.9.9:8080",
+                "http://127.9.9.9:8080/mcp",
+                "http://127.9.9.9:8080/mcp",
+            ),
+            (
+                "localhost:8080",
+                "http://localhost:8080/mcp",
+                "http://localhost:8080/mcp",
+            ),
+            (
+                "LocalHost.:8080",
+                "http://LocalHost.:8080/mcp",
+                "http://LocalHost.:8080/mcp",
+            ),
+            (
+                "host.box.internal:4259",
+                "http://host.box.internal:4259/mcp",
+                "http://host.box.internal:4259/mcp",
+            ),
+        ] {
+            assert_eq!(
+                remote_mcp_url(destination, false),
+                keyless,
+                "{destination} with no key"
+            );
+            assert_eq!(
+                remote_mcp_url(destination, true),
+                keyed,
+                "{destination} with a key"
+            );
+        }
+    }
 
     #[test]
     fn absolute_mcp_commands_require_their_own_record_version() {
