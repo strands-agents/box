@@ -666,8 +666,7 @@ impl Vault {
         }
     }
 
-    /// Scan for every fixed secret this vault can send to the response's host, on any port or path,
-    /// and for a wildcard route's secret on the host the wildcard is written under.
+    /// Scan for every fixed secret this vault can send to the response's host, on any port or path.
     ///
     /// The scan follows the host the response came from, not the binding of its own path and port.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
@@ -719,7 +718,7 @@ impl Vault {
     }
 
     /// The fixed secrets this vault scans a response from `host` for: those of every binding whose
-    /// pattern names `host`, whatever its port or path, and of a wildcard written under `host`.
+    /// pattern names `host`, whatever its port or path.
     ///
     /// A secret two routes share under one placement is listed once, so it is scanned for once.
     fn host_secrets<'a>(&'a self, host: &'a str) -> Vec<(&'a Secret, &'a InjectMode)> {

@@ -194,7 +194,7 @@ The gateway replaces each copy of a credential that Box reads once when it start
 a declared scheme, with `[REDACTED]` in the headers and the body of a response. It does this for
 every response from a host that a route's `destinations` name, on any port and any path, and not
 only for the response to a request that carried the credential. Under a wildcard entry such as
-`*.example.com`, that is every subdomain and `example.com` itself.
+`*.example.com`, that is every subdomain, and not `example.com` itself.
 
 So every request to such a host is treated the same way, whether or not it matches a route. No
 setting keeps one port or path of the host out of this; a route that names a narrower host keeps

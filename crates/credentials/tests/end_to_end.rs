@@ -920,8 +920,8 @@ fn a_leaked_secret_is_redacted_out_of_the_response() {
 }
 
 /// A server can echo on any route of its host a secret it got on one, so the scan follows the host:
-/// another path, another port, a sibling under a wildcard, and the host the wildcard is written
-/// under are all scanned; other hosts are not.
+/// another path, another port, and a sibling under a wildcard are all scanned; other hosts,
+/// and the host a wildcard is written under, are not.
 #[test]
 fn a_fixed_secret_is_redacted_on_every_route_of_its_host() {
     set_var("E2E_HOST_ROUTE_PATH", "path_scoped_secret");
@@ -975,13 +975,14 @@ fn a_fixed_secret_is_redacted_on_every_route_of_its_host() {
         );
     }
     let scrubbed = r#"{"a":"path_scoped_secret","b":"[REDACTED]","c":"port_scoped_secret"}"#;
-    for host in ["api.wild.example", "sibling.wild.example", "wild.example"] {
+    for host in ["api.wild.example", "sibling.wild.example"] {
         assert_eq!(scan(host, 443, "/").as_deref(), Some(scrubbed), "{host}");
         assert!(store.scans_host(host), "{host}");
     }
     assert!(store.scans_host("api.echo.example"));
     for host in [
         "echo.example",
+        "wild.example",
         "notwild.example",
         "example",
         "api.other.example",

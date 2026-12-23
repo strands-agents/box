@@ -244,29 +244,20 @@ impl DestinationPattern {
     /// Host+port match: suffix-or-exact with a label-boundary check, and an **exact** port
     /// (an unset pattern port infers the standard web ports 443/80). Hosts are case-insensitive.
     pub(crate) fn host_matches(&self, host: &str, port: u16) -> bool {
-        self.host_half_matches(host, false) && self.port_matches(port)
+        self.names_host(host) && self.port_matches(port)
     }
 
-    /// Whether a response from `host` is scanned for this pattern's secret: the host half matches
-    /// on some port and path, or `host` is the apex a wildcard is written under, which no request
-    /// of this pattern reaches but which is the same site.
+    /// Whether a response from `host` is scanned for this pattern's secret: the host half matches,
+    /// on some port and path, without regard to letter case.
     pub(crate) fn names_host(&self, host: &str) -> bool {
-        self.host_half_matches(host, true)
-    }
-
-    /// The host half alone, case-insensitive; `with_apex` also accepts `example.com` for
-    /// `*.example.com`.
-    fn host_half_matches(&self, host: &str, with_apex: bool) -> bool {
         let host = host.to_ascii_lowercase();
         match &self.host {
             HostPattern::Any => true,
             HostPattern::Exact(h) => *h == host,
             // `host` must be strictly longer than `.suffix`, so the leading dot guarantees a real
-            // label before it — this blocks `notgithub.com`, and the apex unless
-            // `with_apex` asks for it.
+            // label before it — this excludes the apex and blocks `notgithub.com`/`evil-github.com`.
             HostPattern::Suffix(suffix) => {
-                (host.len() > suffix.len() && host.ends_with(suffix.as_str()))
-                    || (with_apex && suffix.strip_prefix('.') == Some(host.as_str()))
+                host.len() > suffix.len() && host.ends_with(suffix.as_str())
             }
         }
     }
@@ -509,28 +500,24 @@ mod tests {
         assert!(!p.host_matches("evil-github.com", 443));
     }
 
-    /// A response is scanned on every port of the hosts a pattern matches, and on the host a
-    /// wildcard is written under, which the pattern itself still does not match.
+    /// A response is scanned on every port of the hosts a pattern matches, and not on the host a
+    /// wildcard is written under.
     #[test]
-    fn a_pattern_names_its_hosts_on_any_port_and_a_wildcards_own_host() {
+    fn a_pattern_names_its_hosts_on_any_port() {
         let wildcard = DestinationPattern::parse("*.github.com:8443/v1/").unwrap();
-        for host in [
-            "api.github.com",
-            "a.b.github.com",
-            "github.com",
-            "GitHub.com",
-        ] {
+        for host in ["api.github.com", "a.b.github.com", "API.GitHub.com"] {
             assert!(wildcard.names_host(host), "{host}");
         }
-        for host in ["notgithub.com", "com", "hub.com", "github.com.example"] {
+        for host in [
+            "github.com",
+            "GitHub.com",
+            "notgithub.com",
+            "com",
+            "hub.com",
+            "github.com.example",
+        ] {
             assert!(!wildcard.names_host(host), "{host}");
         }
-        assert!(!wildcard.host_matches("github.com", 8443));
-        assert!(!wildcard.matches(&Destination {
-            host: "github.com",
-            port: 8443,
-            path: "/v1/x",
-        }));
 
         let exact = DestinationPattern::parse("api.github.com/v1/").unwrap();
         assert!(exact.names_host("API.github.com"));

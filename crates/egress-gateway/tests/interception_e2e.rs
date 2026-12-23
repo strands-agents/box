@@ -1889,12 +1889,16 @@ fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
     }
 }
 
-/// Under a wildcard route, a request to a sibling host on a path the route does not bind, and a
-/// request to the host the wildcard is written under, get the same treatment: nothing attached, an
-/// unencoded response asked for, and each copy of the route's credential replaced.
+/// [`ROUTE_ECHO_RESPONSE`] as the gateway delivers it untouched: the same fields and body, with
+/// `Connection: close` first.
+const ROUTE_ECHO_RESPONSE_AS_DELIVERED: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer fake-route-value-0001\r\nContent-Length: 39\r\n\r\n{\"last\":\"Bearer fake-route-value-0001\"}";
+
+/// Under a wildcard route, a request to a sibling host on a path the route does not bind attaches
+/// nothing, asks for an unencoded response, and gets each copy of the route's credential replaced.
+/// The host the wildcard is written under keeps its response and its own `Accept-Encoding`.
 #[test]
-fn an_echo_from_a_wildcard_sibling_or_the_wildcards_own_host_is_redacted() {
-    for host in ["sibling.wild.test", "wild.test"] {
+fn an_echo_from_a_wildcard_sibling_is_redacted_and_one_from_the_wildcards_own_host_is_not() {
+    for (host, scanned) in [("sibling.wild.test", true), ("wild.test", false)] {
         let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
         let port = upstream.port();
         let pattern = DestinationPattern::parse(&format!("*.wild.test:{port}/v1/")).unwrap();
@@ -1910,16 +1914,20 @@ fn an_echo_from_a_wildcard_sibling_or_the_wildcards_own_host_is_redacted() {
         assert_eq!(seen.header("authorization"), None, "{host}");
         assert_eq!(
             seen.header("accept-encoding").as_deref(),
-            Some("identity"),
+            Some(if scanned { "identity" } else { "gzip" }),
             "{host}"
         );
-        assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{host}");
+        if scanned {
+            assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{host}");
+        } else {
+            assert_eq!(
+                response.as_bytes(),
+                ROUTE_ECHO_RESPONSE_AS_DELIVERED,
+                "{host}"
+            );
+        }
     }
 }
-
-/// [`ROUTE_ECHO_RESPONSE`] as the gateway delivers it untouched: the same fields and body, with
-/// `Connection: close` first.
-const ROUTE_ECHO_RESPONSE_AS_DELIVERED: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer fake-route-value-0001\r\nContent-Length: 39\r\n\r\n{\"last\":\"Bearer fake-route-value-0001\"}";
 
 /// A host no route names keeps its response and its own `Accept-Encoding`, byte for byte.
 #[test]

@@ -136,8 +136,7 @@ exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
 The response leg follows the host, not the route. Every response from a host is scanned for each
-fixed secret a capability can send to that host, on any port or path, and a wildcard route's
-secret is also scanned for on the host the wildcard is written under. What that changes for a
+fixed secret a capability can send to that host, on any port or path. What that changes for a
 workload, and what is not scanned, is in
 [Responses from a route's host](../../docs/user/egress.md#responses-from-a-routes-host).
 

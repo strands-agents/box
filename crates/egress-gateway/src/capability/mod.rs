@@ -976,17 +976,18 @@ mod tests {
     }
 
     /// A wildcard binding can send its secret to every subdomain, so each one's response is
-    /// scrubbed, and so is the response of the host the wildcard is written under. A request to
-    /// that host gets no secret, and asks for an unencoded response like the subdomains' requests.
+    /// scrubbed and each one's request asks for an unencoded response. The host the wildcard is
+    /// written under gets neither.
     #[test]
-    fn every_host_under_a_wildcard_binding_and_its_apex_is_scrubbed() {
+    fn every_host_under_a_wildcard_binding_is_scrubbed() {
         let (capability, _) = header_capability("*.echo.example/v1/", "real-secret");
         let set = CapabilitySet::new(vec![capability]);
         for (host, scrubbed) in [
             ("api.echo.example", true),
             ("sibling.echo.example", true),
-            ("echo.example", true),
-            ("ECHO.example.", true),
+            ("API.echo.example.", true),
+            ("echo.example", false),
+            ("ECHO.example.", false),
             ("notecho.example", false),
             ("example", false),
         ] {
