@@ -1325,6 +1325,33 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_off_row_is_checked_against_the_record_when_no_other_row_syncs() {
+        let fixture = Fixture::new();
+        fixture.write(".claude/agents/a.md", "host");
+        let file = fixture.row(".claude/agents", "config/agents", true);
+        fixture.run(&file);
+        let mut storage = fixture.storage(&file);
+        storage.files.clear();
+        storage.turned_off = vec![crate::lang::TurnedOff {
+            source: file.source.clone(),
+            target: file.target.clone(),
+            relative: file.relative.clone(),
+            turn_on: None,
+        }];
+        let run = fixture.home.join(".strands/box/r/r");
+        let copied = copy_files(&storage, &run, &fixture.home, &fixture.home).expect("the copies");
+        assert_eq!(
+            copied.not_copied,
+            [(
+                "~/.claude/agents".to_string(),
+                "this profile no longer copies it, and the copy an earlier run made stays in \
+                 the box: delete ~/.strands/box/storage/p/default/config/agents to take it out"
+                    .to_string()
+            )]
+        );
+    }
+
+    #[test]
     fn a_copy_made_before_the_record_is_kept_until_the_host_changes() {
         let fixture = Fixture::new();
         fixture.write(".claude/CLAUDE.md", "host 1");
