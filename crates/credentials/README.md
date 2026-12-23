@@ -79,7 +79,8 @@ destination-based response method handles rotating tokens or signed routes.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
 `[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
-they also search for [the other forms of the credential](../../docs/user/egress.md#placement).
+and `InjectMode::QueryParam` they also search for
+[the other forms of the credential](../../docs/user/egress.md#placement).
 A signed route's scrubber searches for the session token, the secret access key, and the access
 key id it signed with, and also for some forms only in an error response: their percent-encodings
 and the space-separated hex bytes S3 echoes. Call `for_status(status)` with the response status
@@ -95,7 +96,8 @@ can be one letter, and the user name of a pair that has a password.
 Header masking finds
 every form in the original value and writes one marker over each stretch the forms cover, so
 overlapping forms leave no fragment. Each body form scans the previous form's output, so overlapping
-forms in a body can leave part of one.
+forms in a body can leave part of one, except under `InjectMode::QueryParam`, whose forms are
+masked together in a body as in a header.
 Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
 the byte length of each form it searches for, including any possible secret prefix. At clean
 completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross

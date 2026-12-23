@@ -1,13 +1,15 @@
-//! Incremental response redaction with credential-sized retained state.
+//! Incremental response redaction with retained state bounded by the credential's size.
 
 use std::fmt;
 
 use zeroize::Zeroizing;
 
 use crate::attach::{REDACTION, mask_in_str};
+use crate::legs::Spelling;
 use crate::{InjectMode, Secret};
 
-/// An owned response scrubber that retains a credential-sized tail between body chunks.
+/// An owned response scrubber that retains a tail between body chunks, as long as the longest
+/// form it searches for less one byte.
 pub struct ResponseRedactor {
     secret: Zeroizing<String>,
     fallback: Zeroizing<Vec<usize>>,
@@ -19,15 +21,202 @@ pub struct ResponseRedactor {
     in_names: bool,
     /// The scrubber for the credential's next wire form, fed this one's output.
     next: Option<Box<ResponseRedactor>>,
+    /// Several forms scanned together instead of the single form above, which is then empty.
+    joint: Option<Box<JointScan>>,
+}
+
+/// One wire form and how much of it the bytes just seen match.
+struct Form {
+    needle: Spelling,
+    fallback: Zeroizing<Vec<usize>>,
+    matched: usize,
+}
+
+impl Form {
+    fn new(needle: Spelling) -> Self {
+        let bytes = needle.text.as_bytes();
+        let mut fallback = Zeroizing::new(vec![0; bytes.len()]);
+        for index in 1..bytes.len() {
+            let mut matched = fallback[index - 1];
+            while matched > 0 && !Self::alike(&needle, bytes[index], bytes[matched]) {
+                matched = fallback[matched - 1];
+            }
+            if Self::alike(&needle, bytes[index], bytes[matched]) {
+                matched += 1;
+            }
+            fallback[index] = matched;
+        }
+        Self {
+            needle,
+            fallback,
+            matched: 0,
+        }
+    }
+
+    /// Whether two bytes count as one while following `needle`. A form whose hex digits match in
+    /// either case is followed without regard to letter case anywhere, which finds every copy
+    /// and some text that is not one, so the caller checks each candidate against the form.
+    fn alike(needle: &Spelling, left: u8, right: u8) -> bool {
+        if needle.hex_after_percent > 0 {
+            left.eq_ignore_ascii_case(&right)
+        } else {
+            left == right
+        }
+    }
+
+    /// Advance by `byte`, and say whether a candidate copy of the form ends at it. After a
+    /// candidate the match continues from its longest border, so overlapping copies all count.
+    fn step(&mut self, byte: u8) -> bool {
+        let needle = self.needle.text.as_bytes();
+        while self.matched > 0 && !Self::alike(&self.needle, byte, needle[self.matched]) {
+            self.matched = self.fallback[self.matched - 1];
+        }
+        if Self::alike(&self.needle, byte, needle[self.matched]) {
+            self.matched += 1;
+        }
+        if self.matched == needle.len() {
+            self.matched = self.fallback[self.matched - 1];
+            return true;
+        }
+        false
+    }
+}
+
+/// Several wire forms of one credential scanned together over the original bytes, so spellings
+/// that overlap are masked under one marker, as a header value is.
+///
+/// It holds a fixed tail of the longest form's length less one byte, whatever matches, so a
+/// partial match never changes which bytes are released.
+struct JointScan {
+    forms: Vec<Form>,
+    /// The unreleased bytes, as received.
+    pending: Zeroizing<Vec<u8>>,
+    /// How many bytes were released before `pending`.
+    released: u64,
+    /// The longest form's length less one.
+    hold: usize,
+    /// Byte ranges a form covers that start in `pending`, by absolute offset.
+    covered: Vec<(u64, u64)>,
+    /// The end of the last marker written, so a range that overlaps it writes none.
+    masked_to: u64,
+}
+
+impl JointScan {
+    fn new(forms: Vec<Spelling>) -> Self {
+        let hold = forms.iter().map(|form| form.text.len()).max().unwrap_or(1) - 1;
+        Self {
+            forms: forms.into_iter().map(Form::new).collect(),
+            pending: Zeroizing::new(Vec::with_capacity(hold)),
+            released: 0,
+            hold,
+            covered: Vec::new(),
+            masked_to: 0,
+        }
+    }
+
+    fn fresh(&self) -> bool {
+        self.released == 0 && self.pending.is_empty()
+    }
+
+    /// Scan `chunk`, then release all but the fixed tail.
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let start = self.released + self.pending.len() as u64;
+        for (offset, &byte) in chunk.iter().enumerate() {
+            let end = start + offset as u64 + 1;
+            for form in &mut self.forms {
+                let length = form.needle.text.len();
+                // The candidate's bytes are the held tail then the chunk up to this byte.
+                let byte_at = |index: usize| {
+                    let index = self.pending.len() + offset + 1 - length + index;
+                    self.pending
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| chunk[index - self.pending.len()])
+                };
+                if !form.step(byte) {
+                    continue;
+                }
+                let (text, hex_after_percent) = form.needle.parts();
+                if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
+                    self.covered.push((end - length as u64, end));
+                }
+            }
+        }
+        let total = self.pending.len() + chunk.len();
+        self.release(chunk, total.saturating_sub(self.hold))
+    }
+
+    /// Release everything held, at clean body completion.
+    fn finish(&mut self) -> Vec<u8> {
+        let all = self.pending.len();
+        self.release(&[], all)
+    }
+
+    /// Write the first `count` bytes of `pending` then `chunk`, with one marker per covered stretch,
+    /// and keep the rest as the new tail.
+    fn release(&mut self, chunk: &[u8], count: usize) -> Vec<u8> {
+        let byte_at = |pending: &[u8], index: usize| {
+            pending
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| chunk[index - pending.len()])
+        };
+        self.covered.sort_unstable();
+        let mut output = Vec::with_capacity(count + REDACTION.len());
+        let mut next_range = 0;
+        for index in 0..count {
+            let at = self.released + index as u64;
+            while let Some(&(range_start, range_end)) = self.covered.get(next_range)
+                && range_start <= at
+            {
+                if range_start < self.masked_to {
+                    self.masked_to = self.masked_to.max(range_end);
+                } else {
+                    output.extend_from_slice(REDACTION.as_bytes());
+                    self.masked_to = range_end;
+                }
+                next_range += 1;
+            }
+            if at >= self.masked_to {
+                output.push(byte_at(&self.pending, index));
+            }
+        }
+        self.covered.drain(..next_range);
+        let total = self.pending.len() + chunk.len();
+        let mut tail = Zeroizing::new(Vec::with_capacity(self.hold));
+        tail.extend((count..total).map(|index| byte_at(&self.pending, index)));
+        self.pending = tail;
+        self.released += count as u64;
+        output
+    }
 }
 
 impl ResponseRedactor {
-    /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next.
+    /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next, or one
+    /// that scans them together when the placement asks for it.
     pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
+        if crate::legs::scans_forms_together(inject) {
+            return Self::joint(crate::legs::spellings(inject, secret.as_str()));
+        }
         let nodes = crate::legs::wire_forms(inject, secret.as_str())
             .into_iter()
             .map(|form| Self::for_form(form.text, false, form.in_names, None));
         Self::link(nodes.collect()).expect("a credential always has its literal form")
+    }
+
+    /// One scrubber that scans every one of `forms` together. None is empty: a credential is
+    /// never empty, and neither is an encoding of it.
+    fn joint(forms: Vec<Spelling>) -> Self {
+        Self {
+            secret: Zeroizing::new(String::new()),
+            fallback: Zeroizing::new(Vec::new()),
+            matched: 0,
+            pending: Zeroizing::new(Vec::new()),
+            error_only: false,
+            in_names: true,
+            next: None,
+            joint: Some(Box::new(JointScan::new(forms))),
+        }
     }
 
     /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
@@ -56,8 +245,13 @@ impl ResponseRedactor {
     /// Returns `None` when no form is left. Call it before the first body chunk: a scrubber that
     /// has already scanned bytes is returned whole.
     pub fn for_status(self, status: u16) -> Option<Self> {
-        let fresh = std::iter::successors(Some(&self), |redactor| redactor.next.as_deref())
-            .all(|redactor| redactor.matched == 0 && redactor.pending.is_empty());
+        let fresh = std::iter::successors(Some(&self), |redactor| redactor.next.as_deref()).all(
+            |redactor| {
+                redactor.matched == 0
+                    && redactor.pending.is_empty()
+                    && redactor.joint.as_ref().is_none_or(|joint| joint.fresh())
+            },
+        );
         if status >= 400 || !fresh {
             return Some(self);
         }
@@ -111,6 +305,7 @@ impl ResponseRedactor {
             error_only,
             in_names,
             next,
+            joint: None,
         }
     }
 
@@ -143,14 +338,34 @@ impl ResponseRedactor {
         })
     }
 
-    /// The wire forms this scrubber and the ones it feeds search for.
-    fn forms(&self) -> impl Iterator<Item = &str> {
-        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
-            .map(|redactor| redactor.secret.as_str())
+    /// The wire forms this scrubber and the ones it feeds search for, each with how many bytes
+    /// after each of its `%` match in either letter case.
+    fn forms(&self) -> impl Iterator<Item = (&str, usize)> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref()).flat_map(
+            |redactor| {
+                let joint = redactor
+                    .joint
+                    .as_deref()
+                    .map(|joint| joint.forms.as_slice());
+                let single = joint.is_none().then(|| (redactor.secret.as_str(), 0));
+                joint
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|form| form.needle.parts())
+                    .chain(single)
+            },
+        )
     }
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if let Some(joint) = &mut self.joint {
+            let output = joint.push(chunk);
+            return match &mut self.next {
+                Some(next) => next.push(&Zeroizing::new(output)),
+                None => output,
+            };
+        }
         let needle = self.secret.as_bytes();
         let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
         output.extend_from_slice(&self.pending);
@@ -185,10 +400,16 @@ impl ResponseRedactor {
     }
 
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
-    pub fn finish(self) -> Vec<u8> {
-        let mut output = Vec::with_capacity(self.pending.len() + self.matched);
-        output.extend_from_slice(&self.pending);
-        output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
+    pub fn finish(mut self) -> Vec<u8> {
+        let output = match &mut self.joint {
+            Some(joint) => joint.finish(),
+            None => {
+                let mut output = Vec::with_capacity(self.pending.len() + self.matched);
+                output.extend_from_slice(&self.pending);
+                output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
+                output
+            }
+        };
         match self.next {
             Some(mut next) => {
                 let mut scanned = next.push(&Zeroizing::new(output));
@@ -361,6 +582,365 @@ mod tests {
         }
         emitted += redactor.finish().len();
         assert_eq!(emitted, chunk.len() * 4096);
+    }
+
+    /// A `QueryParam` secret echoed percent-encoded is redacted whole and across every chunk split,
+    /// in either hex case an upstream may emit for the URL it echoes.
+    #[test]
+    fn a_percent_encoded_query_param_secret_redacts_whole_and_across_chunks() {
+        let secret = secret("q+secret/with=chars");
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let body = b"upper: q%2Bsecret%2Fwith%3Dchars lower: q%2bsecret%2fwith%3dchars";
+        let expected = b"upper: [REDACTED] lower: [REDACTED]";
+        assert_eq!(whole_body(&secret, &inject, body), expected);
+        for split in 0..=body.len() {
+            let mut redactor = ResponseRedactor::new(&secret, &inject);
+            let mut actual = redactor.push(&body[..split]);
+            actual.extend(redactor.push(&body[split..]));
+            actual.extend(redactor.finish());
+            assert_eq!(actual, expected, "split {split}");
+        }
+    }
+
+    /// A `QueryParam` secret echoed with each encoding the gateway knows, uppercase hex, lowercase
+    /// hex, and `+` for a space, is redacted whole and across every chunk split.
+    #[test]
+    fn each_encoded_spelling_of_a_query_param_secret_redacts_across_chunks() {
+        let secret = secret("pass word+1/x");
+        let inject = InjectMode::query_param("api_key").unwrap();
+        for (spelling, echoed) in [
+            ("uppercase", "pass%20word%2B1%2Fx"),
+            ("lowercase", "pass%20word%2b1%2fx"),
+            ("plus for a space", "pass+word%2B1%2Fx"),
+            ("plus for a space, lowercase", "pass+word%2b1%2fx"),
+        ] {
+            let body = format!("echo {echoed} end");
+            assert_eq!(
+                whole_body(&secret, &inject, body.as_bytes()),
+                b"echo [REDACTED] end",
+                "{spelling}"
+            );
+            for split in 0..=body.len() {
+                let mut redactor = ResponseRedactor::new(&secret, &inject);
+                let mut actual = redactor.push(&body.as_bytes()[..split]);
+                actual.extend(redactor.push(&body.as_bytes()[split..]));
+                actual.extend(redactor.finish());
+                assert_eq!(actual, b"echo [REDACTED] end", "{spelling}, split {split}");
+            }
+        }
+    }
+
+    /// A `QueryParam` secret's literal and encoded spellings that overlap in one body are hidden
+    /// under one marker, whole and at every chunk split, as in a header value: no part of either
+    /// spelling survives.
+    #[test]
+    fn overlapping_query_param_spellings_leave_no_part_visible() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        for (value, body, expected) in [
+            // `b+a+b` (a space as `+`) ends where the literal `b a b` starts.
+            ("b a b", "x b+a+b a b y", "x [REDACTED] y"),
+            // The literal ends where `b%20a%20b` starts.
+            ("b a b", "x b a b%20a%20b y", "x [REDACTED] y"),
+            // Uppercase and lowercase hex overlapping each other and the literal.
+            ("a/a", "a/a%2Fa%2fa end", "[REDACTED] end"),
+            // Apart, each spelling keeps a marker of its own.
+            (
+                "b a b",
+                "b a b, b+a+b, b%20a%20b",
+                "[REDACTED], [REDACTED], [REDACTED]",
+            ),
+        ] {
+            let secret = secret(value);
+            assert_eq!(
+                ResponseRedactor::new(&secret, &inject)
+                    .redact_header(body)
+                    .as_deref(),
+                Some(expected),
+                "header, {body:?}"
+            );
+            assert_eq!(
+                String::from_utf8(whole_body(&secret, &inject, body.as_bytes())).unwrap(),
+                expected,
+                "whole body, {body:?}"
+            );
+            for split in 0..=body.len() {
+                let mut redactor = ResponseRedactor::new(&secret, &inject);
+                let mut actual = redactor.push(&body.as_bytes()[..split]);
+                actual.extend(redactor.push(&body.as_bytes()[split..]));
+                actual.extend(redactor.finish());
+                assert_eq!(
+                    String::from_utf8(actual).unwrap(),
+                    expected,
+                    "{body:?}, split {split}"
+                );
+            }
+            let mut redactor = ResponseRedactor::new(&secret, &inject);
+            let mut actual = Vec::new();
+            for byte in body.as_bytes() {
+                actual.extend(redactor.push(std::slice::from_ref(byte)));
+            }
+            actual.extend(redactor.finish());
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                expected,
+                "{body:?}, byte by byte"
+            );
+        }
+    }
+
+    /// Check that `body` reads `expected` once scrubbed for the `QueryParam` secret `value`: as a
+    /// header value, as a whole body, split in two at every point, and one byte at a time.
+    fn assert_query_param_scrub(value: &str, body: &str, expected: &str) {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret(value);
+        let unchanged = body == expected;
+        assert_eq!(
+            ResponseRedactor::new(&secret, &inject).redact_header(body),
+            (!unchanged).then(|| expected.to_string()),
+            "header, {value:?} in {body:?}"
+        );
+        assert_eq!(
+            String::from_utf8(whole_body(&secret, &inject, body.as_bytes())).unwrap(),
+            expected,
+            "whole body, {value:?} in {body:?}"
+        );
+        for split in 0..=body.len() {
+            let mut redactor = ResponseRedactor::new(&secret, &inject);
+            let mut actual = redactor.push(&body.as_bytes()[..split]);
+            actual.extend(redactor.push(&body.as_bytes()[split..]));
+            actual.extend(redactor.finish());
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                expected,
+                "{value:?} in {body:?}, split {split}"
+            );
+        }
+        let mut redactor = ResponseRedactor::new(&secret, &inject);
+        let mut actual = Vec::new();
+        for byte in body.as_bytes() {
+            actual.extend(redactor.push(std::slice::from_ref(byte)));
+        }
+        actual.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            expected,
+            "{value:?} in {body:?}, byte by byte"
+        );
+    }
+
+    /// A `QueryParam` secret echoed percent-encoded is replaced whatever letter case each hex
+    /// digit has, including both cases mixed in one value and inside one `%XX`.
+    #[test]
+    fn a_query_param_secret_encoded_with_mixed_hex_case_is_redacted() {
+        for (value, body) in [
+            ("q+s/x=1", "echo q%2bs%2Fx%3d1 end"),
+            ("q+s/x=1", "echo q%2Bs%2fx%3D1 end"),
+            // One digit of a pair in each case.
+            ("k\u{fa}/z", "echo k%c3%Ba%2fz end"),
+            ("k\u{fa}/z", "echo k%C3%bA%2Fz end"),
+            // With a space as `+`.
+            ("a b/c", "echo a+b%2fc end"),
+            // A `%` just before the copy does not hide it.
+            ("ab/cd", "echo %ab%2fcd end"),
+        ] {
+            let expected = if body.contains("%ab") {
+                "echo %[REDACTED] end"
+            } else {
+                "echo [REDACTED] end"
+            };
+            assert_query_param_scrub(value, body, expected);
+        }
+    }
+
+    /// Only the hex digits of a `QueryParam` secret's encoded spelling match in either case: text
+    /// that differs from the credential in the case of any other letter is left as it is, and so
+    /// is a spelling the user page lists as not matched.
+    #[test]
+    fn text_that_differs_from_a_query_param_secret_outside_its_hex_digits_is_kept() {
+        for (value, body) in [
+            // The letters of the credential itself, in the other case.
+            ("ab/cd", "echo AB%2Fcd end"),
+            ("ab/cd", "echo ab%2fCD end"),
+            ("ab/cd", "echo AB/CD end"),
+            // The credential holds `%` then letters: encoded once, those letters are not hex
+            // digits of the encoding.
+            ("50%ab", "echo 50%25AB end"),
+            ("50%ab", "echo 50%AB end"),
+            // Encoded twice, the letters after `%25XX` are not either.
+            ("a/bc", "echo a%252FBC end"),
+            // Encoded in only some places: the gateway encodes `\u{e9}` too.
+            ("\u{e9}/", "echo \u{e9}%2f end"),
+            // Some spaces as `%20` and others as `+`: no listed spelling mixes the two.
+            ("a b c", "echo a+b%20c end"),
+        ] {
+            assert_query_param_scrub(value, body, body);
+        }
+        // The same credentials as written and as encoded are replaced.
+        assert_query_param_scrub(
+            "50%ab",
+            "echo 50%25ab, 50%ab end",
+            "echo [REDACTED], [REDACTED] end",
+        );
+        assert_query_param_scrub("%", "a%25b%2525c", "a[REDACTED]b[REDACTED]c");
+    }
+
+    /// A `QueryParam` secret that a server encodes once more, as it does when it puts the URL it
+    /// received inside another URL, is replaced with its inner hex digits in either case.
+    #[test]
+    fn a_query_param_secret_encoded_twice_is_redacted() {
+        for body in [
+            "next=%2Fcb%3Fapi_key%3Dq%252Bs%252Fx%2520y end",
+            "next=%2Fcb%3Fapi_key%3Dq%252bs%252fx%2520y end",
+            "next=%2Fcb%3Fapi_key%3Dq%252bs%252Fx%2520y end",
+        ] {
+            assert_query_param_scrub("q+s/x y", body, "next=%2Fcb%3Fapi_key%3D[REDACTED] end");
+        }
+        // Two copies side by side keep a marker each.
+        assert_query_param_scrub("a/", "a%2Fa%2f", "[REDACTED][REDACTED]");
+        // Two copies of one spelling that share a byte, with and without an encoded spelling.
+        assert_query_param_scrub("aba", "x ababa y", "x [REDACTED] y");
+        assert_query_param_scrub("a a", "x a+a+a y", "x [REDACTED] y");
+        assert_query_param_scrub("a/a", "x a%2fa%2Fa y", "x [REDACTED] y");
+        // Overlapping the once-encoded spelling, and next to it.
+        assert_query_param_scrub("a/a", "a%2Fa%252fa end", "[REDACTED] end");
+        assert_query_param_scrub("a/a", "a%2Fa a%252Fa end", "[REDACTED] [REDACTED] end");
+    }
+
+    /// A `QueryParam` secret made only of unreserved bytes has no encoded spelling, so for a body
+    /// where no two copies of it share a byte its scrubber releases each chunk exactly as another
+    /// placement's does.
+    #[test]
+    fn a_query_param_secret_of_unreserved_bytes_is_scrubbed_as_a_header_secret_is() {
+        let value = "plain-key_1.2~3";
+        let mut query =
+            ResponseRedactor::new(&secret(value), &InjectMode::query_param("api_key").unwrap());
+        let mut header = ResponseRedactor::new(&secret(value), &bearer());
+        let chunks: &[&[u8]] = &[
+            b"key plain-k",
+            b"ey_1.2",
+            b"~",
+            b"3 and plain-key_1.2~",
+            b"4",
+        ];
+        for chunk in chunks {
+            assert_eq!(query.push(chunk), header.push(chunk));
+        }
+        assert_eq!(query.finish(), header.finish());
+    }
+
+    /// A `QueryParam` scrubber that holds bytes it has scanned is returned whole for a success
+    /// status, so the scrubbers after it keep their error-only forms.
+    #[test]
+    fn a_query_param_scrubber_that_has_scanned_bytes_keeps_the_forms_after_it() {
+        let build = || {
+            ResponseRedactor::new(
+                &secret("a b/c"),
+                &InjectMode::query_param("api_key").unwrap(),
+            )
+            .followed_by(ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap())
+        };
+        // Unused, a success status drops the error-only form.
+        let unused = build().for_status(200).unwrap();
+        assert_eq!(
+            scanned(unused, b"a%20b%2fc text hexed"),
+            b"[REDACTED] [REDACTED] hexed"
+        );
+        // These bytes are all held by the `QueryParam` scrubber, so no later one has seen any.
+        let mut used = build();
+        assert_eq!(used.push(b"a%2"), b"");
+        let used = used.for_status(200).unwrap();
+        assert_eq!(
+            scanned(used, b"0b%2fc text hexed"),
+            b"[REDACTED] [REDACTED] [REDACTED]"
+        );
+    }
+
+    /// Bytes a `QueryParam` scrubber releases from `push` go through the scrubbers after it in
+    /// that same call, so a later form in them is replaced before the body ends.
+    #[test]
+    fn a_query_param_scrubber_passes_released_bytes_to_the_forms_after_it() {
+        let mut redactor = ResponseRedactor::new(
+            &secret("a b/c"),
+            &InjectMode::query_param("api_key").unwrap(),
+        )
+        .followed_by(ResponseRedactor::from_forms(forms(&["text"]), Vec::new()).unwrap());
+        // Longer than both held tails, so the start is released by this call.
+        let body = b"text a+b%2fc then forty more bytes of ordinary reply words";
+        let released = redactor.push(body);
+        assert!(
+            released.starts_with(b"[REDACTED] [REDACTED] then"),
+            "{:?}",
+            String::from_utf8_lossy(&released)
+        );
+        let mut all = released;
+        all.extend(redactor.finish());
+        assert_eq!(
+            all,
+            b"[REDACTED] [REDACTED] then forty more bytes of ordinary reply words"
+        );
+    }
+
+    /// A `QueryParam` scrubber of a one-byte credential holds no tail, so it counts as used once
+    /// it has released a byte, and the scrubbers beside it keep their error-only forms.
+    #[test]
+    fn a_query_param_scrubber_that_holds_no_tail_still_counts_as_used() {
+        let mut used = ResponseRedactor::from_forms(forms(&["t"]), forms(&["h"]))
+            .unwrap()
+            .followed_by(ResponseRedactor::new(
+                &secret("k"),
+                &InjectMode::query_param("api_key").unwrap(),
+            ));
+        assert_eq!(used.push(b"x"), b"x");
+        let used = used.for_status(200).unwrap();
+        assert_eq!(
+            scanned(used, b" t h k"),
+            b" [REDACTED] [REDACTED] [REDACTED]"
+        );
+    }
+
+    /// A form found inside a stretch another form covers adds no marker and uncovers nothing.
+    #[test]
+    fn a_form_inside_another_forms_stretch_is_masked_with_it() {
+        let spelling = |text: &str| Spelling {
+            text: Zeroizing::new(text.to_owned()),
+            hex_after_percent: 0,
+        };
+        let build = || ResponseRedactor::joint(vec![spelling("abcde"), spelling("c")]);
+        assert_eq!(
+            scanned(build(), b"x abcde y c z"),
+            b"x [REDACTED] y [REDACTED] z"
+        );
+        let mut redactor = build();
+        let mut actual = Vec::new();
+        for byte in b"x abcde y" {
+            actual.extend(redactor.push(std::slice::from_ref(byte)));
+        }
+        actual.extend(redactor.finish());
+        assert_eq!(actual, b"x [REDACTED] y");
+    }
+
+    /// The `QueryParam` scrubber holds a fixed tail as long as its longest spelling less one byte,
+    /// so a partial match never changes which bytes are released.
+    #[test]
+    fn query_param_partial_matches_do_not_change_chunk_release() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let value = "a b/c";
+        let longest = "a%2520b%252Fc".len();
+        let chunks: &[&[u8]] = &[b"data: a%2", b"0", b"", b"b%2", b"Xc more a+b", b"/", b"q"];
+        let mut redactor = ResponseRedactor::new(&secret(value), &inject);
+        let mut received = Vec::new();
+        let mut released = 0;
+        for chunk in chunks {
+            received.extend_from_slice(chunk);
+            let ready = received.len().saturating_sub(longest - 1);
+            assert_eq!(
+                redactor.push(chunk),
+                received[released..ready],
+                "partial matches must not affect which bytes are ready"
+            );
+            released = ready;
+        }
+        assert_eq!(redactor.finish(), received[released..]);
     }
 
     /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
@@ -637,6 +1217,7 @@ mod tests {
                 &secret("fake_Token42"),
                 &bearer(),
             ))),
+            joint: None,
         };
         let redactors = [empty];
         for name in ["x-request-id", ""] {

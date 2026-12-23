@@ -93,6 +93,28 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
+`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
+every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
+writes it when it puts the URL it received inside another URL. A credential made only of letters,
+digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway looks for one spelling. For any
+other, it looks for up to four, and keeps back the end of a streamed response, up to five times
+the credential's length instead of its length, until more bytes arrive or the response ends.
+A response that sends a short event and then waits, such as a server-sent event or a long poll,
+delivers the end of that event late, when the next bytes arrive.
+
+These are selected spellings, not every one a server can write. The gateway does not match a
+credential that a server:
+
+- encodes in only some places, or with a different set of bytes left as they are. For example,
+  Java's `URLEncoder` writes `~` as `%7E` and leaves `*` as it is, and JavaScript's
+  `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
+- writes some spaces as `%20` and others as `+`.
+- encodes three or more times, or encodes once more after writing a space as `+`.
+- decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
+  `&amp;`). This applies to every placement.
+
 ### A credential in a response header name
 
 The gateway replaces a credential in a response's header values and body. A header name can't hold
@@ -244,10 +266,10 @@ A route decides which requests carry a credential, not which hosts the workload 
 decides that. A policy that permits every host under `amazonaws.com` lets the workload send data to
 a host someone else created, with or without a credential.
 
-The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
-`api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
-[Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) shows rules for these
-paths in policy.
+A path prefix matches by whole segment: `api.example.com/v1` covers `/v1/chat` and not `/v10/chat`.
+When a route names a path, Box refuses a request to that host and port whose path servers split in
+more than one way, such as `/v1//chat` or `/v1%2Fchat`. A route that names only the host covers those
+paths. [Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) lists the forms.
 
 ## Backends
 
@@ -660,7 +682,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A path that servers split in more than one way, such as one with `//`, `%2F`, or `;`, requires a path-dependent policy or credential decision. See [URL path rules](policy.md#forbid-one-url-path-on-a-host). A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |

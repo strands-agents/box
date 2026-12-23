@@ -214,7 +214,10 @@ them on. `lang::check_kind_of_bases` checks the kinds of the bases after they lo
 tool or support pack that extends an agent pack, an agent or support pack that extends a tool pack
 (an agent pack names a tool pack in `include` instead), and an agent pack when neither it nor a pack it
 extends holds `[run] command`. A support pack writes `[agent.env]` and the other `[agent]` tables
-by name, as `@box/base` and the provider packs do.
+by name, as `@box/base` and the provider packs do. A tool pack reaches the agent the same way: it
+extends a support pack whose `[agent.filesystem] deny` lists the files its tool keeps private, as
+`@box/cargo` extends `@box/cargo-denials`
+([decision](decisions.md#a-tool-pack-brings-the-agents-denials-for-its-tool)).
 
 A tool pack that extends a tool pack inherits that pack's tool, as an agent pack that extends an
 agent pack adds to the same agent. `lang::merge` records, for each tool a tool pack writes, the
