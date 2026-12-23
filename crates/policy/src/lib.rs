@@ -22,6 +22,7 @@ mod error;
 )]
 mod grammar;
 mod history_flush;
+mod http_path;
 mod mcp_input;
 mod mcp_schema;
 mod observe;

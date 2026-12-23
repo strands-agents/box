@@ -1122,7 +1122,7 @@ before `run`. In the example, the CLI install,
 tutorial's earlier steps made them.
 
 On Linux, `filesystem grant object changed while loading config` means a granted path selected a different object during that launch's preparation.
-Let the filesystem update finish, then retry the launch.
+If Box reports `became a link while the path was looked up`, a file or directory in the resolved path became a symbolic link during preparation. In either case, let the filesystem update finish, then retry the launch.
 
 **A `write` grant alone is not runnable.** The agent's sandbox refuses to map code from a writable
 grant. When the agent's `command` or one of its interpreters lies inside a writable grant, the

@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 38 names, 32 unconditional and 6
+The crate root is the complete public API — 40 names, 34 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -24,8 +24,8 @@ behind the `tls-intercept` feature:
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
-| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
-| Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
+| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `HttpPathContext`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
+| Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `canonicalize_resource_uri`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
@@ -37,10 +37,18 @@ feature.
 
 ## Authorization
 
-Domain authorization is supplied as an `EffectInterceptor`:
+An `EffectInterceptor` decides whether the gateway may forward a request. For a path that
+servers split in more than one way, the gateway first calls `check_ambiguous_http_path` before
+attaching a credential. `HttpPathContext::ambiguous_spelling` names what it looks for.
+The default implementation refuses the request. If your interceptor supports host-wide access,
+override the method to return `Ok(())` when access is independent of the path. The method must not
+claim a permit or record an event. `intercept` records the ordinary decision once.
 
 ```rust
 pub trait EffectInterceptor: Send + Sync {
+    fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
     fn intercept(&self, effect: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>>;
 }
 

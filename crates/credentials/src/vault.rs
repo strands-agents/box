@@ -765,6 +765,20 @@ impl Vault {
         )))
     }
 
+    /// Whether a binding for the host and port of `dest` is limited to a path.
+    pub fn restricts_path_on(&self, dest: &Destination<'_>) -> bool {
+        Self::has_path_restriction(&self.opaque, dest)
+            || Self::has_path_restriction(&self.box_owned, dest)
+            || Self::has_path_restriction(&self.strip, dest)
+            || Self::has_path_restriction(&self.signed_aws, dest)
+    }
+
+    fn has_path_restriction<T>(table: &[(DestinationPattern, T)], dest: &Destination<'_>) -> bool {
+        table
+            .iter()
+            .any(|(pattern, _)| pattern.restricts_path_on(dest))
+    }
+
     /// The first binding in `table` whose pattern matches `dest`.
     fn first_match<'a, T>(
         table: &'a [(DestinationPattern, T)],
