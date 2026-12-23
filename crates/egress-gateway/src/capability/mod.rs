@@ -1025,28 +1025,34 @@ mod tests {
             assert_eq!(headers, expected);
         }
 
-        /// A `basic_auth` route whose password is one letter, as for an API that takes its key as
-        /// the user name, still delivers a reply whose header names hold that letter, and refuses
-        /// one whose header name holds the base64 value of the whole credential.
-        #[test]
-        fn header_names_are_checked_for_a_whole_basic_auth_credential_only() {
+        /// A `basic_auth` route to `api.example.com` whose stored `user:password` text is `pair`.
+        fn basic_auth_set(pair: &str) -> CapabilitySet {
             let opened = Vault::open(
                 VaultConfig::new(Backend::local(), "tenant").route(
                     RouteSpec::opaque(
                         DestinationPattern::parse("api.example.com").unwrap(),
-                        env_locator("fake-api-key-012345678:X"),
+                        env_locator(pair),
                         InjectMode::basic_auth(),
                     )
                     .phantom_check(PhantomCheck::Advisory),
                 ),
             )
             .unwrap();
-            let set = CapabilitySet::new(vec![CredentialCapability::new(
+            CapabilitySet::new(vec![CredentialCapability::new(
                 DestinationPattern::parse("api.example.com").unwrap(),
                 Arc::new(opened.into_vault()),
-            )]);
+            )])
+        }
+
+        /// A `basic_auth` route whose password is one letter still delivers a reply whose header
+        /// names hold that letter or the user name, and refuses one whose header name holds the
+        /// base64 value of the whole credential.
+        #[test]
+        fn header_names_are_not_checked_for_one_part_of_a_basic_auth_pair() {
+            let set = basic_auth_set("fake-api-key-012345678:X");
             let target = Target::new("api.example.com", 443);
             let mut headers = HeaderMap::new();
+            headers.append("x-fake-api-key-012345678", "1");
             headers.append("x-request-id", "abc");
             headers.append("content-type", "application/json");
             let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
@@ -1058,6 +1064,41 @@ mod tests {
             assert_eq!(live, headers);
             // The base64 value of the pair (24 bytes, so no `=` padding) in a name is still refused.
             headers.append("x-zmfrzs1hcgkta2v5ltaxmjm0nty3odpy", "1");
+            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
+            assert_eq!(
+                set.apply_to_response(&mut res, &target),
+                Err(
+                    "credential denied: a response header name holds a credential the response \
+                     is scanned for, which cannot be replaced in place; the response is refused"
+                        .to_string()
+                )
+            );
+            assert_eq!(
+                overlapping_response(&set, &target)
+                    .controls(200, &mut headers)
+                    .unwrap_err(),
+                ResponseRefusal::HeaderName
+            );
+        }
+
+        /// A `basic_auth` route stored as `<key>:`, as for an API that takes its key as the user
+        /// name, refuses a reply whose header name holds the key, and delivers one whose header
+        /// name holds all but its last character.
+        #[test]
+        fn header_names_are_checked_for_a_basic_auth_user_name_with_an_empty_password() {
+            let set = basic_auth_set("fake-api-key-012345678:");
+            let target = Target::new("api.example.com", 443);
+            let mut headers = HeaderMap::new();
+            headers.append("x-fake-api-key-01234567", "1");
+            headers.append("x-request-id", "abc");
+            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
+            assert_eq!(set.apply_to_response(&mut res, &target), Ok(()));
+            let mut live = headers.clone();
+            overlapping_response(&set, &target)
+                .controls(200, &mut live)
+                .unwrap();
+            assert_eq!(live, headers);
+            headers.append("x-fake-api-key-012345678", "1");
             let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
             assert_eq!(
                 set.apply_to_response(&mut res, &target),

@@ -126,8 +126,8 @@ impl ResponseRedactor {
     }
 
     /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
-    /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not a
-    /// `basic_auth` password or user name alone.
+    /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
+    /// password of a `basic_auth` pair that has a user name.
     pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
         // Compare in place, so no case-folded copy of a credential is made. A form is never empty.
         let mut name_forms = redactors.iter().flat_map(|redactor| {
@@ -538,43 +538,55 @@ mod tests {
     }
 
     #[test]
-    fn a_header_name_is_searched_for_a_whole_basic_auth_credential_only() {
+    fn a_header_name_is_not_searched_for_one_part_of_a_basic_auth_pair() {
         let redactors = [ResponseRedactor::new(
             &secret("fake-key-0123456789:X"),
             &InjectMode::basic_auth(),
         )];
-        // The password alone is one letter that `x-request-id` holds in another case.
-        for name in ["x-request-id", "X", "fake-key-0123456789"] {
+        // The password alone is one letter that `x-request-id` holds in another case, and the
+        // user name alone is not the credential.
+        for name in ["x-request-id", "X", "x-fake-key-0123456789"] {
             assert!(
                 !ResponseRedactor::finds_in_header_name(&redactors, name),
                 "{name}"
             );
         }
-        // The whole pair, and `ZmFrZS1rZXktMDEyMzQ1Njc4OTpY`, its base64 value.
-        for name in ["FAKE-KEY-0123456789:x", "x-zmfrzs1rzxktmdeymzq1njc4otpy"] {
-            assert!(
-                ResponseRedactor::finds_in_header_name(&redactors, name),
-                "{name}"
-            );
-        }
+        // `ZmFrZS1rZXktMDEyMzQ1Njc4OTpY`, the base64 value of the pair, has no `=` padding.
+        assert!(ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-zmfrzs1rzxktmdeymzq1njc4otpy"
+        ));
         // The value scrub still masks the password alone.
         assert_eq!(
             ResponseRedactor::redact_header_all(&redactors, "X").as_deref(),
             Some("[REDACTED]")
         );
-        // With an empty password the user name is the part alone, and is not searched for either.
+    }
+
+    /// With an empty password the user name is the whole credential, and the pair and its base64
+    /// value hold `:` or `=`, which a header name cannot.
+    #[test]
+    fn a_header_name_is_searched_for_a_basic_auth_user_name_with_an_empty_password() {
         let redactors = [ResponseRedactor::new(
             &secret("fake-key-0123456789:"),
             &InjectMode::basic_auth(),
         )];
-        assert!(!ResponseRedactor::finds_in_header_name(
-            &redactors,
-            "x-fake-key-0123456789"
-        ));
-        assert!(ResponseRedactor::finds_in_header_name(
-            &redactors,
-            "x-fake-key-0123456789:"
-        ));
+        for name in [
+            "fake-key-0123456789",
+            "x-fake-key-0123456789",
+            "X-FAKE-KEY-0123456789-echo",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-key-012345678", "x-request-id"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
         assert_eq!(
             ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
             Some("[REDACTED]")

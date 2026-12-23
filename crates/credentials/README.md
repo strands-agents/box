@@ -90,7 +90,8 @@ Use `redact_header()` for each header value and `push()` for each body chunk.
 `finds_in_header_name()` tells whether a header name holds a form of any of several scrubbers,
 ignoring ASCII case, so the caller can refuse a response it cannot mask. Pass it the scrubbers the
 response is scanned with, before `for_status()`: a name is searched for the error-only forms on
-every status. It skips a `basic_auth` password or user name alone, which can be one letter.
+every status. For `basic_auth` it skips the password of a pair that has a user name, which can be
+one letter, and the user name of a pair that has a password.
 Header masking finds
 every form in the original value and writes one marker over each stretch the forms cover, so
 overlapping forms leave no fragment. Each body form scans the previous form's output, so overlapping
