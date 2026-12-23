@@ -666,16 +666,16 @@ impl Vault {
         }
     }
 
-    /// Scan for every fixed secret this vault can send to the response's host, on any port or path.
+    /// Scan for every fixed secret this vault can send to the response's host, on any port or path,
+    /// and for a wildcard route's secret on the host the wildcard is written under.
     ///
-    /// A server that received a secret on one route can echo it on another, so the scan follows the
-    /// host the response came from, not the binding of its own path and port.
+    /// The scan follows the host the response came from, not the binding of its own path and port.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
         Redactions::scan_all(&res, self.host_secrets(res.destination.host))
     }
 
-    /// One scrubber per fixed secret this vault can send to `destination`'s host on any port or
-    /// path, except the one [`Self::response_redactor`] returns for `destination` itself, which the
+    /// One scrubber per fixed secret [`Self::redact_leaks`] scans a response from `destination`'s
+    /// host for, except the one [`Self::response_redactor`] returns for `destination` itself, which the
     /// request's own attachment already scans for. A rotating token is not included: only the
     /// request that carried it knows its value ([`Self::attach_with_redactor`]).
     pub fn other_route_redactors(&self, destination: Destination<'_>) -> Vec<ResponseRedactor> {
@@ -691,10 +691,17 @@ impl Vault {
             .collect()
     }
 
-    /// The fixed secrets of every binding whose host half names `host`, whatever its port or path.
-    ///
-    /// A secret two routes share under one placement is listed once, so it is scanned for once.
-    fn host_secrets<'a>(&'a self, host: &'a str) -> Vec<(&'a Secret, &'a InjectMode)> {
+    /// Whether [`Self::redact_leaks`] scans a response from `host` for any fixed secret, without
+    /// building a scrubber.
+    pub fn scans_host(&self, host: &str) -> bool {
+        self.fixed_host_secrets(host).next().is_some()
+    }
+
+    /// The fixed secret of each binding whose pattern names `host`, whatever its port or path.
+    fn fixed_host_secrets<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> impl Iterator<Item = (&'a Secret, &'a InjectMode)> {
         let box_owned = self
             .box_owned
             .iter()
@@ -708,8 +715,16 @@ impl Vault {
                 BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
                 BoundSecret::Rotating(_) => None,
             });
+        box_owned.chain(opaque)
+    }
+
+    /// The fixed secrets this vault scans a response from `host` for: those of every binding whose
+    /// pattern names `host`, whatever its port or path, and of a wildcard written under `host`.
+    ///
+    /// A secret two routes share under one placement is listed once, so it is scanned for once.
+    fn host_secrets<'a>(&'a self, host: &'a str) -> Vec<(&'a Secret, &'a InjectMode)> {
         let mut secrets: Vec<(&Secret, &InjectMode)> = Vec::new();
-        for (secret, inject) in box_owned.chain(opaque) {
+        for (secret, inject) in self.fixed_host_secrets(host) {
             if !secrets
                 .iter()
                 .any(|(seen, placed)| seen.as_str() == secret.as_str() && *placed == inject)

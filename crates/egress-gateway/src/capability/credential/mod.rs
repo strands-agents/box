@@ -160,8 +160,14 @@ impl CredentialCapability {
         Arc::ptr_eq(&self.store, &other.store)
     }
 
-    /// One scrubber per fixed secret this credential's vault can send to `target`'s host, on any
-    /// port or path. The vault's own routes decide which hosts those are. With `attached`, the
+    /// Whether this credential's vault scans a response from `target`'s host for a fixed secret,
+    /// on any port or path, without building a scrubber.
+    pub(super) fn scans_host(&self, target: &Target) -> bool {
+        self.store.scans_host(&target.host)
+    }
+
+    /// One scrubber per fixed secret this credential's vault scans a response from `target`'s host
+    /// for, on any port or path. The vault's own routes decide which hosts those are. With `attached`, the
     /// request's own attachment already scans for the secret bound to `target`, so it is left out
     /// and the stream holds no second tail for it.
     pub(super) fn host_redactors(&self, target: &Target, attached: bool) -> Vec<ResponseRedactor> {
