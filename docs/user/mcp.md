@@ -451,8 +451,8 @@ no `secret` uses HTTPS with no port or port 443, and plain HTTP with port 80 or 
 follows redirects. A server with a `secret` gets its credential as `box run` sends it: over HTTPS on
 every port of a host that is not this machine, or over plain HTTP to `host.box.internal`, which
 discovery reaches at `127.0.0.1` and never through a proxy. A server with a `secret` at
-`127.0.0.1:<port>` or `localhost:<port>` stops the run before it connects, and the error names the
-server and says to write it `host.box.internal:<port>`. A request with a credential follows no
+`127.0.0.1:<port>` or `localhost:<port>`, on any port other than 443, stops the run before it
+connects, and the error names the server and says to write it `host.box.internal:<port>`. A request with a credential follows no
 redirect: a server that answers with one stops the run, and the error names the status.
 
 When a server's `secret.ref` names a scheme that a

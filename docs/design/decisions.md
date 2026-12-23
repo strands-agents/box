@@ -691,14 +691,20 @@ through the credentials backend at generation time, not through the runtime vaul
 because generation has no workload to protect and the egress gateway is not running. Generation
 makes a real network call to each remote server. Each server must be reachable and have credentials
 available at generation time. A credential placement that the discovery path does not support
-produces a named error. With a credential, the client follows no redirect and sends it over plain
-HTTP only to `host.box.internal`, which it resolves to `127.0.0.1` without a proxy, so the
-credential reaches only the host the operator named. Generation accepts no server that `box run`
-would refuse: at run time a credential goes over plain HTTP only to `host.box.internal`, so a
-server with a credential at `127.0.0.1:<port>` or `localhost:<port>` is refused here too, and the
-error says to write it `host.box.internal:<port>`. The reverse holds too: a server with a
-credential on another host is reached over HTTPS on every port, as `box run` carries the credential
-only over TLS there. A server with no credential keeps its scheme and follows redirects.
+produces a named error. Generation sends a credential only where `box run` would carry it, under
+[a secret rides only TLS](#a-secret-rides-only-tls): over HTTPS, or over plain HTTP to
+[`host.box.internal`](#host-box-internal-names-the-surrounding-oss-loopback) alone, and never on to
+a host a redirect names. A server with no credential is reached as before.
+
+**Rejected.** Following a redirect and dropping the credential on the way: the HTTP client removes
+only its own credential headers on a cross-host redirect, not a custom header such as `x-api-key`,
+and a redirect target is a host the operator did not name. Rewriting a server with a credential at `127.0.0.1:<port>` to `host.box.internal:<port>`
+quietly: the operator would not learn that `box run` refuses the entry as written.
+
+**Cost.** A server with a credential that serves plain HTTP on a custom port of another host, or
+that answers `/mcp` with a redirect (even to `/mcp/`), stops generation. A server on this machine
+written `127.0.0.1:<port>` or `localhost:<port>` on a plain-HTTP port must be rewritten
+`host.box.internal:<port>`.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing
