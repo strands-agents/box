@@ -244,14 +244,8 @@ impl DestinationPattern {
     /// Host+port match: suffix-or-exact with a label-boundary check, and an **exact** port
     /// (an unset pattern port infers the standard web ports 443/80). Hosts are case-insensitive.
     pub(crate) fn host_matches(&self, host: &str, port: u16) -> bool {
-        self.names_host(host) && self.port_matches(port)
-    }
-
-    /// Whether a response from `host` is scanned for this pattern's secret: the host half matches,
-    /// on some port and path, without regard to letter case.
-    pub(crate) fn names_host(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
-        match &self.host {
+        let host_ok = match &self.host {
             HostPattern::Any => true,
             HostPattern::Exact(h) => *h == host,
             // `host` must be strictly longer than `.suffix`, so the leading dot guarantees a real
@@ -259,7 +253,8 @@ impl DestinationPattern {
             HostPattern::Suffix(suffix) => {
                 host.len() > suffix.len() && host.ends_with(suffix.as_str())
             }
-        }
+        };
+        host_ok && self.port_matches(port)
     }
 
     /// Whether this pattern covers the host and port of `dest` and only some of its paths.
@@ -498,31 +493,6 @@ mod tests {
         // Label-boundary attacks are blocked.
         assert!(!p.host_matches("notgithub.com", 443));
         assert!(!p.host_matches("evil-github.com", 443));
-    }
-
-    /// A response is scanned on every port of the hosts a pattern matches, and not on the host a
-    /// wildcard is written under.
-    #[test]
-    fn a_pattern_names_its_hosts_on_any_port() {
-        let wildcard = DestinationPattern::parse("*.github.com:8443/v1/").unwrap();
-        for host in ["api.github.com", "a.b.github.com", "API.GitHub.com"] {
-            assert!(wildcard.names_host(host), "{host}");
-        }
-        for host in [
-            "github.com",
-            "GitHub.com",
-            "notgithub.com",
-            "com",
-            "hub.com",
-            "github.com.example",
-        ] {
-            assert!(!wildcard.names_host(host), "{host}");
-        }
-
-        let exact = DestinationPattern::parse("api.github.com/v1/").unwrap();
-        assert!(exact.names_host("API.github.com"));
-        assert!(!exact.names_host("github.com"));
-        assert!(!exact.names_host("gist.github.com"));
     }
 
     #[test]

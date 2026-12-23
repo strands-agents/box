@@ -919,11 +919,11 @@ fn a_leaked_secret_is_redacted_out_of_the_response() {
     clear_var("E2E_LEAKBACK_TOKEN");
 }
 
-/// A server can echo on any route of its host a secret it got on one, so the scan follows the host:
-/// another path, another port, and a sibling under a wildcard are all scanned; other hosts,
-/// and the host a wildcard is written under, are not.
+/// A server can echo on any path a secret it got on one, so the scan follows the host and port:
+/// another path, either port of a route that names none, and a sibling under a wildcard are all
+/// scanned; another port, other hosts, and the host a wildcard is written under are not.
 #[test]
-fn a_fixed_secret_is_redacted_on_every_route_of_its_host() {
+fn a_fixed_secret_is_redacted_on_every_path_of_its_host_and_port() {
     set_var("E2E_HOST_ROUTE_PATH", "path_scoped_secret");
     set_var("E2E_HOST_ROUTE_WILD", "wildcard_scoped_secret");
     set_var("E2E_HOST_ROUTE_PORT", "port_scoped_secret");
@@ -960,35 +960,46 @@ fn a_fixed_secret_is_redacted_on_every_route_of_its_host() {
             .map(|redactions| String::from_utf8(redactions.body().unwrap().to_vec()).unwrap())
     };
 
-    // Both secrets of the host's two routes are replaced, on a route of either or of neither.
-    let scrubbed = r#"{"a":"[REDACTED]","b":"wildcard_scoped_secret","c":"[REDACTED]"}"#;
-    for (port, path) in [
-        (443, "/v1/last"),
-        (443, "/headers"),
-        (8443, "/v1/last"),
-        (9000, "/v2/last"),
-        (80, "/"),
-    ] {
+    // A route that names no port is scanned for on ports 443 and 80, on a path it binds or not.
+    let scrubbed = r#"{"a":"[REDACTED]","b":"wildcard_scoped_secret","c":"port_scoped_secret"}"#;
+    for (port, path) in [(443, "/v1/last"), (443, "/headers"), (80, "/")] {
         assert_eq!(
             scan("api.echo.example", port, path).as_deref(),
-            Some(scrubbed)
+            Some(scrubbed),
+            "{port}{path}"
+        );
+        assert!(store.scans_host("api.echo.example", port), "{port}");
+    }
+    // A route that names a port is scanned for on that port alone.
+    let scrubbed = r#"{"a":"path_scoped_secret","b":"wildcard_scoped_secret","c":"[REDACTED]"}"#;
+    for path in ["/v2/last", "/other"] {
+        assert_eq!(
+            scan("api.echo.example", 9000, path).as_deref(),
+            Some(scrubbed),
+            "{path}"
         );
     }
+    assert!(store.scans_host("API.echo.example", 9000));
     let scrubbed = r#"{"a":"path_scoped_secret","b":"[REDACTED]","c":"port_scoped_secret"}"#;
     for host in ["api.wild.example", "sibling.wild.example"] {
-        assert_eq!(scan(host, 443, "/").as_deref(), Some(scrubbed), "{host}");
-        assert!(store.scans_host(host), "{host}");
+        assert_eq!(scan(host, 8443, "/").as_deref(), Some(scrubbed), "{host}");
+        assert!(store.scans_host(host, 8443), "{host}");
     }
-    assert!(store.scans_host("api.echo.example"));
-    for host in [
-        "echo.example",
-        "wild.example",
-        "notwild.example",
-        "example",
-        "api.other.example",
+    // Another port of a host a route names, the host a wildcard is written under, and hosts no
+    // route names.
+    for (host, port) in [
+        ("api.echo.example", 8443),
+        ("api.echo.example", 8080),
+        ("api.wild.example", 443),
+        ("sibling.wild.example", 80),
+        ("wild.example", 8443),
+        ("echo.example", 443),
+        ("notwild.example", 8443),
+        ("example", 443),
+        ("api.other.example", 443),
     ] {
-        assert_eq!(scan(host, 443, "/"), None, "{host}");
-        assert!(!store.scans_host(host), "{host}");
+        assert_eq!(scan(host, port, "/"), None, "{host}:{port}");
+        assert!(!store.scans_host(host, port), "{host}:{port}");
     }
 
     clear_var("E2E_HOST_ROUTE_PATH");
@@ -996,7 +1007,7 @@ fn a_fixed_secret_is_redacted_on_every_route_of_its_host() {
     clear_var("E2E_HOST_ROUTE_PORT");
 }
 
-/// A `query_param` credential echoed on another path or port of its host is replaced in each
+/// A `query_param` credential echoed on another path of its host and port is replaced in each
 /// spelling the route's own response is scanned for, beside a header credential of another route,
 /// whichever route is listed first, in a response scanned whole and in one scanned in two parts at
 /// every split.
@@ -1032,7 +1043,7 @@ fn a_query_param_secret_is_redacted_in_its_encoded_spellings_on_every_route_of_i
             InjectMode::query_param("api_key").unwrap(),
         );
         let header_route = RouteSpec::opaque(
-            DestinationPattern::parse("api.query.example:9000/v2/").unwrap(),
+            DestinationPattern::parse("api.query.example/v2/").unwrap(),
             Locator::parse_uri("env://E2E_HOST_QUERY_PORT").unwrap(),
             header("Bearer {}"),
         );
@@ -1044,7 +1055,7 @@ fn a_query_param_secret_is_redacted_in_its_encoded_spellings_on_every_route_of_i
         };
         let store = Vault::open(config).unwrap().into_vault();
 
-        for (port, path) in [(443, "/other"), (8443, "/v1/echo"), (9000, "/v2/last")] {
+        for (port, path) in [(443, "/other"), (80, "/other"), (443, "/v2/last")] {
             let redactions = store
                 .redact_leaks(credentials::Inbound {
                     destination: dest("api.query.example", port, path),
@@ -1072,7 +1083,7 @@ fn a_query_param_secret_is_redacted_in_its_encoded_spellings_on_every_route_of_i
         // destination's own route, when it has one, then those for the host's other routes. Each
         // feeds the next, and the result is the same at every split.
         for (split, (port, path)) in (0..=body.len()).flat_map(|split| {
-            [(443, "/other"), (443, "/v1/echo"), (9000, "/v2/last")].map(|to| (split, to))
+            [(443, "/other"), (443, "/v1/echo"), (443, "/v2/last")].map(|to| (split, to))
         }) {
             let destination = dest("api.query.example", port, path);
             let mut redactors: Vec<_> = store

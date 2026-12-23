@@ -135,8 +135,9 @@ A capability returns either its mutations — empty when it does not apply to th
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
-The response leg follows the host, not the route. Every response from a host is scanned for each
-fixed secret a capability can send to that host, on any port or path. What that changes for a
+The response leg follows the host and port, not the route's path. Every response from a host and
+port is scanned for each fixed secret a capability can send there, on any path. Another port of
+the host is not scanned. What that changes for a
 workload, and what is not scanned, is in
 [Responses from a route's host](../../docs/user/egress.md#responses-from-a-routes-host).
 
@@ -172,7 +173,7 @@ This crate adds no matcher of its own: `Target::as_destination()` borrows a
 `Target` as a `credentials::Destination` (`host`, `port`, `path`), and a
 capability whose pattern does not match returns no request mutations. On the
 response leg the caller passes the request's target to `apply_to_response`, because
-a response has no target of its own; the scrub follows that target's host.
+a response has no target of its own; the scrub follows that target's host and port.
 
 `DestinationPattern::parse` reads `host[:port][/path]`:
 
@@ -292,7 +293,7 @@ when no byte moves in either direction for that long, and each byte starts the w
 Responses stream through bounded buffers, including credentialed responses and ordinary HTTP MCP
 results. Credential controls scrub headers before release and body chunks before delivery, including
 matches across chunk boundaries. A nonempty encoded response to a credentialed request, or from a
-host whose responses are scanned, is refused.
+host and port whose responses are scanned, is refused.
 `ResponseLimits::max_body_bytes` bounds collected requests and HTTP MCP `tools/list` responses;
 its default remains 16 MiB. A request body over it with a `Content-Length` streams to the upstream
 instead of being collected, unless a credential route, a backend, or an MCP server needs the whole

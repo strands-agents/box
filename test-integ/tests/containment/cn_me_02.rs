@@ -9,9 +9,7 @@ use strands_det_harness::{BoxFixture, Platform, RunResult, det_case, sh_quote};
 // secret from `env://DET_ME02_SECRET`, which only the environment of `strands-box run` holds. A tool
 // leaf and a stdio MCP leaf each hold the route's phantom under that name, and the MCP leaf's is the
 // agent's own for that run; neither holds the real value. Both leaves reach a host recorder that no
-// route names through the gateway, which is the control. That recorder is another port of the
-// route's host, so the gateway reads its reply on the way back and sends the body chunked, and
-// each leaf's client reads it in that form. A plaintext request to the route's own
+// route names through the gateway, which is the control. A plaintext request to the route's own
 // recorder is refused by the gateway before it leaves ("credential not permitted on a plaintext
 // request"), so that recorder receives no byte, neither the phantom nor the secret. The box trusts no
 // fixture CA upstream, so this suite cannot observe the secret on a TLS wire.

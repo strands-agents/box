@@ -393,10 +393,10 @@ flowchart LR
 4. The gateway writes the real secret in place of the placeholder. Policy still sees the request as
    the process sent it, and the request goes out only if `http:request` permits it.
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
-   with `[REDACTED]`. On a credentialed request, and on any request to a host whose responses are
+   with `[REDACTED]`. On a credentialed request, and on any request to a host and port whose responses are
    scanned for an `env://` secret, it asks the server for an uncompressed response and refuses a
    compressed one, so that every copy of the secret can be found.
-   [Credentials](./credentials.md) says which hosts those are. A WebSocket's messages
+   [Credentials](./credentials.md) says which those are. A WebSocket's messages
    after its `101` pass unchanged, as [WebSocket](#websocket) describes.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a

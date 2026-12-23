@@ -85,7 +85,7 @@ when { context.input.host == "api.github.com" };
 | `query_param` | `<param>=<credential>` in the query string | `<param>=<placeholder>` |
 
 With `basic_auth`, the gateway replaces three forms of the credential with `[REDACTED]` in a
-response from [the route's hosts](#responses-from-a-routes-host): the whole `user:password` text, its base64 value, and the
+response from [the route's hosts and ports](#responses-from-a-routes-host): the whole `user:password` text, its base64 value, and the
 password alone. When the password is empty, the gateway replaces the user name alone instead.
 Otherwise it never replaces the user name alone. For an API that takes its key as the user name,
 store the credential as `<key>:` with an empty password when the server accepts one. When it does
@@ -94,7 +94,7 @@ replaces a short or common password wherever it appears in a response. On any ot
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
 With `query_param`, the gateway replaces the credential as written and its percent-encoded form
-in a response from [the route's hosts](#responses-from-a-routes-host),
+in a response from [the route's hosts and ports](#responses-from-a-routes-host),
 because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
 `.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
 every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
@@ -192,13 +192,15 @@ of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
 
 The gateway replaces each copy of a credential that Box reads once when it starts, from `env://` or
 a declared scheme, with `[REDACTED]` in the headers and the body of a response. It does this for
-every response from a host that a route's `destinations` name, on any port and any path, and not
-only for the response to a request that carried the credential. Under a wildcard entry such as
-`*.example.com`, that is every subdomain, and not `example.com` itself.
+every response from a host and port that a route's `destinations` name, on any path, and not
+only for the response to a request that carried the credential. An entry with no port names ports
+443 and 80, as it does for a request. Under a wildcard entry such as `*.example.com`, that is
+every subdomain, and not `example.com` itself. A response from another port of the host is not
+scanned.
 
-So every request to such a host is treated the same way, whether or not it matches a route. No
-setting keeps one port or path of the host out of this; a route that names a narrower host keeps
-the other hosts out.
+So every request to such a host and port is treated the same way, whether or not its path matches
+a route. No setting keeps one path of that host and port out of this; a route that names a
+narrower host, or another port, keeps the others out.
 
 For each such request:
 
@@ -206,30 +208,31 @@ For each such request:
   request whose own signature covers `Accept-Encoding` can then fail at the server.
 - The gateway refuses a compressed response that has a body, with
   `response blocked by egress control`. A server that sends compressed files whatever the request
-  asks for is refused on every path and port of that host.
+  asks for is refused on every path of that host and port.
 - A response with a body reaches the workload without the server's `Content-Length`: with
   `Transfer-Encoding: chunked` for an HTTP/1.1 request, and ended by the close of the connection
   for an HTTP/1.0 request.
 - A streamed response holds back its last bytes until more bytes or the end of the response
-  arrive: one byte fewer than the credential's length, for each credential the host is scanned
-  for, and for each of its forms under `basic_auth`. For a `query_param` credential, it is the
+  arrive: one byte fewer than the credential's length, for each credential the host and port are
+  scanned for, and for each of its forms under `basic_auth`. For a `query_param` credential, it is the
   amount [Placement](#placement) gives, once for all its spellings. A stream that sends one short
   event and then waits, such as a server-sent event or a long poll, delivers the end of that event
   late.
 
 The gateway does not scan for:
 
+- A copy in a response from another port of the host.
 - The same server under another name or address, such as `127.0.0.1` for `host.box.internal`,
   another DNS name, an IP address, or a [backend](#backends) reached by its own name.
-- A credsd token, or the credentials of a signed request, in a response on another route of the
+- A credsd token, or the credentials of a signed request, in a response on another path of the
   host. The gateway replaces each of these only in the response to the request that carried it.
 - A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms and the
   `query_param` spellings under [Placement](#placement).
 - A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
 - A copy that arrives in parts, when requests ask for ranges of a response. This holds for a
-  request on the route as well as for one to another port or path of the host. The gateway passes
+  request on the route as well as for one to another path of the host and port. The gateway passes
   `Range` to the server unchanged and scans each part on its own.
-- Part of a credential in a body, when two credentials of one host overlap: one ends with the text
+- Part of a credential in a body, when two credentials of one host and port overlap: one ends with the text
   that the other starts with, or one contains the other. A header value has no such gap.
 
 ## Destinations
@@ -694,7 +697,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host). A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host). A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

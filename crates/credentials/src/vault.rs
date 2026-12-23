@@ -666,20 +666,21 @@ impl Vault {
         }
     }
 
-    /// Scan for every fixed secret this vault can send to the response's host, on any port or path.
+    /// Scan for every fixed secret this vault can send to the response's host and port, on any path.
     ///
-    /// The scan follows the host the response came from, not the binding of its own path and port.
+    /// The scan follows the host and port the response came from, not the binding of its own path.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        Redactions::scan_all(&res, self.host_secrets(res.destination.host))
+        let Destination { host, port, .. } = res.destination;
+        Redactions::scan_all(&res, self.host_secrets(host, port))
     }
 
     /// One scrubber per fixed secret [`Self::redact_leaks`] scans a response from `destination`'s
-    /// host for, except the one [`Self::response_redactor`] returns for `destination` itself, which the
+    /// host and port for, except the one [`Self::response_redactor`] returns for `destination` itself, which the
     /// request's own attachment already scans for. A rotating token is not included: only the
     /// request that carried it knows its value ([`Self::attach_with_redactor`]).
     pub fn other_route_redactors(&self, destination: Destination<'_>) -> Vec<ResponseRedactor> {
         let own = self.response_secret(&destination);
-        self.host_secrets(destination.host)
+        self.host_secrets(destination.host, destination.port)
             .into_iter()
             .filter(|(secret, inject)| {
                 !own.is_some_and(|(own, placed)| {
@@ -690,26 +691,28 @@ impl Vault {
             .collect()
     }
 
-    /// Whether [`Self::redact_leaks`] scans a response from `host` for any fixed secret, without
-    /// building a scrubber.
-    pub fn scans_host(&self, host: &str) -> bool {
-        self.fixed_host_secrets(host).next().is_some()
+    /// Whether [`Self::redact_leaks`] scans a response from `host` on `port` for any fixed secret,
+    /// without building a scrubber.
+    pub fn scans_host(&self, host: &str, port: u16) -> bool {
+        self.fixed_host_secrets(host, port).next().is_some()
     }
 
-    /// The fixed secret of each binding whose pattern names `host`, whatever its port or path.
+    /// The fixed secret of each binding whose pattern matches `host` and `port`, whatever its
+    /// path. A pattern with no port matches ports 443 and 80, as it does for a request.
     fn fixed_host_secrets<'a>(
         &'a self,
         host: &'a str,
+        port: u16,
     ) -> impl Iterator<Item = (&'a Secret, &'a InjectMode)> {
         let box_owned = self
             .box_owned
             .iter()
-            .filter(move |(pattern, _)| pattern.names_host(host))
+            .filter(move |(pattern, _)| pattern.host_matches(host, port))
             .map(|(_, owner)| (&owner.secret, &owner.inject));
         let opaque = self
             .opaque
             .iter()
-            .filter(move |(pattern, _)| pattern.names_host(host))
+            .filter(move |(pattern, _)| pattern.host_matches(host, port))
             .filter_map(|(_, binding)| match &binding.secret {
                 BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
                 BoundSecret::Rotating(_) => None,
@@ -717,13 +720,13 @@ impl Vault {
         box_owned.chain(opaque)
     }
 
-    /// The fixed secrets this vault scans a response from `host` for: those of every binding whose
-    /// pattern names `host`, whatever its port or path.
+    /// The fixed secrets this vault scans a response from `host` on `port` for: those of every
+    /// binding whose pattern matches that host and port, whatever its path.
     ///
     /// A secret two routes share under one placement is listed once, so it is scanned for once.
-    fn host_secrets<'a>(&'a self, host: &'a str) -> Vec<(&'a Secret, &'a InjectMode)> {
+    fn host_secrets<'a>(&'a self, host: &'a str, port: u16) -> Vec<(&'a Secret, &'a InjectMode)> {
         let mut secrets: Vec<(&Secret, &InjectMode)> = Vec::new();
-        for (secret, inject) in self.fixed_host_secrets(host) {
+        for (secret, inject) in self.fixed_host_secrets(host, port) {
             if !secrets
                 .iter()
                 .any(|(seen, placed)| seen.as_str() == secret.as_str() && *placed == inject)

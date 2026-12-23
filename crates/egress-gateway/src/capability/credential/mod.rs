@@ -166,14 +166,14 @@ impl CredentialCapability {
         Arc::ptr_eq(&self.store, &other.store)
     }
 
-    /// Whether this credential's vault scans a response from `target`'s host for a fixed secret,
-    /// on any port or path, without building a scrubber.
+    /// Whether this credential's vault scans a response from `target`'s host and port for a fixed
+    /// secret, on any path, without building a scrubber.
     pub(super) fn scans_host(&self, target: &Target) -> bool {
-        self.store.scans_host(&target.host)
+        self.store.scans_host(&target.host, target.port)
     }
 
     /// One scrubber per fixed secret this credential's vault scans a response from `target`'s host
-    /// for, on any port or path. The vault's own routes decide which hosts those are. With `attached`, the
+    /// and port for, on any path. The vault's own routes decide which hosts and ports those are. With `attached`, the
     /// request's own attachment already scans for the secret bound to `target`, so it is left out
     /// and the stream holds no second tail for it.
     pub(super) fn host_redactors(&self, target: &Target, attached: bool) -> Vec<ResponseRedactor> {
@@ -185,10 +185,11 @@ impl CredentialCapability {
         redactors
     }
 
-    /// The body scrub of `res`, the response from `target`'s host, rewritten in place, or why it
-    /// must not reach the workload. The set masks headers across all its credentials at once, and
-    /// calls this only for a credential whose route matched the request or whose vault holds a
-    /// fixed secret for the host: a server can echo on one route a secret it got on another.
+    /// The body scrub of `res`, the response from `target`'s host and port, rewritten in place, or
+    /// why it must not reach the workload. The set masks headers across all its credentials at
+    /// once, and calls this only for a credential whose route matched the request or whose vault
+    /// holds a fixed secret for the host and port: a server can echo on one path a secret it got
+    /// on another.
     pub(super) fn on_response(
         &self,
         res: &mut InterceptedResponse,
@@ -202,7 +203,7 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
-        // The vault scans for every fixed secret it can send to this host. Headers are the set's to
+        // The vault scans for every fixed secret it can send to this host and port. Headers are the set's to
         // mask, so none are copied here.
         let inbound = Inbound {
             destination: target.as_destination(),
@@ -690,14 +691,21 @@ pub(super) mod tests {
         );
     }
 
-    /// A credential hands the set a scrubber for its secret on every port and path of the host its
-    /// vault's route names; a host the vault binds nothing on gets none.
+    /// A credential hands the set a scrubber for its secret on every path of the host and port its
+    /// vault's route names; another port, and a host the vault binds nothing on, get none.
     #[test]
-    fn a_credential_gives_a_header_scrubber_for_its_host() {
+    fn a_credential_gives_a_header_scrubber_for_its_host_and_port() {
         let (capability, _) = header_capability("api.github.com/v1/", "real-secret");
 
+        assert!(
+            capability
+                .host_redactors(&Target::new("api.github.com", 8443), false)
+                .is_empty()
+        );
+        assert!(!capability.scans_host(&Target::new("api.github.com", 8443)));
         for host in ["api.github.com", "API.GitHub.com"] {
-            let mut target = Target::new(host, 8443);
+            assert!(capability.scans_host(&Target::new(host, 80)), "{host}");
+            let mut target = Target::new(host, 443);
             target.path = "/other".to_string();
             let redactors = capability.host_redactors(&target, false);
             assert_eq!(redactors.len(), 1, "{host}");

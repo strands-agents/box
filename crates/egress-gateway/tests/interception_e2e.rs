@@ -1859,10 +1859,11 @@ fn with_chunks_joined(reply: &str) -> String {
     format!("{head}\r\n\r\n{body}")
 }
 
-/// A request on another path or another port of a host a route binds attaches nothing, asks for an
+/// A request on another path of a host and port a route binds attaches nothing, asks for an
 /// unencoded response, and gets its response with each copy of the route's credential replaced.
+/// A request to another port of that host keeps its own `Accept-Encoding` and its response.
 #[test]
-fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
+fn an_echo_on_another_path_of_a_bound_host_is_redacted_and_one_on_another_port_is_not() {
     let host = "api.echo.test";
     // Another path of the bound port, then another port of the bound host.
     for (other_port, path) in [(false, "/last"), (true, "/v1/echo")] {
@@ -1884,8 +1885,17 @@ fn an_echo_on_another_route_of_a_bound_host_is_redacted() {
 
         let seen = upstream.last_request();
         assert_eq!(seen.header("authorization"), None, "{path}");
-        assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
-        assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{path}");
+        if other_port {
+            assert_eq!(seen.header("accept-encoding").as_deref(), Some("gzip"));
+            assert_eq!(
+                response.as_bytes(),
+                ROUTE_ECHO_RESPONSE_AS_DELIVERED,
+                "{path}"
+            );
+        } else {
+            assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
+            assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{path}");
+        }
     }
 }
 
@@ -1951,15 +1961,16 @@ fn an_echo_from_a_host_no_route_names_is_delivered_unchanged() {
     assert_eq!(response.as_bytes(), ROUTE_ECHO_RESPONSE_AS_DELIVERED);
 }
 
-/// A plain `http://` request to another port of a host a route binds goes through the same
-/// response path: it asks for an unencoded response, and each copy of the credential is replaced.
+/// A plain `http://` request to another path of a host and port a route binds goes through the
+/// same response path: it asks for an unencoded response, and each copy of the credential is
+/// replaced.
 #[test]
-fn a_plain_http_echo_on_another_route_of_a_bound_host_is_redacted() {
+fn a_plain_http_echo_on_another_path_of_a_bound_host_is_redacted() {
     let host = "api.plain-echo.test";
     let origin = PlainOrigin::start_with_response(ROUTE_ECHO_RESPONSE);
     let port = origin.port;
-    // The route binds the standard ports, so the origin's own port is another route of the host.
-    let pattern = DestinationPattern::parse(&format!("{host}/v1/")).unwrap();
+    // The route binds `/v1/` on the origin's port, so `/last` is another path of that port.
+    let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
     let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
     let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
     let config = MitmConfig {
@@ -1979,7 +1990,7 @@ fn a_plain_http_echo_on_another_route_of_a_bound_host_is_redacted() {
     let reply = plain_exchange(
         proxy_port(&handle),
         &format!(
-            "GET http://{host}:{port}/v1/last HTTP/1.1\r\nHost: {host}:{port}\r\n\
+            "GET http://{host}:{port}/last HTTP/1.1\r\nHost: {host}:{port}\r\n\
              Accept-Encoding: gzip\r\nConnection: close\r\n\r\n"
         ),
     );
@@ -1998,11 +2009,11 @@ const ROUTE_ECHO_SCRUBBED_HTTP_1_0: &str = "HTTP/1.0 200 OK\r\nConnection: close
 
 /// The same plain `http://` request sent as HTTP/1.0 gets the replaced body with no chunk framing.
 #[test]
-fn a_plain_http_1_0_echo_on_another_route_of_a_bound_host_ends_with_the_connection() {
+fn a_plain_http_1_0_echo_on_another_path_of_a_bound_host_ends_with_the_connection() {
     let host = "api.plain-echo-1-0.test";
     let origin = PlainOrigin::start_with_response(ROUTE_ECHO_RESPONSE);
     let port = origin.port;
-    let pattern = DestinationPattern::parse(&format!("{host}/v1/")).unwrap();
+    let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
     let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
     let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
     let config = MitmConfig {
@@ -2021,16 +2032,16 @@ fn a_plain_http_1_0_echo_on_another_route_of_a_bound_host_ends_with_the_connecti
 
     let reply = plain_exchange(
         proxy_port(&handle),
-        &format!("GET http://{host}:{port}/v1/last HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"),
+        &format!("GET http://{host}:{port}/last HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"),
     );
 
     assert_eq!(origin.requests().len(), 1);
     assert_eq!(reply, ROUTE_ECHO_SCRUBBED_HTTP_1_0);
 }
 
-/// An encoded reply on another route of a bound host is refused, as on the bound route.
+/// An encoded reply on another path of a bound host and port is refused, as on the bound route.
 #[test]
-fn a_gzip_echo_on_another_route_of_a_bound_host_is_refused() {
+fn a_gzip_echo_on_another_path_of_a_bound_host_is_refused() {
     let host = "api.echo.test";
     let upstream = TlsUpstream::start_with_response(host, GZIP_ECHO_RESPONSE);
     let port = upstream.port();
