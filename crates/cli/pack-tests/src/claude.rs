@@ -239,45 +239,61 @@ fn a_claude_run_leaves_the_hosts_subagents_out_unless_import_agents_is_on() {
     }
 }
 
-/// A profile that copied the host's subagents before `claude.import-agents` was off keeps that
-/// copy, and each run says where it is and how to take it out. With the input on, the run copies
-/// and says nothing.
+/// A profile that copied the host's subagents and then turns `claude.import-agents` off keeps
+/// that copy, and each run says where it is and how to take it out. With the input still on, the
+/// run copies and says nothing. Files that the agent wrote there itself, which box never copied,
+/// bring no notice.
 #[test]
 fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
-    for (answer, named) in [("false", true), ("true", false)] {
+    let notice = (
+        "~/.claude/agents".to_string(),
+        "this profile no longer copies it, and the copy an earlier run made stays in the box: \
+         delete agent/config/agents in the profile's storage to take it out"
+            .to_string(),
+    );
+    for (first, then, named) in [
+        ("true", "false", true),
+        ("true", "true", false),
+        ("false", "false", false),
+    ] {
         let host = FakeHost::new();
-        host.profile()
-            .with("claude")
-            .with("bedrock")
-            .option("claude.import-agents", answer)
-            .create()
-            .expect("a profile")
-            .write(false)
-            .expect("a write");
         strands_box_cli_profile::fixtures::write(
             &host.home().join(".claude/agents/db-analyst.md"),
             SUBAGENT,
         );
-        let stale = storage_root(&host.home().join(".strands/box"), "claude")
+        let copy = storage_root(&host.home().join(".strands/box"), "claude")
             .join("agent/config/agents/db-analyst.md");
-        strands_box_cli_profile::fixtures::write(&stale, SUBAGENT);
-        let launch = host
-            .launcher()
-            .prepare("claude", &host.project(), None)
-            .expect("a launch");
-        let notice = (
-            "~/.claude/agents".to_string(),
-            "this profile no longer copies it, and the copy an earlier run made stays in the \
-             box: delete agent/config/agents in the profile's storage to take it out"
-                .to_string(),
-        );
+        let mut launches = Vec::new();
+        for (answer, force) in [(first, false), (then, true)] {
+            host.profile()
+                .with("claude")
+                .with("bedrock")
+                .option("claude.import-agents", answer)
+                .create()
+                .expect("a profile")
+                .write(force)
+                .expect("a write");
+            if answer == "false" && !copy.exists() {
+                // The agent's own subagent, written where Claude Code keeps them in the box.
+                strands_box_cli_profile::fixtures::write(&copy, "---\nname: own\n---\n");
+            }
+            launches.push(
+                host.launcher()
+                    .prepare("claude", &host.project(), None)
+                    .expect("a launch"),
+            );
+        }
+        let launch = launches.pop().expect("the second launch");
         assert_eq!(
             launch.not_copied().contains(&notice),
             named,
-            "{answer}: {:?}",
+            "{first} then {then}: {:?}",
             launch.not_copied()
         );
-        assert!(stale.exists(), "{answer}: box deletes nothing in storage");
+        assert!(
+            copy.exists(),
+            "{first} then {then}: box deletes nothing in storage"
+        );
     }
 }
 

@@ -1280,6 +1280,10 @@ record, `copies.json` in the storage root, and compares the host file and the co
 | Yes | No | The host file is copied in |
 | Yes | Yes | The host file is copied in, and the run prints which copy it replaced |
 
+- **A row that its `when` turns off** copies nothing, and box deletes nothing it copied before. When
+  the record names a file of that row that is still in storage, and no other row copies to the same
+  target, the run lists the target as not copied and says to delete it. A file the agent wrote
+  there, which the record does not name, brings no such line.
 - **A folder** is compared file by file. A file the host adds is copied in. A file only the box has
   stays. A file the host no longer has stays as the box left it, the run prints it once, and the
   record drops it.

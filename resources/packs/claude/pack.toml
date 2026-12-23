@@ -93,7 +93,7 @@ type = "bool"
 default = false
 warning = """Each subagent's file comes in whole, with its hooks and its MCP servers, and Box checks neither.
 The agent can read any key in a subagent's mcpServers, such as a header or an env value.
-Turning this off later leaves copies already in the box: delete config/agents in the profile's storage."""
+Turning this off later leaves copies already in the box: delete agent/config/agents in the profile's storage."""
 
 # Your MCP servers. box declares each one the box can run, and lists each one it skips.
 [[mcp-servers]]

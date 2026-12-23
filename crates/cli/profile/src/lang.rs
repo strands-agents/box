@@ -5455,6 +5455,7 @@ impl<S: Sources> Resolver<'_, S> {
         let mut files: Vec<StorageFile> = Vec::new();
         let mut gates: Vec<Option<String>> = Vec::new();
         let mut stale: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+        let mut copied: Option<crate::storage_sync::Record> = None;
         for (index, row) in rows.iter().enumerate() {
             let at = match tool {
                 None => format!("storage.files[{index}]"),
@@ -5517,16 +5518,31 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(when) = row.get("when")
                 && !self.when(when, &format!("{at} when"))?
             {
-                // A synced folder that an earlier run copied stays in storage when its row turns
-                // off, so say where it is.
+                // A synced copy that an earlier run made stays in storage when its row turns
+                // off, so say where it is. Only a file that box's record of copies names counts:
+                // the agent may have written its own files to the same place.
                 if tool.is_none()
                     && row.get("sync") == Some(&toml::Value::Boolean(true))
                     && let Some(source) = row.get("source").and_then(toml::Value::as_str)
                     && let Some(relative) = row.get("target").and_then(toml::Value::as_str)
                     && let Ok((target, shown)) = self.target_in(relative, &at, None)
-                    && target.exists()
+                    && copied
+                        .get_or_insert_with(|| {
+                            crate::storage_sync::load(self.inputs.storage).unwrap_or_default()
+                        })
+                        .row(&shown)
+                        .is_some_and(|files| {
+                            files.keys().any(|key| {
+                                let path = if key.is_empty() {
+                                    target.clone()
+                                } else {
+                                    target.join(key)
+                                };
+                                std::fs::symlink_metadata(path).is_ok()
+                            })
+                        })
+                    && let Ok(source) = self.substitute(source, &format!("{at} source"), true)
                 {
-                    let source = self.substitute(source, &format!("{at} source"), true)?;
                     stale.push((
                         target,
                         PathBuf::from(source),
