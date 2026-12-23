@@ -1702,26 +1702,46 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
-/// `target` with each percent-escape's hex digits in lowercase.
-fn lowercase_escapes(target: &str) -> String {
+/// `target` with the hex digits of each `%XX` in lowercase, or of every second one when
+/// `every_second` is set, so both cases appear in one value.
+fn lowercase_hex(target: &str, every_second: bool) -> String {
     let mut out = String::with_capacity(target.len());
     let mut hex_left = 0;
+    let mut encoded = 0;
     for ch in target.chars() {
         if hex_left > 0 {
-            out.push(ch.to_ascii_lowercase());
+            let lower = !every_second || encoded % 2 == 0;
+            out.push(if lower { ch.to_ascii_lowercase() } else { ch });
             hex_left -= 1;
         } else {
-            hex_left = if ch == '%' { 2 } else { 0 };
+            if ch == '%' {
+                hex_left = 2;
+                encoded += 1;
+            }
             out.push(ch);
         }
     }
     out
 }
 
-/// An upstream that echoes the request target it received as a redirect, and in its body as
-/// received, with lowercase hex, and with each `%20` written as `+`.
-fn request_line_echo_upstream(host: &str) -> TlsUpstream {
-    TlsUpstream::start_custom(host, |tls, request| {
+/// The body [`request_line_echo_upstream`] sends for the request target `target`: the target as
+/// received, with lowercase hex, with each `%20` written as `+`, with both hex cases in one
+/// value, and encoded once more.
+fn request_line_echo_body(target: &str) -> String {
+    format!(
+        "{{\"url\":\"{target}\",\"lower\":\"{}\",\"form\":\"{}\",\"mixed\":\"{}\",\"twice\":\"{}\"}}",
+        lowercase_hex(target, false),
+        target.replace("%20", "+"),
+        lowercase_hex(target, true),
+        target.replace('%', "%25"),
+    )
+}
+
+/// An upstream that echoes the request target it received as a redirect, and in the body
+/// [`request_line_echo_body`] builds, sent with a `Content-Length` or in two chunks that split it
+/// inside the first copy of the query value.
+fn request_line_echo_upstream(host: &str, chunked: bool) -> TlsUpstream {
+    TlsUpstream::start_custom(host, move |tls, request| {
         use std::io::Write as _;
         let target = request
             .raw
@@ -1729,73 +1749,150 @@ fn request_line_echo_upstream(host: &str) -> TlsUpstream {
             .nth(1)
             .unwrap_or_default()
             .to_string();
-        let body = format!(
-            "{{\"url\":\"{target}\",\"lower\":\"{}\",\"form\":\"{}\"}}",
-            lowercase_escapes(&target),
-            target.replace("%20", "+")
-        );
+        let body = request_line_echo_body(&target);
         write!(
             tls,
-            "HTTP/1.1 200 OK\r\nLocation: {target}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+            "HTTP/1.1 200 OK\r\nLocation: {target}\r\nContent-Type: application/json\r\n"
         )
         .unwrap();
+        if chunked {
+            let (first, rest) = body.split_at(body.find('=').map_or(0, |at| at + 8));
+            write!(
+                tls,
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                 {:X}\r\n{first}\r\n{:X}\r\n{rest}\r\n0\r\n\r\n",
+                first.len(),
+                rest.len()
+            )
+            .unwrap();
+        } else {
+            write!(
+                tls,
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
         tls.flush().unwrap();
     })
 }
 
 /// A query-parameter secret goes upstream percent-encoded, so an upstream that echoes the request
 /// URL returns an encoded spelling; each one the gateway knows reaches the workload redacted, in a
-/// header and the body.
+/// header and in a body sent whole or in chunks.
 #[test]
 fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
     let host = "api.query-echo.test";
     let secret = "q+secret/with=chars and space";
     let encoded = "q%2Bsecret%2Fwith%3Dchars%20and%20space";
-    let upstream = request_line_echo_upstream(host);
+    for chunked in [false, true] {
+        let upstream = request_line_echo_upstream(host, chunked);
+        let port = upstream.port();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(
+                pat(host, port),
+                env_locator(secret),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            ),
+        ))
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request().raw;
+        assert!(
+            seen.starts_with(&format!("GET /v1/echo?api_key={encoded} ")),
+            "the upstream receives the encoded secret: {seen:?}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+        assert_eq!(
+            harness::header_value(head, "location"),
+            Some("/v1/echo?api_key=[REDACTED]"),
+            "chunked {chunked}: {head:?}"
+        );
+        assert_eq!(
+            body,
+            request_line_echo_body("/v1/echo?api_key=[REDACTED]"),
+            "chunked {chunked}"
+        );
+    }
+}
+
+/// A route with a header credential and a query-parameter credential: an upstream that echoes the
+/// request target with both hex cases in one value, next to the header credential, has both
+/// replaced in a header and in the body.
+#[test]
+fn a_query_param_secret_beside_a_header_credential_is_redacted_in_mixed_hex_case() {
+    let host = "api.two-keys.test";
+    let upstream = TlsUpstream::start_custom(host, |tls, request| {
+        use std::io::Write as _;
+        let target = request.raw.split(' ').nth(1).unwrap_or_default();
+        let mixed = lowercase_hex(target, true);
+        let bearer = request.header("authorization").unwrap_or_default();
+        let body = format!("{bearer} asked for {mixed}");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nX-Echo: {mixed} by {bearer}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    });
     let port = upstream.port();
-    let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
-        RouteSpec::opaque(
+    let (bearer, bearer_phantom) = opaque_store(host, port, "fake-key-abc123");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "app").route(RouteSpec::opaque(
             pat(host, port),
-            env_locator(secret),
+            env_locator("app/key+one=two"),
             InjectMode::query_param("api_key").expect("a valid query placement"),
-        ),
-    ))
+        )),
+    )
     .unwrap();
-    let phantom = opened.phantoms()[0].token().to_string();
-    let store = Arc::new(opened.into_vault());
-    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let app_phantom = opened.phantoms()[0].token().to_string();
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), bearer),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
     let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
 
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
-    client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+    client.send_request(
+        "GET",
+        &format!("/v1/echo?api_key={app_phantom}"),
+        &[("Authorization", &format!("Bearer {bearer_phantom}"))],
+        b"",
+    );
     let response = client.read_response();
 
-    let seen = upstream.last_request().raw;
+    let seen = upstream.last_request();
     assert!(
-        seen.contains(&format!("api_key={encoded}")),
-        "the upstream receives the encoded secret: {seen:?}"
+        seen.raw
+            .starts_with("GET /v1/echo?api_key=app%2Fkey%2Bone%3Dtwo "),
+        "{:?}",
+        seen.raw
     );
-    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-    for spelling in [
-        secret.to_string(),
-        encoded.to_string(),
-        lowercase_escapes(encoded),
-        encoded.replace("%20", "+"),
-    ] {
-        assert!(
-            !response.contains(&spelling),
-            "{spelling:?} must be redacted: {response:?}"
-        );
-    }
-    let redacted = "/v1/echo?api_key=[REDACTED]";
-    assert!(
-        response.contains(&format!("Location: {redacted}"))
-            && response.contains(&format!(
-                "{{\"url\":\"{redacted}\",\"lower\":\"{redacted}\",\"form\":\"{redacted}\"}}"
-            )),
-        "{response:?}"
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-key-abc123")
+    );
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+    assert_eq!(
+        harness::header_value(head, "x-echo"),
+        Some("/v1/echo?api_key=[REDACTED] by Bearer [REDACTED]"),
+        "{head:?}"
+    );
+    assert_eq!(
+        body,
+        "Bearer [REDACTED] asked for /v1/echo?api_key=[REDACTED]"
     );
 }
 
