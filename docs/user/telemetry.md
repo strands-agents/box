@@ -62,6 +62,7 @@ the operator's home. These destinations are refused:
 | A path inside `box_dir` and outside `private/` | `is inside the box directory ... but outside its private tree` |
 | A path through a symbolic link in a folder that a `write` grant covers | `is a symbolic link on the path of` |
 | A path whose last name is a symbolic link | `is a symbolic link, and a file destination must name the file itself` |
+| A FIFO or another special file in a folder that a `write` grant covers | `is not a regular file, and it lies in a folder that the <table> process can write` |
 
 **Name a destination outside every path a process may write.** Box compares each `file` destination
 with the `write` and `write_file` entries of `[agent]`, each `[tool.<name>]`, and each stdio
@@ -76,6 +77,12 @@ Box refuses a destination whose path passes through a symbolic link in a folder 
 covers, because that process can change the link. If you made the link, name the file you intend by a
 path with no symbolic link. Otherwise, remove the link. Box follows each other link on the path when
 the box starts.
+
+In a folder that a `write` grant covers, the destination must be a regular file or a new one. A `deny`
+entry on the file alone does not change this. If you made the special file, move it outside every
+`write` grant and name it there. Otherwise, remove it. Outside those folders, a FIFO is accepted, and
+the start waits until a program reads from it. When the run ends, Box reports each export to a FIFO as
+failed, although the program can have received the records.
 
 Declare one target per file. Two boxes that append to one file can tear a line.
 
@@ -458,6 +465,7 @@ message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
 | `is inside the box directory ... but outside its private tree` | A file destination sits where a process could truncate it. |
 | `is a symbolic link on the path of` | A file destination's path passes through a symbolic link that a process can change. |
 | `is a symbolic link, and a file destination must name the file itself` | A file destination names a symbolic link, not a file. |
+| `is not a regular file, and it lies in a folder that the <table> process can write` | A file destination names a FIFO or another special file, in a folder that a process can write. |
 | ``a `<kind>` target sets `<key>` itself, so leave it out`` | A vendor kind names a key it sets. |
 | `` `<key>` does not apply to a `<kind>` target `` | A key belongs to another kind. |
 | ``a `cloudwatch_logs` target needs `log_group` and `log_stream` `` | A CloudWatch Logs target names no group or stream. |

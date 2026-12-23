@@ -6,6 +6,7 @@
 //! | The destination itself is a symbolic link | Refusal |
 //! | A symbolic link on the path is in a folder that a write grant covers | Refusal: the process can change the link |
 //! | A write grant covers the file or its folder | `B0219` warning: the process can truncate or replace the records |
+//! | A write grant covers the folder of the file | The open refuses a file that is not a regular file |
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,15 +23,24 @@ use crate::record::layout::{canonical, resolved_through_links};
 const LINK_ADVICE: &str = "If you made this link, name the file you intend by a path with no \
                            symbolic link. Otherwise, remove the link";
 
-/// The path each declared `file` target of `record` resolves to, keyed by label, after a refusal of
-/// each one whose path passes a symbolic link that a process table can change and a warning on
+/// One declared `file` target as the run checked it.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedFile {
+    /// The path that the destination resolves to.
+    pub(crate) path: PathBuf,
+    /// The process that can write the folder of `path`, and its write grant.
+    pub(crate) replacer: Option<(String, PathBuf)>,
+}
+
+/// Each declared `file` target of `record` as checked, keyed by label, after a refusal of each one
+/// whose path passes a symbolic link that a process table can change and a warning on
 /// `output` of each one that a process table can write.
 pub(crate) fn judge(
     record: &Record,
     home: &Path,
     protected_sources: &[AuthoritySource],
     mut output: impl std::io::Write,
-) -> Result<BTreeMap<String, PathBuf>, BoxError> {
+) -> Result<BTreeMap<String, CheckedFile>, BoxError> {
     let targets: Vec<(&String, PathBuf)> = record
         .telemetry
         .iter()
@@ -107,7 +117,19 @@ pub(crate) fn judge(
             )
             .map_err(|source| ConfigError::Disclosure { source })?;
         }
-        judged.insert(label.clone(), resolved);
+        // The folder alone decides here, so a `deny` entry on the file does not exempt it. That can
+        // refuse a special file that the process did not make, which is the safe side.
+        let replacer = reaches.iter().find_map(|(table, reach)| {
+            write_grant_that_changes(reach, &resolved)
+                .map(|grant| (table.to_string(), grant.resolved.clone()))
+        });
+        judged.insert(
+            label.clone(),
+            CheckedFile {
+                path: resolved,
+                replacer,
+            },
+        );
     }
     Ok(judged)
 }

@@ -146,6 +146,11 @@ Box follows each other link on the path one time, during that check. It then ope
 checked, one folder at a time and with no link followed, and creates each missing folder. If a
 folder on that path is a link by then, startup stops.
 
+When a write grant covers the folder of the file, Box opens the file without waiting and refuses it
+unless it is a regular file. Without this rule, a start can wait with no message. A `deny` entry on
+the file alone does not exempt it, because only the folder decides. Outside those folders the
+operator can name a FIFO, and the start waits for its reader.
+
 A target can select Box denials, Box permits, relayed workload spans, and MCP routing diagnostics.
 See [a target names a set](decisions.md#a-target-names-a-set-of-signals). The `trace` selector also
 includes control-plane records. Omitting it loses Box's record of authority changes. The `logs`

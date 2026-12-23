@@ -1709,7 +1709,7 @@ started reads with `jq`.
 | Key | Type | Meaning |
 |---|---|---|
 | `kind` | string | `file`, `otlp`, or a vendor: `langfuse`, `langsmith`, `cloudwatch_logs`, or `cloudwatch_traces`. Required. |
-| `destination` | string | For `file`, an absolute or `~/`-relative path. Inside this box's `box_dir` it must lie under `private/`. A path through a symbolic link in a folder that a `write` grant covers is refused. A box whose destination a `write` grant covers starts with a `B0219` warning. See [`kind = "file"`](telemetry.md#kind--file). For `otlp`, the collector endpoint. For `langfuse` and `langsmith`, the base address, which defaults to the vendor's cloud. A CloudWatch kind takes `region` instead, and refuses `destination`. |
+| `destination` | string | For `file`, an absolute or `~/`-relative path. Inside this box's `box_dir` it must lie under `private/`. A path through a symbolic link in a folder that a `write` grant covers is refused, and so is a FIFO or another special file in such a folder. A box whose destination a `write` grant covers starts with a `B0219` warning. See [`kind = "file"`](telemetry.md#kind--file). For `otlp`, the collector endpoint. For `langfuse` and `langsmith`, the base address, which defaults to the vendor's cloud. A CloudWatch kind takes `region` instead, and refuses `destination`. |
 | `include` | string array | Which records reach this target: `deny`, `permit`, `trace`, `logs`, `metrics`, or `mcp_tool_calls`. `trace` names the agent's own spans and the box's control-plane records. `logs` includes unmatched MCP routing diagnostics. `mcp_tool_calls` names each MCP tool call's arguments and output in clear text, and how it ended. **Absent means every signal except `mcp_tool_calls`**, which a target receives only when it names it. An empty list is refused, and so is a repeated word. |
 | `accepts` | string array | For `otlp`: which OTLP payloads the endpoint takes, from `traces`, `logs`, and `metrics`. Absent means all three. The box sends no batch of a payload the list leaves out. |
 | `headers` | table | For `otlp`: fixed headers sent on every request. A header that carries a credential or a signature is refused here. |
@@ -1885,9 +1885,9 @@ A `box_dir` whose parent does not exist is refused before anything is created. E
 that needs the surrounding OS happens after `run` has created `box_dir`, and before the workload
 starts: a `workspace` that does not exist, an `env.HOME` inside or enclosing `box_dir`, a telemetry
 file destination inside the box directory and outside `private/`, a telemetry file destination that
-is a symbolic link, or that passes through one in a folder that a `write` grant covers, a
-`filesystem` entry whose path does not exist or is a symbolic link, a `deny_write` entry that is not a directory inside a `write`
-directory, an `[[agent.ingress]] listen` address that cannot be bound, a `[limits]` cap the host
+is a symbolic link, or that passes through one in a folder that a `write` grant covers, or that is a
+FIFO or another special file in such a folder, a `filesystem` entry whose path does not exist or is
+a symbolic link, a `deny_write` entry that is not a directory inside a `write` directory, an `[[agent.ingress]] listen` address that cannot be bound, a `[limits]` cap the host
 cannot enforce, and on macOS a
 `workload_port` that another process already listens on. A `[tool.<name>]` whose program is not
 installed is [left out](#a-tool-whose-program-is-not-installed) rather than refused. The

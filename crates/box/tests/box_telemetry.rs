@@ -16,6 +16,8 @@
 //! | A file target inside a write grant is warned | `a_file_target_inside_a_write_grant_is_warned_at_startup` |
 //! | A grant can name the folder Box makes for the records | `a_grant_on_the_folder_of_a_new_file_target_starts` |
 //! | A refused grant leaves its record in a file target | `a_refused_grant_is_recorded_in_a_file_target` |
+//! | A special file in a writable folder refuses the run | `a_special_file_in_a_writable_folder_refuses_the_run` |
+//! | A special file outside every writable folder still receives the records | `a_special_file_outside_every_writable_folder_receives_the_records` |
 //! | A file target outside every write grant is not warned | `a_file_target_outside_every_write_grant_is_not_warned` |
 //! | A link no grant reaches leads the records to its target | `a_link_outside_every_write_grant_leads_the_records_to_its_target` |
 //! | An OTLP target receives protobuf with the secret attached | `an_otlp_target_receives_the_records_with_the_secret_attached` |
@@ -1689,6 +1691,106 @@ fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
     );
     if fixture::namespace_launcher_is_usable() {
         assert!(output.status.success(), "the run must start: {stderr}");
+    }
+}
+
+/// A FIFO at `path`, with its read end open, so no writer waits for a reader.
+fn fifo_with_a_reader(path: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(
+        made.expect("mkfifo runs").success(),
+        "mkfifo makes the FIFO"
+    );
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .expect("the read end opens")
+}
+
+/// **A special file in a folder that a process can write refuses the run**, whether that process is
+/// the agent or a tool, and also when a `deny` entry names the file alone.
+#[test]
+fn a_special_file_in_a_writable_folder_refuses_the_run() {
+    // Linux refuses a `write` grant with no `read` grant over the same tree.
+    let tool = "[tool.writer]\ncommand = [\"dd\"]\n[tool.writer.filesystem]\n\
+                read = [\"{workspace}/shared\"]\nwrite = [\"{workspace}/shared\"]\n";
+    for (name, writer, denied) in [
+        ("telemetry-fifo-agent", "[agent]", false),
+        ("telemetry-fifo-denied", "[agent]", true),
+        ("telemetry-fifo-tool", "[tool.writer]", false),
+    ] {
+        let target = file_target("{workspace}/shared/records");
+        let mut request = if writer == "[agent]" {
+            Request::with_config(name, READ_ONE_FILE, &target)
+                .agent_list("read", &["{workspace}/shared"])
+                .agent_list("write", &["{workspace}/shared"])
+        } else {
+            Request::with_config(name, READ_ONE_FILE, &format!("{target}{tool}"))
+        };
+        if denied {
+            request = request.agent_list("deny", &["{workspace}/shared/records"]);
+        }
+        let shared = request.workspace().join("shared");
+        std::fs::create_dir_all(&shared).expect("the writable folder");
+        let _reader = fifo_with_a_reader(&shared.join("records"));
+
+        let (_configured, output) = request.attempt();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name} must be refused: {stderr}");
+        for part in [
+            "telemetry: error[T0103]:".to_string(),
+            "shared/records is not a regular file".to_string(),
+            format!("in a folder that the {writer} process can write through its write grant"),
+            "If you made this file, move it outside every write grant and name it there. \
+             Otherwise, remove it"
+                .to_string(),
+        ] {
+            assert!(
+                stderr.contains(&part),
+                "{part:?} is missing for {name}: {stderr}"
+            );
+        }
+    }
+}
+
+/// **A special file outside every writable folder still receives the records**, with no grant and
+/// under a `write_file` entry, which grants no other name in the folder.
+#[test]
+fn a_special_file_outside_every_writable_folder_receives_the_records() {
+    use std::io::Read as _;
+    needs_a_box!("a_special_file_outside_every_writable_folder_receives_the_records");
+    for (name, granted) in [
+        ("telemetry-fifo-outside", false),
+        ("telemetry-fifo-file", true),
+    ] {
+        let mut request = Request::with_config(
+            name,
+            READ_ONE_FILE,
+            &file_target("{workspace}/pipes/records"),
+        );
+        if granted {
+            // Linux refuses a `write_file` entry with no `read_file` entry for the same file.
+            request = request
+                .agent_list("read_file", &["{workspace}/pipes/records"])
+                .agent_list("write_file", &["{workspace}/pipes/records"]);
+        }
+        let pipes = request.workspace().join("pipes");
+        std::fs::create_dir_all(&pipes).expect("the folder of the FIFO");
+        let mut reader = fifo_with_a_reader(&pipes.join("records"));
+
+        let (_configured, output) = request.attempt();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name} must start: {stderr}");
+        assert_eq!(stderr.contains("B0219"), granted, "{name}: {stderr}");
+        let mut records = String::new();
+        reader
+            .read_to_string(&mut records)
+            .expect("the records read");
+        assert!(records.contains("box_started"), "{name}: {records:?}");
     }
 }
 

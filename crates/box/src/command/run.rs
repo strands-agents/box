@@ -97,8 +97,8 @@ struct LockedRun {
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
-    /// The path each declared `file` telemetry target resolved to when the run judged it.
-    file_targets: std::collections::BTreeMap<String, PathBuf>,
+    /// Each declared `file` telemetry target as the run checked it.
+    file_targets: std::collections::BTreeMap<String, crate::run::file_targets::CheckedFile>,
     owned: Lock,
     /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
     #[cfg(target_os = "linux")]

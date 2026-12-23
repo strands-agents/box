@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use telemetry::{Payload, Signal, Target, TargetKind, TargetSecret, TelemetryConfig};
 
 use crate::error::{BoxError, ConfigError};
+use crate::run::file_targets::CheckedFile;
 // The `[[egress]]` vocabulary owns these: a telemetry target's secret is a credential,
 // and it follows the same header convention.
 use super::egress::Placement;
@@ -441,22 +442,42 @@ pub(crate) fn file_destination(entry: &TelemetryEntry, home: Option<&Path>) -> O
     expanded.is_absolute().then_some(expanded)
 }
 
-/// The file of the target `name` at `judged`, the path that the run checked, opened to append with
-/// no link followed.
+/// The file of the target `name` at the path that the run checked, opened to append with no link
+/// followed, and refused when a process can write its folder and it is not a regular file.
 fn opened_declared_file(
     name: &str,
-    judged: &Path,
+    checked: &CheckedFile,
     box_directory: &Path,
 ) -> Result<std::fs::File, BoxError> {
-    refuse_a_workload_reachable_destination(&judged.to_string_lossy(), box_directory)
+    let path = checked.path.display();
+    refuse_a_workload_reachable_destination(&checked.path.to_string_lossy(), box_directory)
         .map_err(|reason| refuse(name, reason))?;
-    let opened = crate::record::layout::open_to_append_through_no_link(judged);
-    Ok(opened.map_err(|source| telemetry::TelemetryError::Config {
-        reason: format!(
-            "`[telemetry.{name}]`: {} could not be opened: {source}. Box follows no symbolic link \
-             here",
-            judged.display()
-        ),
+    let refused = |reason: String| telemetry::TelemetryError::Config {
+        reason: format!("`[telemetry.{name}]`: {reason}"),
+    };
+    let waits = checked.replacer.is_none();
+    let opened = crate::record::layout::open_to_append_through_no_link(&checked.path, waits);
+    if let Some((table, grant)) = &checked.replacer {
+        // The opened file answers, because the name can lead to another file by now. A FIFO with no
+        // reader and a socket do not open: both give `ENXIO`, and a socket on macOS `EOPNOTSUPP`.
+        let special = match &opened {
+            Ok(file) => !file.metadata().is_ok_and(|metadata| metadata.is_file()),
+            Err(error) => matches!(error.raw_os_error(), Some(libc::ENXIO | libc::EOPNOTSUPP)),
+        };
+        if special {
+            return Err(refused(format!(
+                "{path} is not a regular file, and it lies in a folder that the {table} process can \
+                 write through its write grant {}. If you made this file, move it outside every \
+                 write grant and name it there. Otherwise, remove it",
+                grant.display()
+            ))
+            .into());
+        }
+    }
+    Ok(opened.map_err(|source| {
+        refused(format!(
+            "{path} could not be opened: {source}. Box follows no symbolic link here"
+        ))
     })?)
 }
 
@@ -869,7 +890,7 @@ fn resolved_secret(
 pub(crate) fn config_for(
     box_name: &str,
     entries: &BTreeMap<String, TelemetryEntry>,
-    file_targets: &BTreeMap<String, PathBuf>,
+    file_targets: &BTreeMap<String, CheckedFile>,
     layout: &crate::record::layout::BoxRoot,
     sources: &DeclaredSources,
     backend: &credentials::Backend,
@@ -1103,13 +1124,16 @@ mod tests {
         layout: &crate::record::layout::BoxRoot,
         written: &Path,
         judged: &Path,
+        replacer: Option<(String, PathBuf)>,
     ) -> Result<TelemetryConfig, BoxError> {
+        let path = judged.to_path_buf();
+        let checked = CheckedFile { path, replacer };
         let table = format!("kind = \"file\"\ndestination = {written:?}\n");
         let entry: TelemetryEntry = toml::from_str(&table).expect("the target parses");
         config_for(
             "demo",
             &BTreeMap::from([("decisions".to_string(), entry)]),
-            &BTreeMap::from([("decisions".to_string(), judged.to_path_buf())]),
+            &BTreeMap::from([("decisions".to_string(), checked)]),
             layout,
             &declared(),
             &credentials::Backend::local(),
@@ -1125,7 +1149,7 @@ mod tests {
         let written = root.join("written/records.jsonl");
         let judged = root.join("judged/records.jsonl");
 
-        request_for_a_judged_file(&layout, &written, &judged).expect("the file opens");
+        request_for_a_judged_file(&layout, &written, &judged, None).expect("the file opens");
 
         assert!(judged.is_file(), "the file must be at the judged path");
         assert!(!written.exists(), "no file may be at the written path");
@@ -1141,14 +1165,15 @@ mod tests {
         let written = root.join("written/records.jsonl");
 
         let inside = layout.root().join("trust/records.jsonl");
-        let refusal = request_for_a_judged_file(&layout, &written, &inside)
+        let refusal = request_for_a_judged_file(&layout, &written, &inside, None)
             .expect_err("a path in the box directory must be refused");
         assert!(refusal.to_string().contains("outside its private tree"));
         assert!(!inside.exists(), "a refusal must open no file");
 
         std::fs::write(root.join("plain"), "").expect("a file where a folder must be");
-        let refusal = request_for_a_judged_file(&layout, &written, &root.join("plain/r.jsonl"))
-            .expect_err("a file is no folder");
+        let refusal =
+            request_for_a_judged_file(&layout, &written, &root.join("plain/r.jsonl"), None)
+                .expect_err("a file is no folder");
         assert_eq!(refusal.code(), diagnostics::Code::T0103.into());
         let text = refusal.to_string();
         for part in [
@@ -1157,6 +1182,105 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} is missing: {text}");
         }
+    }
+
+    /// A FIFO at `path`.
+    fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+        // SAFETY: name is one valid C string.
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    }
+
+    /// The read end of the FIFO at `path`, opened with no wait for a writer.
+    fn reader(path: &Path) -> std::fs::File {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .expect("the read end opens")
+    }
+
+    /// **A file in a folder that a process can write must be a regular file**, so a FIFO with a
+    /// reader, a FIFO with none, and a socket are refused at once and with one text.
+    #[test]
+    fn a_file_target_in_a_writable_folder_must_be_a_regular_file() {
+        let home = tempfile::tempdir().expect("a home");
+        let root = home.path().canonicalize().expect("the home resolves");
+        let layout = crate::record::layout::testing::box_root(&root, "replaceable");
+        let replacer = || Some(("[tool.writer]".to_string(), root.clone()));
+        let plain = root.join("records.jsonl");
+        for _ in ["a new file", "an existing file"] {
+            request_for_a_judged_file(&layout, &plain, &plain, replacer())
+                .expect("a regular file opens");
+        }
+
+        let pipe = root.join("pipe");
+        fifo(&pipe);
+        let socket = root.join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        for (special, with_reader) in [(&pipe, false), (&pipe, true), (&socket, false)] {
+            let _held = with_reader.then(|| reader(&pipe));
+            let (send, answer) = std::sync::mpsc::channel();
+            // On its own thread, so an open that waits fails this test and does not stop it.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let opened = request_for_a_judged_file(&layout, special, special, replacer());
+                    let _ = send.send(opened.map(|_| ()));
+                });
+                let refusal = answer.recv_timeout(std::time::Duration::from_secs(5));
+                // A reader ends the wait, so the thread ends too.
+                let _release = reader(&pipe);
+                let refusal = refusal
+                    .expect("the open must not wait")
+                    .expect_err("a special file must be refused");
+                assert_eq!(refusal.code(), diagnostics::Code::T0103.into());
+                let text = refusal.to_string();
+                for part in [
+                    format!(
+                        "`[telemetry.decisions]`: {} is not a regular file",
+                        special.display()
+                    ),
+                    format!(
+                        "in a folder that the [tool.writer] process can write through its write \
+                         grant {}",
+                        root.display()
+                    ),
+                    "Otherwise, remove it".to_string(),
+                ] {
+                    assert!(
+                        text.contains(&part),
+                        "{part:?} is missing, reader {with_reader}: {text}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// **A FIFO outside every writable folder stays a target**, and the start waits for its reader.
+    #[test]
+    fn a_fifo_outside_every_writable_folder_waits_for_its_reader() {
+        let home = tempfile::tempdir().expect("a home");
+        let root = home.path().canonicalize().expect("the home resolves");
+        let layout = crate::record::layout::testing::box_root(&root, "waits");
+        let pipe = root.join("pipe");
+        fifo(&pipe);
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let opened = request_for_a_judged_file(&layout, &pipe, &pipe, None);
+                let _ = send.send(opened.map(|_| ()));
+            });
+            let early = answer.recv_timeout(std::time::Duration::from_millis(300));
+            let _held = reader(&pipe);
+            assert!(early.is_err(), "the open must wait for a reader: {early:?}");
+            answer
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a reader ends the wait")
+                .expect("a FIFO with a reader opens");
+        });
     }
 
     /// **A destination inside the box directory but outside `private/` is refused**, because a

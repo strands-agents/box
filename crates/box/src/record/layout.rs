@@ -1714,9 +1714,12 @@ const SEARCH_FOLDER: libc::c_int = libc::O_SEARCH;
 const SEARCH_FOLDER: libc::c_int = libc::O_RDONLY;
 
 /// Open the absolute `path` to append, creating each missing folder, and refuse a symbolic link
-/// at every step.
+/// at every step; the open of a FIFO `waits` for its reader, or fails when it has none.
 #[cfg(unix)]
-pub(crate) fn open_to_append_through_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_to_append_through_no_link(
+    path: &Path,
+    waits: bool,
+) -> std::io::Result<std::fs::File> {
     let relative = path.strip_prefix("/").map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is not absolute")
     })?;
@@ -1734,17 +1737,18 @@ pub(crate) fn open_to_append_through_no_link(path: &Path) -> std::io::Result<std
         };
         let name = c_name(name)?;
         if components.peek().is_none() {
+            let flags = libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_APPEND
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC;
+            let flags = if waits {
+                flags
+            } else {
+                flags | libc::O_NONBLOCK
+            };
             // The modes that `create_dir_all` and `OpenOptions` use, so the umask decides.
-            return open_child_name_with_mode(
-                &parent,
-                name.as_c_str(),
-                libc::O_WRONLY
-                    | libc::O_CREAT
-                    | libc::O_APPEND
-                    | libc::O_NOFOLLOW
-                    | libc::O_CLOEXEC,
-                0o666,
-            );
+            return open_child_name_with_mode(&parent, name.as_c_str(), flags, 0o666);
         }
         let flags = SEARCH_FOLDER | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         parent = match open_child_name(&parent, name.as_c_str(), flags) {
@@ -1769,7 +1773,10 @@ pub(crate) fn open_to_append_through_no_link(path: &Path) -> std::io::Result<std
 }
 
 #[cfg(not(unix))]
-pub(crate) fn open_to_append_through_no_link(_path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_to_append_through_no_link(
+    _path: &Path,
+    _waits: bool,
+) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "this platform cannot open through a directory descriptor",
@@ -6616,7 +6623,7 @@ mod append_through_no_link_tests {
         let file = root.join("a/b/records.jsonl");
 
         for line in ["one\n", "two\n"] {
-            open_to_append_through_no_link(&file)
+            open_to_append_through_no_link(&file, true)
                 .expect("the file opens")
                 .write_all(line.as_bytes())
                 .expect("the line writes");
@@ -6637,7 +6644,7 @@ mod append_through_no_link_tests {
         std::fs::create_dir(root.join("logs")).expect("the logs folder");
         std::os::unix::fs::symlink(&elsewhere, root.join("logs/out")).expect("out -> elsewhere");
 
-        let opened = open_to_append_through_no_link(&root.join("logs/out/records.jsonl"));
+        let opened = open_to_append_through_no_link(&root.join("logs/out/records.jsonl"), true);
 
         assert!(opened.is_err(), "the open must refuse the linked folder");
         assert!(
@@ -6655,7 +6662,7 @@ mod append_through_no_link_tests {
         std::os::unix::fs::symlink(&target, root.join("records.jsonl"))
             .expect("records.jsonl -> target.txt");
 
-        let opened = open_to_append_through_no_link(&root.join("records.jsonl"));
+        let opened = open_to_append_through_no_link(&root.join("records.jsonl"), true);
 
         assert!(opened.is_err(), "the open must refuse the linked file");
         assert_eq!(
@@ -6679,7 +6686,7 @@ mod append_through_no_link_tests {
         std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o311))
             .expect("search and write, no read");
 
-        let opened = open_to_append_through_no_link(&gate.join("logs/records.jsonl"));
+        let opened = open_to_append_through_no_link(&gate.join("logs/records.jsonl"), true);
 
         std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o700))
             .expect("the scratch can be removed");
@@ -6688,7 +6695,8 @@ mod append_through_no_link_tests {
 
     #[test]
     fn a_path_that_is_not_absolute_is_refused() {
-        let opened = open_to_append_through_no_link(std::path::Path::new("logs/records.jsonl"));
+        let opened =
+            open_to_append_through_no_link(std::path::Path::new("logs/records.jsonl"), true);
 
         assert_eq!(
             opened.expect_err("a relative path must be refused").kind(),

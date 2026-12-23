@@ -1315,7 +1315,7 @@ fn deny_reason(reason: &DenyReason) -> &'static str {
 pub(crate) fn open(
     layout: &crate::record::layout::BoxRoot,
     stored: &crate::record::config::Record,
-    file_targets: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    file_targets: &std::collections::BTreeMap<String, crate::run::file_targets::CheckedFile>,
     secrets: &crate::run::secret_sources::TelemetrySecrets,
 ) -> Result<Arc<Collector>, BoxError> {
     let directory = layout.telemetry_directory();
