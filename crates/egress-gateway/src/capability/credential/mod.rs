@@ -17,7 +17,7 @@ pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range"
 
 /// The methods whose request asks for content, so a [`RANGE_FIELDS`] entry on it asks for part of
 /// the response. On a write, such as Azure Blob's Put Range, `x-ms-range` or `Range` says where
-/// the bytes it carries go, so the write keeps its fields.
+/// the bytes it carries go, so a request with any other method keeps its fields.
 const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
 
 /// Whether `method` is one of [`READ_METHODS`], in any letter case.

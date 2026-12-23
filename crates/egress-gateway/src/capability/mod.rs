@@ -3,7 +3,7 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a write keeps its fields, which say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
+//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
 
 mod credential;
 mod host;
@@ -1250,7 +1250,7 @@ mod tests {
         /// A partial response is delivered when no route matched the request, and when the
         /// exchange is not marked as one whose response must be whole.
         #[test]
-        fn a_partial_response_to_a_request_that_kept_its_range_fields_is_delivered() {
+        fn a_partial_response_on_an_exchange_not_marked_whole_is_delivered() {
             let (capability, _phantom) = header_capability("api.example.com", "fake-value-0001");
             let set = CapabilitySet::new(vec![capability]);
             let mut headers = HeaderMap::new();

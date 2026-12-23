@@ -129,13 +129,13 @@ writes a range of a blob with `x-ms-range`, keeps all four headers.
 | The same request, when the server still answers with a range of bytes | Refuses the response with `response blocked by egress control`. A response is a range of bytes when a `Content-Range` header gives its range in `bytes`, when its `Content-Type` is `multipart/byteranges`, or when its status is `206` and it has no `Content-Range` header. This applies whether or not the request carried one of the four headers. The request has already reached the server. |
 | The same request, when the response has a `Content-Range` in another unit or with no unit, such as `items 0-24/319` or `0-24/*` | Delivers the response, with status `200` or `206`. The gateway takes such a range to count rows of a listing, not bytes, and scans the body as one. |
 | Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
-| An `aws://` route signs it and another credential of the route goes on it | Removes the four headers before it signs, and refuses a partial response. |
-| A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
+| An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
+| A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
 | A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
 | No route matches it | Changes nothing. |
 
-The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the route's host.
-It names the headers and never a value:
+The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the
+route's host. It names the headers and never a value:
 
 ```text
 strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
