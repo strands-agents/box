@@ -156,7 +156,7 @@ Other grants can still expose that directory.
 ## Programs and shared libraries
 
 The agent can execute its command and paths under its `exec` grants.
-A mount that permits execution also permits reads, so the agent can read those programs as well as run them.
+A mount that permits execution also permits reads, so the agent can read those programs as well as run them, except where a `deny` entry covers the path.
 macOS [does not expose a program's contents](platform-differences.md#behavior-and-configuration).
 A shared library contains code that another program loads.
 A read grant does not make programs executable, except in the loader directories listed below.
