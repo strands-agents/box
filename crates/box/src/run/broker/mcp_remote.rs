@@ -166,12 +166,10 @@ fn client(url: &str, keyed: bool) -> io::Result<reqwest::ClientBuilder> {
     Ok(builder)
 }
 
-/// Whether `domain` is `host.box.internal`, in any letter case and with or without a trailing dot.
+/// Whether `domain`, a host as `reqwest::Url` parses it (in lower case), is `host.box.internal`,
+/// with or without a trailing dot.
 fn names_host_loopback(domain: &str) -> bool {
-    domain
-        .strip_suffix('.')
-        .unwrap_or(domain)
-        .eq_ignore_ascii_case(crate::record::config::egress::HOST_LOOPBACK_NAME)
+    domain.strip_suffix('.').unwrap_or(domain) == crate::record::config::egress::HOST_LOOPBACK_NAME
 }
 
 /// POST one JSON-RPC frame, carrying the negotiated protocol version, the session, and optional
@@ -199,9 +197,9 @@ async fn post(
         request = request.header(name, value);
     }
     request.send().await.map_err(|error| {
-        let custom_https_port = reqwest::Url::parse(url).is_ok_and(|parsed| {
-            parsed.scheme() == "https" && parsed.port().is_some_and(|port| port != 443)
-        });
+        // `port` is `None` for 443, the default port of `https`.
+        let custom_https_port = reqwest::Url::parse(url)
+            .is_ok_and(|parsed| parsed.scheme() == "https" && parsed.port().is_some());
         // Only a destination with a credential gets HTTPS on a port other than 443.
         if custom_https_port {
             io::Error::other(format!(
