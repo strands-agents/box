@@ -72,6 +72,11 @@ pub(crate) fn leaf_cells() -> Vec<MinimumCell> {
     stated(containment::os_minimum_cells())
 }
 
+/// The operating-system cells a leaf with native egress reads in addition.
+pub(crate) fn native_egress_cells() -> Vec<MinimumCell> {
+    stated(containment::os_native_egress_cells())
+}
+
 fn stated(cells: Vec<(PathBuf, Operation, Scope)>) -> Vec<MinimumCell> {
     cells
         .into_iter()

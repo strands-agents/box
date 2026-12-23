@@ -287,7 +287,11 @@ See [how traffic reaches the gateway](egress.md#how-traffic-reaches-the-gateway)
 `contain_egress = false` selects the surrounding OS network namespace.
 Direct connections can reach IPv4 destinations, including loopback listeners, and abstract Unix sockets.
 Direct connections bypass the gateway's policy checks, credential injection, and traffic records.
-Box still sets proxy environment variables, so clients that use them can continue through the gateway.
+Box sets no proxy variable and no CA file for this process, so a client connects directly unless the table's `env` names a proxy.
+The filesystem view of this process also holds the surrounding OS's `/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when it exists, so the C library finds the same name servers and host names as a process outside the box.
+When one of them is a symbolic link, the view shows the file under the link's name and under its own.
+The view holds the file that is there when the sandbox starts, so a running process keeps that file after the surrounding OS replaces it.
+A process in gateway mode has none of the three files.
 
 In both modes, the Linux filter permits Unix and IPv4 sockets and refuses other socket families, including IPv6.
 [Pathname Unix sockets](#terms) remain subject to filesystem visibility and operating system permissions.

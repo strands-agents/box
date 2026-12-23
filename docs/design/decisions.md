@@ -508,25 +508,38 @@ through a link would act on a name the operator did not state as that file.
 `a_link_hop_swapped_after_the_spawn_check_is_refused` pin it.
 
 <a id="the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one"></a>
-### The runtime minimum is two sets, and the agent takes only the smaller one
+### The runtime minimum is three sets, and the agent takes only the smallest
 
-Kernel reach comes from two runtime sets plus the process's own `filesystem` lists, and from nothing
-else. The `agent` set states the reach every process gets regardless of configuration. It grants
-read and write on the null device, access to local time and time-zone data, an entry-only cell for
-`/`, and metadata cells for a few system directories. On macOS, it also includes the system library
-tree and `/usr/lib/libffi-trampolines.dylib`, which Apple's libffi loads for callbacks. Without it,
-a Python linked against that libffi aborts on its first C callback. The `tool` set states what a
-host toolchain reaches in addition: the entropy devices, locale and terminal data, framework and
-linker-cache trees, the certificate-authority bundle directory, and the loader's library
-directories. The active developer directory is in neither set: a tool that runs an Apple `/usr/bin`
-stub states `read` on it in its own `filesystem` lists, which
+Kernel reach comes from three runtime sets plus the process's own `filesystem` lists, and from
+nothing else. The `agent` set states the reach every process gets regardless of configuration. It
+grants read and write on the null device, access to local time and time-zone data, an entry-only
+cell for `/`, and metadata cells for a few system directories. On macOS, it also includes the system
+library tree and `/usr/lib/libffi-trampolines.dylib`, which Apple's libffi loads for callbacks.
+Without it, a Python linked against that libffi aborts on its first C callback. The `tool` set
+states what a host toolchain reaches in addition: the entropy devices, locale and terminal data,
+framework and linker-cache trees, the certificate-authority bundle directory, and the loader's
+library directories. The active developer directory is in no set: a tool that runs an Apple
+`/usr/bin` stub states `read` on it in its own `filesystem` lists, which
 `os_paths.rs::no_containment_reaches_the_developer_directory` pins.
 
-The agent takes only the first set, and every tool takes both. A harness reads its own configuration
-and talks to a model. It does not need a compiler toolchain, while an attacker could use that extra
-reach. Neither set grants an exec cell or states a denial, and the only write in either is the null
-device, which `os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree` and
+The agent takes only the first set, and every tool takes the first two. The third goes only to a
+native-egress tool or server on Linux. A harness reads its own configuration and talks to a model.
+It does not need a compiler toolchain, while an attacker could use that extra reach. No set grants
+an exec cell or states a denial, and the only write in any of them is the null device, which
+`os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree` and
 `os_paths.rs::only_the_null_device_is_written` pin.
+
+On Linux, the third set states the files the C library reads to resolve a host name:
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`. Only a tool or a local MCP server with
+`contain_egress = false` takes it, and each file only when the surrounding OS has it. That process
+already shares the surrounding OS's network namespace and can reach every name server the host can,
+so the set adds the contents of three files and no network reach. The contents name the host's
+resolvers, search domains, and static host names, and the process reads them with no policy
+decision, as it reads its other direct grants. A process that uses the gateway takes none of the
+set, because the gateway resolves each name in the trusted process. The set grants no socket, and
+Box neither generates nor filters a file. macOS states the set empty, because Seatbelt allows the
+`mDNSResponder` socket for the same process.
+`boundary.rs::only_a_native_egress_leaf_reads_the_resolver_files` pins which process takes the set.
 
 Box refuses a list entry that encloses a credential store, such as `~/.aws`, `~/.ssh`, a keychain, or
 a browser profile, and the box does not start. A read or write entry that names the store itself or

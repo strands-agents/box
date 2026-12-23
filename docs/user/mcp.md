@@ -320,7 +320,9 @@ See [incoming mount declarations](config.md#incoming-mount-declarations) for the
 | `false` | Can connect directly, outside gateway policy. The box sets no proxy variable and no CA file, so the server uses its own defaults and checks the real certificate; its `env` may set `HTTPS_PROXY`, `SSL_CERT_FILE` and the other proxy and CA names. Direct connections receive no gateway credential. The decision log records an `egress:native` entry when the server starts. |
 
 On Linux, `false` permits direct IPv4 connections through the surrounding OS. This includes
-reachable private networks, loopback services, and instance metadata endpoints.
+reachable private networks, loopback services, and instance metadata endpoints. The server also
+reads the host's `/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has
+it.
 
 `false` applies to a server whose client does not read `HTTPS_PROXY`, such as a client that signs
 in through single sign-on.
