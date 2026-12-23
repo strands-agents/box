@@ -471,7 +471,7 @@ fn a_request_path_rule_refuses_an_escape_only_of_a_character_a_path_holds_as_it_
     }
     let others: Vec<String> = (0..=u8::MAX)
         .filter(|octet| !octet.is_ascii_alphanumeric() && !plain.as_bytes().contains(octet))
-        .flat_map(|octet| [format!("/a%{octet:02X}b"), format!("/a%{octet:02x}b")])
+        .map(|octet| format!("/a%{octet:02X}b"))
         .collect();
     let engine = open("loads", &others).expect("each other escape loads");
     assert!(engine.warnings().is_empty());
@@ -545,6 +545,97 @@ fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_w
             .replace("%2A", r"\*");
         home.open(&format!("plain-{index}"), &rule(&plain))
             .unwrap_or_else(|error| panic!("{plain} must load: {error}"));
+    }
+}
+
+/// A request path literal or pattern that no canonical request path matches is refused, and the
+/// refusal says what to write.
+#[test]
+fn a_request_path_rule_that_no_request_can_match_is_refused() {
+    let home = Home::new();
+    let conditions = [
+        (
+            r#"== "/docs/Q3 forecast.xlsx""#,
+            r#"write "/docs/Q3%20forecast.xlsx""#,
+        ),
+        (r#"like "/wiki/Zürich/*""#, r#"write "/wiki/Z%C3%BCrich/*""#),
+        (r#"like "*/a|b\*""#, r#"write "*/a%7Cb\*""#),
+        (r#"like "*/caf%c3%a9/*""#, r#"write "*/caf%C3%A9/*""#),
+        (r#"== "/projects/a%2fb""#, r#"write "/projects/a%2Fb""#),
+        (r#"like "/%7Eadmin/*""#, r#"write "/~admin/*""#),
+        (r#"like "/sale/100%/*""#, r#"write "/sale/100%25/*""#),
+        (r#"== "/api/../admin""#, r#"write "/admin""#),
+        (r#"== "/api/%2E%2e/admin/.""#, r#"write "/admin/""#),
+        (r#"like "/api/./*""#, r#"no "." or ".." segment"#),
+        (r#"like "*/..""#, r#"no "." or ".." segment"#),
+        (r#"== "/export?format=csv""#, "no query or fragment"),
+        (r#"like "*#top""#, "no query or fragment"),
+        (r#"like "admin/*""#, r#"starts with "/""#),
+        (
+            r#"like "https://files.example.com/admin/*""#,
+            r#"starts with "/""#,
+        ),
+        (r#"== """#, r#"starts with "/""#),
+        (r#"like """#, r#"starts with "/""#),
+        (r#"like "/caf%c3*""#, r#"write "/caf%C3*""#),
+        (r#"== "/a//b/../c""#, "write the path they resolve to"),
+    ];
+    for (index, (comparison, advice)) in conditions.into_iter().enumerate() {
+        let reason = refusal(home.open(
+            &format!("inert-{index}"),
+            &format!(
+                r#"@id("files") forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path {comparison} }};"#
+            ),
+        ));
+        assert!(
+            reason.contains(r#"rule @id("files")"#) && reason.contains(advice),
+            "{comparison}: {reason}"
+        );
+    }
+
+    let reason = refusal(home.open(
+        "inert-history",
+        r#"@id("files") forbid(principal, action == Box::Action::"net:connect", resource)
+        when temporal { formerly within 1h (
+            Box::Action::"http:request"::response{ input.path: "/docs/Q3 forecast.xlsx" }
+        ) };"#,
+    ));
+    assert!(
+        reason.contains(r#"write "/docs/Q3%20forecast.xlsx""#),
+        "{reason}"
+    );
+}
+
+/// A request path pattern loads when some canonical request path matches it, and so does the `*`
+/// target of an `OPTIONS` request.
+#[test]
+fn a_request_path_rule_that_some_request_can_match_loads() {
+    let home = Home::new();
+    let conditions = [
+        r#"== "*""#,
+        r#"like "\**""#,
+        r#"like "*""#,
+        r#"like "*.png""#,
+        r#"like "/..*""#,
+        r#"like "*../notes""#,
+        r#"like "/%*""#,
+        r#"like "/caf%C*""#,
+        r#"like "*0a""#,
+        r#"== "/""#,
+        r#"== "/a//b/""#,
+        r#"== "/a%2Fb;c=1/%5C""#,
+        r#"== "/my%20files/Z%C3%BCrich/@team:1""#,
+    ];
+    for (index, comparison) in conditions.into_iter().enumerate() {
+        home.open(
+            &format!("live-{index}"),
+            &format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path {comparison} }};"#
+            ),
+        )
+        .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
     }
 }
 

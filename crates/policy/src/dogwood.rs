@@ -1988,18 +1988,16 @@ fn refuse_inert_request_paths(
             request_path_literals(condition, own_path, &mut literals);
         }
         for literal in literals {
-            let compared = crate::spelling::compared_request_path(literal);
-            if compared == literal {
+            let Some(fault) = crate::spelling::request_path_fault(literal) else {
                 continue;
-            }
+            };
             let index = authored_index(positions, policy.index());
             let source = policy.expanded_source();
             let id = annotated_id(&source);
             let text = format!(
-                "{} (rule {}): a temporal clause compares `input.path` with {literal:?}, {}",
+                "{} (rule {}): a temporal clause compares `input.path` with {literal:?}, {fault}",
                 parsed_rule_name(&source, id.as_deref()),
                 index.saturating_add(1),
-                crate::spelling::request_path_advice(&compared)
             );
             return Err(Refused::new(
                 PolicyError::Spelling(text.clone()),

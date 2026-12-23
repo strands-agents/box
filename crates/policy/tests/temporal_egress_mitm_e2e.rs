@@ -715,3 +715,80 @@ when temporal {{
         "the decision record holds the compared path"
     );
 }
+
+/// A rule on a request path loads exactly when the gateway reports a request sent to that path
+/// under the same spelling.
+#[test]
+fn a_request_path_rule_loads_exactly_when_the_gateway_reports_its_spelling() {
+    let host = "files.spelling.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::new(
+            support::open_policy(vec![Policy {
+                origin: PathBuf::from("transport.dw"),
+                text: format!(
+                    r#"{TRANSPORT_POLICY}
+permit(principal, action == Box::Action::"http:request", resource);"#
+                ),
+            }])
+            .expect("the host-wide policy loads"),
+        ),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let records = StubEmitter::new();
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        interceptor,
+        Box::new(records.clone()),
+        None,
+    )
+    .expect("proxy starts");
+
+    let pieces = [
+        "b", ".", "..", "/", "//", "@", "*", ";c", "%40", "%3b", "%2F", "%2f", "%7E", "%C3%A9",
+        "%c3%a9", "%20", " ", "é", "|", "%", "?q", "#top",
+    ];
+    let paths = pieces
+        .iter()
+        .flat_map(|first| ["", "/.", "/b"].map(|second| format!("/a/{first}{second}")));
+    let (mut reported, mut respelled) = (Vec::new(), Vec::new());
+    for path in paths {
+        let before = records.records().len();
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &path, &[], b"");
+        client.read_status();
+        let same = records.records()[before..]
+            .iter()
+            .any(|record| record.decision == AuditDecision::Allow && record.path == path);
+        if same { &mut reported } else { &mut respelled }.push(path);
+    }
+    assert!(reported.len() > 10 && respelled.len() > 10);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("OPTIONS", "*", &[], b"");
+    assert_eq!(client.read_status(), 200);
+    assert_eq!(records.records().last().unwrap().path, "*");
+    reported.push("*".to_string());
+
+    let open = |paths: &[String]| {
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("paths.dw"),
+            text: format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+when {{ {paths:?}.contains(context.input.path) }};"#
+            ),
+        }])
+    };
+    open(&reported).expect("a path the gateway reports loads");
+    for path in respelled {
+        assert!(open(std::slice::from_ref(&path)).is_err(), "{path} loads");
+    }
+}

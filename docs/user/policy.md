@@ -348,9 +348,10 @@ For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`.
 A workload can send a character such as `@` or `:` as itself or as its percent-escape, `%40` or
 `%3A`, and most servers read both as one name. Write the character in the rule, and the rule covers
 both: a forbid on `/@internal` also refuses `/%40internal`. This holds for letters, digits, and
-`-._~!$&'()*+,=:@`, and Box [refuses a rule](#a-literal-that-nothing-can-match) that holds the escape
-of one of them. A character that a URL must escape keeps its escape in the rule, as in `/my%20files`
-and `/Z%C3%BCrich`. The server receives the `@` or the `%40` that the workload sent.
+`-._~!$&'()*+,=:@`, and Box [refuses a rule](#a-literal-that-nothing-can-match) that holds the
+escape of one of them. A character that a URL must escape keeps its escape in the rule, as in
+`/my%20files` and `/Z%C3%BCrich`, and Box refuses the raw character. The server receives the `@` or
+the `%40` that the workload sent.
 
 Servers split some paths in more than one way. A server can treat a repeated slash (`//`), an
 encoded slash (`%2F`), or an encoded backslash (`%5C`) as a directory separator, and it can drop a
@@ -908,9 +909,20 @@ when { context.input.path like "/%40internal/*" };
 policy compares an inert literal: rule @id("no_internal") compares context.input.path with the pattern "/%40internal/*", and a request path is reported in its canonical spelling; write "/@internal/*"
 ```
 
-The check also covers a request path that a `when temporal` clause compares. It judges nothing else
-in a request path: a literal with a query, a raw space, or a lowercase escape such as `%c3` loads
-and never matches.
+Box also refuses a request path that:
+
+- doesn't start with `/`, such as `"admin/*"` or `"https://files.example.com/admin/*"`. Name the host
+  in `context.input.host`;
+- holds a query or a fragment, such as `"/export?format=csv"`. The path alone covers every query;
+- holds a `.` or `..` segment, such as `"/api/../admin"`;
+- holds a character that a URL must escape, such as the space in `"/docs/Q3 forecast.xlsx"`. Write it
+  as its UTF-8 escape, `%20`;
+- holds an escape with lowercase digits, such as `%c3`. Write `%C3`.
+
+The check also covers a request path that a `when temporal` clause compares. The path `"*"` loads,
+because an `OPTIONS *` request reports it. Two shapes load unjudged: a pattern whose `*` stands for
+the rest of an escape, such as `"/caf%c*"`, and a comparison that the check can't read, such as one
+on the result of an `if`.
 
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
