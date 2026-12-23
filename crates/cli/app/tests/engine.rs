@@ -390,11 +390,12 @@ done"#;
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 120, 0);
-        let mut wait = |needle: &str| {
+        // Waits for `needle` on the agent's screen, or on the activity view when `view` is set.
+        let mut wait = |needle: &str, view: bool| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
-                if text.contains(needle) {
+                if text.contains(needle) && screen.screen().alternate_screen() == view {
                     return text;
                 }
                 let bytes = received
@@ -403,7 +404,7 @@ done"#;
                 screen.process(&bytes);
             }
         };
-        wait("READY");
+        wait("READY", false);
         let mut request = 0;
         let mut keys = input.try_clone().unwrap();
         let mut check = |outcome: &str| {
@@ -411,7 +412,7 @@ done"#;
             writeln!(keys, "{request}").unwrap();
             format!("{outcome} {request} ")
         };
-        let first = wait(&check("DENIED"));
+        let first = wait(&check("DENIED"), false);
         let pid = first
             .lines()
             .find_map(|line| line.strip_prefix("DENIED 1 "))
@@ -442,25 +443,40 @@ done"#;
             &profile_path,
             &profile.replace("policy.dw", "rules/extra.dw"),
         );
-        wait("UPDATE READY");
-        wait(&check("DENIED"));
-        input.write_all(b"\x1b\x12").unwrap();
-        wait("POLICY RELOADED");
-        wait(&check("OK"));
+        input.write_all(b"\x1d").unwrap();
+        wait("UPDATE READY", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("DENIED"), false);
+        input.write_all(b"\x1d\x1b\x12").unwrap();
+        wait("POLICY RELOADED", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("OK"), false);
         edit(&nested, &deny);
-        wait("UPDATE READY");
-        wait(&check("OK"));
-        input.write_all(b"\x1b\x12").unwrap();
-        wait("POLICY RELOADED");
+        input.write_all(b"\x1d").unwrap();
+        wait("UPDATE READY", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("OK"), false);
+        input.write_all(b"\x1d\x1b\x12").unwrap();
+        wait("POLICY RELOADED", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
         let outcome = check("DENIED");
-        assert!(wait(&outcome).contains(&format!("{outcome}{pid}")));
+        assert!(wait(&outcome, false).contains(&format!("{outcome}{pid}")));
         edit(&nested, "invalid policy");
-        wait("POLICY ON (update failed)");
-        wait(&check("DENIED"));
+        input.write_all(b"\x1d").unwrap();
+        wait("POLICY ON (update failed)", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("DENIED"), false);
         assert_eq!(snapshot(), original);
-        input.write_all(b"\x1c").unwrap();
-        wait("POLICY OFF");
-        wait(&check("OK"));
+        input.write_all(b"\x1d\x1c").unwrap();
+        wait("POLICY OFF", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("OK"), false);
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);
@@ -547,11 +563,12 @@ done"#,
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 120, 0);
-        let mut wait = |needle: &str| {
+        // Waits for `needle` on the agent's screen, or on the activity view when `view` is set.
+        let mut wait = |needle: &str, view: bool| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
-                if text.contains(needle) {
+                if text.contains(needle) && screen.screen().alternate_screen() == view {
                     return;
                 }
                 let bytes = received
@@ -560,13 +577,15 @@ done"#,
                 screen.process(&bytes);
             }
         };
-        wait("READY");
+        wait("READY", false);
         writeln!(input, "1").unwrap();
-        wait("REFUSED 1");
-        input.write_all(b"\x1c").unwrap();
-        wait("POLICY OFF");
+        wait("REFUSED 1", false);
+        input.write_all(b"\x1d\x1c").unwrap();
+        wait("POLICY OFF", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
         writeln!(input, "2").unwrap();
-        wait("REFUSED 2");
+        wait("REFUSED 2", false);
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);
@@ -606,10 +625,10 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
     (command.spawn().unwrap(), std::fs::File::from(pair.master))
 }
 
-/// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
-/// for each of `needles` in order on the screen, then send a line so the script can finish. Return
-/// the screen as it was when the last needle appeared.
-fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> String {
+/// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal. Wait for each of
+/// `agent` in order on the agent's screen, open the activity view with Ctrl+] and wait for each of
+/// `view` there, then close it and send a line so the script can finish. Return the view's screen.
+fn view_run(scene: &Scene, flags: &[&str], script: &str, agent: &[&str], view: &[&str]) -> String {
     use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
 
@@ -627,7 +646,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 200, 0);
-        for needle in needles {
+        let wait = |screen: &mut vt100::Parser, needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
@@ -639,8 +658,17 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
                     .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
                 screen.process(&bytes);
             }
+        };
+        for needle in agent {
+            wait(&mut screen, needle);
         }
-        screen.screen().contents()
+        input.write_all(b"\x1d").unwrap();
+        for needle in view {
+            wait(&mut screen, needle);
+        }
+        let shown = screen.screen().contents();
+        input.write_all(b"\x1d").unwrap();
+        shown
     }));
     let _ = input.write_all(b"done\n");
     let output = wait_for_output(child);
@@ -654,7 +682,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
 }
 
 #[test]
-fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
+fn the_activity_view_counts_every_denial_of_a_burst_that_the_records_hold() {
     const FILES: usize = 120;
     let scene = Scene::new();
     scene.profile(
@@ -674,12 +702,20 @@ fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
         names.join(" ")
     );
     let counted = format!("{FILES} operations denied");
-    let _ = banner_run(
+    let shown = view_run(
         &scene,
         &[],
         &script,
-        &["READY", "BLOCKED fs:read ", ".denied", "DONE", &counted],
+        &["READY", "DONE"],
+        &[".denied", &counted],
     );
+    // A 40-row view fills its table with the burst's decisions, allowed and denied.
+    let rows = shown
+        .lines()
+        .filter(|line| line.contains(" DENY ") || line.contains(" ALLOW "))
+        .count();
+    assert!(rows > 30, "{shown}");
+    assert!(shown.contains(".denied"), "{shown}");
     let run = new_run(&[], &scene.runs());
     let refused = decisions(&run)
         .into_iter()
@@ -690,14 +726,15 @@ fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
     assert_eq!(refused, FILES, "the records hold one refusal per file");
 
     // A rerun of the same box starts from the denials that history lists. That none of them shows
-    // as a new denial is pinned by the banner's unit test: the notice lasts 5 seconds, and a debug
+    // as a new denial is pinned by the view's unit test: the notice lasts 5 seconds, and a debug
     // box can take longer than that to draw its first frame.
     let id = box_id(&run);
-    let _ = banner_run(
+    let _ = view_run(
         &scene,
         &["--box-id", &id],
         "printf 'AGAIN\\n'\nIFS= read -r request\n",
-        &["AGAIN", &counted],
+        &["AGAIN"],
+        &[&counted],
     );
 }
 
@@ -3841,12 +3878,7 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
     use std::io::Read as _;
 
     let scene = Scene::new();
-    let command = scene.command_with(
-        &scene.workspace(),
-        "probe",
-        &["--no-banner"],
-        &["-c", "true"],
-    );
+    let command = scene.command_with(&scene.workspace(), "probe", &[], &["-c", "true"]);
     let (child, mut output) = spawn_at_terminal(command);
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -4116,12 +4148,7 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
 
     let scene = Scene::new();
     let long = long_box_home(&scene, 66);
-    let mut command = scene.command_with(
-        &scene.workspace(),
-        "probe",
-        &["--no-banner"],
-        &["-c", "true"],
-    );
+    let mut command = scene.command_with(&scene.workspace(), "probe", &[], &["-c", "true"]);
     command.env("BOX_HOME", &long);
     let (child, mut output) = spawn_at_terminal(command);
     let (sent, received) = std::sync::mpsc::channel();
