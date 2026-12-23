@@ -209,10 +209,23 @@ pub(crate) fn judge_lists(
 /// The operator's `PATH`, when the configuration of `tables` finds a program there: a stdio MCP
 /// server's, or a `credential_process` helper's, which runs outside containment.
 pub(crate) fn search_path(tables: &ProcessTables) -> SearchPath {
-    if tables.declares_stdio_mcp || tables.signs_with_aws {
-        places_of(&std::env::var_os("PATH").unwrap_or_default())
-    } else {
-        SearchPath::default()
+    let mut programs = Vec::new();
+    if tables.declares_stdio_mcp {
+        programs.push("the program of an MCP server".to_string());
+    }
+    if !tables.aws_tables.is_empty() {
+        programs.push(format!(
+            "the `credential_process` helper of an AWS profile, because {} uses `aws://` (this \
+             applies even if the profile names no helper)",
+            tables.aws_tables.join(", ")
+        ));
+    }
+    if programs.is_empty() {
+        return SearchPath::default();
+    }
+    SearchPath {
+        programs: programs.join(", and "),
+        ..places_of(&std::env::var_os("PATH").unwrap_or_default())
     }
 }
 

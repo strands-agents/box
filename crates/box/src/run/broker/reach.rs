@@ -1474,6 +1474,7 @@ mod linked_command_mutation_tests {
         let reach = reach.with_search_path(&SearchPath {
             names: vec![home.join("left/inner"), home.join("entry")],
             directories: vec![home.join("project/bin"), home.join("absent/bin")],
+            programs: String::new(),
         });
         // a Mac's disk finds a missing directory under each letter case
         let other_case: &[&str] = if cfg!(target_os = "macos") {

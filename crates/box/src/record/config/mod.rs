@@ -187,8 +187,8 @@ pub(crate) struct ProcessTables {
     pub(crate) policy: Option<PathBuf>,
     /// Whether the configuration declares a stdio MCP server.
     pub(crate) declares_stdio_mcp: bool,
-    /// Whether the configuration signs with an AWS profile, which can name a `credential_process`.
-    pub(crate) signs_with_aws: bool,
+    /// Each table that names an `aws://` secret, whose AWS profile can name a `credential_process`.
+    pub(crate) aws_tables: Vec<String>,
     /// Each path that a secret source of the configuration keeps from each workload.
     pub(crate) source_paths: Vec<ProtectedPath>,
 }
@@ -200,7 +200,7 @@ impl ProcessTables {
         contained_mcp: &'a BTreeMap<String, ContainedMcp>,
         policy: Option<PathBuf>,
         declares_stdio_mcp: bool,
-        signs_with_aws: bool,
+        aws_tables: Vec<String>,
         secret_source: &BTreeMap<String, SecretSourceEntry>,
     ) -> Self {
         let agent = agent
@@ -224,7 +224,7 @@ impl ProcessTables {
                 .collect(),
             policy,
             declares_stdio_mcp,
-            signs_with_aws,
+            aws_tables,
             source_paths: secret_source::protected_paths(secret_source),
         }
     }
@@ -244,7 +244,7 @@ pub(crate) fn read_secret_sources(
         file.policy_path(path),
         !contained.is_empty(),
         // schema discovery refuses an `aws://` secret
-        false,
+        Vec::new(),
         &file.secret_source,
     );
     Ok((file.secret_source, tables))
@@ -1476,22 +1476,29 @@ impl Record {
             &self.contained_mcp,
             self.policy.clone(),
             self.declares_stdio_mcp(),
-            self.signs_with_aws(),
+            self.aws_tables(),
             &self.secret_source,
         )
     }
 
-    /// Whether a route, a backend, or a telemetry target of this record names an `aws://` secret.
-    fn signs_with_aws(&self) -> bool {
-        let routes = self.egress.values().chain(self.remote_mcp.values());
-        let telemetry = self.telemetry.values();
-        routes
-            .flat_map(|entry| entry.secrets().map(|secret| &secret.reference))
-            .chain(telemetry.filter_map(|target| Some(&target.secret.as_ref()?.reference)))
-            .any(|reference| {
-                secret_source::routed_scheme(reference.trim())
-                    .is_ok_and(|scheme| scheme == AWS_SCHEME)
-            })
+    /// Each table of this record where a route, a backend, or a telemetry target names an `aws://`
+    /// secret.
+    fn aws_tables(&self) -> Vec<String> {
+        let aws = |reference: &String| {
+            secret_source::routed_scheme(reference.trim()).is_ok_and(|scheme| scheme == AWS_SCHEME)
+        };
+        let routes = [("egress", &self.egress), ("mcp", &self.remote_mcp)];
+        let routes = routes
+            .into_iter()
+            .flat_map(|(table, entries)| entries.iter().map(move |(name, it)| (table, name, it)))
+            .filter(|(_, _, entry)| entry.secrets().any(|secret| aws(&secret.reference)))
+            .map(|(table, name, _)| format!("[{table}.{name}]"));
+        let targets = self
+            .telemetry
+            .iter()
+            .filter(|(_, target)| target.secret.as_ref().is_some_and(|it| aws(&it.reference)))
+            .map(|(name, _)| format!("[telemetry.{name}]"));
+        routes.chain(targets).collect()
     }
 
     /// Whether this record declares a stdio MCP server.
@@ -4852,16 +4859,20 @@ env = {}
              auth.ref = \"aws://\"\nauth.aws.service = \"sts\"\nauth.aws.region = \"us-east-1\"\n";
         const TARGET: &str = "[telemetry.t]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
              log_group = \"g\"\nlog_stream = \"s\"\n";
-        let signs = |body: &str| pinned_record(body).process_tables().signs_with_aws;
-        for body in [
-            format!("{ROUTE}secret.ref = \"aws://\"\n"),
-            format!("{ROUTE}[[egress{BACKEND}"),
-            format!("{SERVER}[[mcp{BACKEND}"),
-            format!("{TARGET}secret.ref = \" aws://dev\"\n"),
+        let signs = |body: &str| pinned_record(body).process_tables().aws_tables;
+        for (body, table) in [
+            (format!("{ROUTE}secret.ref = \"aws://\"\n"), "[egress.r]"),
+            (format!("{ROUTE}[[egress{BACKEND}"), "[egress.r]"),
+            (format!("{SERVER}[[mcp{BACKEND}"), "[mcp.r]"),
+            (
+                format!("{TARGET}secret.ref = \" aws://dev\"\n"),
+                "[telemetry.t]",
+            ),
         ] {
-            assert!(signs(&body), "{body}");
+            assert_eq!(signs(&body), [table], "{body}");
         }
-        assert!(!signs(&format!("{ROUTE}secret.ref = \"credsd://dev\"\n")));
+        let other = format!("{ROUTE}secret.ref = \"credsd://dev\"\n");
+        assert_eq!(signs(&other), [""; 0]);
     }
 
     /// **The process tables of a configuration are `[agent]`, each `[tool.<name>]`, and each

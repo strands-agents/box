@@ -877,14 +877,17 @@ fn a_write_grant_over_the_search_path_of_an_aws_helper_is_refused() {
             .env("AWS_REGION", "us-east-1");
         (request, bin, helper, aws)
     };
-    for (name, config) in [("aws-path-route", ROUTE), ("aws-path-target", TARGET)] {
+    for (name, config, table) in [
+        ("aws-path-route", ROUTE, "[egress."),
+        ("aws-path-target", TARGET, "[telemetry."),
+    ] {
         let (request, bin, helper, _aws) = request(name, config);
         let (box_, output) = request.attempt();
         let named = format!("{}, which is on the search path", bin.display());
         assert_refused(
             &box_,
             &output,
-            &[&named, "credential_process", "deny_write"],
+            &[&named, "credential_process", table, "even if", "deny_write"],
         );
         assert_eq!(helper.runs().len(), 0, "{name}: the helper must not start");
     }

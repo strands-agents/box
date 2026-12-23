@@ -108,6 +108,22 @@ impl DirectGrant {
             }
     }
 
+    /// The folder to list in `deny_write` so that this grant can't change `place` on the search
+    /// path: the one that holds `place`, because a program in `.venv/bin` also loads files of
+    /// `.venv`, or `place` itself when the grant is on that one.
+    fn kept_by<'a>(&self, place: &'a Path) -> Option<&'a Path> {
+        let below = |folder: &&Path| {
+            self.scope != Scope::File
+                && *folder != self.resolved
+                && folder.starts_with(&self.resolved)
+                && std::fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir())
+        };
+        [place.parent(), Some(place)]
+            .into_iter()
+            .flatten()
+            .find(below)
+    }
+
     /// The trees of `kept` that this grant can't change. By spelling, as the sandbox keeps them: a
     /// second mount of the same folder is another grant.
     fn kept_in<'a>(&self, kept: &[&'a Path]) -> impl Iterator<Item = &'a Path> {
@@ -202,6 +218,8 @@ pub(crate) struct SearchPath {
     /// Each entry on the way to a directory, which leads elsewhere once replaced.
     pub(crate) names: Vec<PathBuf>,
     pub(crate) directories: Vec<PathBuf>,
+    /// Which programs this box finds there, as a refusal says it.
+    pub(crate) programs: String,
 }
 
 /// What the paths in one spec are judged against.
@@ -649,25 +667,27 @@ fn require_no_writable_search_directory(
     kept: &[&Path],
     context: &FilesystemContext<'_>,
 ) -> Result<(), ConfigError> {
-    let SearchPath { names, directories } = &context.search_path;
+    let SearchPath {
+        names,
+        directories,
+        programs,
+    } = &context.search_path;
     for grant in grants {
         let replaced = names.iter().find(|name| grant.can_replace(name, kept));
         let filled = || directories.iter().find(|held| grant.can_fill(held, kept));
         let Some(place) = replaced.or_else(filled) else {
             continue;
         };
-        let or_keep = match grant.scope {
-            Scope::File => "",
-            _ => ", or list it in `deny_write` if it exists and is no link",
-        };
+        let or_keep = grant.kept_by(place).map_or_else(String::new, |folder| {
+            format!(", or list {} in `deny_write`", folder.display())
+        });
         return Err(refuse(
             context,
             &grant.authored,
             &format!(
-                "`{}` lets a process change {}, which is on the search path where this box finds \
-                 the program of an MCP server or of an AWS `credential_process` by name, so the \
-                 process chooses the program. Leave that directory out of `PATH`, or keep it \
-                 outside every write grant{or_keep}",
+                "`{}` lets a process change {}, which is on the search path, so the process chooses \
+                 which program this box finds there by name: {programs}. Leave that directory out of \
+                 `PATH`, or keep it outside every write grant{or_keep}",
                 grant.kind.key(),
                 place.display()
             ),
@@ -2468,6 +2488,7 @@ mod tests {
             search_path: SearchPath {
                 names: names.iter().map(|name| (*name).clone()).collect(),
                 directories: vec![directory.clone()],
+                programs: "a helper".to_string(),
             },
             ..fixture.context()
         };
@@ -2481,15 +2502,29 @@ mod tests {
             let refusal = fixture.refusal(context, &lists(entries));
             let place = format!("{}, which is on the search path", at.display());
             assert!(refusal.contains(&place), "{entries:?}: {refusal}");
+            assert!(refusal.contains("by name: a helper."), "{refusal}");
+            refusal
         };
         let direct = context(&[], &bin);
         let scratch = [("read", "scratch"), ("write", "scratch")];
         let keeping = |list, entry| [scratch[0], scratch[1], (list, entry)];
 
         // missing, so a process can create it
-        refused(&direct, &scratch, &bin);
+        let refusal = refused(&direct, &scratch, &bin);
+        assert!(
+            !refusal.contains("deny_write"),
+            "nothing to list: {refusal}"
+        );
         std::fs::create_dir_all(bin.join("data")).expect("the search directory");
-        refused(&direct, &scratch, &bin);
+        // the folder that the refusal names lifts it
+        let tools = [("read", "scratch/tools"), ("write", "scratch/tools")];
+        for (grants, folder) in [(scratch, "scratch/tools"), (tools, "scratch/tools/bin")] {
+            let refusal = refused(&direct, &grants, &bin);
+            let advice = format!(", or list {} in `deny_write`", home.join(folder).display());
+            assert!(refusal.contains(&advice), "{refusal}");
+            let kept = [grants[0], grants[1], ("deny_write", folder)];
+            fixture.reach(&direct, &lists(&kept));
+        }
         fixture.reach(&direct, &lists(&[("read", "scratch")]));
         for list in ["deny_write", "deny"] {
             fixture.reach(&direct, &lists(&keeping(list, "scratch/tools/bin")));
@@ -2500,7 +2535,11 @@ mod tests {
         for file in ["helper", "data/notes"] {
             std::fs::write(bin.join(file), "").expect("a file");
         }
-        refused(&direct, &[("write_file", "scratch/tools/bin/helper")], &bin);
+        let refusal = refused(&direct, &[("write_file", "scratch/tools/bin/helper")], &bin);
+        assert!(
+            !refusal.contains("deny_write"),
+            "it keeps no file: {refusal}"
+        );
         fixture.reach(
             &direct,
             &lists(&["read_file", "write_file"].map(|list| (list, "scratch/tools/bin/data/notes"))),

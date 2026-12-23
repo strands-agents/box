@@ -227,7 +227,7 @@ impl SecretSources {
         protected_sources: &[AuthoritySource],
     ) -> Result<(), BoxError> {
         // Nothing to judge a table against: no source program, and no AWS profile to sign with.
-        if !self.commands.has_sources() && !tables.signs_with_aws {
+        if !self.commands.has_sources() && tables.aws_tables.is_empty() {
             return Ok(());
         }
         for table in &tables.tables {

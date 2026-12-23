@@ -400,8 +400,10 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   full path.
 - No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
   `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
-  To keep the grant, list that folder in [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem),
-  or leave it out of `PATH`. The Shell and Monty can't change it either, whatever policy permits.
+  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
+  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
+  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
+  folder on that `PATH` either, whatever policy permits.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
