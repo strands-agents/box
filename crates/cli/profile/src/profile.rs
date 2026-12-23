@@ -85,6 +85,8 @@ pub struct Resolved {
     #[serde(skip)]
     pub inputs: Vec<Input>,
     #[serde(skip)]
+    pub(crate) origins: crate::provenance::Origins,
+    #[serde(skip)]
     pub policy: String,
     /// The plugin, or `the profile`, that declares each secret source, by scheme.
     #[serde(skip)]

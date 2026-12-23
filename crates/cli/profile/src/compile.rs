@@ -52,6 +52,8 @@ pub struct Compiled {
     pub policy: String,
     /// The `@id` of each rule that `box` writes into `policy`.
     pub generated_ids: Vec<String>,
+    /// The sources of the effective configuration for the profile preview.
+    pub settings: Vec<crate::provenance::Setting>,
     /// The forbids in `policy` that `box` writes for every box, one per line: policy off keeps
     /// them, and drops the rules a profile or a rule file adds.
     pub box_forbids: String,
@@ -366,7 +368,13 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         ])),
     );
     let (generated, unstarted) = generated_policy(&profile, run)?;
-    let path_dropped = inherit_path(&mut profile.mcp, &profile.servers, run.search_path);
+    let path_dropped = inherit_path(
+        &mut profile.mcp,
+        &profile.servers,
+        run.search_path,
+        &mut profile.origins,
+    );
+    let settings = profile.settings();
     let around = project_rules(&tilde(run.home, run.workspace), access);
     let with_parents = |entry: &String| {
         let folder = resolve(entry);
@@ -479,6 +487,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         ),
         policy: rendered,
         generated_ids,
+        settings,
         box_forbids,
         journal,
         storage: profile.storage.clone(),
@@ -1030,7 +1039,12 @@ fn stdio_servers(mcp: &mut toml::Table) -> impl Iterator<Item = (String, &mut to
 /// `PATH` holds an entry that is not a full path and at least one full entry, and return each such
 /// entry's `dropped` line when a server inherits that `PATH`. A detected launcher's `PATH` holds
 /// only the full entries already.
-fn inherit_path(mcp: &mut toml::Table, servers: &Servers, search_path: &OsStr) -> Vec<String> {
+fn inherit_path(
+    mcp: &mut toml::Table,
+    servers: &Servers,
+    search_path: &OsStr,
+    origins: &mut crate::provenance::Origins,
+) -> Vec<String> {
     let mut full = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for directory in std::env::split_paths(search_path) {
@@ -1044,10 +1058,10 @@ fn inherit_path(mcp: &mut toml::Table, servers: &Servers, search_path: &OsStr) -
     if dropped.is_empty() || search_path.is_empty() {
         return Vec::new();
     }
-    let inherited = if full.is_empty() {
-        "/usr/bin:/bin".to_string()
+    let (inherited, source) = if full.is_empty() {
+        ("/usr/bin:/bin".to_string(), "default")
     } else {
-        full.join(":")
+        (full.join(":"), "env:PATH")
     };
     let mut inherits = false;
     for (name, entry) in stdio_servers(mcp) {
@@ -1073,6 +1087,7 @@ fn inherit_path(mcp: &mut toml::Table, servers: &Servers, search_path: &OsStr) -
         match env.get("PATH") {
             None => {
                 env.insert("PATH".into(), toml::Value::from(inherited.clone()));
+                origins.mcp_path(&name, source);
                 inherits = true;
             }
             Some(path) => inherits |= launcher.is_some_and(|own| path.as_str() == Some(own)),

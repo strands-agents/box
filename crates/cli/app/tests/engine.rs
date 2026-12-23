@@ -1692,7 +1692,12 @@ fn show_prints_the_options_and_full_adds_the_configuration() {
         ),
         "{short}"
     );
-    assert!(!short.contains("route api"), "{short}");
+    assert!(!short.contains("! route api"), "{short}");
+    assert!(
+        short.contains("egress.api.secret.ref  (literal from your profile)"),
+        "{short}"
+    );
+    assert!(!short.contains("API_TOKEN"), "{short}");
     assert!(!short.contains("# box.toml"), "{short}");
     let full = show(&["--full", "probe"]);
     let report = short.split("\nFull configuration:").next().unwrap();
@@ -1754,18 +1759,31 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
                    it is not a full path, so it finds programs in the project";
     let text = show(&["probe"]);
     assert_eq!(show(&["--format", "text", "probe"]), text);
+    let base_rules = text
+        .split_once("\nBase rules from box\n")
+        .and_then(|(_, rest)| rest.split_once("\n\n"))
+        .expect("the generated rule IDs")
+        .0;
     assert_eq!(
         text,
         format!(
             "box: Profile probe\n\n\u{2713} Resolves for this directory\n  packs     @box/base 1\n  \
              policies  policy.dw\n  storage   {}\n  project   read and write\n\nOptions\n  \
-             terminal.colorterm  \"truecolor\"  (default)\n  \
-             terminal.term       \"vt100\"  (your profile)\n  \
+             terminal.colorterm  \"truecolor\"  (default from @box/base)\n  \
+             terminal.term       \"vt100\"  (your profile)\n\nSettings\n  \
+             agent.env.COLORTERM  (inputs.terminal.colorterm from @box/base)\n  \
+             agent.env.PATH  (literal from your profile)\n  \
+             agent.env.TERM  (inputs.terminal.term from @box/base)\n  \
+             agent.env.TMPDIR  (workspace from your profile)\n  \
+             mcp.fetch.env.PATH  (env:PATH from box)\n  \
+             egress.login.destinations  (literal from your profile)\n  \
+             storage.directories  agent/config  (literal from your profile)\n  \
+             storage.files[0]  agent/config/settings.json  (home from your profile)\n  \
              ! route login: {destinations} (no credential, open to every program in the box)\n  \
              copy ~/settings.json -> agent/config/settings.json (will copy)\n  \
              keeps    model in agent/config/settings.json\n  \
              drops    \"Smith, John\" in agent/config/settings.json\n  \
-             ! no permit to start MCP server fetch: {unstarted}\n  ! dropped {dropped}\n\n\
+             ! no permit to start MCP server fetch: {unstarted}\n  ! dropped {dropped}\n\nBase rules from box\n{base_rules}\n\n\
              Full configuration: box profile show probe --full\n",
             storage.display()
         )
@@ -1804,6 +1822,8 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "storage",
         "project",
         "inputs",
+        "settings",
+        "base_rules",
         "skipped",
         "dropped",
         "limits_ignored",
@@ -1847,9 +1867,32 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
     assert_eq!(
         document["inputs"],
         serde_json::json!([
-            {"name": "terminal.colorterm", "value": "truecolor", "source": "default"},
-            {"name": "terminal.term", "value": "vt100", "source": "your profile"},
+            {
+                "name": "terminal.colorterm", "value": "truecolor",
+                "source": "default", "supplied_by": ["@box/base"],
+            },
+            {
+                "name": "terminal.term", "value": "vt100",
+                "source": "your profile", "supplied_by": [],
+            },
         ])
+    );
+    let rules: Vec<_> = policy
+        .strip_prefix(PROBE_POLICY)
+        .expect("the profile's policy comes first")
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("@id(\"")?
+                .split_once("\")")
+                .map(|(id, _)| id)
+        })
+        .collect();
+    assert!(rules.contains(&"route_login_connect"));
+    assert_eq!(base_rules.split_whitespace().collect::<Vec<_>>(), rules);
+    assert_eq!(document["base_rules"], serde_json::json!(rules));
+    assert_eq!(
+        document["settings"][4],
+        serde_json::json!({"name":"mcp.fetch.env.PATH","source":"env:PATH","supplied_by":["box"]})
     );
     assert_eq!(
         document["open_routes"],
@@ -1904,6 +1947,124 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         Some(policy.to_string())
     );
     assert!(policy.starts_with(PROBE_POLICY), "{policy}");
+}
+
+#[test]
+fn show_attributes_only_effective_settings_and_keeps_literals_private() {
+    let scene = Scene::new();
+    scene.pack(
+        "team",
+        r#"
+        [pack]
+        name = "team"
+        version = 1
+        kind = "support"
+        [inputs.on]
+        type = "bool"
+        default = false
+        [inputs.mode]
+        default = "safe"
+        [agent.env]
+        LOCATION = "${{ pack }}/config"
+        MODE = "same-value"
+        LOCALE = "old"
+        OFF = { value = "unused", when = { variable = "inputs.on", equals = "true" } }
+        ABSENT = { from = "env:UNSET" }
+        [storage]
+        directories = ["config"]
+        [[storage.files]]
+        source = "${{ home }}/unused"
+        target = "config/unused"
+        optional = true
+        when = { variable = "inputs.on", equals = "true" }
+        [[storage.files]]
+        source = "${{ home }}/config.toml"
+        target = "config/settings"
+        kind = "toml"
+        set = [
+            { key = ["skip"], value = "inactive", when = { variable = "inputs.on", equals = "true" } },
+            { key = ["mode"], value = "${{ inputs.mode }}" },
+        ]
+        optional = true
+    "#,
+    );
+    scene.pack(
+        "services",
+        r#"
+        [pack]
+        name = "services"
+        version = 1
+        kind = "support"
+        [inputs.domain]
+        values = ["example.com"]
+        default = "example.com"
+        [inputs.offline]
+        values = ["unused.example.com"]
+        default = "unused.example.com"
+        [egress.api]
+        destinations = [
+            "api.${{ inputs.domain }}",
+            {value = "${{ inputs.offline }}", when = {variable = "inputs.on", equals = "true"}},
+        ]
+        [egress.other]
+        when = { variable = "inputs.on", equals = "true" }
+        destinations = ["unused.example.com"]
+    "#,
+    );
+    scene.profile(
+        "probe",
+        r#"
+        packs = ["team", "services"]
+        [agent]
+        command = ["/bin/bash"]
+        env.MODE = "same-value"
+        env.LOCALE = { from = "env:MY_LANG" }
+        [egress.api]
+        secret.ref = "env://API_TOKEN"
+        [storage]
+        directories = ["config"]
+        [[storage.files]]
+        source = "${{ home }}/later.json"
+        target = "config/profile.json"
+        optional = true
+    "#,
+        "",
+    );
+    let output = scene
+        .process(Path::new(env!("CARGO_BIN_EXE_box")))
+        .args(["profile", "show", "probe", "--format", "json"])
+        .env("MY_LANG", "en")
+        .current_dir(scene.workspace())
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let report = stdout(&output);
+    assert!(
+        !report.contains("same-value") && !report.contains("API_TOKEN"),
+        "{report}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(&report).expect("a JSON report");
+    assert_eq!(
+        doc["settings"],
+        serde_json::json!([
+            {"name":"agent.env.LOCALE","source":"env:MY_LANG","supplied_by":["your profile"]},
+            {"name":"agent.env.LOCATION","source":"pack","supplied_by":["team"]},
+            {"name":"agent.env.MODE","source":"literal","supplied_by":["your profile"]},
+            {"name":"egress.api.destinations","source":"inputs.domain","supplied_by":["services"]},
+            {"name":"egress.api.secret.ref","source":"literal","supplied_by":["your profile"]},
+            {"name":"storage.directories","source":"literal","supplied_by":["team","your profile"],"target":"agent/config"},
+            {"name":"storage.files[1]","source":"home","supplied_by":["team"],"target":"agent/config/settings"},
+            {"name":"storage.files[1].set[1]","source":"inputs.mode","supplied_by":["team"],"target":"agent/config/settings"},
+            {"name":"storage.files[2]","source":"home","supplied_by":["your profile"],"target":"agent/config/profile.json"},
+        ])
+    );
+    let locale = doc["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "agent.env.LOCALE")
+        .expect("a variable");
+    assert_eq!(locale["supplied_by"], serde_json::json!(["your profile"]));
 }
 
 #[test]
@@ -2051,16 +2212,19 @@ fn show_format_json_fills_a_cloudwatch_target_from_variables_and_refuses_one_uns
                 "name": "runtime.log_group",
                 "value": RUNTIME_LOG_GROUP,
                 "source": "env:OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "supplied_by": ["runtime"],
             }),
             &serde_json::json!({
                 "name": "runtime.log_stream",
                 "value": "otel-rt-logs",
                 "source": "env:OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "supplied_by": ["runtime"],
             }),
             &serde_json::json!({
                 "name": "runtime.region",
                 "value": "us-west-2",
                 "source": "env:AWS_REGION",
+                "supplied_by": ["runtime"],
             }),
         ]
     );

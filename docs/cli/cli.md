@@ -235,17 +235,49 @@ box: Profile claude
 Options
   claude.host              "bedrock"  (your profile)
   bedrock.region           "us-east-1"  (your profile)
+  terminal.colorterm       "truecolor"  (default from @box/base)
+  ...
+
+Settings
+  agent.env.COLORTERM  (inputs.terminal.colorterm from @box/base)
+  agent.env.PATH  (literal from @box/base)
   ...
   ! skipped tool pnpm (@box/pnpm): pnpm is not on PATH
   copy ~/.claude/CLAUDE.md -> agent/config/CLAUDE.md (will copy)
   mcp      fetch declared from ~/.claude.json
+
+Base rules from box
+  ...
+  box_home_write  box_home_delete  box_home_move
+  ...
 ```
 
-A line that starts with `!` is a note: the run goes on without what it names, and the note says
-why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
-shell, or `search` for a program `box` found. A profile that lists a
-[plugin](plugins.md) also gets a `plugins` line. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `copy` line is a file of yours that comes into the
-profile's storage, and [Copy status](packs-reference.md#copy-status) explains each status.
+Each option shows where its value came from. You see `your profile` for an option you set,
+`default` for a fallback, `env:<NAME>` for a variable in your shell, or `search` for a program
+`box` found. If several packs give the same default, variable, or search list, you see
+all their names.
+A pack that only limits the allowed values stays off that line.
+
+In **Settings**, look up an environment variable, a route field, or a storage entry to see
+who set it. Here, `@box/base` sets `COLORTERM` using the option `terminal.colorterm`. If you
+set that option in your profile, the option says `your profile` and the variable still names
+`@box/base`. If you see `literal`, the file sets the value directly. When a setting uses several
+placeholders, the report lists their names in order, separated by commas. Each storage
+entry shows its target under the storage folder. A `set` row shows what supplies the
+value it writes to the copy.
+
+**Base rules from box** lists the IDs of the rules that `box` adds to the policy.
+For example, to read the rule that blocks writes to the Box home folder, run
+`box profile show claude --full` and find `@id("box_home_write")` under `# policy.dw`.
+In JSON, look up the ID from `base_rules` in the `policy` string you get with `--full`.
+
+A profile that lists a [plugin](plugins.md) also gets a `plugins` line. Each secret source gets
+a line such as `source    op:// runs /usr/local/bin/op (@box/1password)`. It names the program
+that runs outside the box and the plugin that declares it, or `your profile` if you declared it.
+
+A line starting with `!` flags something to check before you run the profile. For a file
+that goes into the profile's storage, check the [copy status](packs-reference.md#copy-status)
+on its `copy` line.
 
 ### JSON output
 
@@ -254,25 +286,37 @@ error goes to standard error as `box: error: <reason>`, with status `1`, and sta
 empty.
 
 ```sh
-box profile show claude --format json --full
+box profile show claude --format json
 ```
 
-```text
-{"profile":"claude","packs":[{"name":"@box/claude","version":"1"},...],"policies":["policy.dw"],"storage":"/Users/you/.strands/box/storage/claude/default","project":{"access":"write"},"inputs":[{"name":"agent.skip-permissions","value":"false","source":"default"},...],...,"box_toml":{"name":"claude-preview","box_dir":"/Users/you/.strands/box/r/claude-preview/box","policy":"policy.dw",...},"policy":"..."}
-```
+When a source starts with `inputs.`, look up the rest of the name in `inputs`. Here,
+`inputs.terminal.colorterm` points to the option named `terminal.colorterm`.
+This excerpt shows a few entries with line breaks added.
 
-The document holds what the text report prints, and `--full` adds `box_toml` and `policy`.
+```json
+{
+  "inputs": [
+    {"name":"terminal.colorterm","value":"truecolor","source":"default","supplied_by":["@box/base"]}
+  ],
+  "settings": [
+    {"name":"agent.env.COLORTERM","source":"inputs.terminal.colorterm","supplied_by":["@box/base"]}
+  ],
+  "base_rules": ["box_home_write", "box_home_delete", "box_home_move"]
+}
+```
 
 | Key | What it holds |
 | --- | --- |
 | `profile` | The profile name, as you typed it. |
 | `packs` | `name` and `version` of each pack on the `packs` line, in the same order. |
 | `plugins` | `name` and `version` of each plugin on the `plugins` line, in the same order. |
-| `sources` | `scheme` (such as `op`), `program`, and `plugin` of each `source` line. `plugin` is `null` for a source that your profile declares. |
+| `sources` | Each secret source has a `scheme` (such as `op`), a `program` (its full path), and a `plugin` (such as `@box/1password`). For a secret source you declare in your profile, `plugin` is `null`. |
 | `policies` | Each file on the `policies` line. |
 | `storage` | The `storage` folder. |
 | `project` | `access` from `[project]`: `none`, `read`, or `write`. It's `null` when the profile has no `[project]`. |
-| `inputs` | `name`, `value`, and `source` of each option and variable. |
+| `inputs` | Each option or variable has a `name`, a `value`, a `source` such as `"your profile"` or `"env:TERM"`, and a `supplied_by` list. That list names the packs or plugins that set the default, named the variable, or gave the search list. It's empty for an option you set in `[options]`. A [variable passed from your shell](profiles-reference.md#a-variable-from-the-shell) names the pack or profile that asked for it. |
+| `settings` | Each environment variable, route field, and storage entry has a `name`, a `source` such as `"literal"` or `"inputs.terminal.term"`, and a `supplied_by` list. A `source` can list several placeholder names separated by commas. The list names the pack that set it, `"your profile"` if you did, or `"box"` if Box did. A storage entry has a `target` relative to `storage`. |
+| `base_rules` | Only the IDs of rules Box generates, in policy order. |
 | `skipped` | `tool` (the toolchain and its pack) and `reason` of each `skipped tool` line. |
 | `dropped` | `tool` and `path` of each folder or helper program that a toolchain's pack names and this machine lacks. |
 | `limits_ignored` | The text after `ignored` on the line for the `[limits] workload.*` caps that this platform leaves out, such as `[limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. It's `null` on Linux, or when the profile sets no cap. |

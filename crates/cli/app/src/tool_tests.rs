@@ -2028,6 +2028,23 @@ fn a_tool_pack_that_extends_a_tool_pack_inherits_its_tool() {
     let app = tool(&generated, "app");
     assert_eq!(app["env"]["A"].as_str(), Some("app"), "{app}");
     assert_eq!(app["env"]["B"].as_str(), Some("git"), "{app}");
+    let supplied_by = |name: &str| {
+        &generated
+            .settings
+            .iter()
+            .find(|setting| setting.name == name)
+            .unwrap_or_else(|| panic!("no setting for {name}"))
+            .supplied_by
+    };
+    assert_eq!(supplied_by("tool.app.env.A"), &["app"]);
+    assert_eq!(supplied_by("tool.app.env.B"), &["git"]);
+    assert_eq!(supplied_by("tool.app.env.TMPDIR"), &["box"]);
+    assert!(
+        !generated
+            .settings
+            .iter()
+            .any(|setting| setting.name.starts_with("tool.git.env."))
+    );
     assert!(
         strings(&app["filesystem"]["read"]).contains(&text(&core)),
         "{app}"

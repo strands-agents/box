@@ -273,6 +273,8 @@ mod trial {
         box_toml: String,
         policy: String,
         generated_ids: Vec<String>,
+        #[cfg(test)]
+        pub(crate) settings: Vec<strands_box_cli_profile::provenance::Setting>,
         journal: PathBuf,
         storage: PathBuf,
         directories: Vec<PathBuf>,
@@ -428,6 +430,8 @@ mod trial {
                 box_toml: compiled.box_toml,
                 policy: compiled.policy,
                 generated_ids: compiled.generated_ids,
+                #[cfg(test)]
+                settings: compiled.settings,
                 journal: compiled.journal,
                 storage: compiled.storage.root,
                 hooks: compiled.storage.hooks,

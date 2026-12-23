@@ -1603,8 +1603,12 @@ pub struct Preview {
     pub box_toml: String,
     /// The `policy.dw` the run would write.
     pub policy: String,
-    /// Every option and variable the run reads, as `(name, value, source)`.
-    pub inputs: Vec<(String, String, String)>,
+    /// Every option and variable the run reads.
+    pub inputs: Vec<lang::Input>,
+    /// Where each effective environment, route and storage setting came from.
+    pub settings: Vec<strands_box_cli_profile::provenance::Setting>,
+    /// IDs of the base rules that Box writes, in policy order.
+    pub base_rules: Vec<String>,
     /// Each pack the profile uses, as `(name, version)`, in the order `packs` and `extend` name
     /// them.
     pub packs: Vec<(String, String)>,
@@ -1713,9 +1717,16 @@ impl Preview {
             "policies": self.policies,
             "storage": self.storage.display().to_string(),
             "project": self.project,
-            "inputs": rows(&self.inputs, |(name, value, source)| {
-                json!({"name": name, "value": value, "source": source})
+            "inputs": rows(&self.inputs, |input| {
+                json!({
+                    "name": input.name,
+                    "value": input.value,
+                    "source": input.source,
+                    "supplied_by": input.supplied_by,
+                })
             }),
+            "settings": self.settings,
+            "base_rules": self.base_rules,
             "skipped": rows(&self.skipped, |(tool, reason)| {
                 json!({"tool": tool, "reason": reason})
             }),
@@ -1907,11 +1918,9 @@ impl Launcher {
             limits_dropped: compiled.limits_dropped.clone(),
             box_toml: compiled.box_toml,
             policy: compiled.policy,
-            inputs: resolved
-                .inputs
-                .into_iter()
-                .map(|input| (input.name, input.value, input.source))
-                .collect(),
+            inputs: resolved.inputs,
+            settings: compiled.settings,
+            base_rules: compiled.generated_ids,
             storage: compiled.storage.root,
             project: resolved.project,
             skipped: resolved.tools.skipped,
@@ -2961,7 +2970,14 @@ mod tests {
         Preview {
             box_toml: text(box_toml),
             policy: text("@id(\"own\") permit (principal, action, resource);\n"),
-            inputs: vec![(text("terminal.term"), text("vt100"), text("your profile"))],
+            settings: Vec::new(),
+            base_rules: Vec::new(),
+            inputs: vec![crate::lang::Input {
+                name: text("terminal.term"),
+                value: text("vt100"),
+                source: text("your profile"),
+                supplied_by: Vec::new(),
+            }],
             packs: vec![(text("@box/base"), text("1"))],
             plugins: vec![(text("@box/1password"), text("1"))],
             sources: vec![
@@ -3054,7 +3070,11 @@ mod tests {
             "policies": ["policy.dw"],
             "storage": "/home/.strands/box/storage/probe/default",
             "project": {"access": "read"},
-            "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
+            "inputs": [{
+                "name": "terminal.term", "value": "vt100", "source": "your profile", "supplied_by": [],
+            }],
+            "settings": [],
+            "base_rules": [],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],
             "dropped": [{"tool": "git", "path": "/opt/git/libexec"}],
             "limits_ignored": "[limits] workload.memory: only Linux caps a box's processes, memory, and CPU",
