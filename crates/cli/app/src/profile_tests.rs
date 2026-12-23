@@ -15047,6 +15047,33 @@ fn only_an_agents_synced_row_that_its_when_turns_off_reaches_the_copy_step() {
         "a tool's row: {:?}",
         tool.turned_off
     );
+    let twice = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', sync = true, when = 'linux' }, \
+         { source = '~/.rustup/other', target = 'rustup/notes', sync = true, when = 'linux' }",
+        "",
+    );
+    assert_eq!(
+        twice.turned_off, synced.turned_off,
+        "two rows with one target are one copy to name"
+    );
+    let outside = storage(
+        "{ source = '~/.rustup/notes', target = '../notes', sync = true, when = 'linux' }",
+        "",
+    );
+    assert!(
+        outside.turned_off.is_empty(),
+        "a row that is off is not checked, and one with no place in storage names no copy: {:?}",
+        outside.turned_off
+    );
+    let no_input = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', sync = true, \
+           when = { variable = 'home', equals = '/nowhere' } }",
+        "",
+    );
+    assert_eq!(
+        no_input.turned_off, synced.turned_off,
+        "a `when` on a name that is not an input gives no option to set"
+    );
 }
 
 #[test]

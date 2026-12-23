@@ -2772,6 +2772,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn show_names_a_left_copy_when_the_only_synced_row_is_off() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let home = directory.path().canonicalize().expect("canonical");
+        let root = home.join(".strands/box/storage/agent/default");
+        std::fs::create_dir_all(root.join("config/notes")).expect("a folder");
+        std::fs::write(root.join("config/notes/a.md"), "kept").expect("a copy");
+        std::fs::write(
+            root.join(storage_sync::RECORD),
+            r#"{"version":1,"rows":{"config/notes":{"a.md":{"sha256":"0","size":4}}}}"#,
+        )
+        .expect("a record");
+        let storage = Storage {
+            root: root.clone(),
+            turned_off: vec![crate::lang::TurnedOff {
+                source: home.join("notes"),
+                target: root.join("config/notes"),
+                relative: "config/notes".into(),
+                turn_on: None,
+            }],
+            ..Storage::default()
+        };
+
+        let lines = describe_copies(&storage, &home).expect("the copies");
+
+        assert_eq!(
+            lines.links,
+            [(
+                "~/notes".to_string(),
+                "not copied: this profile no longer copies it, and the copy an earlier run made \
+                 stays in the box: delete ~/.strands/box/storage/agent/default/config/notes to \
+                 take it out"
+                    .to_string()
+            )]
+        );
+    }
+
+    #[test]
     fn operator_packs_come_from_the_box_home() {
         let mut host = Host::current();
         host.box_home = PathBuf::from("/t/home");

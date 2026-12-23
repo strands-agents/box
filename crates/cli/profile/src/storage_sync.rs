@@ -1328,26 +1328,52 @@ mod tests {
     fn a_turned_off_row_is_checked_against_the_record_when_no_other_row_syncs() {
         let fixture = Fixture::new();
         fixture.write(".claude/agents/a.md", "host");
-        let file = fixture.row(".claude/agents", "config/agents", true);
-        fixture.run(&file);
-        let mut storage = fixture.storage(&file);
-        storage.files.clear();
-        storage.turned_off = vec![crate::lang::TurnedOff {
-            source: file.source.clone(),
-            target: file.target.clone(),
-            relative: file.relative.clone(),
-            turn_on: None,
-        }];
-        let run = fixture.home.join(".strands/box/r/r");
-        let copied = copy_files(&storage, &run, &fixture.home, &fixture.home).expect("the copies");
-        assert_eq!(
-            copied.not_copied,
-            [(
-                "~/.claude/agents".to_string(),
-                "this profile no longer copies it, and the copy an earlier run made stays in \
-                 the box: delete ~/.strands/box/storage/p/default/config/agents to take it out"
-                    .to_string()
+        fixture.write(".claude/agents/b.md", "host");
+        fixture.write(".claude/CLAUDE.md", "host");
+        // A run copies the row, and then the row is off and no row syncs.
+        let left = |source: &str, target: &str| {
+            let file = fixture.row(source, target, true);
+            fixture.run(&file);
+            let mut storage = fixture.storage(&file);
+            storage.files.clear();
+            storage.turned_off = vec![crate::lang::TurnedOff {
+                source: file.source.clone(),
+                target: file.target.clone(),
+                relative: file.relative.clone(),
+                turn_on: None,
+            }];
+            storage
+        };
+        let named = |storage: &Storage| {
+            let run = fixture.home.join(".strands/box/r/r");
+            copy_files(storage, &run, &fixture.home, &fixture.home)
+                .expect("the copies")
+                .not_copied
+        };
+        let line = |source: &str, target: &str| {
+            vec![(
+                format!("~/{source}"),
+                format!(
+                    "this profile no longer copies it, and the copy an earlier run made stays \
+                     in the box: delete ~/.strands/box/storage/p/default/{target} to take it out"
+                ),
             )]
+        };
+        let folder = left(".claude/agents", "config/agents");
+        assert_eq!(named(&folder), line(".claude/agents", "config/agents"));
+        std::fs::remove_file(fixture.root.join("config/agents/a.md")).expect("delete one");
+        assert_eq!(
+            named(&folder),
+            line(".claude/agents", "config/agents"),
+            "one copied file is still there"
+        );
+        std::fs::remove_file(fixture.root.join("config/agents/b.md")).expect("delete the other");
+        assert!(named(&folder).is_empty(), "no copied file is left");
+        let file = left(".claude/CLAUDE.md", "config/CLAUDE.md");
+        assert_eq!(
+            named(&file),
+            line(".claude/CLAUDE.md", "config/CLAUDE.md"),
+            "a row that copies one file"
         );
     }
 
