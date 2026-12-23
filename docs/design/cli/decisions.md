@@ -431,7 +431,8 @@ profile file declares `[profile] name`, which selects its storage and box IDs as
 `box` refuses a name that a profile in `~/.strands/box/profiles/` has, and a name that another file owns.
 It records the owning file in `~/.strands/box/storage/<name>/.profile-source`, outside every directory a
 run can write. `box` also refuses a profile file, or a policy file, in the project, outside its
-`.box` folder, because the agent can write the project.
+`.box` folder, because the agent can write the project. It refuses one in `storage/` or `r/` of each
+box home for the same reason: agents and tools write there.
 Later runs trust the file, so it gets the protections of the box home: `box` refuses a write grant
 that reaches the file or a policy file, a file with a second hard link, another owner, or group or
 other write, and a project that holds a recorded profile file outside its own `.box`. The compiled

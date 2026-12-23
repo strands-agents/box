@@ -2449,6 +2449,62 @@ fn a_profile_file_in_the_project_is_refused_unless_it_is_in_the_projects_box_fol
         .expect("the agent cannot reach the project's .box folder");
 }
 
+/// **A profile file and its policy files stay out of each box home's storage and run folders**,
+/// where agents and tools write.
+#[test]
+fn a_profile_file_or_its_policy_in_the_storage_or_runs_of_a_box_home_is_refused() {
+    let host = FakeHost::new();
+    std::fs::create_dir(host.home().join("bx")).expect("a box home");
+    std::os::unix::fs::symlink("bx", host.home().join("moved")).expect("a link to the box home");
+    let launcher = host.launcher().box_home(host.home().join("moved"));
+    let refused = |file: &Path, place: &Path, folder: &Path| {
+        let error = launcher
+            .preview(&argument(file), &host.project())
+            .expect_err("agents and tools write that folder");
+        let real = |path: &Path| std::fs::canonicalize(path).expect("a real path");
+        assert!(
+            matches!(
+                &error,
+                Error::ProfileInBoxStorage { path, folder: found }
+                    if *path == real(place) && *found == real(folder)
+            ),
+            "{}: {error}",
+            file.display()
+        );
+    };
+    for home in ["bx", ".strands/box"] {
+        for (folder, inner) in [
+            ("storage", "claude/default/agent/setup"),
+            ("r", "b-0123456789/tool-tmp/notes"),
+        ] {
+            let folder = Path::new(home).join(folder);
+            let inside = folder.join(inner);
+            let folder = host.home().join(folder);
+            let file = profile_file(&host, &inside.display().to_string(), Some("weather"));
+            refused(&file, &file, &folder);
+
+            let links = host.home().join("links");
+            std::fs::create_dir_all(&links).expect("a folder for a link");
+            let link = links.join("profile.toml");
+            std::os::unix::fs::symlink(&file, &link).expect("a link to the profile file");
+            refused(&link, &file, &folder);
+            std::fs::remove_file(&link).expect("the link goes");
+
+            std::fs::write(host.home().join(&inside).join("policy.dw"), "").expect("a policy file");
+            let above = profile_file(&host, "", Some("weather"));
+            let text = std::fs::read_to_string(&above).expect("a profile file");
+            let policy = inside.join("policy.dw");
+            std::fs::write(&above, format!("policies = [{policy:?}]\n{text}"))
+                .expect("a profile file above its policy");
+            refused(&above, &host.home().join(policy), &folder);
+        }
+    }
+    let beside = profile_file(&host, "bx/storage-notes", Some("weather"));
+    launcher
+        .preview(&argument(&beside), &host.project())
+        .expect("another folder of the box home is allowed");
+}
+
 /// **A write grant may not reach a profile file or its policy files**, wherever the file lives,
 /// because a later run trusts them.
 #[test]
