@@ -1239,6 +1239,11 @@ fn generate_schema_sends_a_host_box_internal_key_past_a_proxy() {
         seen.is_empty(),
         "the proxy got a request: {seen:?}\n{stderr}"
     );
+    // Plain HTTP to `host.box.internal` is allowed, so a failed connection gets no HTTPS hint.
+    assert!(
+        !stderr.contains("reached over HTTPS on every port"),
+        "{stderr}"
+    );
 }
 
 /// **A `host.box.internal` server with no key keeps the proxy from the environment**: the proxy
