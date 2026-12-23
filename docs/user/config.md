@@ -1792,7 +1792,9 @@ See [a tool call](telemetry.md#a-tool-call).
 
 Every target receives the agent's log records and metrics. `include = ["deny"]` delivers the
 refusals, the agent's log records, and the agent's metrics. `accepts` is the exception: an endpoint
-that takes only `traces`, such as a `langfuse` target, is sent no log or metric batch.
+that takes only `traces`, such as a `langfuse` target, is sent no log or metric batch. At startup,
+`strands-box: note[B0218]` names each endpoint that receives the agent's spans, log records, or
+metrics, and which of them it receives.
 
 `logs` also selects the box's unmatched MCP routing diagnostics. A target with an explicit
 `include` list receives these diagnostics only when the list names `logs`.

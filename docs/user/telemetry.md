@@ -92,6 +92,8 @@ and MCP routing diagnostics.
 `include` keeps them out. The word `logs` selects Box's MCP routing diagnostics; the workload's own
 logs arrive even without it. The word `metrics` is optional. The file `include = ["deny"]` writes
 therefore holds the denials, plus whatever log records and metrics the workload itself exported.
+At startup, Box prints one line on stderr for each endpoint target that receives the workload's
+spans, log records, or metrics, naming which of them it receives and where they go.
 
 `trace` names two things at once. A target that omits `trace` receives no control-plane record, so this
 box's `box_started`, `policy_installed`, and `box_stopped` records are absent from it.
