@@ -11,14 +11,14 @@ uv already git-ignores.
 
 ## Limitations
 
-### A `.venv` made in the box runs a Python from the project
+### A `.venv` the box wrote runs its code outside the box
 
-When uv downloads a Python in the box and makes a `.venv` with it, `.venv/bin/python` is a link to
-that Python in the project's `.cache/uv`. `uv` on your machine uses the same `.venv`, so `uv run`,
-`uv sync`, and an editor that uses `.venv` start that Python outside the box, and the agent can
-write both folders
+`uv` on your machine uses the `.venv` in your project, so `uv run`, `uv sync`, and an editor that
+uses `.venv` run what is in it outside the box, and the agent can write it
 ([The agent can plant code that runs outside the box later](../../../docs/cli/limitations.md#the-agent-can-plant-code-that-runs-outside-the-box-later)).
-If you don't trust the run, delete both before you run `uv` outside the box:
+When uv downloads a Python in the box and makes the `.venv` with it, `.venv/bin/python` is also a
+link to that Python in the project's `.cache/uv`, which the agent can write too. If you don't trust
+the run, delete both before you run `uv` outside the box:
 
 ```sh
 rm -rf .venv .cache/uv
