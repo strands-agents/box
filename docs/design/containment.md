@@ -566,10 +566,12 @@ header of type `ET_DYN`, and macOS requires a 64-bit Mach-O header of type `MH_D
 file or alone. Box refuses startup for any other file that a library list, a search path, or a Linux
 program's interpreter entry resolves to, including a file that a Read grant reaches. The search
 follows the platform loader in what it passes over: a Linux search skips an ELF of another word
-size or byte order, and a macOS run-path search skips a file that is not a dynamic library. The
-executable itself is exempt, so a script or a static binary still starts. The check reads the
-file's header after the read checks above pass. It does not validate the remaining contents, and
-it accepts a library for another processor architecture.
+size, and a macOS run-path search skips a file that is not a dynamic library. To do so, the search
+reads the header of each candidate before the floor and denial checks run; it learns only whether
+the candidate is such a file, which decides the candidate it names. The executable itself is
+exempt, so a script or a static binary still starts. The refusal reads the header of the file it
+has opened for the grant, after the read checks above pass. It does not validate the remaining
+contents, and it accepts a library for another processor architecture.
 
 A dependency reached through a symbolic link must resolve inside the canonical directory that
 holds the link. A link can leave that directory only for a system library directory or a file that

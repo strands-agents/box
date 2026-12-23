@@ -2132,18 +2132,18 @@ fn resolve_needed(name: &str, search: Option<&LibrarySearch>) -> Option<PathBuf>
         .find(|candidate| candidate.is_file() && !is_foreign_elf(candidate))
 }
 
-/// Whether `candidate` is an ELF of another word size or byte order, which the loader passes over.
+/// Whether `candidate` is an ELF of another word size, which the loader passes over.
 fn is_foreign_elf(candidate: &Path) -> bool {
     use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 
-    let mut ident = [0u8; 6];
+    let mut ident = [0u8; 5];
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(candidate)
         .is_ok_and(|file| file.read_exact_at(&mut ident, 0).is_ok())
         && &ident[..4] == b"\x7fELF"
-        && (ident[4] != 2 || ident[5] != 1)
+        && ident[4] != 2
 }
 
 /// Whether `resolved` is one of the directories the loader maps code from.
