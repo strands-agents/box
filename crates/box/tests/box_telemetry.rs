@@ -1670,6 +1670,16 @@ fn a_file_target_that_names_a_link_refuses_the_run() {
     );
 }
 
+/// The whole `B0219` line for `file` in the agent's write grant `grant`, a resolved path.
+fn writable_target_warning(grant: &std::path::Path, file: &str) -> String {
+    format!(
+        "strands-box: warning[B0219]: [telemetry.decisions] {} lies inside the [agent] write grant \
+         {}; name a destination outside every write grant",
+        grant.join(file).display(),
+        grant.display()
+    )
+}
+
 /// **A file target inside a write grant starts with a `B0219` warning.**
 #[test]
 fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
@@ -1683,12 +1693,14 @@ fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
     .agent_list("write", &["{workspace}/shared"]);
     std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
 
-    let (_configured, output) = request.attempt();
+    let (configured, output) = request.attempt();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let line =
+        writable_target_warning(&configured.workspace().join("shared"), "logs/records.jsonl");
     assert!(
-        stderr.contains("warning[B0219]: [telemetry.decisions]"),
-        "a destination the agent can write must be warned: {stderr}"
+        stderr.lines().any(|found| found == line),
+        "{line:?}: {stderr}"
     );
     if fixture::namespace_launcher_is_usable() {
         assert!(output.status.success(), "the run must start: {stderr}");
@@ -1865,13 +1877,14 @@ fn a_grant_on_the_folder_of_a_new_file_target_starts() {
     .agent_list("read", &["{workspace}/logs"])
     .agent_list("write", &["{workspace}/logs"]);
 
-    let (_configured, output) = request.attempt();
+    let (configured, output) = request.attempt();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the run must start: {stderr}");
+    let line = writable_target_warning(&configured.workspace().join("logs"), "records.jsonl");
     assert!(
-        stderr.contains("warning[B0219]: [telemetry.decisions]"),
-        "a destination the agent can write must be warned: {stderr}"
+        stderr.lines().any(|found| found == line),
+        "{line:?}: {stderr}"
     );
 }
 

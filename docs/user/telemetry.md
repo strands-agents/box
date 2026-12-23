@@ -87,6 +87,10 @@ entry on the file alone does not change this. If you made the special file, move
 the start waits until a program reads from it. When the run ends, Box reports each export to a FIFO as
 failed, although the program can have received the records.
 
+Box compares `filesystem` entries only. Policy decides a Shell or Python request, so add `forbid`
+rules on `fs:write`, `fs:delete`, and `fs:move` for the destination, and for each folder and symbolic
+link on its path.
+
 Declare one target per file. Two boxes that append to one file can tear a line.
 
 ## `include`
