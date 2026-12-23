@@ -2601,9 +2601,9 @@ mod tests {
         ResponseRedactor::finds_in_header_name(std::slice::from_ref(scrubber), name)
     }
 
-    /// A header name is checked for the tokens Box keeps when the headers arrive: the held one,
-    /// one read after the scrubber was made, an earlier one within its grace, and not an earlier
-    /// one past it.
+    /// A header name is checked for the tokens the scrubber was made with, as its header values
+    /// are, and for the tokens Box keeps when the headers arrive: one read after the scrubber
+    /// was made. A scrubber made after an earlier token's grace is not checked for that token.
     #[test]
     fn a_header_name_is_checked_for_the_tokens_kept_when_the_headers_arrive() {
         let clock = crate::rotating::tests::ManualClock::install();
@@ -2624,9 +2624,15 @@ mod tests {
         clock.set(129);
         assert!(name_is_refused(&scrubber, "x-first-token"));
         clock.set(130);
-        assert!(!name_is_refused(&scrubber, "x-first-token"));
         assert!(name_is_refused(&scrubber, "x-second-token"));
-        // A scrubber made now looks for the same tokens.
+        // The scrubber was made with the first token, and still replaces it in a header value.
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+        assert_eq!(
+            ResponseRedactor::redact_header_all(std::slice::from_ref(&scrubber), "first-token")
+                .as_deref(),
+            Some("[REDACTED]")
+        );
+        // A scrubber made now is not checked for the first token.
         let later = vault.response_redactor(request.destination).unwrap();
         assert!(!name_is_refused(&later, "x-first-token"));
         assert!(name_is_refused(&later, "x-second-token"));
@@ -2677,9 +2683,49 @@ mod tests {
         assert!(name_is_refused(&scrubber, &first_base64));
         assert!(!name_is_refused(&scrubber, "x-first-pass-012"));
 
+        // A scrubber made after the first pair's grace is not checked for it.
         clock.set(130);
-        assert!(!name_is_refused(&scrubber, &first_base64));
-        assert!(name_is_refused(&scrubber, "x-second-key-0123"));
+        let later = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        assert!(!name_is_refused(&later, &first_base64));
+        assert!(name_is_refused(&later, "x-second-key-0123"));
+        assert!(name_is_refused(&scrubber, &first_base64));
+    }
+
+    /// A header name is checked for a fixed credential and for a kept token together, whichever
+    /// scrubber comes first, and when one scrubber scans after the other's forms.
+    #[test]
+    fn a_header_name_is_checked_for_a_fixed_credential_beside_a_kept_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-names-beside", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let inject = InjectMode::header("Bearer {}", None).unwrap();
+        let fixed = || {
+            let secret = Secret::new(
+                zeroize::Zeroizing::new("fake-fixed-value".to_owned()),
+                "test://fixed",
+            )
+            .unwrap();
+            ResponseRedactor::new(&secret, &inject)
+        };
+        let rotating = || vault.response_redactor(request.destination).unwrap();
+        let lists = [
+            vec![fixed(), rotating()],
+            vec![rotating(), fixed()],
+            vec![fixed().followed_by(rotating())],
+        ];
+        rotate(&vault, &clock, request);
+        for list in &lists {
+            for name in ["x-fake-fixed-value", "x-first-token", "x-second-token"] {
+                assert!(ResponseRedactor::finds_in_header_name(list, name), "{name}");
+            }
+            assert!(!ResponseRedactor::finds_in_header_name(
+                list,
+                "x-request-id"
+            ));
+        }
     }
 
     /// On a `query_param` token route a header name is checked for each encoded spelling of

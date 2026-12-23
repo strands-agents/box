@@ -567,20 +567,16 @@ impl ResponseRedactor {
             .collect()
     }
 
-    /// Whether this scrubber's forms belong to a rotating token, whose header-name forms are
-    /// read from the token when the headers arrive.
-    fn follows_a_token(&self) -> bool {
-        self.rotation.is_some() || self.token.is_some()
-    }
-
     /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
     /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
     /// password of a `basic_auth` pair whose user name is not empty. Every spelling of a
     /// `query_param` credential that the values and the body are scanned for counts. A rotating
-    /// token counts as it is kept when this is called, not as it was when the scrubber was made.
+    /// token adds the tokens it keeps when this is called to those the scrubber was made with,
+    /// which the header values are replaced for.
     pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
         // A header is checked before the first body chunk, so the tokens a rotating token keeps
-        // are listed here rather than by `follow_rotation`.
+        // are listed here rather than by `follow_rotation`. They are added to the scrubber's own
+        // forms, so a name is never checked for fewer tokens than a header value is.
         let followed: Vec<Zeroizing<String>> = redactors
             .iter()
             .flat_map(Self::followed_name_forms)
@@ -590,7 +586,7 @@ impl ResponseRedactor {
         // that scans several forms together keeps them apart from its own, which is then empty.
         let fixed_forms = redactors.iter().flat_map(|redactor| {
             std::iter::successors(Some(redactor), |node| node.next.as_deref())
-                .filter(|node| node.in_names && !node.follows_a_token())
+                .filter(|node| node.in_names)
                 .flat_map(|node| {
                     let joint = node.joint.as_deref().map(|joint| joint.forms.as_slice());
                     let single = joint.is_none().then(|| node.secret.as_str());
@@ -1511,6 +1507,8 @@ mod tests {
                 &bearer(),
             ))),
             joint: None,
+            rotation: None,
+            token: None,
         };
         // The same holds for an empty form among those a scrubber scans together.
         let spelling = |text: &str| Spelling {

@@ -1163,7 +1163,7 @@ mod tests {
         }
 
         /// An optional bearer token route to `api.example.com` whose stand-in daemon gives
-        /// `first` for three seconds and then `second`, with its vault and the placeholder.
+        /// `first` for five seconds and then `second`, with its vault and the placeholder.
         fn token_route_set(first: &str, second: &str) -> (CapabilitySet, Arc<Vault>, String) {
             use std::io::{BufRead, BufReader, Write};
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -1189,7 +1189,7 @@ mod tests {
                             .duration_since(SystemTime::UNIX_EPOCH)
                             .unwrap();
                         let utc = rcgen::date_time_ymd(1970, 1, 1)
-                            + Duration::from_secs(since_epoch.as_secs() + 3);
+                            + Duration::from_secs(since_epoch.as_secs() + 5);
                         format!(
                             "{}T{:02}:{:02}:{:02}Z",
                             utc.date(),
@@ -1287,7 +1287,7 @@ mod tests {
             // This request is sent while the first token is the only one Box holds.
             let sent_before = overlapping_response(&set, &target);
 
-            // The first token expires within three seconds, and a request then reads the second.
+            // The first token expires within five seconds, and a request then reads the second.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while attached_token(&store, &placeholder).as_deref() != Some(second) {
                 assert!(

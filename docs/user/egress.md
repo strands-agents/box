@@ -148,11 +148,12 @@ forms:
 | Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
 | Any other | The credential as stored. |
 
-For a credsd token route with an expiry, names are checked for the token the request carried and
-for each token Box keeps when the response headers arrive, in the forms the table gives for the
-route. That includes a token Box read after the request was sent and each
-[earlier token](#credential-sources) within its 30 seconds. An earlier token past its 30 seconds
-is not checked for, unless the request carried it.
+For a credsd token route with an expiry, names are checked for the tokens the header values of
+that response are replaced for: the token the request carried and each
+[earlier token](#credential-sources) Box kept when the request was sent. Names are also checked
+for each token Box keeps when the response headers arrive, which adds a token Box read after the
+request was sent. Each is checked in the forms the table gives for the route. An earlier token
+whose 30 seconds ended before the request was sent is not checked for.
 
 Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
 or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
