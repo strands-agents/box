@@ -278,6 +278,13 @@ agent in that box could have changed what `release` is about to run with its own
 first, such as with `git diff`, then run the same command at a terminal and pick **Run**. `box`
 remembers your answer for this profile, and asks again when the file changes, whoever changed it.
 
+If that `claude` box is still running, the question also names it, because its agent can change the
+file again after you read it:
+
+```text
+Still running: b-5b8e3d70c92f14ab. A running box can change a file after you check it, so stop it first.
+```
+
 The question covers the programs that the run starts, the files that their arguments name, also
 after `--`, imported hook scripts, the MCP settings files it reads, and the profile file with its
 rule files. `box` can't tell a script from data, so it asks about both. The profile of the earlier

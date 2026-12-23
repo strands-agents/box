@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use super::{Launcher, PROFILE_RECORD, Preparation, profile_of, replace};
+use super::{Hold, Instance, Launcher, PROFILE_RECORD, Preparation, hold, profile_of, replace};
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, open_regular};
 use crate::host::{box_home_base, resolved, tilde};
@@ -16,6 +16,8 @@ use crate::shared::{Grants, SharedFiles, Used, places};
 /// where no box can write.
 const ANSWERS: &str = ".shared-files.json";
 
+pub(super) const STILL_RUNNING: &str = "Still running:";
+
 /// What the earlier boxes could write, and what the operator answered.
 #[derive(Debug)]
 pub(crate) struct Shared {
@@ -23,8 +25,11 @@ pub(crate) struct Shared {
     /// What follows `--` on `box run`.
     pub(super) arguments: Vec<String>,
     home: PathBuf,
-    /// The run folder of each box, with what one of its processes could write.
-    boxes: Vec<(PathBuf, Grants)>,
+    runs: PathBuf,
+    /// The box ID of this run, whose folder this process has locked.
+    current: String,
+    /// The box ID of each box, with what one of its processes could write.
+    boxes: Vec<(String, Grants)>,
     /// The SHA-256 that the operator answered yes to, by real path.
     answers: BTreeMap<String, String>,
 }
@@ -35,6 +40,7 @@ impl Shared {
         let mut seen = BTreeSet::new();
         let mut answers = self.answers.clone();
         let mut text = Vec::new();
+        let mut running = BTreeSet::new();
         for used in used {
             if used.text.is_none() && !used.file.is_file() {
                 continue;
@@ -42,22 +48,28 @@ impl Shared {
             let places = places(&used.file);
             let boxes = self.boxes.iter();
             let boxes = boxes.filter(|(_, grants)| grants.cover(&places));
-            let mut profiles = boxes
-                .map(|(run, _)| {
-                    let record = std::fs::read_to_string(run.join(PROFILE_RECORD)).ok()?;
-                    profile_of(&record).map(str::to_string)
+            let writers: Vec<_> = boxes
+                .map(|(id, _)| {
+                    let record = self.runs.join(id).join(PROFILE_RECORD);
+                    let record = std::fs::read_to_string(record).unwrap_or_default();
+                    (id, profile_of(&record).map(str::to_string))
                 })
-                .filter(|name| !used.own || name.as_ref() != Some(&self.profile))
-                .peekable();
-            if profiles.peek().is_none() || !seen.insert(places[0].clone()) {
+                .filter(|(_, name)| !used.own || name.as_ref() != Some(&self.profile))
+                .collect();
+            if writers.is_empty() || !seen.insert(places[0].clone()) {
                 continue;
             }
             let sha256 = sha256(&places[0], used.text)?;
             if answers.insert(places[0].display().to_string(), sha256.clone()) == Some(sha256) {
                 continue;
             }
-            let profiles: BTreeSet<String> =
-                profiles.flatten().map(|name| format!("`{name}`")).collect();
+            for (id, _) in &writers {
+                if **id != self.current && matches!(hold(&self.runs, id)?, Hold::Running) {
+                    running.insert(id.as_str());
+                }
+            }
+            let names = writers.into_iter().filter_map(|(_, name)| name);
+            let profiles: BTreeSet<String> = names.map(|name| format!("`{name}`")).collect();
             let of = if profiles.is_empty() { "" } else { " of " };
             text.push(format!(
                 "a box{of}{} could write {:?}, which `{}` uses",
@@ -68,6 +80,13 @@ impl Shared {
         }
         if text.is_empty() {
             return Ok(());
+        }
+        if !running.is_empty() {
+            text.push(format!(
+                "{STILL_RUNNING} {}. A running box can change a file after you check it, so stop it \
+                 first.",
+                Vec::from_iter(running).join(", ")
+            ));
         }
         Err(Error::SharedFiles(SharedFiles {
             profile: self.profile.clone(),
@@ -91,8 +110,8 @@ fn sha256(path: &Path, read: Option<&str>) -> Result<String, Error> {
 }
 
 impl Launcher {
-    /// What each box with a `box.toml` could write, for a run of the profile `name`.
-    pub(super) fn shared(&self, name: &str) -> Result<Shared, Error> {
+    /// What each box with a `box.toml` could write, for a run of the profile `name` in `instance`.
+    pub(super) fn shared(&self, name: &str, instance: &Instance) -> Result<Shared, Error> {
         let known = RefCell::new(HashMap::new());
         let real = |path: &PathBuf| {
             let mut known = known.borrow_mut();
@@ -100,25 +119,27 @@ impl Launcher {
             real.clone()
         };
         let mut boxes = Vec::new();
-        for run in self.runs()? {
-            let run = self.runs_root().join(run);
-            let config = run.join("box.toml");
+        for id in self.runs()? {
+            let config = self.runs_root().join(&id).join("box.toml");
             match std::fs::read_to_string(&config) {
                 Ok(text) => boxes.extend(
                     Grants::of(&text, &self.host.home, real)
                         .into_iter()
-                        .map(|grants| (run.clone(), grants)),
+                        .map(|grants| (id.clone(), grants)),
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(source) => return Err(io_error("read", &config, source)),
             }
         }
+        let arguments = self.agent_arguments.iter();
         // an absent or unreadable record holds no answer
         let answers = std::fs::read_to_string(self.storage_folder(name).join(ANSWERS)).ok();
         Ok(Shared {
             profile: name.to_string(),
-            arguments: self.agent_arguments.clone(),
+            arguments: arguments.map(|it| it.to_string_lossy().into()).collect(),
             home: self.host.home.clone(),
+            runs: self.runs_root(),
+            current: instance.name.clone(),
             boxes,
             answers: answers
                 .and_then(|text| serde_json::from_str(&text).ok())

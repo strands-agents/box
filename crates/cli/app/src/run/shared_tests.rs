@@ -105,6 +105,53 @@ fn a_no_starts_nothing_and_is_not_kept() {
     assert!(!storage.exists());
 }
 
+/// The operator's check of a file says little while its writer can change it again.
+#[test]
+fn a_question_says_when_a_box_that_could_write_the_file_still_runs() {
+    let host = FakeHost::new();
+    let file = shared_script(&host);
+    let running = |questions: Vec<String>| {
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        let line = questions[0]
+            .lines()
+            .find(|it| it.starts_with(STILL_RUNNING));
+        line.map(str::to_string)
+    };
+    let start = |name| {
+        host.launcher()
+            .prepare(name, &host.project(), None)
+            .expect("a box")
+    };
+    profile(&host, "reader", "[project]\naccess = \"read\"");
+    let _reader = start("reader");
+    let claude = start("claude");
+    let line = running(asked(&host, "release")).expect("claude still runs");
+    let only_claude = format!("{STILL_RUNNING} {}. ", claude.name());
+    assert!(line.starts_with(&only_claude), "{line}");
+
+    drop(claude);
+    script(&file, "echo v2");
+    assert_eq!(running(asked(&host, "release")), None);
+}
+
+/// This process holds the folder of the box that it runs again.
+#[test]
+fn a_box_that_runs_again_does_not_count_as_running() {
+    let host = FakeHost::new();
+    let file = host.project().join("publish.sh");
+    script(&file, "echo v1");
+    profile(&host, "release", WRITES_PROJECT);
+    let first = host.launcher().prepare("release", &host.project(), None);
+    let id = first.expect("a box").name().to_string();
+    profile(&host, "release", &publish(&file));
+    let again = host
+        .launcher()
+        .prepare("release", &host.project(), Some(&id));
+    let question = again.expect_err("a question").to_string();
+    assert!(question.contains("publish.sh"), "{question}");
+    assert!(!question.contains(STILL_RUNNING), "{question}");
+}
+
 /// A file that changes while the question waits is not the file that the operator answered for.
 #[test]
 fn a_script_that_changes_during_the_question_asks_again() {
@@ -238,7 +285,8 @@ fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
         .expect("a profile");
     std::fs::remove_file(&file).expect("the profile file");
     write(&rules, "// new");
-    let shared = launcher.shared("byfile").expect("the records");
+    let instance = preview_instance(&launcher.host.box_home);
+    let shared = launcher.shared("byfile", &instance).expect("the records");
     let compiled = compile_run(
         Loaded {
             profile: &parsed.profile,
@@ -249,7 +297,7 @@ fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
         },
         &launcher.host,
         &project,
-        &preview_instance(&launcher.host.box_home),
+        &instance,
         &[],
         &process_env,
         RunSettings {

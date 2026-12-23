@@ -52,6 +52,8 @@ mod startup;
 mod terminal;
 mod view;
 
+#[cfg(test)]
+use shared::STILL_RUNNING;
 pub(crate) use shared::Shared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,13 +525,15 @@ pub struct Launcher {
     banner: Option<bool>,
     terminal: bool,
     /// What follows `--` on `box run`, which the agent gets after its own arguments.
-    agent_arguments: Vec<String>,
+    agent_arguments: Vec<OsString>,
 }
 
 /// One compiled run, ready to hand to the engine.
 #[derive(Debug, Clone)]
 pub struct Launch {
     name: String,
+    /// What the agent gets after its own arguments.
+    arguments: Vec<OsString>,
     home: PathBuf,
     /// The box home, when `BOX_HOME` moves it from `~/.strands/box`.
     box_home: Option<PathBuf>,
@@ -656,10 +660,9 @@ impl Launcher {
         }
     }
 
-    /// Compare the files that `arguments`, those after `--`, name with what an earlier box could write.
+    /// Give the agent `arguments`, those after `--`, once the files that they name are checked.
     pub fn agent_arguments(mut self, arguments: &[OsString]) -> Self {
-        let text = |argument: &OsString| argument.to_string_lossy().into_owned();
-        self.agent_arguments = arguments.iter().map(text).collect();
+        self.agent_arguments = arguments.to_vec();
         self
     }
 
@@ -1223,7 +1226,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
-                    shared: Some(&self.shared(name)?),
+                    shared: Some(&self.shared(name, &instance)?),
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1325,6 +1328,7 @@ impl Launcher {
             let project = project_notice(name, resolved.project, &tilde(home, &profile.path));
             Ok(Launch {
                 name: instance.name.clone(),
+                arguments: launcher.agent_arguments,
                 home: home.clone(),
                 box_home: (self.host.box_home != default_box_home(&self.host.home))
                     .then(|| self.host.box_home.clone()),
@@ -2660,20 +2664,14 @@ impl Launch {
         }
     }
 
-    /// Run the engine, which appends `args` to the agent's command.
-    pub fn run(self, args: &[OsString]) -> Result<ExitCode, Error> {
-        self.run_inner(args, None)
+    /// Run the engine.
+    pub fn run(self) -> Result<ExitCode, Error> {
+        self.run_inner(None)
     }
 
     /// Run the engine and finish telemetry with the box's instance lock retained.
-    pub fn run_with_telemetry(
-        self,
-        args: &[OsString],
-        telemetry: Option<Session>,
-    ) -> Result<ExitCode, Error> {
-        self.run_observed(telemetry, |launch, events| {
-            launch.run_inner(args, Some(events))
-        })
+    pub fn run_with_telemetry(self, telemetry: Option<Session>) -> Result<ExitCode, Error> {
+        self.run_observed(telemetry, |launch, events| launch.run_inner(Some(events)))
     }
 
     fn run_observed(
@@ -2703,20 +2701,16 @@ impl Launch {
         result
     }
 
-    fn run_inner(
-        &self,
-        args: &[OsString],
-        events: Option<strands_box::RunEventSender>,
-    ) -> Result<ExitCode, Error> {
+    fn run_inner(&self, events: Option<strands_box::RunEventSender>) -> Result<ExitCode, Error> {
         let result = if terminal::attached() {
             terminal::run(self, events, |options| {
-                strands_box::run(self.config.clone(), args.to_vec(), options)
+                strands_box::run(self.config.clone(), self.arguments.clone(), options)
             })
         } else {
             self.report();
             Ok(strands_box::run(
                 self.config.clone(),
-                args.to_vec(),
+                self.arguments.clone(),
                 strands_box::RunOptions {
                     events,
                     ..self.run_options()

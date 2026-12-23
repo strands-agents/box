@@ -931,7 +931,7 @@ fn run(
         create_from_starter,
         Session::delivering,
     )?;
-    launch.run_with_telemetry(args, session)
+    launch.run_with_telemetry(session)
 }
 
 fn capture_preparation(

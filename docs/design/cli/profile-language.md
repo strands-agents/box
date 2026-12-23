@@ -1682,7 +1682,9 @@ profile's box can write: the real path of each file, and the SHA-256 of its cont
 file it is the text that `box` parsed, and for each rule file the joined policy, so a box that runs
 meanwhile cannot change what the yes covers. After a yes, `box` prepares the run again and reads each
 file again, so a file that changed during the question asks again. A policy that `box` reloads during
-the run is not compared.
+the run is not compared. When another box that could write the file still holds the lock on its run
+folder, the question names it, because it can change the file after the answer. The box that this run
+uses again does not count. An earlier yes to the same contents asks nothing, also while such a box runs.
 
 ## Safety rules
 
