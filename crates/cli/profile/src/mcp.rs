@@ -1415,7 +1415,7 @@ pub(crate) fn detect(
         let settings: Vec<String> = import
             .value
             .as_object()
-            .map(|fields| held_settings(fields, &*sources, context.credentials))
+            .map(|fields| held_settings(fields, &*sources, context.credentials, true))
             .unwrap_or_default()
             .into_iter()
             .map(|(field, ..)| field)
@@ -2624,21 +2624,24 @@ fn bare_credential(value: &Value, sources: &impl Sources, credentials: &Credenti
     .is_some()
 }
 
-/// Each setting of the server `fields` that holds, as written, the operator's value of a variable
-/// that a secret source passes to its program, a prefix entry included, as `(the field, its place
-/// in a message, the variable, its source)`. A stdio server's `args` and `env` have checks of their
-/// own, and its other settings, such as `url` or `cwd`, are read here. The name of a field counts
-/// as a part of the field, and the place of a field whose name holds such a value is `field name`,
-/// so no place holds the value.
+/// Each setting of the server `fields` that holds the operator's value of a variable that a secret
+/// source passes to its program, a prefix entry included, in a form that `held_credential` reads,
+/// as `(the field, its place in a message, the variable, its source)`. A stdio server's `args` and
+/// `env` have checks of their own, which name an argument or a variable, so they are read here
+/// only with `every`, as the import does to find one of them that is no list or table of strings.
+/// Its other settings, such as `url` or `cwd`, are always read here. The name of a field counts as
+/// a part of the field, and the place of a field whose name holds such a value is `field name`, so
+/// no place holds the value.
 fn held_settings(
     fields: &Map<String, Value>,
     sources: &impl Sources,
     credentials: &Credentials,
+    every: bool,
 ) -> Vec<(String, String, String, String)> {
     let stdio = transport_of(fields) == Ok("stdio");
     fields
         .iter()
-        .filter(|(field, _)| !(stdio && matches!(field.as_str(), "args" | "env")))
+        .filter(|(field, _)| every || !(stdio && matches!(field.as_str(), "args" | "env")))
         .filter_map(|(field, value)| {
             let holds = |name: &str| {
                 held_credential(std::iter::once(("", name)), sources, credentials).is_some()
@@ -2664,20 +2667,24 @@ fn held_settings(
         .collect()
 }
 
-/// Why a remote server cannot come in, when one of its settings, as written, such as a header or
-/// its `url`, holds the operator's value of a variable that a secret source passes to its
+/// Why a server cannot come in, when one of its settings, such as a header, its `url`, or a stdio
+/// server's `cwd`, holds the operator's value of a variable that a secret source passes to its
 /// program. The reason names the setting, and never its value.
 fn holds_setting(
     fields: &Map<String, Value>,
     sources: &impl Sources,
     credentials: &Credentials,
 ) -> Option<String> {
-    let (_, place, variable, source) = held_settings(fields, sources, credentials)
+    let (_, place, variable, source) = held_settings(fields, sources, credentials, false)
         .into_iter()
         .next()?;
+    let end = if transport_of(fields) == Ok("stdio") {
+        "no server in the box gets its value"
+    } else {
+        "the box sends its value to no host"
+    };
     Some(format!(
-        "its {place} holds the value of {variable}, which {source}, so the box sends its value \
-         to no host"
+        "its {place} holds the value of {variable}, which {source}, so {end}"
     ))
 }
 
@@ -2742,6 +2749,16 @@ fn stdio(
         }
     });
     let mut names = read.borrow().clone();
+    // Before `local_env`, whose reasons print a name or a value of `env`.
+    if let Some(Value::Object(written)) = fields.get("env") {
+        let written = written
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
+            .collect();
+        if let Some(reason) = holds_credential(&written, &*sources, context.credentials) {
+            return Err(reason);
+        }
+    }
     let LocalEnv {
         env,
         dropped,
@@ -6971,18 +6988,31 @@ mod tests {
         });
         let mut mcp = toml::Table::new();
         let servers = host.detect(&[claude_row], &mut mcp);
-        let held = |place: &str, variable: &str| {
+        // A server with a `command` and a `url` is of neither transport, so its reason is the one
+        // of a remote server.
+        let held = |place: &str, variable: &str, end: &str| {
             format!(
                 "its {place} holds the value of {variable}, which {} passes to its program as a \
-                 credential, so the box sends its value to no host",
+                 credential, so {end}",
                 vault_source(variable)
             )
         };
         assert_eq!(
             reasons(&servers),
             vec![
-                ("cwd", held("cwd", "OP_SERVICE_ACCOUNT_TOKEN").as_str()),
-                ("url", held("url", "OP_SESSION_my").as_str()),
+                (
+                    "cwd",
+                    held(
+                        "cwd",
+                        "OP_SERVICE_ACCOUNT_TOKEN",
+                        "no server in the box gets its value"
+                    )
+                    .as_str()
+                ),
+                (
+                    "url",
+                    held("url", "OP_SESSION_my", "the box sends its value to no host").as_str()
+                ),
             ]
         );
         assert!(!format!("{servers:?}").contains("ops_real"));
@@ -6995,6 +7025,96 @@ mod tests {
         assert_eq!(
             imported["cwd"],
             serde_json::json!({"command": "tool", "args": ["--cwd"]})
+        );
+    }
+
+    /// A local server whose `args` or `env` is no list or table of strings, and holds the operator's
+    /// value of a vault credential at any depth, is left out, and the agent's copy keeps neither.
+    #[test]
+    fn a_local_server_with_a_vault_credential_in_args_or_env_of_another_shape_keeps_neither() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {
+                "args-nested": {"command": "tool", "args": ["--k", ["ops_real"]]},
+                "args-text": {"command": "tool", "args": "--token=ops_real"},
+                "env-nested": {"command": "tool", "args": ["--a"], "env": {"A": {"b": "ops_real"}}},
+                "env-list": {"command": "tool", "args": ["--b"], "env": ["ops_real"]},
+                "other": {"command": "tool", "args": ["--c", ["ops_other"]]}
+            }}"#,
+        );
+        assert_eq!(
+            skipped,
+            [
+                "args-nested",
+                "args-text",
+                "env-list",
+                "env-nested",
+                "other"
+            ],
+            "imported {imported:?}"
+        );
+        assert_eq!(
+            copy,
+            serde_json::json!({
+                "args-nested": {"command": "tool"},
+                "args-text": {"command": "tool"},
+                "env-nested": {"command": "tool", "args": ["--a"]},
+                "env-list": {"command": "tool", "args": ["--b"]},
+                "other": {"command": "tool", "args": ["--c", ["ops_other"]]}
+            })
+        );
+    }
+
+    /// A reason for a local server's `env` names no variable and prints no value that holds the
+    /// operator's value of a vault credential, also when another check of `env` would name it.
+    #[test]
+    fn a_reason_for_a_local_servers_env_prints_no_vault_credential() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops-real")];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "name": {"command": "tool", "args": ["--name"], "env": {"ops-real": "1"}},
+                "loads": {"command": "tool", "args": ["--loads"], "env": {"PYTHON_ops-real": "1"}},
+                "home": {"command": "tool", "args": ["--home"], "env": {"HOME": "ops-real"}},
+                "other": {"command": "tool", "args": ["--other"], "env": {"HOME": "ops-other"}}
+            }}"#,
+        );
+        let claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        let named = "the name of a variable in its env holds the value of \
+                     OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
+                     program as a credential, so no server in the box gets its value";
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "home",
+                    "its env HOME holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the plugin \
+                     @box/1password passes to its program as a credential, so no server in the \
+                     box gets its value"
+                ),
+                ("loads", named),
+                ("name", named),
+                (
+                    "other",
+                    "its HOME \"ops-other\" is not a full path, which the box refuses"
+                ),
+            ]
         );
     }
 
