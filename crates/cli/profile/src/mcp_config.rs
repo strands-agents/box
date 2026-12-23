@@ -702,8 +702,22 @@ command = "server"
         }
     }
 
+    /// An import with a server makes the folder of its target.
+    #[test]
+    fn an_import_with_a_server_makes_the_folder_of_its_target() {
+        for kind in [Format::Json, Format::Toml] {
+            let root = tempfile::tempdir().unwrap();
+            let config = config(root.path(), kind);
+            assert_eq!(
+                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                Import::Imported
+            );
+            assert!(config.target.path.is_file());
+        }
+    }
+
     /// An import that left a server out and has no server left writes nothing, and compares the
-    /// settings that an earlier run saved.
+    /// settings that an earlier run saved, or says why it cannot.
     #[test]
     fn an_import_that_left_a_server_out_compares_saved_targets() {
         for kind in [Format::Json, Format::Toml] {
@@ -754,6 +768,31 @@ command = "server"
                 );
                 assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), text);
             }
+            let broken = match kind {
+                Format::Json => "{ broken",
+                Format::Toml => "model = \n",
+            };
+            std::fs::write(&config.target.path, broken).unwrap();
+            let error = config.copy_if_absent(root.path(), root.path()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("the saved MCP section cannot be compared"),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config.target.path).unwrap(),
+                broken
+            );
+            std::fs::remove_file(&config.target.path).unwrap();
+            let outside = root.path().join("saved");
+            std::fs::write(&outside, "private").unwrap();
+            std::os::unix::fs::symlink(&outside, &config.target.path).unwrap();
+            assert_eq!(
+                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                Import::Skipped
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "private");
         }
     }
 

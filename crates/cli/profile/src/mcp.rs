@@ -1402,7 +1402,6 @@ pub(crate) fn detect(
     }
     for (name, mut import) in imports {
         let program = declared_stdio(&import, mcp);
-        let covered = program.is_some();
         let Some(copy) = agent_copy(&import, program, &*sources, context.credentials) else {
             // The saved copy of a target that lost a server is still compared.
             if let Some(config) = servers
@@ -1415,8 +1414,8 @@ pub(crate) fn detect(
             continue;
         };
         import.value = copy;
-        if !covered
-            && declared.contains(&name)
+        // A copy that a declaration covers has lost its environment fields.
+        if declared.contains(&name)
             && carries_env(&import)
             && let Some(skip) = servers.skipped.iter_mut().find(|skip| skip.name == name)
         {
@@ -6998,7 +6997,7 @@ mod tests {
 
     /// A target whose only server stays out of the agent's copy still has its saved settings
     /// compared, so the run reports a server that an earlier run saved there. A target that has no
-    /// server for another reason is left alone.
+    /// server for another reason is left alone, also beside one that lost a server.
     #[test]
     fn a_saved_copy_of_a_server_that_the_import_leaves_out_is_reported() {
         let mut host = Host::new();
@@ -7040,6 +7039,68 @@ mod tests {
                 saved
             );
         }
+        let other = Target {
+            path: base.join("storage/other.json"),
+            ..target.clone()
+        };
+        std::fs::write(&other.path, saved).expect("a saved copy");
+        let mut first = row(&host.file(".other.json", r#"{"s": {}}"#), &["s"]);
+        first.target = Some(other.clone());
+        let mut second = row(&host.file(".claude.json", saved), &["s"]);
+        second.target = Some(target.clone());
+        let servers = host.detect(&[first, second], &mut toml::Table::new());
+        let outcomes: Vec<_> = servers
+            .configs
+            .iter()
+            .map(|config| {
+                let outcome = config.copy_if_absent(&base, &base).expect("a comparison");
+                (config.target.path.clone(), outcome)
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (other.path, crate::mcp_config::Import::Empty),
+                (
+                    target.path,
+                    crate::mcp_config::Import::Different {
+                        missing: Vec::new(),
+                        changed: Vec::new(),
+                        extra: vec!["query".to_string()],
+                    }
+                ),
+            ]
+        );
+    }
+
+    /// A local server that names, in a `variable-names` field, a variable whose name holds the
+    /// operator's value of a vault credential is left out, and its reason prints no such name.
+    #[test]
+    fn a_variable_name_that_holds_a_vault_credential_is_not_passed() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("X_ops_real", "set"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let file = host.file(
+            ".agent.json",
+            r#"{"s": {"named": {"command": "tool", "env_vars": ["X_ops_real"]}}}"#,
+        );
+        let source = with_roles(row(&file, &["s"]), &[("env_vars", "variable-names")]);
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[source], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "named",
+                "its env_vars holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the plugin \
+                 @box/1password passes to its program as a credential, so no server in the box \
+                 gets its value"
+            )]
+        );
+        assert!(mcp.is_empty(), "{mcp:?}");
     }
 
     /// A setting that holds the operator's value of a vault credential once `${NAME:-default}` is
