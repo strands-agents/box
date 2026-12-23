@@ -68,7 +68,7 @@ impl Fixture {
                 policy: None,
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
-                program_search_directories: Vec::new(),
+                search_path: crate::record::config::filesystem::SearchPath::default(),
                 source_paths: &[],
             },
         )

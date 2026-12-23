@@ -17,6 +17,8 @@ pub struct ResponseRedactor {
     pending: Zeroizing<Vec<u8>>,
     /// Whether this form is scanned only in an error response, as [`Self::for_status`] decides.
     error_only: bool,
+    /// Whether a header name is searched for this form, as [`Self::finds_in_header_name`] decides.
+    in_names: bool,
     /// The scrubber for the credential's next wire form, fed this one's output.
     next: Option<Box<ResponseRedactor>>,
     /// Several forms scanned together instead of the single form above, which is then empty.
@@ -196,8 +198,10 @@ impl ResponseRedactor {
         if crate::legs::scans_forms_together(inject) {
             return Self::joint(crate::legs::spellings(inject, secret.as_str()));
         }
-        let forms = crate::legs::wire_forms(inject, secret.as_str());
-        Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form")
+        let nodes = crate::legs::wire_forms(inject, secret.as_str())
+            .into_iter()
+            .map(|form| Self::for_form(form.text, false, form.in_names, None));
+        Self::link(nodes.collect()).expect("a credential always has its literal form")
     }
 
     /// One scrubber that scans every one of `forms` together. None is empty: a credential is
@@ -209,6 +213,7 @@ impl ResponseRedactor {
             matched: 0,
             pending: Zeroizing::new(Vec::new()),
             error_only: false,
+            in_names: true,
             next: None,
             joint: Some(Box::new(JointScan::new(forms))),
         }
@@ -224,7 +229,7 @@ impl ResponseRedactor {
             .map(|form| (form, false))
             .chain(error_forms.into_iter().map(|form| (form, true)))
             .filter(|(form, _)| !form.is_empty())
-            .map(|(form, error_only)| Self::for_form(form, error_only, None));
+            .map(|(form, error_only)| Self::for_form(form, error_only, true, None));
         Self::link(tagged.collect())
     }
 
@@ -274,7 +279,12 @@ impl ResponseRedactor {
         })
     }
 
-    fn for_form(secret: Zeroizing<String>, error_only: bool, next: Option<Box<Self>>) -> Self {
+    fn for_form(
+        secret: Zeroizing<String>,
+        error_only: bool,
+        in_names: bool,
+        next: Option<Box<Self>>,
+    ) -> Self {
         let needle = secret.as_bytes();
         let mut fallback = Zeroizing::new(vec![0; needle.len()]);
         for index in 1..needle.len() {
@@ -293,6 +303,7 @@ impl ResponseRedactor {
             fallback,
             matched: 0,
             error_only,
+            in_names,
             next,
             joint: None,
         }
@@ -307,6 +318,35 @@ impl ResponseRedactor {
     /// `None` when it needs no edit.
     pub fn redact_header_all(redactors: &[Self], value: &str) -> Option<String> {
         mask_in_str(value, redactors.iter().flat_map(Self::forms))
+    }
+
+    /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
+    /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
+    /// password of a `basic_auth` pair whose user name is not empty. Every spelling of a
+    /// `query_param` credential that the values and the body are scanned for counts.
+    pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
+        // Compare in place, so no case-folded copy of a credential is made. An empty form is
+        // skipped: it would match every name, and `windows` refuses a width of zero. A scrubber
+        // that scans several forms together keeps them apart from its own, which is then empty.
+        let mut name_forms = redactors.iter().flat_map(|redactor| {
+            std::iter::successors(Some(redactor), |node| node.next.as_deref())
+                .filter(|node| node.in_names)
+                .flat_map(|node| {
+                    let joint = node.joint.as_deref().map(|joint| joint.forms.as_slice());
+                    let single = joint.is_none().then(|| node.secret.as_str());
+                    joint
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|form| form.needle.text.as_str())
+                        .chain(single)
+                })
+                .filter(|form| !form.is_empty())
+        });
+        name_forms.any(|form| {
+            name.as_bytes()
+                .windows(form.len())
+                .any(|window| window.eq_ignore_ascii_case(form.as_bytes()))
+        })
     }
 
     /// The wire forms this scrubber and the ones it feeds search for, each with how many bytes
@@ -1070,6 +1110,228 @@ mod tests {
             Some("echo [REDACTED] end")
         );
         assert_eq!(ResponseRedactor::redact_header_all(&[], value), None);
+    }
+
+    #[test]
+    fn a_header_name_is_searched_without_letter_case() {
+        let redactors = [ResponseRedactor::new(&secret("fake_Token42"), &bearer())];
+        for name in ["fake_Token42", "FAKE_TOKEN42", "x-fake_token42-echo"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["fake_Token4", "x-echo", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_name_is_not_searched_for_one_part_of_a_basic_auth_pair() {
+        let redactors = [ResponseRedactor::new(
+            &secret("fake-key-0123456789:X"),
+            &InjectMode::basic_auth(),
+        )];
+        // The password alone is one letter that `x-request-id` holds in another case, and the
+        // user name alone is not the credential.
+        for name in ["x-request-id", "X", "x-fake-key-0123456789"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // `ZmFrZS1rZXktMDEyMzQ1Njc4OTpY`, the base64 value of the pair, has no `=` padding.
+        assert!(ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-zmfrzs1rzxktmdeymzq1njc4otpy"
+        ));
+        // The value scrub still masks the password alone.
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "X").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// With an empty password the user name is the whole credential, and the pair and its base64
+    /// value hold `:` or `=`, which a header name cannot.
+    #[test]
+    fn a_header_name_is_searched_for_a_basic_auth_user_name_with_an_empty_password() {
+        let redactors = [ResponseRedactor::new(
+            &secret("fake-key-0123456789:"),
+            &InjectMode::basic_auth(),
+        )];
+        for name in [
+            "fake-key-0123456789",
+            "x-fake-key-0123456789",
+            "X-FAKE-KEY-0123456789-echo",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-key-012345678", "x-request-id"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// With an empty user name the password is the whole credential, as for `:<key>`.
+    #[test]
+    fn a_header_name_is_searched_for_a_basic_auth_password_with_an_empty_user_name() {
+        let redactors = [ResponseRedactor::new(
+            &secret(":fake-key-0123456789"),
+            &InjectMode::basic_auth(),
+        )];
+        for name in [
+            "fake-key-0123456789",
+            "x-fake-key-0123456789",
+            "X-FAKE-KEY-0123456789-echo",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-key-012345678", "x-request-id"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// A scrubber never holds an empty form today. One that did must not match every name.
+    #[test]
+    fn a_header_name_is_not_searched_for_an_empty_form() {
+        let empty = ResponseRedactor {
+            secret: Zeroizing::new(String::new()),
+            fallback: Zeroizing::new(Vec::new()),
+            matched: 0,
+            pending: Zeroizing::new(Vec::new()),
+            error_only: false,
+            in_names: true,
+            next: Some(Box::new(ResponseRedactor::new(
+                &secret("fake_Token42"),
+                &bearer(),
+            ))),
+            joint: None,
+        };
+        // The same holds for an empty form among those a scrubber scans together.
+        let spelling = |text: &str| Spelling {
+            text: Zeroizing::new(text.to_owned()),
+            hex_after_percent: 0,
+        };
+        let together = ResponseRedactor::joint(vec![spelling(""), spelling("fake-joint-value")]);
+        let redactors = [empty, together];
+        for name in ["x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // The forms after an empty one are still searched for.
+        for name in ["x-fake_token42", "x-fake-joint-value"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+    }
+
+    /// A `query_param` scrubber scans its spellings together and keeps no form of its own. A
+    /// name is searched for each spelling, with the hex digits of an encoded one in either case.
+    #[test]
+    fn a_header_name_is_searched_for_each_query_param_spelling() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let redactors = [ResponseRedactor::new(
+            &secret("fake-query-value-0123"),
+            &inject,
+        )];
+        for name in ["x-fake-query-value-0123", "FAKE-QUERY-VALUE-0123"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-query-value-012", "x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // The literal holds `/`, which a name cannot, so only its encoded spellings can match:
+        // percent-encoded in either hex case, and encoded once more.
+        let redactors = [ResponseRedactor::new(
+            &secret("fake/query+value 0123"),
+            &inject,
+        )];
+        for name in [
+            "x-fake%2Fquery%2Bvalue%200123",
+            "x-fake%2fquery%2bvalue%200123",
+            "x-fake%2Fquery%2Bvalue+0123",
+            "x-fake%252Fquery%252Bvalue%25200123",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake%2Fquery%2Bvalue%20012", "x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+    }
+
+    /// A name is searched for every scrubber passed, not only the first.
+    #[test]
+    fn a_header_name_is_searched_for_every_scrubber() {
+        let redactors = [
+            ResponseRedactor::new(&secret("fake-first-value"), &bearer()),
+            ResponseRedactor::new(&secret("fake-second-value"), &bearer()),
+        ];
+        for name in ["x-fake-first-value", "x-fake-second-value"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-fake-third-value"
+        ));
+    }
+
+    /// A name is searched for the error-only forms whatever the status, so the search runs on the
+    /// scrubber before `for_status` drops them.
+    #[test]
+    fn a_header_name_is_searched_for_the_error_only_forms_too() {
+        let redactors =
+            [ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap()];
+        for name in ["x-text", "x-HEXED"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors, "x-hexe"
+        ));
     }
 
     #[test]
