@@ -319,9 +319,9 @@ opens:
   URL, and in base64, such as the `user:password` of an `Authorization: Basic` header, a query
   value, or one part of a dotted token. `box` finds the value in these forms only. It doesn't find
   the value encoded twice, such as `%252F` or base64 inside base64, in hex or another encoding, in
-  base64 that is split over lines or joined to other text by `/`, `:`, or a quote, in JSON text
+  base64 that is split over lines or joined to other text by a letter, a digit, `/`, `+`, `-`, or `_`, in JSON text
   that a setting holds as a string, where `\/` stands for `/`, with `+` for a space, or split
-  across two settings. It doesn't read a number that isn't in quotes or the name of the server itself, and it doesn't
+  across two settings or by a variable inside one setting, such as `ops_${TAIL}` in an argument. It doesn't read a number that isn't in quotes or the name of the server itself, and it doesn't
   read a file that a setting names, such as an env file, so a value in that file stays where the
   server can read it. So don't paste the value there in another form. `box` compares your whole
   value as text, whatever its length, so a value of only a few characters is found in many

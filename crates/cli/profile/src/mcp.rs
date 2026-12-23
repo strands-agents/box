@@ -1775,6 +1775,20 @@ fn convert(
                  {source}, so the box sends its value to no host"
             ));
         }
+        // The text before the key and the key can hold the value together.
+        if let Placement::Header { name, prefix } = &key.placement {
+            let sent = format!("{prefix}{value}");
+            let named = std::iter::once((name.as_str(), sent.as_str()));
+            if let Some((name, variable, source)) =
+                held_credential(named, &*sources, context.credentials)
+            {
+                return Err(format!(
+                    "its header {name}, with {} filled in, holds the value of {variable}, which \
+                     {source}, so the box sends its value to no host",
+                    key.variable
+                ));
+            }
+        }
     }
     keys.retain(|key| {
         !key.has_default
@@ -2467,17 +2481,17 @@ fn percent_unescaped(text: &str) -> String {
 
 /// Each word of `text`, and of `text` with each `%XX` read as its byte, that is standard or URL-safe
 /// base64, decoded, as the `user:password` of an `Authorization: Basic` header or a query value
-/// such as `?auth=<base64>` carries a value. Words split at white space and at `,`, `=`, `&`, `?`,
-/// `;`, and `.`, so `token=<base64>`, `%3D` padding, and each part of a dotted token are read too.
-/// A word that does not decode yields nothing.
+/// such as `?auth=<base64>` carries a value. A word is a run of letters, digits, `+`, `/`, `-`,
+/// and `_`, so it ends at white space and at any other sign, such as `=`, `&`, `#`, `.`, or a
+/// quote: `token=<base64>`, `%3D` padding, and each part of a dotted token are read too.
 fn base64_words(text: &str) -> impl Iterator<Item = String> {
     let decoded = text.contains('%').then(|| percent_unescaped(text));
     let words: Vec<String> = [Some(text.to_string()), decoded]
         .into_iter()
         .flatten()
         .flat_map(|text| {
-            text.split(|separator: char| {
-                separator.is_whitespace() || [',', '=', '&', '?', ';', '.'].contains(&separator)
+            text.split(|sign: char| {
+                !(sign.is_ascii_alphanumeric() || matches!(sign, '+' | '/' | '-' | '_'))
             })
             .filter(|word| word.len() >= 4)
             .map(str::to_string)
@@ -6584,22 +6598,27 @@ mod tests {
         assert!(base64_words("Basic dXNlcjpvcHNfcmVhbA==").any(|word| word == "user:ops_real"));
     }
 
-    /// A base64 word is read after white space and after each of `,`, `=`, `&`, `?`, `;`, and `.`,
-    /// and not after another sign, such as `:`.
+    /// A base64 word is read after white space and after any sign that is no base64 digit, and
+    /// before one. A word joined to other text by a base64 digit, such as `/`, is not read alone.
     #[test]
     fn a_base64_word_is_read_after_each_separator() {
-        for separator in [' ', '\t', ',', '=', '&', '?', ';', '.'] {
-            let text = format!("x{separator}dXNlcjpvcHNfcmVhbA");
+        for separator in [
+            ' ', '\t', ',', '=', '&', '?', ';', '.', '#', ':', '@', '(', ')', '"', '\'', '<', '|',
+        ] {
+            let text = format!("x{separator}dXNlcjpvcHNfcmVhbA{separator}y");
             assert_eq!(
                 base64_words(&text).collect::<Vec<_>>(),
                 ["user:ops_real"],
-                "after {separator:?}"
+                "between {separator:?}"
             );
         }
-        assert_eq!(
-            base64_words("x:dXNlcjpvcHNfcmVhbA").collect::<Vec<_>>(),
-            Vec::<String>::new()
-        );
+        for digit in ['/', '+', '-', '_', 'x', '7'] {
+            let text = format!("x{digit}dXNlcjpvcHNfcmVhbA");
+            assert!(
+                !base64_words(&text).any(|word| word.contains("ops_real")),
+                "after {digit:?}"
+            );
+        }
     }
 
     /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
@@ -6872,6 +6891,44 @@ mod tests {
         )
     }
 
+    /// A remote server whose header puts text before a variable, so that the two together are the
+    /// operator's value of a vault credential, is left out, and `box.toml` holds neither half as
+    /// a key. A header with the same text before another variable comes in.
+    #[test]
+    fn a_remote_key_that_holds_a_vault_credential_with_the_text_before_it_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("TAIL", "real"),
+            ("OTHER", "other"),
+        ];
+        host.credentials = vault_credentials();
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "split": {"url": "https://split.example.com/mcp", "headers": {"Authorization": "ops_${TAIL}"}},
+                "whole": {"url": "https://whole.example.com/mcp", "headers": {"Authorization": "ops_${OTHER}"}}
+            }}"#,
+        );
+        let claude_row = with_roles(row(&claude, &["s"]), &[("headers", "header-references")]);
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "split",
+                "its header Authorization, with TAIL filled in, holds the value of \
+                 OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program \
+                 as a credential, so the box sends its value to no host"
+            )]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["whole"]
+        );
+        assert_eq!(mcp["whole"]["secret"]["ref"].as_str(), Some("env://OTHER"));
+    }
+
     /// A base64 value in a URL query, as written or with its `=` percent-encoded, after `token=`
     /// in a header, or as one part of a dotted token, holds the operator's value of a vault credential, so the server is
     /// left out, and the agent's copy keeps no encoded value.
@@ -6887,12 +6944,13 @@ mod tests {
                 "query": {"url": "https://q.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA=="},
                 "encoded": {"url": "https://e.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA%3D%3D"},
                 "header": {"url": "https://h.example.com", "headers": {"X-Auth": "token=dXNlcjpvcHNfcmVhbA"}},
-                "dotted": {"url": "https://d.example.com", "headers": {"Authorization": "Bearer aaaa.dXNlcjpvcHNfcmVhbA.cccc"}}
+                "dotted": {"url": "https://d.example.com", "headers": {"Authorization": "Bearer aaaa.dXNlcjpvcHNfcmVhbA.cccc"}},
+                "fragment": {"url": "https://f.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA#top"}
             }}"#,
         );
         assert_eq!(
             skipped,
-            ["dotted", "encoded", "header", "query"],
+            ["dotted", "encoded", "fragment", "header", "query"],
             "imported {imported:?}"
         );
         assert!(!copy.to_string().contains("dXNlcjpvcHNfcmVhbA"), "{copy}");
