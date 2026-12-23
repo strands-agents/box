@@ -7003,7 +7003,11 @@ mod tests {
     #[test]
     fn a_vault_credential_that_a_default_completes_is_found() {
         let mut host = Host::new();
-        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"), ("SET", "other")];
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("SET", "other"),
+            ("HEAD", "ops"),
+        ];
         host.credentials = vault_credentials();
         host.program("bin/tool", "/bin/sh");
         let (skipped, imported, copy) = detect_claude_servers(
@@ -7015,6 +7019,8 @@ mod tests {
                 "argument": {"command": "tool", "args": ["--key=ops_${UNSET:-real}"]},
                 "encoded": {"url": "https://e.example.com/mcp", "headers": {"X-Key": "Basic ${UNSET:-dXNlcjpvcHNfcmVhbA==}"}},
                 "form": {"url": "https://f.example.com/mcp", "headers": {"X-Key": "ops_{env:UNSET:-real}"}},
+                "both": {"command": "tool", "args": ["--both"], "env": {"X": "${HEAD}_${UNSET:-real}"}},
+                "nested": {"command": "tool", "args": ["--nested"], "env": {"X": "ops_${UNSET:-${NONE:-real}}"}},
                 "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
             }}"#,
         );
@@ -7022,11 +7028,13 @@ mod tests {
             skipped,
             [
                 "argument",
+                "both",
                 "encoded",
                 "form",
                 "header",
                 "local",
-                "local-set"
+                "local-set",
+                "nested"
             ],
             "imported {imported:?}"
         );
@@ -7039,6 +7047,8 @@ mod tests {
                 "argument": {"command": "tool"},
                 "encoded": {"url": "https://e.example.com/mcp"},
                 "form": {"url": "https://f.example.com/mcp"},
+                "both": {"command": "tool", "args": ["--both"], "env": {"X": "${HEAD}_${UNSET:-real}"}},
+                "nested": {"command": "tool", "args": ["--nested"], "env": {"X": "ops_${UNSET:-${NONE:-real}}"}},
                 "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
             })
         );
@@ -7063,6 +7073,7 @@ mod tests {
             ("OP_SERVICE_ACCOUNT_TOKEN", "Bearer ops_real"),
             ("TAIL", "ops_real"),
             ("OTHER", "ops_other"),
+            ("OP_CONNECT_TOKEN", "ops_session"),
         ];
         host.credentials = vault_credentials();
         let codex = host.file(
@@ -7075,6 +7086,10 @@ mod tests {
             [mcp_servers.whole]
             url = "https://whole.example.com"
             bearer_token_env_var = "OTHER"
+
+            [mcp_servers.named]
+            url = "https://named.example.com"
+            bearer_token_env_var = "OP_SESSION_ops_session"
             "#,
         );
         let mut codex_row = with_roles(
@@ -7086,13 +7101,22 @@ mod tests {
         let servers = host.detect(&[codex_row], &mut mcp);
         assert_eq!(
             reasons(&servers),
-            vec![(
-                "split",
-                "its header Authorization, with TAIL filled in, holds the value of \
-                 OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program \
-                 as a credential, so the box sends its value to no host"
-            )]
+            vec![
+                (
+                    "named",
+                    "its bearer_token_env_var holds the value of OP_CONNECT_TOKEN, which the \
+                     plugin @box/1password passes to its program as a credential, so the box \
+                     sends its value to no host"
+                ),
+                (
+                    "split",
+                    "its header Authorization, with TAIL filled in, holds the value of \
+                     OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
+                     program as a credential, so the box sends its value to no host"
+                )
+            ]
         );
+        assert!(!format!("{:?}", servers.skipped).contains("ops_session"));
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
             ["whole"]

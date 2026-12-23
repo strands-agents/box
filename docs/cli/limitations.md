@@ -338,6 +338,8 @@ opens:
   - In JSON text that a setting holds as a string, where `\/` stands for `/`.
   - With `+` for a space.
   - Completed by a default that a pack writes in another variable syntax.
+  - Completed by a default inside another default, such as `ops_${A:-${B:-real}}`. `box` leaves
+    out a local server that has it in `env`, and the agent's copy keeps that `env`.
   - Split across two settings or two arguments.
   - Split by a variable in an argument or in another setting that `box` doesn't fill in, such as
     `ops_${TAIL}` in `cwd`.
