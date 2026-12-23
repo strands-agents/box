@@ -973,8 +973,8 @@ fn generate_schema_with_a_remote_keyed_by(destination: &str, key: &str) -> (bool
 }
 
 /// **A remote MCP server's key never follows a redirect**: for each redirect status, discovery
-/// stops at the redirect, the error names the status and the host it points at, and that host
-/// gets no request.
+/// stops at the redirect, the error names the status and the host it points at and holds no key,
+/// though the redirect's query repeats it, and that host gets no request.
 #[test]
 fn generate_schema_sends_a_remote_mcp_key_to_no_redirect_target() {
     use std::io::Write as _;
@@ -989,7 +989,7 @@ fn generate_schema_sends_a_remote_mcp_key_to_no_redirect_target() {
         let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
         target.set_nonblocking(true).expect("a non-blocking target");
         let location = format!(
-            "http://{}/mcp?session=1",
+            "http://{}/mcp?session=1&key=fake-discovery-key",
             target.local_addr().expect("an address")
         );
         let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
@@ -1016,6 +1016,10 @@ fn generate_schema_sends_a_remote_mcp_key_to_no_redirect_target() {
                  127.0.0.1:"
             )),
             "{status}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("fake-discovery-key"),
+            "{status}: the error holds the key: {stderr}"
         );
         assert!(!stderr.contains("session=1"), "{status}: {stderr}");
         assert!(
