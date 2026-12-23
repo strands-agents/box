@@ -134,12 +134,13 @@ forms:
 | `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
 | `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
 | `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
+| `query_param` | The credential as stored and each encoded spelling that [Placement](#placement) lists for the values and the body: percent-encoded, with a space written as `+`, and encoded once more. |
 | Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
 | Any other | The credential as stored. |
 
 Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
-or hex form of a `header` or `query_param` credential, or for a credential the response is not
-scanned for.
+or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
+not list, or for a credential the response is not scanned for.
 
 A credential that holds a character a header name can't, such as `:`, `/`, `=`, or a space, matches
 a name only in an encoded form from the table. The whole `user:password` text holds `:`, so a name

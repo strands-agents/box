@@ -1164,12 +1164,17 @@ mod tests {
 
         /// A `basic_auth` route to `api.example.com` whose stored `user:password` text is `pair`.
         fn basic_auth_set(pair: &str) -> CapabilitySet {
+            opaque_set(pair, InjectMode::basic_auth())
+        }
+
+        /// A route to `api.example.com` that places the stored `secret` as `inject` says.
+        fn opaque_set(secret: &str, inject: InjectMode) -> CapabilitySet {
             let opened = Vault::open(
                 VaultConfig::new(Backend::local(), "tenant").route(
                     RouteSpec::opaque(
                         DestinationPattern::parse("api.example.com").unwrap(),
-                        env_locator(pair),
-                        InjectMode::basic_auth(),
+                        env_locator(secret),
+                        inject,
                     )
                     .phantom_check(PhantomCheck::Advisory),
                 ),
@@ -1232,23 +1237,64 @@ mod tests {
             assert_a_name_with_the_whole_key_is_refused(":fake-api-key-012345678");
         }
 
+        /// A `query_param` route refuses a reply whose header name holds the credential as
+        /// stored, and delivers one whose header name holds all but its last character.
+        #[test]
+        fn header_names_are_checked_for_a_query_param_credential_as_stored() {
+            assert_a_name_is_refused(
+                &opaque_set(
+                    "fake-api-key-012345678",
+                    InjectMode::query_param("api_key").unwrap(),
+                ),
+                "x-fake-api-key-01234567",
+                "x-fake-api-key-012345678",
+            );
+        }
+
+        /// A `query_param` route whose credential holds `/` and `+` refuses a reply whose header
+        /// name holds its percent-encoded spelling, here with lowercase hex digits.
+        #[test]
+        fn header_names_are_checked_for_a_percent_encoded_query_param_credential() {
+            assert_a_name_is_refused(
+                &opaque_set(
+                    "fake/api+key-012345678",
+                    InjectMode::query_param("api_key").unwrap(),
+                ),
+                "x-fake%2fapi%2bkey-01234567",
+                "x-fake%2fapi%2bkey-012345678",
+            );
+        }
+
         /// On both response paths, a `basic_auth` route storing `pair` delivers a reply whose
         /// header name holds `fake-api-key-01234567` and refuses one whose header name holds
         /// `fake-api-key-012345678`.
         fn assert_a_name_with_the_whole_key_is_refused(pair: &str) {
-            let set = basic_auth_set(pair);
+            assert_a_name_is_refused(
+                &basic_auth_set(pair),
+                "x-fake-api-key-01234567",
+                "x-fake-api-key-012345678",
+            );
+        }
+
+        /// On both response paths, `set` delivers a reply with the header name `delivered` and
+        /// refuses one that also has the header name `refused`.
+        fn assert_a_name_is_refused(
+            set: &CapabilitySet,
+            delivered: &'static str,
+            refused: &'static str,
+        ) {
             let target = Target::new("api.example.com", 443);
             let mut headers = HeaderMap::new();
-            headers.append("x-fake-api-key-01234567", "1");
+            headers.append(delivered, "1");
             headers.append("x-request-id", "abc");
             let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
             assert_eq!(set.apply_to_response(&mut res, &target), Ok(()));
             let mut live = headers.clone();
-            overlapping_response(&set, &target)
+            overlapping_response(set, &target)
                 .controls(200, &mut live)
                 .unwrap();
             assert_eq!(live, headers);
-            headers.append("x-fake-api-key-012345678", "1");
+            headers.append(refused, "1");
             let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
             assert_eq!(
                 set.apply_to_response(&mut res, &target),
@@ -1259,7 +1305,7 @@ mod tests {
                 )
             );
             assert_eq!(
-                overlapping_response(&set, &target)
+                overlapping_response(set, &target)
                     .controls(200, &mut headers)
                     .unwrap_err(),
                 ResponseRefusal::HeaderName

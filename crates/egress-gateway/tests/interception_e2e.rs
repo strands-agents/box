@@ -1915,6 +1915,51 @@ fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
     }
 }
 
+/// A `query_param` route's reply is refused when a header name holds the credential as stored,
+/// or its percent-encoded spelling with the hex digits in either case. The request has already
+/// reached the server.
+#[test]
+fn a_query_param_credential_echoed_as_a_header_name_is_refused() {
+    for (value, name) in [
+        ("fake-query-value-0123", "x-fake-query-value-0123"),
+        ("fake/query+value-0123", "x-fake%2Fquery%2Bvalue-0123"),
+        ("fake/query+value-0123", "x-fake%2fquery%2bvalue-0123"),
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(RouteSpec::opaque(
+                pat(host, port),
+                env_locator(value),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            )),
+        )
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "{name}: the request reached the server"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{name}");
+    }
+}
+
 /// `target` with the hex digits of each `%XX` in lowercase, or of every second one when
 /// `every_second` is set, so both cases appear in one value.
 fn lowercase_hex(target: &str, every_second: bool) -> String {
