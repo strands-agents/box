@@ -90,10 +90,10 @@ when policy permits `shell:spawn` for it. When an experimental tool grammar bind
 program, the grammar's action decides the start in place of `shell:spawn`, as for a
 [spawn in the Shell](shell.md#shellspawn). By default, the box runs the `command` and arguments from `box.toml`.
 
-Servers start on demand, so an unused server program can be missing when Box starts. When a
-command matches a declared server and its executable's filename matches an installed tool grammar's
-program name, starting that server requires the file identity and called name that Box bound at
-startup. A later executable cannot receive general `shell:spawn` permission instead. If Box reports
+Servers start on demand, so an unused server program can be missing when Box starts, unless a write
+grant covers the place where it would appear and no tool grammar has its name. When a command matches
+a declared server and its executable's filename matches an installed tool grammar's program name,
+starting that server requires the file identity and called name that Box bound at startup. A later executable cannot receive general `shell:spawn` permission instead. If Box reports
 `its tool grammar requires an approved program file`, it refuses that server's start and keeps running.
 
 If the program was missing or unreadable when Box started, make it readable and executable by
@@ -132,6 +132,17 @@ Arguments retain the token rules described below.
 An invalid absolute target fails without falling back to `PATH`.
 The filename comes from the path as written. A symbolic link named `uvx` keeps that name even
 when its target is named `uv`.
+
+Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
+in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
+otherwise, because a process that can write the program, such as one in a project's `.venv` or
+`node_modules`, chooses what the server runs. See
+[configured command integrity](config.md#configured-command-integrity).
+
+Box checks only the first element of `command`. It doesn't check a script that a later element names,
+the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's `workspace`,
+which is the agent's workspace unless you set it. If the agent can write there, name the directory in
+`deny_write`, or give the server a `workspace` outside every write grant.
 
 Selecting a path adds no filesystem grants beyond the command's implicit executable grant and the
 runtime minimum. Declare the server's other files and directories in

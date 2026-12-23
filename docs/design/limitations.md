@@ -49,14 +49,15 @@ Keep filesystem permits to the paths the task needs.
 
 ## How access choices change the risk
 
-Eight configuration choices widen what a program can reach without a policy decision for each
+Nine configuration choices widen what a program can reach without a policy decision for each
 access. Review each one before you run:
 
 | Choice | Why you'd make it | What it allows |
 |---|---|---|
-| Write access to `~/.aws` with any `aws://` route | Let a program manage its own AWS configuration. | **Remote code execution in the box's trusted process.** Both `aws://` forms read `~/.aws/config` through the SDK, which can name a `credential_process` program the trusted process then executes, outside the sandbox. A workload that can write `~/.aws` can run its own program there. A named `aws://PROFILE` resolves `credential_process` just as the bare form does, so it is not a way out. The shipped box has no setting to refuse the bare form, so grant write to `~/.aws` only when every writer is trusted. |
+| Write access to `~/.aws` with any `aws://` route | Let a program manage its own AWS configuration. | **Remote code execution in the box's trusted process.** Both `aws://` forms read `~/.aws/config` through the SDK, which can name a `credential_process` program the trusted process then executes, outside the sandbox. A workload that can write `~/.aws` can run its own program there. So can a workload that can write the file of a `credential_process` program outside the folders of your `PATH`, also when a link in one of them names it, because Box checks those folders and not that file. A variable of yours that names code in the project, such as `PYTHONPATH`, has the same effect when the helper reads it. A named `aws://PROFILE` resolves `credential_process` just as the bare form does, so it is not a way out. The shipped box has no setting to refuse the bare form, so grant write to `~/.aws` only when every writer is trusted. |
 | Read access to a directory tree | Read a project and its dependencies. | The program reads any file in the tree, with no policy decision for each read. |
 | Write access to a directory tree | Produce build output or edit source. | The program changes any file in the tree, including inputs other programs use later. |
+| Write access to a directory that a local MCP server loads code from | Let the agent and the server work on one project. | The workload can change what the server runs, with the server's own grants. `policy generate-schema` starts the same server with your permissions. Box checks the first element of `command` only. It doesn't check a script that a later element names, the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's workspace, which is the agent's by default. List the directory in `deny_write`, or give the server a [`workspace`](../user/mcp.md) outside every write grant. |
 | A filesystem permit that doesn't restrict paths | Let Strands Shell or Monty work across many paths. | The interpreters reach beyond the agent's own grants, with no credential floor beneath them. |
 | A tool, on macOS | Let a compiler or version control tool run its helpers. | Its sandbox runs any helper, loads code from its writable grants, and sees which paths exist across the home. See [a tool's sandbox](containment.md#a-tools-leaf-box). |
 | The same path under `exec` and `write` | Let a build run what it compiles. | Box warns and starts anyway, so the workload can replace that program. See [write plus execute warns](decisions.md#write-plus-execute-warns-and-does-not-refuse). |
@@ -74,9 +75,9 @@ the table, and gives your values of the `pass-secret-env` variables to that prog
 - Strands Shell and Monty don't refuse a read or a change of a `reads` or `deny` path, or a change of a symbolic link on the way to one. They run in Box's trusted process, outside every sandbox, and policy alone decides a read or a change there. A filesystem permit that covers one of those paths lets the workload read the vault's files through an interpreter, or change them, as it does for a credential store. A workload that changes a vault's settings can change what the program of the source runs outside the sandbox: an AWS `config` file can name a `credential_process`. See [no credential floor sits beneath the interpreters](decisions.md#no-credential-floor-sits-beneath-the-interpreters). No floor beneath policy covers these paths. So give each `fs:*` permit a path condition and write a `forbid` rule for the paths of the vault, as [what Box protects](../user/config.md#what-box-protects) shows. A `forbid` rule compares each letter exactly and doesn't match another case of a name, so the narrow permits are the protection and the rule is a second check.
 - Box protects the program file, which is element 0 of `command`, and no other file that the
   program uses. It doesn't protect a file that an argument names, such as a script after an
-  interpreter, or a library, a module, or a settings file that the program finds by itself. A
-  workload that can write one of those changes what runs outside the sandbox. Make a script the
-  program, and list each other file in `reads`.
+  interpreter, the interpreter in the program's `#!` line, or a library, a module, or a settings
+  file that the program finds by itself. A workload that can write one of those changes what runs
+  outside the sandbox. Make a script the program, and list each other file in `reads`.
 - Each check covers one box, and the stored record holds no identity of the program. A workload
   in a second box that can write the program's folder can replace the program, and the next run
   of the first box starts that file. Keep each program outside every folder that any box can
