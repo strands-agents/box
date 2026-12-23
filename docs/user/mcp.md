@@ -456,6 +456,8 @@ any port other than 443, stops the run before it connects, and the error names t
 to write it `host.box.internal:<port>`. A request with a credential follows no redirect: a server
 that answers with one stops the run, and the error names the status and the host the redirect points
 at. When such a server on a port other than 443 cannot be reached over HTTPS, the error says so.
+When a server answers with an HTTP status that is not a success, the discovery error prints at most
+256 characters of the server's reply, and marks a longer reply with `...`.
 
 When a server's `secret.ref` names a scheme that a
 [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares, `policy generate-schema`
