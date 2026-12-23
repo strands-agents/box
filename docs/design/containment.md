@@ -390,6 +390,10 @@ those arrivals. These options respectively block writes, executable file mapping
 gains through executable file attributes, and device-node use. Core's per-process checks
 are described below. Omitting the selection leaves ordinary launches unchanged.
 
+A process with a selection cannot call `pivot_root` or `umount2`, so the view Box built stays
+attached in each mount namespace that process creates. See
+[capabilities inside nested namespaces](linux-enforcement.md#capabilities-inside-nested-namespaces).
+
 ### Core validation of incoming mount selections
 
 Core checks the directories in one process's `filesystem.receive_mounts`

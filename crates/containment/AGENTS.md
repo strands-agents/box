@@ -84,7 +84,9 @@ behavior on a native Mac with an uncontained control when changing a rule.
   whose production and independent test values must match the pinned Linux headers.
 - Block the whole mount-creation API and `io_uring_setup`, not just `mount` and `socket`.
   `io_uring` can create sockets without `socket(2)`. Nested namespace operations do not themselves
-  reopen the host view; preserve their allowed controls beside the mount refusals.
+  reopen the host view; preserve their allowed controls beside the mount refusals. A process that
+  receives mounts is the exception: keep `pivot_root` and `umount2` out of its permit set, so its
+  view stays attached in each mount namespace it creates.
 - Keep `/bin`, `/sbin`, and library links into `usr/` consistent with grant and refusal mount
   targets. A real `/bin` directory hiding the host link breaks `#!/bin/sh` wrappers even when the
   interpreter is granted under `/usr/bin`.

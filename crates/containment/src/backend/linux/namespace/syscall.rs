@@ -7,7 +7,9 @@ use seccompiler::{
     SeccompRule, TargetArch,
 };
 
+use crate::ContainmentConfig;
 use crate::error::ContainmentError;
+#[cfg(test)]
 use crate::model::Network;
 
 use super::MECHANISM;
@@ -705,6 +707,9 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     },
 ];
 
+/// The permitted calls that replace a mount namespace's root or detach a mount from it.
+const ROOT_REPLACING: &[libc::c_long] = &[libc::SYS_pivot_root, libc::SYS_umount2];
+
 /// Every syscall the namespace launcher mediates.
 pub(crate) const MEDIATED: &[MediatedSyscall] = &[
     // --- W^X: an executable image the mount view cannot govern --------------- The mount view's
@@ -1009,14 +1014,27 @@ pub(crate) struct SyscallFilters {
 /// The static system-call policy for one containment request.
 #[derive(Debug)]
 pub(crate) struct SyscallPolicy {
+    /// Whether the process keeps receiving mounts after it starts.
+    receives_mounts: bool,
     #[cfg(feature = "native-filesystem-policy")]
     native_filesystem: bool,
 }
 
 impl SyscallPolicy {
-    /// Derive the policy from one request.
+    /// Derive the policy for a process that receives no mounts; a launch uses `for_request`.
+    #[cfg(test)]
     pub(crate) fn for_config(_network: &Network) -> Self {
         Self {
+            receives_mounts: false,
+            #[cfg(feature = "native-filesystem-policy")]
+            native_filesystem: false,
+        }
+    }
+
+    /// Derive the policy from one request, including its incoming mount selections.
+    pub(crate) fn for_request(config: &ContainmentConfig) -> Self {
+        Self {
+            receives_mounts: !config.receiving_mounts().is_empty(),
             #[cfg(feature = "native-filesystem-policy")]
             native_filesystem: false,
         }
@@ -1030,7 +1048,14 @@ impl SyscallPolicy {
 
     /// Compile both filters before containment starts.
     pub(crate) fn compile(&self) -> Result<SyscallFilters, ContainmentError> {
-        let permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
+        let mut permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
+        if self.receives_mounts {
+            // Mounts keep arriving after startup, so the view Box built must stay attached in
+            // every mount namespace this process creates.
+            for number in ROOT_REPLACING {
+                permit_rules.remove(number);
+            }
+        }
         #[cfg(feature = "native-filesystem-policy")]
         let permit_rules = {
             let mut rules = permit_rules;

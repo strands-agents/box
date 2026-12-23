@@ -87,6 +87,11 @@ Those capabilities do not grant privileges in a parent user namespace.
 Box's seccomp filters remain active after namespace creation or entry, and child processes inherit them.
 The filters still refuse `mount` and `fsopen`, which mount a filesystem or begin filesystem setup.
 Other permitted operations can use the restored capabilities, such as creation of a nested mount namespace.
+A process that selects no [incoming mount](containment.md#linux-incoming-mounts) directory can also call `pivot_root` and `umount2` there, which a nested sandbox uses to switch to its own root.
+
+For a process that selects `filesystem.receive_mounts` directories, the permit set omits `pivot_root` and `umount2`, and the filter refuses both in every namespace.
+The view Box built then stays attached in each mount namespace that process creates while mounts keep arriving.
+That process cannot run a nested sandbox that pivots to a new root or unmounts a filesystem; `chroot` remains permitted.
 These namespaces share the surrounding OS kernel, so [kernel security remains a dependency](security.md#the-operator-and-platform-own-the-environment).
 
 ## How the filesystem view changes access
@@ -328,6 +333,7 @@ Minimum versions, minimum privileges, package installation, and testing the asse
 | Capability | A Linux privilege for a specific operation. | User namespaces scope these privileges. |
 | `unshare`, `clone`, `clone3`, and `setns` | System calls that create or enter namespaces. | `clone` and `clone3` also create processes. |
 | `mount` and `fsopen` | System calls that mount a filesystem or begin filesystem setup. | Box refuses both after nested namespace creation or entry. |
+| `pivot_root` and `umount2` | System calls that replace a mount namespace's root or detach a mount. | Box refuses both for a process that receives incoming mounts. |
 | Bind mount | An existing file or directory exposed at another mount point. | Its access flags affect direct file operations. |
 | Seccomp | A Linux mechanism that filters system calls. | Box uses static filters before workload execution. |
 | Shared library | Code that a program loads from a separate file. | The loader needs readable, executable access. |
