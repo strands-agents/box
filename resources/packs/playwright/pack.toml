@@ -14,7 +14,9 @@ kind = "support"
 read = [
   # The browsers that `install-browser` downloads on the host, into a folder that holds only
   # browsers (README.md, step 1). Playwright's own cache folder, `ms-playwright`, holds more than
-  # browsers, so the pack doesn't grant it. Without the browsers, Linux reports
+  # browsers, so the pack doesn't grant it. The folder is beside `~/.box-playwright` and not
+  # inside it, because each folder in there is one profile's own, and that profile's server
+  # writes it. Without the browsers, Linux reports
   # `Browser "chrome-for-testing" is not installed`, and on macOS the headless shell aborts with
   # `icudtl.dat not found in bundle`. Read only, so the server can't change what it runs. Without
   # the folder, `box` stops the run before Box Core sees the grant, and says how to fill it.

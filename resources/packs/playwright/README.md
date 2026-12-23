@@ -165,7 +165,9 @@ names the command to run. Do these once:
    `executable doesn't exist`.
 3. If you added `~/.cache/ms-playwright` or `~/Library/Caches/ms-playwright` to a `read` list in
    your profile, take it out. The pack refuses that folder to the server, so the run stops until
-   the line is gone.
+   the line is gone. With `XDG_CACHE_HOME` set, Playwright's cache folder is
+   `$XDG_CACHE_HOME/ms-playwright`. Take a line for it out too: the pack doesn't name that
+   folder, so the run doesn't stop to remind you.
 
 Do steps 2 and 3 in each profile that uses the pack. With another profile name, put it in place
 of `playwright` in the folder's path.
@@ -196,6 +198,10 @@ of `playwright` in the folder's path.
   server, and in a profile that uses the pack with no Playwright server at all, `box run` and
   `box profile show` still stop until `~/.box-playwright-browsers` exists, so make it with
   `mkdir -p ~/.box-playwright-browsers`. It can stay empty.
+- On Linux, the pack refuses Playwright's cache folder at `~/.cache/ms-playwright`. With
+  `XDG_CACHE_HOME` set, Playwright keeps that folder at `$XDG_CACHE_HOME/ms-playwright`, which
+  the pack doesn't name. Nothing the pack grants reaches it, so don't add it to a `read` list
+  or link to it.
 - On macOS, the server may register and look up Chromium's
   `org.chromium.Chromium.MachPortRendezvousServer.<pid>` services. A lookup reaches whichever
   process registered that name, on your machine too, and the box's policy doesn't see the
