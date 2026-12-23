@@ -18,6 +18,9 @@ use crate::{
     RouteSpec, Secret, Skipped, VaultConfig,
 };
 
+/// The `basic_auth` password length, in characters, below which Box warns at open.
+const SHORT_PASSWORD_CHARS: usize = 16;
+
 /// The correlation id the eager load uses for its audit records.
 const LOAD_CORRELATION: &str = "credential-store-load";
 
@@ -331,6 +334,9 @@ impl Vault {
                         missing,
                         &mut skipped,
                     )? {
+                        if let BoundSecret::Fixed(fixed) = &secret {
+                            vault.warn_on_short_password(route, inject, fixed);
+                        }
                         // Routes naming one credential (by reference and prefix) share one phantom,
                         // so a single placeholder works at every destination the credential serves.
                         // A new credential mints one (which records its per-destination mapping); a
@@ -380,6 +386,7 @@ impl Vault {
                         missing,
                         &mut skipped,
                     )? {
+                        vault.warn_on_short_password(route, inject, &secret);
                         vault.box_owned.push((
                             route.destination().clone(),
                             BoxOwnedBinding {
@@ -593,6 +600,32 @@ impl Vault {
         let _ = std::io::Write::write_all(&mut diagnostics::stderr().lock(), line.as_bytes());
         #[cfg(test)]
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
+    }
+
+    /// Warn, once per line in this process, when a fixed `basic_auth` credential is short.
+    /// The route still opens. Other placements and rotating tokens are not checked.
+    fn warn_on_short_password(&self, route: &RouteSpec, inject: &InjectMode, secret: &Secret) {
+        if !matches!(inject, InjectMode::BasicAuth) {
+            return;
+        }
+        // The part measured is the part the gateway replaces on its own in a response: the
+        // password, the user name when the password is empty, or the whole value when it holds
+        // no `:`. An empty pair has no such part.
+        let (measured, what) = match secret.as_str().split_once(':') {
+            None => (secret.as_str(), "credential, which has no `:`,"),
+            Some(("", "")) => return,
+            Some((user, "")) => (user, "user name, with an empty password,"),
+            Some((_, password)) => (password, "password"),
+        };
+        if measured.chars().count() >= SHORT_PASSWORD_CHARS {
+            return;
+        }
+        self.warn_at_open(&format!(
+            "{destination} sends a basic_auth {what} shorter than {SHORT_PASSWORD_CHARS} \
+             characters. The route still opens. A random value of at least \
+             {SHORT_PASSWORD_CHARS} characters is recommended.",
+            destination = route.destination_display(),
+        ));
     }
 
     /// Whether this vault signs a request to `destination` rather than swapping a placeholder.
@@ -2032,6 +2065,142 @@ mod tests {
         assert_eq!(reports(), 2);
         drop(clock);
         let _ = std::fs::remove_file(&socket);
+    }
+
+    /// The warnings opening one `basic_auth` route to `host` holding `credential` prints. Each
+    /// call names its own host, because the same line prints once in a process.
+    fn basic_auth_open_warnings(host: &str, credential: &'static str) -> Vec<String> {
+        drain_captured_warnings();
+        let _opened = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource(credential))), "t").route(
+                RouteSpec::opaque(
+                    DestinationPattern::parse(host).unwrap(),
+                    a_ref(),
+                    InjectMode::basic_auth(),
+                ),
+            ),
+        )
+        .expect("a short basic_auth credential still opens");
+        drain_captured_warnings()
+    }
+
+    /// The whole line Box prints for `host`, with `what` naming the part that is short. The user
+    /// page quotes this line.
+    fn short_basic_auth_line(host: &str, what: &str) -> String {
+        format!(
+            "strands-box: warning[B0602]: {host} sends a basic_auth {what} shorter than 16 \
+             characters. The route still opens. A random value of at least 16 characters is \
+             recommended."
+        )
+    }
+
+    #[test]
+    fn a_fifteen_character_basic_auth_password_warns_at_open_and_still_opens() {
+        assert_eq!(
+            basic_auth_open_warnings("short.example.com", "fake-user:0123456789abcde"),
+            [short_basic_auth_line("short.example.com", "password")],
+            "the line names the destination and never the user name or the password"
+        );
+        // Characters, not bytes: 15 two-byte characters are still short.
+        assert_eq!(
+            basic_auth_open_warnings("multibyte.example.com", "u:ééééééééééééééé"),
+            [short_basic_auth_line("multibyte.example.com", "password")]
+        );
+    }
+
+    #[test]
+    fn a_sixteen_character_basic_auth_password_does_not_warn() {
+        assert!(basic_auth_open_warnings("long.example.com", "u:0123456789abcdef").is_empty());
+        // The password is measured, not the whole value: a long user name does not make up for it.
+        assert_eq!(
+            basic_auth_open_warnings(
+                "long-user.example.com",
+                "0123456789abcdef-user:0123456789abcde"
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// With an empty password the user name is the part measured, at the same length.
+    #[test]
+    fn a_basic_auth_user_name_with_an_empty_password_warns_below_sixteen_characters() {
+        assert_eq!(
+            basic_auth_open_warnings("short-user.example.com", "0123456789abcde:"),
+            [short_basic_auth_line(
+                "short-user.example.com",
+                "user name, with an empty password,"
+            )]
+        );
+        assert!(
+            basic_auth_open_warnings("long-user-only.example.com", "0123456789abcdef:").is_empty()
+        );
+    }
+
+    /// A `basic_auth` value with no `:` is measured whole, at the same length.
+    #[test]
+    fn a_basic_auth_value_without_a_colon_warns_below_sixteen_characters() {
+        assert_eq!(
+            basic_auth_open_warnings("nocolon.example.com", "0123456789abcde"),
+            [short_basic_auth_line(
+                "nocolon.example.com",
+                "credential, which has no `:`,"
+            )]
+        );
+        assert!(
+            basic_auth_open_warnings("nocolon-long.example.com", "0123456789abcdef").is_empty()
+        );
+    }
+
+    /// An empty user name and password have no part to measure, so nothing warns.
+    #[test]
+    fn an_empty_basic_auth_pair_does_not_warn() {
+        let warnings = basic_auth_open_warnings("empty.example.com", ":");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Only `basic_auth` placement is checked.
+    #[test]
+    fn a_short_secret_in_another_placement_does_not_warn() {
+        drain_captured_warnings();
+        let _opened = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource("short"))), "t")
+                .route(opaque_route("header.example.com")),
+        )
+        .unwrap();
+        assert!(drain_captured_warnings().is_empty());
+    }
+
+    /// A route Box attaches by itself, with no placeholder, is measured the same way.
+    #[test]
+    fn a_short_basic_auth_password_on_a_box_owned_route_warns() {
+        drain_captured_warnings();
+        let _opened = Vault::open(
+            VaultConfig::new(
+                backend_with(Box::new(FixedSource("u:0123456789abcde"))),
+                "t",
+            )
+            .route(RouteSpec::box_owned(
+                DestinationPattern::parse("owned.example.com").unwrap(),
+                a_ref(),
+                InjectMode::basic_auth(),
+            )),
+        )
+        .expect("a short basic_auth credential still opens");
+        assert_eq!(
+            drain_captured_warnings(),
+            [short_basic_auth_line("owned.example.com", "password")]
+        );
+    }
+
+    /// A second vault with the same route in one process does not print the line again.
+    #[test]
+    fn a_short_basic_auth_password_warns_once_per_destination_in_a_process() {
+        assert_eq!(
+            basic_auth_open_warnings("twice.example.com", "u:fake-pass").len(),
+            1
+        );
+        assert!(basic_auth_open_warnings("twice.example.com", "u:fake-pass").is_empty());
     }
 
     /// A token with no expiry opens with no warning.
