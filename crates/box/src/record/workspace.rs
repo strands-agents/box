@@ -51,18 +51,10 @@ fn the_home_is_not_a_project(path: &Path) -> BoxError {
 
 /// Whether two paths name one directory, by identity rather than by spelling.
 fn same_directory(left: &Path, right: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(left), std::fs::metadata(right)) {
-            (Ok(one), Ok(two)) => one.dev() == two.dev() && one.ino() == two.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (left, right);
-        false
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(one), Ok(two)) => one.dev() == two.dev() && one.ino() == two.ino(),
+        _ => false,
     }
 }
 
@@ -101,16 +93,13 @@ mod tests {
             "two distinct directories must not be equated, or every workspace reads as the home"
         );
 
-        #[cfg(unix)]
-        {
-            let link = root.join("link");
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&real, &link).expect("symlink the real directory");
-            assert!(
-                same_directory(&link, &real),
-                "a second route to one directory must answer the same"
-            );
-        }
+        let link = root.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).expect("symlink the real directory");
+        assert!(
+            same_directory(&link, &real),
+            "a second route to one directory must answer the same"
+        );
 
         // An absent path answers `false` rather than panicking, so a workspace directory that does
         // not exist yet gets no added refusal.

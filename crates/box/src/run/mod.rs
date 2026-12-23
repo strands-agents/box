@@ -26,7 +26,6 @@ pub(crate) mod contain;
 pub(crate) mod credential;
 pub(crate) mod decisions;
 pub(crate) mod descriptor_limit;
-#[cfg(unix)]
 pub(crate) mod diagnostics;
 pub(crate) mod events;
 pub(crate) mod hardening;

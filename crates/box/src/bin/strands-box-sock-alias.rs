@@ -172,7 +172,6 @@ enum StdinKind {
 }
 
 /// Classify a descriptor by its own `fstat`, never by a path.
-#[cfg(unix)]
 fn classify_stdin(descriptor: libc::c_int) -> io::Result<StdinKind> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat writes one `stat` into the buffer it receives, and the buffer is read only
@@ -193,11 +192,6 @@ fn classify_stdin(descriptor: libc::c_int) -> io::Result<StdinKind> {
         libc::S_IFIFO | libc::S_IFREG | libc::S_IFSOCK => StdinKind::Finite,
         _ => StdinKind::Absent,
     })
-}
-
-#[cfg(not(unix))]
-fn classify_stdin(_descriptor: i32) -> io::Result<StdinKind> {
-    Ok(StdinKind::Absent)
 }
 
 /// One event from the thread that reads a Shell alias's stdin.
@@ -1182,7 +1176,6 @@ mod tests {
     }
 
     /// An MCP alias refuses a non-UTF-8 argument.
-    #[cfg(unix)]
     #[test]
     fn an_mcp_alias_refuses_a_non_utf8_argument() {
         use std::os::unix::ffi::OsStringExt as _;
@@ -1509,7 +1502,6 @@ mod tests {
     }
 
     /// A socket, which a runtime may give a child as its stdio, is read like a pipe.
-    #[cfg(unix)]
     #[test]
     fn a_socket_backed_stdin_is_read() {
         use std::io::Write as _;
@@ -1579,7 +1571,6 @@ mod tests {
 
     /// A read error the reader saw before the command exits fails the alias, even when the command
     /// exits before the pump forwards the error.
-    #[cfg(unix)]
     #[test]
     fn a_read_error_seen_before_exit_is_not_lost() {
         runtime().block_on(async {
@@ -1605,7 +1596,6 @@ mod tests {
     }
 
     /// Pipes, regular files, and sockets are finite input; a device or a closed descriptor is not.
-    #[cfg(unix)]
     #[test]
     fn stdin_is_classified_by_its_descriptor() {
         use std::os::fd::AsRawFd as _;
@@ -1691,7 +1681,6 @@ mod tests {
     }
 
     /// The alias sends the run first, then all of its stdin, then end-of-file.
-    #[cfg(unix)]
     #[test]
     fn the_alias_streams_its_stdin_after_the_call() {
         runtime().block_on(async {
@@ -1785,7 +1774,6 @@ mod tests {
     }
 
     /// A stdin write that times out fails the alias instead of being dropped.
-    #[cfg(unix)]
     #[test]
     fn a_stdin_write_that_times_out_fails_the_alias() {
         runtime().block_on(async {
@@ -1826,7 +1814,6 @@ mod tests {
     }
 
     /// A command that finishes is not held by a stdin that its writer keeps open.
-    #[cfg(unix)]
     #[test]
     fn a_stdin_held_open_does_not_hold_a_command_that_finishes() {
         runtime().block_on(async {
@@ -1853,7 +1840,6 @@ mod tests {
 
     /// An alias with no stdin to forward sends end-of-file right after the run: a Shell alias whose
     /// stdin is absent, and every Python alias.
-    #[cfg(unix)]
     #[test]
     fn a_shell_alias_with_no_stdin_sends_end_of_file_after_the_call() {
         for command in [

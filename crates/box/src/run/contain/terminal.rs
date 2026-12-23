@@ -13,91 +13,77 @@
 use crate::error::{BoxError, SuperviseError};
 
 pub(crate) struct ForegroundTerminal {
-    #[cfg(unix)]
     descriptor: Option<libc::c_int>,
-    #[cfg(unix)]
     original_process_group: libc::pid_t,
 }
 
 impl ForegroundTerminal {
     pub(crate) fn claim(leader: libc::pid_t) -> Result<Self, BoxError> {
-        #[cfg(unix)]
-        {
-            let descriptor = libc::STDIN_FILENO;
-            // SAFETY: isatty only inspects the open standard-input descriptor.
-            if unsafe { libc::isatty(descriptor) } != 1 {
-                return Ok(Self {
-                    descriptor: None,
-                    original_process_group: 0,
-                });
-            }
-
-            // SAFETY: these calls only inspect process and terminal state.
-            let caller_process_group = unsafe { libc::getpgrp() };
-            let foreground_process_group = unsafe { libc::tcgetpgrp(descriptor) };
-            if foreground_process_group == -1 {
-                return Err(SuperviseError::Control {
-                    reason: std::io::Error::last_os_error().to_string(),
-                }
-                .into());
-            }
-            if foreground_process_group != caller_process_group {
-                return Ok(Self {
-                    descriptor: None,
-                    original_process_group: 0,
-                });
-            }
-
-            let mut terminal = Self {
-                descriptor: Some(descriptor),
-                original_process_group: foreground_process_group,
-            };
-            if let Err(error) = set_foreground_process_group(descriptor, leader) {
-                terminal.descriptor = None;
-                return Err(SuperviseError::Control {
-                    reason: error.to_string(),
-                }
-                .into());
-            }
-            // SIGCONT to the child-led group, because handing the terminal over can stop a child
-            // that was already reading it. A negative pid addresses the group.
-            let continued = if unsafe { libc::kill(-leader, libc::SIGCONT) } == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            };
-            if let Err(error) = continued
-                && error.raw_os_error() != Some(libc::ESRCH)
-            {
-                let _ = terminal.restore();
-                return Err(SuperviseError::Control {
-                    reason: error.to_string(),
-                }
-                .into());
-            }
-            Ok(terminal)
+        let descriptor = libc::STDIN_FILENO;
+        // SAFETY: isatty only inspects the open standard-input descriptor.
+        if unsafe { libc::isatty(descriptor) } != 1 {
+            return Ok(Self {
+                descriptor: None,
+                original_process_group: 0,
+            });
         }
 
-        #[cfg(not(unix))]
-        {
-            let _ = process_group;
-            Ok(Self {})
+        // SAFETY: these calls only inspect process and terminal state.
+        let caller_process_group = unsafe { libc::getpgrp() };
+        let foreground_process_group = unsafe { libc::tcgetpgrp(descriptor) };
+        if foreground_process_group == -1 {
+            return Err(SuperviseError::Control {
+                reason: std::io::Error::last_os_error().to_string(),
+            }
+            .into());
         }
+        if foreground_process_group != caller_process_group {
+            return Ok(Self {
+                descriptor: None,
+                original_process_group: 0,
+            });
+        }
+
+        let mut terminal = Self {
+            descriptor: Some(descriptor),
+            original_process_group: foreground_process_group,
+        };
+        if let Err(error) = set_foreground_process_group(descriptor, leader) {
+            terminal.descriptor = None;
+            return Err(SuperviseError::Control {
+                reason: error.to_string(),
+            }
+            .into());
+        }
+        // SIGCONT to the child-led group, because handing the terminal over can stop a child
+        // that was already reading it. A negative pid addresses the group.
+        let continued = if unsafe { libc::kill(-leader, libc::SIGCONT) } == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        if let Err(error) = continued
+            && error.raw_os_error() != Some(libc::ESRCH)
+        {
+            let _ = terminal.restore();
+            return Err(SuperviseError::Control {
+                reason: error.to_string(),
+            }
+            .into());
+        }
+        Ok(terminal)
     }
 
     pub(crate) fn restore(&mut self) -> Result<(), BoxError> {
-        #[cfg(unix)]
-        {
-            let Some(descriptor) = self.descriptor else {
-                return Ok(());
-            };
-            set_foreground_process_group(descriptor, self.original_process_group).map_err(
-                |error| SuperviseError::Control {
-                    reason: error.to_string(),
-                },
-            )?;
-            self.descriptor = None;
-        }
+        let Some(descriptor) = self.descriptor else {
+            return Ok(());
+        };
+        set_foreground_process_group(descriptor, self.original_process_group).map_err(|error| {
+            SuperviseError::Control {
+                reason: error.to_string(),
+            }
+        })?;
+        self.descriptor = None;
         Ok(())
     }
 }
@@ -108,7 +94,6 @@ impl Drop for ForegroundTerminal {
     }
 }
 
-#[cfg(unix)]
 fn set_foreground_process_group(
     descriptor: libc::c_int,
     process_group: libc::pid_t,

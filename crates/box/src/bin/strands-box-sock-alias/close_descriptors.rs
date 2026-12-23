@@ -3,7 +3,6 @@
 use std::io;
 
 /// The first descriptor every path here closes: everything above stderr.
-#[cfg(unix)]
 pub(crate) const FIRST_INHERITED_DESCRIPTOR: libc::c_int = libc::STDERR_FILENO + 1;
 
 /// Which mechanism closed the descriptors, reported to the test probe.
@@ -111,7 +110,7 @@ pub(crate) fn macos_descriptors() -> Option<Vec<libc::c_int>> {
 
 /// Close open descriptors by enumerating a descriptor directory, or use the bounded fallback when
 /// the directory cannot be opened.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn close_from_directory(directory: &str, path: ClosePath) -> io::Result<ClosePath> {
     let directory = match std::fs::read_dir(directory) {
         Ok(directory) => directory,
@@ -134,7 +133,6 @@ fn close_from_directory(directory: &str, path: ClosePath) -> io::Result<ClosePat
 }
 
 /// Close descriptor numbers above the standard streams.
-#[cfg(unix)]
 fn close_descriptors(descriptors: impl IntoIterator<Item = libc::c_int>) -> io::Result<()> {
     for descriptor in descriptors {
         if descriptor > libc::STDERR_FILENO {
@@ -147,7 +145,6 @@ fn close_descriptors(descriptors: impl IntoIterator<Item = libc::c_int>) -> io::
 /// Close every descriptor above stdio up to `getdtablesize()` with a bounded loop: the historical
 /// last resort, used only after the descriptor directory cannot be read. Best-effort: a descriptor
 /// above a soft limit later lowered by `setrlimit` survives this loop.
-#[cfg(unix)]
 pub(crate) fn close_inherited_descriptors_bounded_reporting() -> io::Result<ClosePath> {
     // SAFETY: getdtablesize takes no arguments and only reads the current soft RLIMIT_NOFILE.
     let maximum = unsafe { libc::getdtablesize() };
@@ -161,7 +158,6 @@ pub(crate) fn close_inherited_descriptors_bounded_reporting() -> io::Result<Clos
 }
 
 /// Close one descriptor, treating `EBADF` (already closed) as success.
-#[cfg(unix)]
 fn close_one(descriptor: libc::c_int) -> io::Result<()> {
     // SAFETY: close only receives a descriptor number. EBADF means the descriptor was already
     // closed, which is the desired state.
@@ -181,12 +177,7 @@ pub(crate) fn close_inherited_descriptors() -> io::Result<()> {
     close_inherited_descriptors_process_info_reporting().map(|_path| ())
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn close_inherited_descriptors() -> io::Result<()> {
     close_from_directory("/dev/fd", ClosePath::Directory).map(|_path| ())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn close_inherited_descriptors() -> io::Result<()> {
-    Ok(())
 }

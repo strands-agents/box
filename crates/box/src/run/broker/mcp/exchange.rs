@@ -699,18 +699,14 @@ async fn server_stop(running: &mut RunningMcpServer, error: &io::Error) -> Optio
 
 /// How a stopped server ended, for a reader.
 fn describe_stop(stop: &ServerStop) -> String {
-    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
     match stop.status {
         Some(status) => match status.code() {
             Some(code) => format!("exited with status {code}"),
-            #[cfg(unix)]
             None => match status.signal() {
                 Some(signal) => format!("was stopped by signal {signal}"),
                 None => "exited".to_string(),
             },
-            #[cfg(not(unix))]
-            None => "exited".to_string(),
         },
         None if stop.closed_output => "closed its output".to_string(),
         None => "stopped reading its input".to_string(),

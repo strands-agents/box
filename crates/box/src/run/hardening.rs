@@ -68,7 +68,6 @@ impl Hardening {
 }
 
 /// `setrlimit(RLIMIT_CORE, {0, 0})` — no core file, and the limit cannot be raised again.
-#[cfg(unix)]
 fn deny_core_dumps() -> Result<(), HardeningError> {
     let zero = libc::rlimit {
         rlim_cur: 0,
@@ -95,12 +94,6 @@ fn deny_core_dumps() -> Result<(), HardeningError> {
             observed: i32::try_from(observed.rlim_cur.max(observed.rlim_max)).unwrap_or(i32::MAX),
         });
     }
-    Ok(())
-}
-
-/// Non-Unix has no `RLIMIT_CORE`; there is nothing to refuse.
-#[cfg(not(unix))]
-fn deny_core_dumps() -> Result<(), HardeningError> {
     Ok(())
 }
 
@@ -171,7 +164,6 @@ mod tests {
 
     /// `RLIMIT_CORE` reaches `{0, 0}`, and the resulting limit really cannot be raised again.
     #[test]
-    #[cfg(unix)]
     fn the_core_limit_is_zero_and_cannot_be_raised_again() {
         // SAFETY: the child applies the irreversible change and `_exit`s; it never returns into
         // test-harness code.

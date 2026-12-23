@@ -1205,15 +1205,9 @@ mod tests {
             std::fs::write(home.join("notes/api.md"), "").expect("a file");
             for script in ["tools/run", "bin/run"] {
                 std::fs::write(home.join(script), "#!/bin/sh\n").expect("a script");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        home.join(script),
-                        std::fs::Permissions::from_mode(0o755),
-                    )
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(home.join(script), std::fs::Permissions::from_mode(0o755))
                     .expect("an executable script");
-                }
             }
             Self {
                 home,

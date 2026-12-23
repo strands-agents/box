@@ -17,11 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
-#[cfg(unix)]
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-#[cfg(unix)]
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
 
 use crate::error::{BoxError, ConfigError, DaemonError, HistoryFound, Internal, LayoutError};
@@ -299,7 +296,6 @@ impl BoxRoot {
         before_open();
         let handle = match open_directory_without_following(path) {
             Ok(handle) => handle,
-            #[cfg(unix)]
             Err(source)
                 if matches!(
                     source.raw_os_error(),
@@ -329,41 +325,34 @@ impl BoxRoot {
             }
             .into());
         }
-        #[cfg(unix)]
-        {
-            if metadata.uid() != unsafe { libc::geteuid() } {
-                return Err(LayoutError::UnsafeDirectory {
-                    path: path.to_path_buf(),
-                    reason: "it is not owned by the current user".to_string(),
-                }
-                .into());
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(LayoutError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: "it is not owned by the current user".to_string(),
             }
-            if metadata.permissions().mode() & 0o777 != 0o700 {
-                return Err(LayoutError::UnsafeDirectory {
-                    path: path.to_path_buf(),
-                    reason: "its mode is not 0700".to_string(),
-                }
-                .into());
+            .into());
+        }
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            return Err(LayoutError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: "its mode is not 0700".to_string(),
             }
+            .into());
         }
 
-        #[cfg(unix)]
+        let current = std::fs::symlink_metadata(path).map_err(|source| LayoutError::Create {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if current.file_type().is_symlink()
+            || metadata.dev() != current.dev()
+            || metadata.ino() != current.ino()
         {
-            let current =
-                std::fs::symlink_metadata(path).map_err(|source| LayoutError::Create {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            if current.file_type().is_symlink()
-                || metadata.dev() != current.dev()
-                || metadata.ino() != current.ino()
-            {
-                return Err(LayoutError::UnsafeDirectory {
-                    path: path.to_path_buf(),
-                    reason: "its identity changed while Box opened it".to_string(),
-                }
-                .into());
+            return Err(LayoutError::UnsafeDirectory {
+                path: path.to_path_buf(),
+                reason: "its identity changed while Box opened it".to_string(),
             }
+            .into());
         }
         let root = path.to_path_buf();
 
@@ -1372,33 +1361,29 @@ impl BoxRoot {
         let Some(handle) = &self.root_handle else {
             return Ok(());
         };
-        #[cfg(unix)]
-        {
-            let opened = handle
-                .metadata()
-                .map_err(|source| LayoutError::ReadDirectory {
-                    path: self.root.clone(),
-                    source,
-                })?;
-            let current = std::fs::symlink_metadata(&self.root).map_err(|source| {
-                LayoutError::ReadDirectory {
-                    path: self.root.clone(),
-                    source,
-                }
+        let opened = handle
+            .metadata()
+            .map_err(|source| LayoutError::ReadDirectory {
+                path: self.root.clone(),
+                source,
             })?;
-            if current.file_type().is_symlink()
-                || opened.dev() != current.dev()
-                || opened.ino() != current.ino()
-            {
-                return Err(LayoutError::UnsafeDirectory {
-                    path: self.root.clone(),
-                    reason: "its identity changed after Box validated it".to_string(),
-                }
-                .into());
+        let current =
+            std::fs::symlink_metadata(&self.root).map_err(|source| LayoutError::ReadDirectory {
+                path: self.root.clone(),
+                source,
+            })?;
+        if current.file_type().is_symlink()
+            || opened.dev() != current.dev()
+            || opened.ino() != current.ino()
+        {
+            return Err(LayoutError::UnsafeDirectory {
+                path: self.root.clone(),
+                reason: "its identity changed after Box validated it".to_string(),
             }
-            if let Some(private) = &self.private_handle {
-                verify_private_binding(handle, private, &self.root, &self.private_directory())?;
-            }
+            .into());
+        }
+        if let Some(private) = &self.private_handle {
+            verify_private_binding(handle, private, &self.root, &self.private_directory())?;
         }
         Ok(())
     }
@@ -1428,7 +1413,6 @@ fn new_box_identity() -> Result<String, BoxError> {
 }
 
 /// Write `contents` to `path` at `mode`, replacing whatever was there.
-#[cfg(unix)]
 pub(crate) fn open_without_following(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -1437,23 +1421,11 @@ pub(crate) fn open_without_following(path: &Path) -> std::io::Result<std::fs::Fi
         .open(path)
 }
 
-#[cfg(unix)]
 fn open_directory_without_following(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_directory_without_following(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
-}
-
-/// Without `O_NOFOLLOW` there is no refusal to make, so this is a plain open.
-#[cfg(not(unix))]
-pub(crate) fn open_without_following(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
 }
 
 fn write_private_opened_file(
@@ -1518,7 +1490,6 @@ fn read_file_to_string(mut file: std::fs::File) -> std::io::Result<String> {
     Ok(text)
 }
 
-#[cfg(unix)]
 fn ensure_relative_directory(
     anchor: &std::fs::File,
     relative: &Path,
@@ -1542,20 +1513,6 @@ fn ensure_relative_directory(
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn ensure_relative_directory(
-    _anchor: &std::fs::File,
-    _relative: &Path,
-    reported: &Path,
-) -> Result<(), BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot create through an opened directory".to_string(),
-    }
-    .into())
-}
-
-#[cfg(unix)]
 fn ensure_child_directory(
     parent: &std::fs::File,
     name: &std::ffi::OsStr,
@@ -1607,7 +1564,6 @@ fn ensure_child_directory(
     Ok(directory)
 }
 
-#[cfg(unix)]
 fn open_relative(
     anchor: &std::fs::File,
     relative: &Path,
@@ -1625,7 +1581,6 @@ fn open_relative(
     )
 }
 
-#[cfg(unix)]
 fn open_relative_with_mode(
     anchor: &std::fs::File,
     relative: &Path,
@@ -1650,32 +1605,6 @@ fn open_relative_with_mode(
     Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
 }
 
-#[cfg(not(unix))]
-fn open_relative_with_mode(
-    _anchor: &std::fs::File,
-    _relative: &Path,
-    _flags: libc::c_int,
-    _mode: libc::mode_t,
-) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform cannot open through a directory descriptor",
-    ))
-}
-
-#[cfg(not(unix))]
-fn open_relative(
-    _anchor: &std::fs::File,
-    _relative: &Path,
-    _flags: libc::c_int,
-) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform cannot open through a directory descriptor",
-    ))
-}
-
-#[cfg(unix)]
 fn open_relative_parent(
     anchor: &std::fs::File,
     relative: &Path,
@@ -1705,7 +1634,6 @@ fn open_relative_parent(
     ))
 }
 
-#[cfg(unix)]
 fn remove_relative_file(anchor: &std::fs::File, relative: &Path) -> std::io::Result<()> {
     let (parent, name) = open_relative_parent(anchor, relative)?;
     let name = c_name(&name)?;
@@ -1716,16 +1644,7 @@ fn remove_relative_file(anchor: &std::fs::File, relative: &Path) -> std::io::Res
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn remove_relative_file(_anchor: &std::fs::File, _relative: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform cannot unlink through a directory descriptor",
-    ))
-}
-
 /// Replace `destination` with a hard link to `source`, each named below its retained parent.
-#[cfg(unix)]
 fn link_relative_file(
     source_anchor: &std::fs::File,
     source_relative: &Path,
@@ -1755,21 +1674,7 @@ fn link_relative_file(
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn link_relative_file(
-    _source_anchor: &std::fs::File,
-    _source_relative: &Path,
-    _destination_anchor: &std::fs::File,
-    _destination_relative: &Path,
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform cannot link through a directory descriptor",
-    ))
-}
-
 /// Write `source` under `name` in `parent` as a new inode, then rename it over `name`'s final form.
-#[cfg(unix)]
 fn place_private_image(
     parent: &std::fs::File,
     name: &std::ffi::OsStr,
@@ -1813,19 +1718,6 @@ fn place_private_image(
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn place_private_image(
-    _parent: &std::fs::File,
-    _name: &std::ffi::OsStr,
-    _source: &std::fs::File,
-    _mode: u32,
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform cannot place a file through a directory descriptor",
-    ))
-}
-
 /// Clone `source` to `name` in `parent` as a new inode sharing the source's blocks.
 #[cfg(target_os = "macos")]
 fn clone_image(
@@ -1854,7 +1746,6 @@ fn clone_image(
 }
 
 /// Copy `source` byte for byte to a new file `name` in `parent`.
-#[cfg(unix)]
 fn copy_image(
     source: &std::fs::File,
     parent: &std::fs::File,
@@ -1887,7 +1778,6 @@ fn copy_image(
     destination.flush()
 }
 
-#[cfg(unix)]
 fn write_relative_opened_file(
     anchor: &std::fs::File,
     relative: &Path,
@@ -1967,23 +1857,6 @@ fn write_relative_opened_file(
     Ok(file)
 }
 
-#[cfg(not(unix))]
-fn write_relative_opened_file(
-    _anchor: &std::fs::File,
-    _relative: &Path,
-    reported: &Path,
-    _contents: &[u8],
-    _mode: u32,
-    _persistence: Persistence,
-) -> Result<std::fs::File, BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot write through a directory descriptor".to_string(),
-    }
-    .into())
-}
-
-#[cfg(unix)]
 fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(name.as_bytes()).map_err(|_| {
         std::io::Error::new(
@@ -1993,7 +1866,6 @@ fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     })
 }
 
-#[cfg(unix)]
 fn open_child_name(
     parent: &std::fs::File,
     name: &std::ffi::CStr,
@@ -2008,7 +1880,6 @@ fn open_child_name(
     Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
 }
 
-#[cfg(unix)]
 fn open_child_name_with_mode(
     parent: &std::fs::File,
     name: &std::ffi::CStr,
@@ -2031,7 +1902,6 @@ fn open_child_name_with_mode(
     Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
 }
 
-#[cfg(unix)]
 fn bind_unix_listener_at(
     directory: &std::fs::File,
     name: &std::ffi::OsStr,
@@ -2520,7 +2390,6 @@ impl FirstUsePrivate {
     }
 }
 
-#[cfg(unix)]
 fn verify_private_binding(
     root: &std::fs::File,
     private: &std::fs::File,
@@ -2967,7 +2836,6 @@ fn read_record_file(file: &std::fs::File, path: &Path) -> Result<Record, BoxErro
     Ok(Record::parse(&text, path)?)
 }
 
-#[cfg(unix)]
 fn open_child_directory(
     parent: &std::fs::File,
     name: &str,
@@ -2999,7 +2867,6 @@ fn rename_child_file(
 }
 
 /// Rename `from` to `to` below `parent`, for a caller whose crash recovery redoes the rename.
-#[cfg(unix)]
 fn rename_child_file_unsynced(
     parent: &std::fs::File,
     from: &str,
@@ -3031,21 +2898,6 @@ fn rename_child_file_unsynced(
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn rename_child_file_unsynced(
-    _parent: &std::fs::File,
-    _from: &str,
-    _to: &str,
-    reported: &Path,
-) -> Result<(), BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot replace through a directory descriptor".to_string(),
-    }
-    .into())
-}
-
-#[cfg(unix)]
 fn create_child_directory(
     parent: &std::fs::File,
     name: &str,
@@ -3078,7 +2930,6 @@ fn create_child_directory(
     Ok(directory)
 }
 
-#[cfg(unix)]
 fn open_child_file(
     parent: &std::fs::File,
     name: &str,
@@ -3092,7 +2943,6 @@ fn open_child_file(
     )
 }
 
-#[cfg(unix)]
 fn create_child_file(
     parent: &std::fs::File,
     name: &str,
@@ -3122,21 +2972,6 @@ fn create_child_file(
     Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
 }
 
-#[cfg(not(unix))]
-fn create_child_directory(
-    _parent: &std::fs::File,
-    _name: &str,
-    reported: &Path,
-    _mode: u32,
-) -> Result<std::fs::File, BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot bind a new child directory identity".to_string(),
-    }
-    .into())
-}
-
-#[cfg(unix)]
 fn open_child(
     parent: &std::fs::File,
     name: &str,
@@ -3159,77 +2994,19 @@ fn open_child(
     Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
 }
 
-#[cfg(not(unix))]
-fn open_child_directory(
-    _parent: &std::fs::File,
-    _name: &str,
-    reported: &Path,
-) -> Result<std::fs::File, BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot bind a child directory identity".to_string(),
-    }
-    .into())
-}
-
-#[cfg(not(unix))]
-fn open_child_file(
-    _parent: &std::fs::File,
-    _name: &str,
-    reported: &Path,
-) -> Result<std::fs::File, BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot bind a child file identity".to_string(),
-    }
-    .into())
-}
-
-#[cfg(not(unix))]
-fn create_child_file(
-    _parent: &std::fs::File,
-    _name: &str,
-    reported: &Path,
-    _mode: u32,
-) -> Result<std::fs::File, BoxError> {
-    Err(LayoutError::UnsafeDirectory {
-        path: reported.to_path_buf(),
-        reason: "this platform cannot bind a new child file identity".to_string(),
-    }
-    .into())
-}
-
-#[cfg(unix)]
 fn private_directory_metadata_is_safe(metadata: &std::fs::Metadata) -> bool {
     metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() }
 }
 
-#[cfg(not(unix))]
-fn private_directory_metadata_is_safe(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_dir()
-}
-
-#[cfg(unix)]
 fn private_directory_mode(metadata: &std::fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o7777
 }
 
-#[cfg(not(unix))]
-fn private_directory_mode(_metadata: &std::fs::Metadata) -> u32 {
-    0
-}
-
-#[cfg(unix)]
 fn record_metadata_is_safe(metadata: &std::fs::Metadata) -> bool {
     metadata.is_file()
         && metadata.uid() == unsafe { libc::geteuid() }
         && metadata.permissions().mode() & 0o777 == 0o600
         && metadata.nlink() == 1
-}
-
-#[cfg(not(unix))]
-fn record_metadata_is_safe(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file()
 }
 
 fn same_optional_file_identity(
@@ -3276,7 +3053,7 @@ fn mount_id(file: &std::fs::File, reported: &Path) -> Result<u64, BoxError> {
         .map_err(Into::into)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn same_mount(
     left: &std::fs::File,
     right: &std::fs::File,
@@ -3298,24 +3075,8 @@ fn same_mount(
     Ok(left.dev() == right.dev())
 }
 
-#[cfg(not(unix))]
-fn same_mount(
-    _left: &std::fs::File,
-    _right: &std::fs::File,
-    _left_path: &Path,
-    _right_path: &Path,
-) -> Result<bool, BoxError> {
-    Ok(false)
-}
-
-#[cfg(unix)]
 fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file_identity(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
-    false
 }
 
 /// The operator's state directory, which sites the daemon and grants nothing.
@@ -3629,7 +3390,6 @@ fn create_private_directory(path: &Path) -> Result<(), BoxError> {
     set_private_mode(path)
 }
 
-#[cfg(unix)]
 fn set_private_mode(path: &Path) -> Result<(), BoxError> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|source| {
         LayoutError::Create {
@@ -3638,11 +3398,6 @@ fn set_private_mode(path: &Path) -> Result<(), BoxError> {
         }
         .into()
     })
-}
-
-#[cfg(not(unix))]
-fn set_private_mode(_path: &Path) -> Result<(), BoxError> {
-    Ok(())
 }
 
 /// Siting a box for tests in other modules.
@@ -3736,7 +3491,6 @@ mod tests {
         record
     }
 
-    #[cfg(unix)]
     fn write_partial_record(private: &Path, contents: &str) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -3746,7 +3500,6 @@ mod tests {
             .expect("record mode");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_interrupted_first_record_write_leaves_the_directory_recoverable() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3811,7 +3564,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_interrupted_record_does_not_commit_its_identity() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3854,7 +3606,6 @@ mod tests {
         assert_eq!(reopened.box_id(), retried);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_crash_after_mode_change_does_not_commit_the_record() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3885,7 +3636,6 @@ mod tests {
         assert_ne!(opened.box_id(), uncommitted);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_crash_during_commit_staging_leaves_first_use_recoverable() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3925,7 +3675,6 @@ mod tests {
         assert_eq!(reopened.box_id(), opened.box_id());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_record_replaced_during_commit_is_refused_when_reopened() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4003,7 +3752,6 @@ mod tests {
     }
 
     /// A box directory after its first use, with the operator home and parent that hold it.
-    #[cfg(unix)]
     fn first_used_box() -> (tempfile::TempDir, tempfile::TempDir, BoxRoot) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -4034,7 +3782,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn creating_the_history_file_makes_its_name_durable() {
         let (_home, _parent, opened) = first_used_box();
@@ -4065,7 +3812,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_this_run_file_is_installed_without_a_disk_sync() {
         let (_home, _parent, opened) = first_used_box();
@@ -4091,7 +3837,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "durable");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_alias_image_is_synced_once_after_its_mode_is_set() {
         let (_home, parent, opened) = first_used_box();
@@ -4109,7 +3854,6 @@ mod tests {
         assert_eq!(mode(&image), 0o500);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_refreshed_record_leaves_its_install_rename_to_recovery() {
         let (_home, _parent, opened) = first_used_box();
@@ -4139,7 +3883,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_crash_before_the_refresh_marker_leaves_the_previous_record_in_force() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4168,7 +3911,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_crash_after_refresh_commit_completes_the_record_install_on_open() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4240,7 +3982,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn unrecognized_private_content_is_not_removed_as_interrupted_state() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4271,7 +4012,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_hard_linked_authority_source_is_not_rewritten_as_a_partial_record() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4300,7 +4040,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_established_record_symlink_is_refused_without_following_it() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4328,7 +4067,6 @@ mod tests {
         assert!(authority.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_established_record_hard_link_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4358,7 +4096,6 @@ mod tests {
         assert!(authority.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_established_commit_marker_hard_link_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4387,7 +4124,6 @@ mod tests {
             .expect_err("the commit marker hard link must be refused");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_commit_marker_hard_link_added_during_refresh_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4422,7 +4158,6 @@ mod tests {
         assert!(alias.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_configured_record_swap_after_inspection_is_refused_without_following_it() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4471,7 +4206,6 @@ mod tests {
             .expect_err("the replacement symlink must be refused");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_record_inserted_after_interrupted_state_was_opened_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4503,7 +4237,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_partial_record_swap_before_rewrite_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4539,7 +4272,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_root_swap_before_first_record_commit_receives_no_box_state() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4573,7 +4305,6 @@ mod tests {
         assert!(!moved.join(PRIVATE_DIRECTORY).join(RECORD_FILE).exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_private_swap_before_first_record_commit_receives_no_box_state() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4607,7 +4338,6 @@ mod tests {
         assert!(!moved.join(RECORD_FILE).exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_configured_private_swap_before_state_write_receives_no_box_state() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5115,7 +4845,6 @@ mod tests {
     ///
     /// A caller-selected `box_dir` has no reserved parent, so `~/boxes` with `box_dir = ~/boxes/a`
     /// was accepted.
-    #[cfg(unix)]
     #[test]
     fn a_declared_home_enclosing_the_box_directory_is_refused() {
         let guard = tempfile::tempdir().expect("an operator home");
@@ -5197,7 +4926,6 @@ mod tests {
     /// **Identity reaches through a second spelling**: a path under a link to `outer` lies within
     /// it, an absent leaf is judged by its existing ancestor, and an unrelated or absent `outer`
     /// encloses nothing.
-    #[cfg(unix)]
     #[test]
     fn lies_within_judges_identity_through_a_second_spelling() {
         let guard = tempfile::tempdir().expect("a scratch directory");
@@ -5276,7 +5004,6 @@ mod tests {
     ///
     /// The padding is computed rather than hardcoded, because the temporary directory's own length
     /// differs by platform.
-    #[cfg(unix)]
     #[test]
     fn a_box_directory_whose_socket_exceeds_the_platform_limit_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5447,7 +5174,6 @@ mod tests {
         assert_eq!(mode(&root), 0o700);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_replaced_box_directory_is_refused_before_initialization() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5529,7 +5255,6 @@ mod tests {
             .expect("the opened identity is current again");
     }
 
-    #[cfg(unix)]
     #[test]
     fn validation_checks_the_directory_opened_after_a_path_swap() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5666,7 +5391,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_ancestor_symlink_spelling_is_visible_and_cannot_be_retargeted() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5803,7 +5527,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn broker_binding_uses_the_opened_directory_after_a_path_swap() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5840,7 +5563,6 @@ mod tests {
 
     /// **A committed record with no history, or an empty one, is refused, and the check leaves the
     /// file as it finds it.**
-    #[cfg(unix)]
     #[test]
     fn a_committed_record_without_a_history_is_refused_and_the_file_is_left_as_found() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -5917,7 +5639,6 @@ mod tests {
 
     /// **A history with bytes under a record that is not committed is refused, and the check leaves
     /// the file as it finds it.**
-    #[cfg(unix)]
     #[test]
     fn a_history_without_a_committed_record_is_refused_and_the_file_is_left_as_found() {
         let (layout, _operator_home) = layout("codex");
@@ -5949,7 +5670,6 @@ mod tests {
     }
 
     /// A box whose first use completed, closed, so a later open reads only what is on disk.
-    #[cfg(unix)]
     fn configured_box(operator_home: &Path, parent: &Path) -> (PathBuf, String) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -5979,7 +5699,6 @@ mod tests {
     }
 
     /// Copy `source` to `destination` with every mode kept, so the copy differs only in identity.
-    #[cfg(unix)]
     fn copy_tree(source: &Path, destination: &Path) {
         let metadata = std::fs::symlink_metadata(source).expect("source metadata");
         if metadata.is_dir() {
@@ -5997,7 +5716,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_configured_box_whose_marker_holds_its_id_and_digest_reopens() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6019,7 +5737,6 @@ mod tests {
         assert_eq!(reopened.box_id(), box_id);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_record_whose_content_changed_in_place_refuses_and_names_both_identities() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6059,7 +5776,6 @@ mod tests {
         assert!(message.contains(&box_id), "{message}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_marker_in_the_device_and_inode_form_refuses_with_the_identity_text() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6089,7 +5805,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_record_identity_holds_no_device_or_inode() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6141,7 +5856,6 @@ mod tests {
         root
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_supplied_identity_names_a_new_box_and_survives_reopen() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6161,7 +5875,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_supplied_identity_that_differs_from_the_stored_one_is_refused() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6201,7 +5914,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_malformed_supplied_identity_is_refused_before_the_box_has_one() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -6238,7 +5950,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn no_supplied_identity_generates_one_as_before() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6255,7 +5966,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_copied_box_directory_with_the_same_bytes_opens_as_the_same_box() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6282,7 +5992,6 @@ mod tests {
         assert_eq!(opened.box_id(), box_id);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_committed_record_that_no_longer_parses_refuses_with_its_own_parse_error() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6311,7 +6020,6 @@ mod tests {
         assert!(!message.contains("no valid private record"), "{message}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_pending_record_that_does_not_match_the_marker_is_not_installed() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -6360,7 +6068,6 @@ mod tests {
     }
 
     /// Reduce a configured box's private directory to its record and its marker alone.
-    #[cfg(unix)]
     fn keep_only_record_and_marker(private: &Path) {
         for entry in std::fs::read_dir(private).expect("private entries") {
             let entry = entry.expect("private entry");
@@ -6377,7 +6084,6 @@ mod tests {
         assert_eq!(children(private), [RECORD_FILE, PRIVATE_COMMIT_FILE]);
     }
 
-    #[cfg(unix)]
     fn rewrite_in_place(path: &Path, contents: &str) {
         OpenOptions::new()
             .write(true)
@@ -6387,7 +6093,6 @@ mod tests {
             .expect("rewrite the record in place");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_marker_beside_an_edited_record_refuses_without_sibling_directories() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6430,7 +6135,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_marker_beside_an_unreadable_record_refuses_without_sibling_directories() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6467,7 +6171,6 @@ mod tests {
         assert_eq!(children(&private), [RECORD_FILE, PRIVATE_COMMIT_FILE]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_record_without_a_marker_still_recovers_as_an_interrupted_first_use() {
         let operator_home = tempfile::tempdir().expect("operator home");
@@ -6493,7 +6196,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_marker_under_the_first_use_mode_refuses_and_is_not_re_initialized() {
         use std::os::unix::fs::PermissionsExt as _;

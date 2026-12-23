@@ -9,15 +9,12 @@ use std::fs::File;
     all(target_os = "linux", feature = "native-filesystem-policy")
 ))]
 use std::io::Write as _;
-#[cfg(unix)]
 use std::io::{Read as _, Seek as _};
-#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd as _};
 #[cfg(any(target_os = "macos", test))]
 use std::os::unix::ffi::OsStrExt as _;
 // macOS stages the trampoline as a private mode-0700 copy, and the tests below set modes on every
 // unix — hence `any(macos, test)`.
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(any(target_os = "macos", test))]
 use std::os::unix::fs::PermissionsExt as _;
@@ -119,7 +116,7 @@ impl Trampoline {
     }
 
     /// Build a trampoline whose setup status is already complete.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn testing_complete() -> Result<Self, BoxError> {
         let [reader, mut writer] =
             close_on_exec_pipe().map_err(|source| TrampolineError::StatusPipe { source })?;
@@ -149,10 +146,7 @@ impl Trampoline {
 
     /// Close the box's copy of the status pipe's write end.
     pub(crate) fn close_setup_writer(&mut self) {
-        #[cfg(unix)]
-        {
-            self.setup_status.writer.take();
-        }
+        self.setup_status.writer.take();
     }
 
     /// Read the setup status in the background, and call `launched` once the workload's `exec`
@@ -160,7 +154,6 @@ impl Trampoline {
     /// close-on-exec, so this reports the launch as it happens rather than when the workload exits.
     /// A containment or `exec` failure never calls `launched`. [`Trampoline::setup_failure`] then
     /// returns this same read.
-    #[cfg(unix)]
     pub(crate) fn watch_launch(
         &mut self,
         launched: impl FnOnce() + Send + 'static,
@@ -472,7 +465,6 @@ fn validate_installed(candidate: &Path) -> Result<(), TrampolineError> {
             path: candidate.to_path_buf(),
         });
     }
-    #[cfg(unix)]
     if metadata.mode() & 0o111 == 0 {
         return Err(TrampolineError::NotExecutable {
             path: candidate.to_path_buf(),
@@ -805,7 +797,7 @@ fn identity_bound_command(
 }
 
 /// Open `path` for reading without following a final symlink.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn open_without_following(path: &Path) -> Result<(File, File), TrampolineError> {
     let open = |reason: String| TrampolineError::Open {
         path: path.to_path_buf(),
@@ -820,7 +812,6 @@ fn open_without_following(path: &Path) -> Result<(File, File), TrampolineError> 
 }
 
 /// Check the opened file, not the path it came from.
-#[cfg(unix)]
 fn validate_opened(
     path: &Path,
     executable: &File,
@@ -852,7 +843,6 @@ fn validate_opened(
 
 /// Refuse anything that is not a native executable image — a marker-bearing
 /// script, for instance, which the kernel would run through an interpreter.
-#[cfg(unix)]
 fn validate_native_format(path: &Path, reader: &mut File) -> Result<(), TrampolineError> {
     let invalid = |reason: String| TrampolineError::Invalid {
         path: path.to_path_buf(),
@@ -894,13 +884,12 @@ fn is_native_magic(magic: [u8; 4]) -> bool {
     )
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn is_native_magic(_magic: [u8; 4]) -> bool {
     false
 }
 
 /// Whether `marker` appears anywhere in `reader`.
-#[cfg(unix)]
 fn reader_contains_marker(reader: &mut File, marker: &[u8]) -> std::io::Result<bool> {
     let mut buffer = [0_u8; 64 * 1024];
     let mut overlap = Vec::with_capacity(marker.len().saturating_sub(1));
@@ -923,7 +912,6 @@ fn reader_contains_marker(reader: &mut File, marker: &[u8]) -> std::io::Result<b
 // ═══════════════════════════════════════════════════════════════════════════════
 // The setup-status pipe keeps setup failures separate from workload exits.
 
-#[cfg(unix)]
 /// The trampoline completed preparation and will attempt executable launch.
 const SETUP_COMPLETE_BYTE: u8 = 128;
 
@@ -935,11 +923,7 @@ struct SetupStatusPipe {
     writer: Option<File>,
 }
 
-#[cfg(not(unix))]
-struct SetupStatusPipe;
-
 impl SetupStatusPipe {
-    #[cfg(unix)]
     fn attach(command: &mut Command) -> Result<Self, TrampolineError> {
         let [reader, writer] =
             close_on_exec_pipe().map_err(|source| TrampolineError::StatusPipe { source })?;
@@ -967,28 +951,12 @@ impl SetupStatusPipe {
         })
     }
 
-    #[cfg(not(unix))]
-    fn attach(_command: &mut Command) -> Result<Self, TrampolineError> {
-        Err(TrampolineError::UnsupportedPlatform {
-            os: std::env::consts::OS,
-        })
-    }
-
-    #[cfg(unix)]
     fn read_failure(&mut self) -> Result<Option<SetupStage>, TrampolineError> {
         read_setup_failure(&mut self.reader)
-    }
-
-    #[cfg(not(unix))]
-    fn read_failure(&mut self) -> Result<Option<SetupStage>, TrampolineError> {
-        Err(TrampolineError::UnsupportedPlatform {
-            os: std::env::consts::OS,
-        })
     }
 }
 
 /// The stage containment failed at, read from the setup-status pipe to its end.
-#[cfg(unix)]
 fn read_setup_failure(reader: &mut File) -> Result<Option<SetupStage>, TrampolineError> {
     let mut complete = false;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -1026,7 +994,7 @@ fn close_on_exec_pipe() -> std::io::Result<[File; 2]> {
     })
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn close_on_exec_pipe() -> std::io::Result<[File; 2]> {
     let mut descriptors = [-1; 2];
     // SAFETY: descriptors points to storage for the two descriptors pipe writes.
