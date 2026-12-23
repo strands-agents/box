@@ -354,10 +354,13 @@ opens:
   whatever its length, so a value of only a few characters is found in many settings, and each of
   those servers is left out.
 
-  And a server that the box saved with such a setting
-  before you listed the plugin keeps it. `box` reports the saved settings as different, except
-  when no server is left to import into them. To drop the setting, follow the
-  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+  A server that the box saved before you listed the plugin keeps the settings it was saved with
+  until you refresh it. `box` reports the saved settings as different, except when no server is
+  left to import into them. There is no reimport command. To refresh, stop every run of the
+  profile, remove the MCP section from the agent's saved file under the `storage` path that
+  `box profile show <profile>` prints, and run `box run <profile>` with import on. The
+  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it) have
+  each step.
 - **A declared server holds your real key, and the agent doesn't.** A remote server's key goes
   only over HTTPS: the agent holds a placeholder key, and the box adds your key on the way to the
   server. Use `https://` for every remote server, because a key written into an `http://` server's
