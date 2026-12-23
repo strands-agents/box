@@ -1302,6 +1302,180 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
     );
 }
 
+/// The fixed credential the whole-response tests bind.
+const WHOLE_VALUE: &str = "fake-whole-value-0001";
+
+/// An upstream reply that returns [`WHOLE_VALUE`] in its body.
+const WHOLE_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// What the workload receives for [`WHOLE_ECHO_RESPONSE`] once the copy is replaced.
+const WHOLE_ECHO_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// An upstream reply that is the first 19 bytes of a 39-byte body, marked in each usual way.
+const PARTIAL_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-18/39\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// [`PARTIAL_RESPONSE`] as the gateway delivers it untouched: `Connection: close` first.
+const PARTIAL_RESPONSE_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-18/39\r\nContent-Length: 19\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// [`PARTIAL_RESPONSE`] as the gateway delivers it on a signed route, whose body it scans.
+const PARTIAL_RESPONSE_DELIVERED_SCANNED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-18/39\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by its status alone.
+const PARTIAL_BY_STATUS: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by `Content-Range` alone.
+const PARTIAL_BY_CONTENT_RANGE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-range: bytes 0-18/39\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by its `multipart/byteranges` media type alone.
+const PARTIAL_BY_MEDIA_TYPE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: Multipart/Byteranges; boundary=part\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// What the workload receives when the gateway refuses a partial reply.
+const PARTIAL_REPLY_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 34\r\n\r\nresponse blocked by egress control";
+
+/// The request fields that ask for part of a response.
+const RANGE_FIELDS: [&str; 4] = ["range", "if-range", "request-range", "x-ms-range"];
+
+/// A signed route keeps each of the workload's range fields and signs it, and the partial reply
+/// to it is delivered, so an S3-style ranged read still gets its part.
+#[test]
+fn aws_sigv4_keeps_and_signs_each_range_field() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    for (name, value) in [
+        ("Range", "bytes=0-18"),
+        ("If-Range", "\"v1\""),
+        ("Request-Range", "bytes=0-18"),
+        ("x-ms-range", "bytes=0-18"),
+    ] {
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/bucket/key", &[(name, value)], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        let field = name.to_ascii_lowercase();
+        assert_eq!(seen.header(&field).as_deref(), Some(value), "{name}");
+        let authz = seen.header("authorization").expect("a signed request");
+        let signed_headers = authz
+            .split("SignedHeaders=")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .expect("signed headers");
+        assert!(
+            signed_headers.split(';').any(|signed| signed == field),
+            "{name}: {signed_headers}"
+        );
+        assert_eq!(response, PARTIAL_RESPONSE_DELIVERED_SCANNED, "{name}");
+    }
+}
+
+/// On a route with a header credential and a signer, the range fields are removed before signing,
+/// so the upstream gets none and the signature neither names nor needs one.
+#[test]
+fn a_header_credential_beside_a_signer_drops_range_before_signing() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "execute-api.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("fake-api-key-0001"),
+            InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let header_store = Arc::new(opened.into_vault());
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "sign")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(pat(host, port), header_store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/prod/orders",
+        &[
+            ("x-api-key", &phantom),
+            ("Range", "bytes=0-9"),
+            ("If-Range", "\"v1\""),
+            ("Request-Range", "bytes=0-9"),
+            ("x-ms-range", "bytes=0-9"),
+        ],
+        b"",
+    );
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request();
+    for field in RANGE_FIELDS {
+        assert_eq!(seen.header(field), None, "{field}");
+    }
+    assert_eq!(
+        seen.header("x-api-key").as_deref(),
+        Some("fake-api-key-0001")
+    );
+    let authz = seen.header("authorization").expect("a signed request");
+    let credential = authz
+        .split("Credential=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap();
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap();
+    assert!(
+        !signed_headers
+            .split(';')
+            .any(|name| RANGE_FIELDS.contains(&name)),
+        "{signed_headers}"
+    );
+    let signature = authz.rsplit("Signature=").next().unwrap();
+    assert_eq!(
+        signature,
+        recompute_sigv4(
+            &seen,
+            "fake-signing-key-0001",
+            credential,
+            signed_headers,
+            b""
+        )
+    );
+}
+
 /// The trace and agent headers get to the upstream with no change, and the signature does not
 /// include them.
 #[test]
@@ -1675,6 +1849,166 @@ fn a_gzip_echo_of_the_real_secret_is_refused_not_delivered() {
         !response.contains("\u{1f}\u{8b}") && !response.contains("sk_live_REALSECRET"),
         "neither the encoded body nor the secret may reach the workload: {response:?}"
     );
+}
+
+/// A request on a credential route reaches the server without each field that asks for part of
+/// the response, sent alone and in any letter case, and the workload gets the whole response.
+#[test]
+fn each_range_field_is_removed_from_a_request_on_a_credential_route() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, WHOLE_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    for name in [
+        "Range",
+        "range",
+        "RANGE",
+        "If-Range",
+        "if-range",
+        "Request-Range",
+        "REQUEST-RANGE",
+        "x-ms-range",
+        "X-Ms-Range",
+    ] {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[
+                ("Authorization", &format!("Bearer {phantom}")),
+                (name, "bytes=0-18"),
+            ],
+            b"",
+        );
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        for field in RANGE_FIELDS {
+            assert_eq!(seen.header(field), None, "{name}: {field}");
+        }
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer fake-whole-value-0001"),
+            "{name}"
+        );
+        assert_eq!(response, WHOLE_ECHO_DELIVERED, "{name}");
+    }
+}
+
+/// A partial reply on a credential route is refused, whichever way it is marked and whether or
+/// not the request carried a range field. The request itself reached the server without one.
+#[test]
+fn a_partial_reply_on_a_credential_route_is_refused() {
+    let host = "api.echo.test";
+    for (marked, reply) in [
+        ("status", PARTIAL_BY_STATUS),
+        ("content-range", PARTIAL_BY_CONTENT_RANGE),
+        ("media type", PARTIAL_BY_MEDIA_TYPE),
+        ("status and content-range", PARTIAL_RESPONSE),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for with_range in [true, false] {
+            let authorization = format!("Bearer {phantom}");
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if with_range {
+                headers.push(("Range", "bytes=0-18"));
+            }
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request("GET", "/v1/echo", &headers, b"");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            for field in RANGE_FIELDS {
+                assert_eq!(seen.header(field), None, "{marked}: {field}");
+            }
+            assert_eq!(
+                response, PARTIAL_REPLY_REFUSAL,
+                "{marked}, with a range field: {with_range}"
+            );
+        }
+    }
+}
+
+/// The response check a library caller runs without the gateway refuses a partial reply on a
+/// credential route, and passes one on a signed route.
+#[test]
+fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route() {
+    use egress_gateway::{HeaderMap, InterceptedResponse, Target};
+
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let partial = || InterceptedResponse::http(206, HeaderMap::new(), b"part".to_vec());
+
+    let host = "api.echo.test";
+    let (store, _phantom) = opaque_store(host, 443, WHOLE_VALUE);
+    let set = CapabilitySet::new(vec![CredentialCapability::new(pat(host, 443), store)]);
+    let mut reply = partial();
+    assert_eq!(
+        set.apply_to_response(&mut reply, &Target::new(host, 443))
+            .unwrap_err(),
+        "credential denied: the response to a request sent without its range fields is partial \
+         (status 206); it is refused rather than delivered in part"
+    );
+
+    let signed_host = "s3.us-west-2.amazonaws.com";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(signed_host, 443), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let set = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(signed_host, 443),
+        signer,
+    )]);
+    let mut reply = partial();
+    set.apply_to_response(&mut reply, &Target::new(signed_host, 443))
+        .unwrap();
+    assert_eq!(reply.body, b"part");
+}
+
+/// A request no route matches keeps its range fields, and its partial reply is delivered as the
+/// server sent it.
+#[test]
+fn a_request_no_route_matches_keeps_its_range_fields_and_its_partial_reply() {
+    let host = "files.unbound.test";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let (store, _phantom) = opaque_store("api.echo.test", port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat("api.echo.test", port),
+        store,
+    )]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/file",
+        &[("Range", "bytes=0-18"), ("If-Range", "\"v1\"")],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range").as_deref(), Some("bytes=0-18"));
+    assert_eq!(seen.header("if-range").as_deref(), Some("\"v1\""));
+    assert_eq!(response, PARTIAL_RESPONSE_DELIVERED);
 }
 
 #[test]

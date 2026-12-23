@@ -1,10 +1,15 @@
 //! Credential injection: the edits the gateway applies to a request, and the leak-back scrub of its
 //! response.
+//!
+//! | Rule | Where it lives |
+//! | --- | --- |
+//! | A response is scanned as one body, so a request whose response is scanned leaves without its range fields, and a partial response to it is refused; a request that only a signer edits keeps its fields and its partial response, because the signature covers them | `credential::whole_response_edits` removes the fields before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` decides the refusal on both response paths |
 
 mod credential;
 mod host;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use credentials::{DestinationPattern, ResponseRedactor};
 
@@ -39,14 +44,32 @@ enum RequestMode {
 /// The response checks from the capabilities matched by this exchange's request.
 pub(crate) enum ExchangeResponse {
     Unmatched,
-    Matched(Vec<ResponseRedactor>),
+    Matched {
+        redactors: Vec<ResponseRedactor>,
+        /// Whether the request left without its range fields, so a partial response is refused.
+        whole: bool,
+    },
 }
 
 impl ExchangeResponse {
     fn capture(&mut self, redactor: Option<ResponseRedactor>) {
         match self {
-            Self::Unmatched => *self = Self::Matched(redactor.into_iter().collect()),
-            Self::Matched(redactors) => redactors.extend(redactor),
+            Self::Unmatched => {
+                *self = Self::Matched {
+                    redactors: redactor.into_iter().collect(),
+                    whole: false,
+                };
+            }
+            Self::Matched { redactors, .. } => redactors.extend(redactor),
+        }
+    }
+
+    /// Record that the request left without its range fields, so [`controls`](Self::controls)
+    /// refuses a partial response.
+    fn expect_whole(&mut self) {
+        self.capture(None);
+        if let Self::Matched { whole, .. } = self {
+            *whole = true;
         }
     }
 
@@ -66,9 +89,12 @@ impl ExchangeResponse {
         status: u16,
         headers: &mut HeaderMap,
     ) -> std::result::Result<ResponseControls, String> {
-        let Self::Matched(redactors) = self else {
+        let Self::Matched { redactors, whole } = self else {
             return Ok(ResponseControls::default());
         };
+        if whole && let Some(what) = credential::partial_response(status, headers) {
+            return Err(credential::partial_response_refusal(what));
+        }
         // Some forms are scanned only in an error response, where an upstream echoes the request.
         let redactors: Vec<ResponseRedactor> = redactors
             .into_iter()
@@ -102,7 +128,6 @@ fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Muta
 }
 
 /// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
-#[cfg(feature = "tls-intercept")]
 fn written_host(pattern: &credentials::DestinationPattern) -> String {
     let written = pattern.as_written();
     let end = written.find([':', '/']).unwrap_or(written.len());
@@ -122,13 +147,18 @@ pub(crate) struct ResponseControls {
 #[derive(Default)]
 pub struct CapabilitySet {
     credentials: Vec<CredentialCapability>,
+    /// The route hosts whose removed range fields the operator has been told about.
+    range_notices: Mutex<BTreeSet<String>>,
 }
 
 impl CapabilitySet {
     /// The set of `credentials`. [`validate`](Self::validate) refuses one vault registered twice on
     /// one pattern.
     pub fn new(credentials: Vec<CredentialCapability>) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            range_notices: Mutex::default(),
+        }
     }
 
     /// Whether any credential matches `destination`, that is, whether a secret would be attached.
@@ -187,16 +217,21 @@ impl CapabilitySet {
         self.apply_request_edits(req, RequestMode::Paired)
     }
 
-    fn apply_request_edits(
-        &self,
+    fn apply_request_edits<'s>(
+        &'s self,
         req: &mut InterceptedRequest,
         mode: RequestMode,
     ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
-        let mut evaluate = |credential: &CredentialCapability, req: &InterceptedRequest| {
+        // The first route whose edits remove the request's range fields.
+        let mut whole: Option<&'s DestinationPattern> = None;
+        let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req, mode)?;
             response.capture(edits.redactor);
+            if edits.whole_response && whole.is_none() {
+                whole = Some(credential.pattern());
+            }
             advisory.extend(edits.advisory);
             Ok(edits.mutations)
         };
@@ -208,7 +243,7 @@ impl CapabilitySet {
             .partition(|credential| credential.signs(req));
         let mut outcomes: Vec<(&DestinationPattern, Outcome)> = attachers
             .iter()
-            .map(|credential| (credential.pattern(), evaluate(credential, req)))
+            .map(|&credential| (credential.pattern(), evaluate(credential, req)))
             .collect();
         if !signers.is_empty() {
             // A signer signs the request as the attachers leave it. With no attacher, it signs
@@ -230,17 +265,51 @@ impl CapabilitySet {
             let signed = staged.as_ref().unwrap_or(req);
             let signatures: Vec<_> = signers
                 .iter()
-                .map(|credential| (credential.pattern(), evaluate(credential, signed)))
+                .map(|&credential| (credential.pattern(), evaluate(credential, signed)))
                 .collect();
             outcomes.extend(signatures);
         }
-        for mutation in fold_by_pattern(outcomes)? {
+        let edits = fold_by_pattern(outcomes)?;
+        if let Some(route) = whole {
+            response.expect_whole();
+            // Read before the edits remove them.
+            let removed: Vec<&str> = credential::RANGE_FIELDS
+                .into_iter()
+                .filter(|name| req.headers.contains(name))
+                .collect();
+            if let Some(notice) = self.range_notice(route, &removed) {
+                diagnostics::diag!(B0602, "{notice}");
+            }
+        }
+        for mutation in edits {
             mutation.apply(&mut req.headers, &mut req.target);
         }
         if !advisory.is_empty() {
             req.advisory_note = Some(advisory.join("; "));
         }
         Ok(response)
+    }
+
+    /// The notice for the first request on `route`'s host that leaves without the range fields in
+    /// `removed`, naming that host as written and the fields, never a value or a request target.
+    fn range_notice(&self, route: &DestinationPattern, removed: &[&str]) -> Option<String> {
+        if removed.is_empty() {
+            return None;
+        }
+        let host = written_host(route);
+        let first = self
+            .range_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(host.clone());
+        first.then(|| {
+            format!(
+                "{host}: a request on this credential route was sent without {fields}, so the \
+                 server returns the whole response. A resumed or ranged download on this route \
+                 fetches the whole body. Reported once for this host.",
+                fields = removed.join(", ")
+            )
+        })
     }
 
     /// Sign a re-routed request for its backend, AFTER the gateway has rewritten the `Host` to the
@@ -799,10 +868,136 @@ mod tests {
         assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
     }
 
+    /// A request that an optional credential skips still leaves without its range fields.
+    #[test]
+    fn a_request_an_optional_credential_skips_still_loses_its_range_fields() {
+        let (app, _) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Optional);
+        let set = CapabilitySet::new(vec![app]);
+        let mut headers = HeaderMap::new();
+        headers.append("Range", "bytes=0-9");
+        headers.append("If-Range", "\"v1\"");
+        let mut req = request("api.datadoghq.com", headers);
+
+        set.apply_to_request(&mut req).unwrap();
+
+        let left: Vec<(&str, &str)> = req.headers.iter().collect();
+        assert_eq!(left, [("accept-encoding", "identity")]);
+    }
+
+    /// The operator is told once for each route host, with the names of the fields removed and
+    /// nothing from the request, and is told nothing when no field was removed.
+    #[test]
+    fn removed_range_fields_are_reported_once_for_each_host() {
+        let set = CapabilitySet::default();
+        let api = DestinationPattern::parse("api.example.com:8443/v1/").unwrap();
+        let wild = DestinationPattern::parse("*.example.net").unwrap();
+
+        assert_eq!(set.range_notice(&api, &[]), None);
+        assert_eq!(
+            set.range_notice(&api, &["Range", "If-Range"]).as_deref(),
+            Some(
+                "api.example.com: a request on this credential route was sent without Range, \
+                 If-Range, so the server returns the whole response. A resumed or ranged \
+                 download on this route fetches the whole body. Reported once for this host."
+            )
+        );
+        assert_eq!(set.range_notice(&api, &["Range"]), None);
+        // Another route of the same host is the same host.
+        let other_path = DestinationPattern::parse("api.example.com/v2/").unwrap();
+        assert_eq!(set.range_notice(&other_path, &["Range"]), None);
+        assert_eq!(
+            set.range_notice(&wild, &["x-ms-range"]).as_deref(),
+            Some(
+                "*.example.net: a request on this credential route was sent without x-ms-range, \
+                 so the server returns the whole response. A resumed or ranged download on this \
+                 route fetches the whole body. Reported once for this host."
+            )
+        );
+    }
+
     #[cfg(feature = "tls-intercept")]
     mod streaming {
         use super::*;
         use crate::capability::credential::tests::advisory_header_capability;
+
+        /// The reason a partial response is refused, naming `what` made it partial.
+        fn partial_refusal(what: &str) -> String {
+            format!(
+                "the response to a request sent without its range fields is partial ({what}); \
+                 it is refused rather than delivered in part"
+            )
+        }
+
+        /// The response of a request on a credential route is refused when it is partial in any
+        /// of the three ways, whether or not the request carried a range field.
+        #[test]
+        fn a_partial_response_to_a_request_on_a_credential_route_is_refused() {
+            let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            for with_range in [true, false] {
+                for (status, name, value, what) in [
+                    (206, "X-Other", "1", "status 206"),
+                    (
+                        200,
+                        "Content-Range",
+                        "bytes 0-9/40",
+                        "a Content-Range field",
+                    ),
+                    (
+                        200,
+                        "Content-Type",
+                        "multipart/byteranges; boundary=part",
+                        "a multipart/byteranges body",
+                    ),
+                ] {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Authorization", format!("Bearer {phantom}"));
+                    if with_range {
+                        headers.append("Range", "bytes=0-9");
+                    }
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None);
+
+                    let mut reply = HeaderMap::new();
+                    reply.append(name, value);
+                    assert_eq!(
+                        response.controls(status, &mut reply).unwrap_err(),
+                        partial_refusal(what),
+                        "with a range field: {with_range}"
+                    );
+                }
+                // A whole response is delivered.
+                let mut headers = HeaderMap::new();
+                headers.append("Authorization", format!("Bearer {phantom}"));
+                let mut req = request("api.example.com", headers);
+                let response = set.apply_exchange_request(&mut req).unwrap();
+                assert!(response.controls(200, &mut HeaderMap::new()).is_ok());
+            }
+        }
+
+        /// A partial response is delivered when no route matched the request, and when the
+        /// matched request kept its range fields.
+        #[test]
+        fn a_partial_response_to_a_request_that_kept_its_range_fields_is_delivered() {
+            let (capability, _phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            let mut headers = HeaderMap::new();
+            headers.append("Range", "bytes=0-9");
+            let mut req = request("example.org", headers);
+            let unmatched = set.apply_exchange_request(&mut req).unwrap();
+            assert_eq!(req.headers.get("range"), Some("bytes=0-9"));
+
+            let mut kept = ExchangeResponse::Unmatched;
+            kept.capture(None);
+
+            for response in [unmatched, kept] {
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                reply.append("Content-Type", "multipart/byteranges; boundary=part");
+                assert!(response.controls(206, &mut reply).is_ok());
+            }
+        }
 
         // Build the response state without the request fold, which refuses two attachments as a
         // collision (`two_attaching_controls_in_one_set_collide_and_record_no_note`). The gateway

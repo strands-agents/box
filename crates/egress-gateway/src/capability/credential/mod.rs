@@ -11,6 +11,49 @@ use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target}
 /// The `accept-encoding` every credentialed request carries.
 const IDENTITY_ENCODING: &str = "identity";
 
+/// The request fields that ask for part of a response: `Range` and `If-Range`, Apache httpd's
+/// `Request-Range`, and Azure Blob's `x-ms-range`.
+pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range", "x-ms-range"];
+
+/// The edits that remove every [`RANGE_FIELDS`] entry, the request half of the whole-response rule
+/// in the [module table](super).
+pub(super) fn whole_response_edits() -> impl Iterator<Item = Mutation> {
+    RANGE_FIELDS.into_iter().map(|name| Mutation::StripHeader {
+        name: name.to_string(),
+    })
+}
+
+/// What marks a response with `status` and `headers` as part of a larger one, the response half of
+/// the whole-response rule: a `206` status, a `Content-Range` field, or a `multipart/byteranges`
+/// media type.
+pub(super) fn partial_response(
+    status: u16,
+    headers: &crate::boundary::HeaderMap,
+) -> Option<&'static str> {
+    if status == 206 {
+        return Some("status 206");
+    }
+    if headers.contains("content-range") {
+        return Some("a Content-Range field");
+    }
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .any(|(_, value)| {
+            let media_type = value.split(';').next().unwrap_or(value).trim();
+            media_type.eq_ignore_ascii_case("multipart/byteranges")
+        })
+        .then_some("a multipart/byteranges body")
+}
+
+/// Why a partial response to a request that left without its range fields is not delivered.
+pub(super) fn partial_response_refusal(what: &str) -> String {
+    format!(
+        "the response to a request sent without its range fields is partial ({what}); it is \
+         refused rather than delivered in part"
+    )
+}
+
 /// The credential-injection capability.
 pub struct CredentialCapability {
     pattern: DestinationPattern,
@@ -23,6 +66,8 @@ pub(super) struct RequestEdits {
     pub(super) mutations: Vec<Mutation>,
     pub(super) advisory: Option<String>,
     pub(super) redactor: Option<ResponseRedactor>,
+    /// Whether the edits include [`whole_response_edits`], so a partial response is refused.
+    pub(super) whole_response: bool,
 }
 
 impl CredentialCapability {
@@ -92,6 +137,9 @@ impl CredentialCapability {
 
     /// Convert the vault attachment into staged request edits.
     fn edits_for(&self, outbound: Outbound<'_>, mode: RequestMode) -> Result<RequestEdits, String> {
+        // A signed request is signed over its headers as they arrive, so removing one afterwards
+        // would void the signature. See `whole_response_edits` for the rule.
+        let signs = self.store.signs(&outbound.destination);
         let attachment = match mode {
             RequestMode::Unpaired => self
                 .store
@@ -112,6 +160,9 @@ impl CredentialCapability {
                     mutations.push(Mutation::StripHeader {
                         name: name.to_string(),
                     });
+                }
+                if !signs {
+                    mutations.extend(whole_response_edits());
                 }
                 for name in attachment.strip_query() {
                     mutations.push(Mutation::StripQueryParam {
@@ -146,6 +197,7 @@ impl CredentialCapability {
                     mutations,
                     advisory,
                     redactor,
+                    whole_response: !signs,
                 })
             }
             // An ambiguous binding, a missing or mismatched phantom, an underivable signing scope, or a
@@ -183,6 +235,12 @@ impl CredentialCapability {
                 "the response to a credentialed request arrived with Content-Encoding {encoding}, \
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
+        }
+        // A request on this route left without its range fields, unless it was signed.
+        if !self.store.signs(&target.as_destination())
+            && let Some(what) = partial_response(res.status, &res.headers)
+        {
+            return Err(partial_response_refusal(what));
         }
         // The request's destination resolves the same binding whose secret to scan for. Headers are
         // the set's to mask, so none are copied here.
@@ -582,6 +640,170 @@ pub(super) mod tests {
             )),
             "the request must ask for identity: {outcome:?}"
         );
+    }
+
+    /// The headers of `req` after `capability` edits it, names in lower case, sorted.
+    fn edited_headers(
+        capability: &CredentialCapability,
+        req: &InterceptedRequest,
+    ) -> Vec<(String, String)> {
+        let edits = capability.on_request(req, RequestMode::Unpaired).unwrap();
+        let mut edited = req.clone();
+        for mutation in edits.mutations {
+            mutation.apply(&mut edited.headers, &mut edited.target);
+        }
+        let mut headers: Vec<(String, String)> = edited
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+            .collect();
+        headers.sort();
+        headers
+    }
+
+    /// A request on a credential route leaves without each field that asks for part of the
+    /// response, sent alone and in any letter case, and keeps its other headers.
+    #[test]
+    fn each_range_field_alone_is_removed_from_a_request_on_a_credential_route() {
+        let (capability, phantom) = header_capability("api.github.com", "fake-value-0001");
+        for name in [
+            "Range",
+            "range",
+            "RANGE",
+            "If-Range",
+            "if-range",
+            "Request-Range",
+            "REQUEST-RANGE",
+            "x-ms-range",
+            "X-Ms-Range",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            headers.append(name, "bytes=0-9");
+            headers.append("If-None-Match", "\"v1\"");
+            let req = request("api.github.com", headers);
+            assert_eq!(
+                edited_headers(&capability, &req),
+                [
+                    ("accept-encoding", "identity"),
+                    ("authorization", "Bearer fake-value-0001"),
+                    ("if-none-match", "\"v1\""),
+                ]
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+                "{name}"
+            );
+        }
+    }
+
+    /// A request off the route keeps its range fields.
+    #[test]
+    fn a_request_off_the_route_keeps_its_range_fields() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let mut headers = HeaderMap::new();
+        headers.append("Range", "bytes=0-9");
+        headers.append("If-Range", "\"v1\"");
+        let req = request("example.com", headers);
+        assert_eq!(
+            edited_headers(&capability, &req),
+            [("if-range", "\"v1\""), ("range", "bytes=0-9")]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+    }
+
+    fn headers_of(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, *value);
+        }
+        headers
+    }
+
+    /// Each mark of a partial response is recognised alone: the status, the field, and the media
+    /// type, in any letter case, with parameters, and on a repeated header.
+    #[test]
+    fn each_mark_of_a_partial_response_is_recognised_alone() {
+        assert_eq!(partial_response(206, &HeaderMap::new()), Some("status 206"));
+        for name in ["Content-Range", "content-range", "CONTENT-RANGE"] {
+            assert_eq!(
+                partial_response(200, &headers_of(&[(name, "bytes 0-9/40")])),
+                Some("a Content-Range field"),
+                "{name}"
+            );
+        }
+        for value in [
+            "multipart/byteranges",
+            "Multipart/ByteRanges; boundary=part",
+            " multipart/byteranges ;boundary=part",
+        ] {
+            assert_eq!(
+                partial_response(200, &headers_of(&[("Content-Type", value)])),
+                Some("a multipart/byteranges body"),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            partial_response(
+                200,
+                &headers_of(&[
+                    ("Content-Type", "text/plain"),
+                    ("content-type", "multipart/byteranges; boundary=part"),
+                ])
+            ),
+            Some("a multipart/byteranges body")
+        );
+    }
+
+    /// A whole response is not taken for a partial one.
+    #[test]
+    fn a_whole_response_is_not_partial() {
+        for headers in [
+            headers_of(&[]),
+            headers_of(&[("Accept-Ranges", "bytes")]),
+            headers_of(&[("Content-Type", "multipart/form-data; boundary=part")]),
+            headers_of(&[("Content-Type", "text/plain; note=multipart/byteranges")]),
+        ] {
+            for status in [200, 204, 304, 416] {
+                assert_eq!(partial_response(status, &headers), None, "{status}");
+            }
+        }
+    }
+
+    /// The unpaired response path refuses each kind of partial response on a credential route,
+    /// and leaves one off the route alone.
+    #[test]
+    fn a_partial_response_on_a_credential_route_is_refused() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        for (status, pairs, what) in [
+            (206, vec![], "status 206"),
+            (
+                200,
+                vec![("Content-Range", "bytes 0-9/40")],
+                "a Content-Range field",
+            ),
+            (
+                200,
+                vec![("Content-Type", "multipart/byteranges; boundary=part")],
+                "a multipart/byteranges body",
+            ),
+        ] {
+            let mut res = InterceptedResponse::http(status, headers_of(&pairs), b"part".to_vec());
+            assert_eq!(
+                capability.on_response(&mut res, &on_route).unwrap_err(),
+                format!(
+                    "the response to a request sent without its range fields is partial \
+                     ({what}); it is refused rather than delivered in part"
+                )
+            );
+            let mut res = InterceptedResponse::http(status, headers_of(&pairs), b"part".to_vec());
+            capability
+                .on_response(&mut res, &Target::new("example.com", 443))
+                .unwrap();
+            assert_eq!(res.body, b"part");
+        }
+        let mut whole = InterceptedResponse::http(200, HeaderMap::new(), b"whole".to_vec());
+        capability.on_response(&mut whole, &on_route).unwrap();
+        assert_eq!(whole.body, b"whole");
     }
 
     /// An off-route request is not rewritten, so its encoding is left to the workload.
