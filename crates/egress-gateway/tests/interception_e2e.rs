@@ -1678,6 +1678,47 @@ fn a_gzip_echo_of_the_real_secret_is_refused_not_delivered() {
 }
 
 #[test]
+fn a_gzip_echo_is_refused_when_connection_names_its_content_encoding() {
+    for connection in [
+        "Connection: close, Content-Encoding\r\n",
+        "Connection: Content-Encoding\r\n",
+        "Connection: close\r\nConnection: CONTENT-ENCODING\r\n",
+    ] {
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\
+             Content-Length: {}\r\n{connection}\r\n",
+            GZIP_ECHO_BODY.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(GZIP_ECHO_BODY);
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(host, Box::leak(reply.into_boxed_slice()));
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "sk_live_REALSECRET");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+        let response = client.read_response();
+
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{connection:?}: the encoded echo must be refused: {response:?}"
+        );
+        assert!(
+            !response.contains("\u{1f}\u{8b}"),
+            "{connection:?}: the encoded body must not reach the workload: {response:?}"
+        );
+    }
+}
+
+#[test]
 fn a_plain_echo_of_the_real_secret_is_redacted() {
     let host = "api.echo.test";
     let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
