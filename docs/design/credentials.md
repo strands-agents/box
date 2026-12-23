@@ -246,8 +246,9 @@ flowchart TD
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
-   For an `env://` route, it replaces each copy of the real secret in the headers and the body with
-   `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
+   For an `env://` route, it replaces each copy of the real secret in the header values and the body
+   with `[REDACTED]`. A header name can't hold the marker, so a response whose header name holds a
+   secret, in any letter case, is refused with `403`. With `basic_auth`, the secret reaches the server in more than one form, so the
    gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
    route is scanned the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key

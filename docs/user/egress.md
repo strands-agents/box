@@ -93,6 +93,10 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+A response whose header name holds the credential, in any letter case, is refused with `403`,
+because a name can't hold `[REDACTED]`. For `basic_auth`, names are checked for the whole
+`user:password` text and its base64 value, not for the password or user name alone.
+
 ## Several credentials on one route
 
 An API that takes two keys on one request gets one route with a `credential` table. Each entry is
@@ -627,7 +631,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a response with the credential in a header name. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

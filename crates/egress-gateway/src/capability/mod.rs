@@ -942,6 +942,47 @@ mod tests {
             }
         }
 
+        /// A `basic_auth` route whose password is one letter, as for an API that takes its key as
+        /// the user name, still delivers a reply whose header names hold that letter.
+        #[test]
+        fn a_short_basic_auth_password_does_not_refuse_ordinary_header_names() {
+            let opened = Vault::open(
+                VaultConfig::new(Backend::local(), "tenant").route(
+                    RouteSpec::opaque(
+                        DestinationPattern::parse("api.example.com").unwrap(),
+                        env_locator("live-api-key-012345678:X"),
+                        InjectMode::basic_auth(),
+                    )
+                    .phantom_check(PhantomCheck::Advisory),
+                ),
+            )
+            .unwrap();
+            let set = CapabilitySet::new(vec![CredentialCapability::new(
+                DestinationPattern::parse("api.example.com").unwrap(),
+                Arc::new(opened.into_vault()),
+            )]);
+            let target = Target::new("api.example.com", 443);
+            let mut headers = HeaderMap::new();
+            headers.append("x-request-id", "abc");
+            headers.append("content-type", "application/json");
+            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
+            assert_eq!(set.apply_to_response(&mut res, &target), Ok(()));
+            let mut live = headers.clone();
+            overlapping_response(&set, &target)
+                .controls(200, &mut live)
+                .unwrap();
+            assert_eq!(live, headers);
+            // The base64 value of the pair (24 bytes, so no `=` padding) in a name is still refused.
+            headers.append("x-bgl2zs1hcgkta2v5ltaxmjm0nty3odpy", "1");
+            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
+            assert!(set.apply_to_response(&mut res, &target).is_err());
+            assert!(
+                overlapping_response(&set, &target)
+                    .controls(200, &mut headers)
+                    .is_err()
+            );
+        }
+
         #[test]
         fn only_matching_capabilities_produce_response_controls() {
             let (credentials, phantoms) =
