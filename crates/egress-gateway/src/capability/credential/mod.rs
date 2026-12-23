@@ -15,8 +15,20 @@ const IDENTITY_ENCODING: &str = "identity";
 /// `Request-Range`, and Azure Blob's `x-ms-range`.
 pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range", "x-ms-range"];
 
-/// The edits that remove every [`RANGE_FIELDS`] entry, the request half of the whole-response rule
-/// in the [module table](super).
+/// The methods whose request asks for content, so a [`RANGE_FIELDS`] entry on it asks for part of
+/// the response. On a write, such as Azure Blob's Put Range, `x-ms-range` or `Range` says where
+/// the bytes it carries go, so the write keeps its fields.
+const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
+
+/// Whether `method` is one of [`READ_METHODS`], in any letter case.
+fn reads(method: &str) -> bool {
+    READ_METHODS
+        .iter()
+        .any(|read| read.eq_ignore_ascii_case(method))
+}
+
+/// The edits that remove every [`RANGE_FIELDS`] entry from a `GET` or `HEAD`, the request half of
+/// the whole-response rule in the [module table](super).
 pub(super) fn whole_response_edits() -> impl Iterator<Item = Mutation> {
     RANGE_FIELDS.into_iter().map(|name| Mutation::StripHeader {
         name: name.to_string(),
@@ -66,11 +78,11 @@ pub(super) fn partial_response(
         .then_some("status 206 with no Content-Range field")
 }
 
-/// Why a partial response to a request that left without its range fields is not delivered.
+/// Why a partial response to a request on a credential route is not delivered.
 pub(super) fn partial_response_refusal(what: &str) -> String {
     format!(
-        "the response to a request sent without its range fields is partial ({what}); it is \
-         refused rather than delivered in part"
+        "the response to a request on a credential route is partial ({what}); it is refused \
+         rather than delivered in part"
     )
 }
 
@@ -86,8 +98,10 @@ pub(super) struct RequestEdits {
     pub(super) mutations: Vec<Mutation>,
     pub(super) advisory: Option<String>,
     pub(super) redactor: Option<ResponseRedactor>,
-    /// Whether the edits include [`whole_response_edits`], so a partial response is refused.
+    /// Whether a partial response to this request is refused.
     pub(super) whole_response: bool,
+    /// Whether the edits include [`whole_response_edits`].
+    pub(super) range_fields_removed: bool,
 }
 
 impl CredentialCapability {
@@ -167,6 +181,7 @@ impl CredentialCapability {
         // route still works. The signature is made over the headers as they arrive here, so the
         // fields are not removed after it. See `whole_response_edits` for the rule.
         let signs = self.store.signs(&outbound.destination);
+        let range_fields_removed = !signs && reads(outbound.method);
         let attachment = match mode {
             RequestMode::Unpaired => self
                 .store
@@ -188,7 +203,7 @@ impl CredentialCapability {
                         name: name.to_string(),
                     });
                 }
-                if !signs {
+                if range_fields_removed {
                     mutations.extend(whole_response_edits());
                 }
                 for name in attachment.strip_query() {
@@ -225,6 +240,7 @@ impl CredentialCapability {
                     advisory,
                     redactor,
                     whole_response: !signs,
+                    range_fields_removed,
                 })
             }
             // An ambiguous binding, a missing or mismatched phantom, an underivable signing scope, or a
@@ -263,7 +279,7 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
-        // A request on this route left without its range fields, unless it was signed. A signed
+        // A partial response on this route is refused, unless the request was signed. A signed
         // route's response is scanned below in the parts the server sends.
         if !self.store.signs(&target.as_destination())
             && let Some(what) = partial_response(res.status, &res.headers)
@@ -723,6 +739,59 @@ pub(super) mod tests {
         }
     }
 
+    /// A `GET` and a `HEAD`, in any letter case, lose all four fields. A write keeps them, because
+    /// there they say where the bytes it carries go, and a partial response to it is still
+    /// refused.
+    #[test]
+    fn only_a_get_or_a_head_on_a_credential_route_loses_its_range_fields() {
+        let (capability, phantom) = header_capability("api.github.com", "fake-value-0001");
+        let fields = [
+            ("if-range", "\"v1\""),
+            ("range", "bytes=0-9"),
+            ("request-range", "bytes=0-9"),
+            ("x-ms-range", "bytes=0-9"),
+        ];
+        for (method, kept) in [
+            ("GET", false),
+            ("HEAD", false),
+            ("get", false),
+            ("Head", false),
+            ("PUT", true),
+            ("POST", true),
+            ("PATCH", true),
+            ("DELETE", true),
+            ("OPTIONS", true),
+            ("GETS", true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            for (name, value) in fields {
+                headers.append(name, value);
+            }
+            let mut req = request("api.github.com", headers);
+            req.method = method.to_string();
+
+            let mut expected = vec![
+                ("accept-encoding", "identity"),
+                ("authorization", "Bearer fake-value-0001"),
+            ];
+            if kept {
+                expected.extend(fields);
+            }
+            assert_eq!(
+                edited_headers(&capability, &req),
+                expected
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect::<Vec<_>>(),
+                "{method}"
+            );
+            let edits = capability.on_request(&req, RequestMode::Unpaired).unwrap();
+            assert!(edits.whole_response, "{method}");
+            assert_eq!(edits.range_fields_removed, !kept, "{method}");
+        }
+    }
+
     /// A range field sent on two lines is removed from both.
     #[test]
     fn a_range_field_sent_twice_is_removed_from_a_request_on_a_credential_route() {
@@ -921,7 +990,7 @@ pub(super) mod tests {
             assert_eq!(
                 capability.on_response(&mut res, &on_route).unwrap_err(),
                 format!(
-                    "the response to a request sent without its range fields is partial \
+                    "the response to a request on a credential route is partial \
                      ({what}); it is refused rather than delivered in part"
                 )
             );

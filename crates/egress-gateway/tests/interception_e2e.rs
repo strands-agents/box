@@ -2071,6 +2071,143 @@ fn each_range_field_is_removed_from_a_request_on_a_credential_route() {
     }
 }
 
+/// A `HEAD` on a credential route reaches the server without each field that asks for part of
+/// the response, as a `GET` does.
+#[test]
+fn each_range_field_is_removed_from_a_head_on_a_credential_route() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "HEAD",
+        "/v1/echo",
+        &[
+            ("Authorization", &format!("Bearer {phantom}")),
+            ("Range", "bytes=0-18"),
+            ("If-Range", "\"v1\""),
+            ("Request-Range", "bytes=0-18"),
+            ("x-ms-range", "bytes=0-18"),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert!(seen.raw.starts_with("HEAD /v1/echo "), "{:?}", seen.raw);
+    for field in RANGE_FIELDS {
+        assert_eq!(seen.header(field), None, "{field}");
+    }
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-whole-value-0001")
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response:?}");
+}
+
+/// A write on a credential route keeps its range fields, which say where its bytes go: a `PUT`
+/// with `x-ms-range`, a `PUT` with `Range`, and a `POST` and a `PATCH` with all four reach the
+/// server with them, and the workload gets the whole response.
+#[test]
+fn a_write_on_a_credential_route_keeps_its_range_fields() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, WHOLE_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let all: &[(&str, &str)] = &[
+        ("Range", "bytes=0-1"),
+        ("If-Range", "\"v1\""),
+        ("Request-Range", "bytes=0-1"),
+        ("x-ms-range", "bytes=0-1"),
+    ];
+    for (method, fields) in [
+        ("PUT", &[("x-ms-range", "bytes=0-1")][..]),
+        ("PUT", &[("Range", "bytes=0-1")]),
+        ("POST", all),
+        ("PATCH", all),
+    ] {
+        let authorization = format!("Bearer {phantom}");
+        let mut headers = vec![("Authorization", authorization.as_str())];
+        headers.extend_from_slice(fields);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(method, "/v1/blob?comp=range", &headers, b"ok");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        assert!(seen.raw.starts_with(method), "{:?}", seen.raw);
+        for field in RANGE_FIELDS {
+            let sent = fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(field))
+                .map(|(_, value)| (*value).to_string());
+            assert_eq!(seen.header(field), sent, "{method} {fields:?}: {field}");
+        }
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer fake-whole-value-0001"),
+            "{method}"
+        );
+        assert_eq!(response, WHOLE_ECHO_DELIVERED, "{method} {fields:?}");
+    }
+}
+
+/// A partial reply to a write on a credential route is refused, with or without a range field
+/// on the request. The write itself reached the server with its fields.
+#[test]
+fn a_partial_reply_to_a_write_on_a_credential_route_is_refused() {
+    let host = "api.echo.test";
+    for (marked, reply) in [
+        ("status", PARTIAL_BY_STATUS),
+        ("content-range", PARTIAL_BY_CONTENT_RANGE),
+        ("media type", PARTIAL_BY_MEDIA_TYPE),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for (method, range) in [
+            ("PUT", Some("x-ms-range")),
+            ("PUT", Some("Range")),
+            ("POST", None),
+        ] {
+            let authorization = format!("Bearer {phantom}");
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if let Some(name) = range {
+                headers.push((name, "bytes=0-1"));
+            }
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request(method, "/v1/blob?comp=range", &headers, b"ok");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            assert!(seen.raw.starts_with(method), "{:?}", seen.raw);
+            if let Some(name) = range {
+                assert_eq!(
+                    seen.header(name).as_deref(),
+                    Some("bytes=0-1"),
+                    "{marked}: {method} {name}"
+                );
+            }
+            assert_eq!(
+                response, PARTIAL_REPLY_REFUSAL,
+                "{marked}: {method} {range:?}"
+            );
+        }
+    }
+}
+
 /// A partial reply on a credential route is refused, whichever way it is marked and whether or
 /// not the request carried a range field. The request itself reached the server without one.
 #[test]
@@ -2187,7 +2324,7 @@ fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route()
     assert_eq!(
         set.apply_to_response(&mut reply, &Target::new(host, 443))
             .unwrap_err(),
-        "credential denied: the response to a request sent without its range fields is partial \
+        "credential denied: the response to a request on a credential route is partial \
          (status 206 with no Content-Range field); it is refused rather than delivered in part"
     );
 

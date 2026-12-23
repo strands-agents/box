@@ -3,7 +3,7 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A response is scanned as one body, so a request whose response is scanned leaves without its range fields, and a partial response to it is refused; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
+//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a write keeps its fields, which say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
 
 mod credential;
 mod host;
@@ -46,7 +46,7 @@ pub(crate) enum ExchangeResponse {
     Unmatched,
     Matched {
         redactors: Vec<ResponseRedactor>,
-        /// Whether the request left without its range fields, so a partial response is refused.
+        /// Whether a partial response is refused.
         whole: bool,
     },
 }
@@ -64,8 +64,7 @@ impl ExchangeResponse {
         }
     }
 
-    /// Record that the request left without its range fields, so [`controls`](Self::controls)
-    /// refuses a partial response.
+    /// Record that [`controls`](Self::controls) refuses a partial response.
     fn expect_whole(&mut self) {
         self.capture(None);
         if let Self::Matched { whole, .. } = self {
@@ -258,14 +257,17 @@ impl CapabilitySet {
     ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
-        // The first route whose edits remove the request's range fields.
+        // The first route whose response must be whole, and whether its edits remove the
+        // request's range fields.
         let mut whole: Option<&'s DestinationPattern> = None;
+        let mut range_fields_removed = false;
         let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req, mode)?;
             response.capture(edits.redactor);
             if edits.whole_response && whole.is_none() {
                 whole = Some(credential.pattern());
             }
+            range_fields_removed |= edits.range_fields_removed;
             advisory.extend(edits.advisory);
             Ok(edits.mutations)
         };
@@ -309,7 +311,7 @@ impl CapabilitySet {
             // Read before the edits remove them.
             let removed: Vec<&str> = credential::RANGE_FIELDS
                 .into_iter()
-                .filter(|name| req.headers.contains(name))
+                .filter(|name| range_fields_removed && req.headers.contains(name))
                 .collect();
             if let Some(line) = self.range_notice(route, &removed) {
                 let _ =
@@ -1068,6 +1070,38 @@ mod tests {
         assert_eq!(send(Some("bytes=10-19")), Vec::<String>::new());
     }
 
+    /// A write keeps its range fields and prints no warning, and a later `GET` on the same host
+    /// still prints one.
+    #[test]
+    fn a_write_that_keeps_its_range_fields_prints_no_warning() {
+        let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+        let set = CapabilitySet::new(vec![capability]);
+        let send = |method: &str| {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            headers.append("x-ms-range", "bytes=0-9");
+            let mut req = request("api.example.com", headers);
+            req.method = method.to_string();
+            set.apply_to_request(&mut req).unwrap();
+            let printed =
+                PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut()));
+            (req.headers.get("x-ms-range").map(str::to_string), printed)
+        };
+
+        assert_eq!(send("PUT"), (Some("bytes=0-9".to_string()), Vec::new()));
+        let (left, printed) = send("GET");
+        assert_eq!(left, None);
+        assert_eq!(
+            printed,
+            [
+                "strands-box: warning[B0602]: api.example.com: a request on this credential \
+                 route was sent without x-ms-range, so the server returns the whole response. A \
+                 resumed or ranged download on this route fetches the whole body. Reported once \
+                 for this host.\n"
+            ]
+        );
+    }
+
     /// The operator is told once for each route host, with the names of the fields removed and
     /// nothing from the request, and is told nothing when no field was removed.
     #[test]
@@ -1109,7 +1143,7 @@ mod tests {
         /// The reason a partial response is refused, naming `what` made it partial.
         fn partial_refusal(what: &str) -> String {
             format!(
-                "the response to a request sent without its range fields is partial ({what}); \
+                "the response to a request on a credential route is partial ({what}); \
                  it is refused rather than delivered in part"
             )
         }
@@ -1188,8 +1222,33 @@ mod tests {
             }
         }
 
+        /// The response of a write on a credential route is refused when it is partial, though
+        /// the write kept its range fields.
+        #[test]
+        fn a_partial_response_to_a_write_on_a_credential_route_is_refused() {
+            let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            for method in ["PUT", "POST"] {
+                let mut headers = HeaderMap::new();
+                headers.append("Authorization", format!("Bearer {phantom}"));
+                headers.append("x-ms-range", "bytes=0-9");
+                let mut req = request("api.example.com", headers);
+                req.method = method.to_string();
+                let response = set.apply_exchange_request(&mut req).unwrap();
+                assert_eq!(req.headers.get("x-ms-range"), Some("bytes=0-9"), "{method}");
+
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                assert_eq!(
+                    response.controls(200, &mut reply).unwrap_err(),
+                    partial_refusal("a Content-Range field in bytes"),
+                    "{method}"
+                );
+            }
+        }
+
         /// A partial response is delivered when no route matched the request, and when the
-        /// matched request kept its range fields.
+        /// exchange is not marked as one whose response must be whole.
         #[test]
         fn a_partial_response_to_a_request_that_kept_its_range_fields_is_delivered() {
             let (capability, _phantom) = header_capability("api.example.com", "fake-value-0001");
