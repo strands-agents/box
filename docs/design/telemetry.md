@@ -138,10 +138,11 @@ destination inside the box directory but outside its private tree. It also refus
 At startup, Box compares each declared file with the write grants of every process table: the agent,
 each tool, and each stdio MCP server. It refuses a destination whose path passes through a symbolic
 link in a folder that a write grant covers, because that process can change the link. A folder that
-the same process holds under `deny` or `deny_write` does not count, because that process cannot
-change it. A `deny` path through a symbolic link counts at the place that it resolves to, unless a
-process of the box can change one of its links. A box whose destination a write grant covers still
-starts, with a `B0219` warning, because that process can truncate or replace the records.
+the same process holds under `deny` or `deny_write` does not count, unless a separate write grant of
+that process reaches the folder under another name. A `deny` path through a symbolic link counts at
+the place that it resolves to, unless a process of the box can change one of its links. A box whose
+destination a write grant covers still starts, with a `B0219` warning, because that process can
+truncate or replace the records.
 
 Box follows each other link on the path one time, during that check. It then opens the path that it
 checked, one folder at a time and with no link followed, and creates each missing folder. If a

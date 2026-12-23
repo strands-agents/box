@@ -482,12 +482,12 @@ pub(crate) fn write_grant_that_changes<'a>(
         .map(|refusal| &refusal.path)
         .chain(&reach.write_protections)
         .any(|tree| folder.starts_with(tree));
-    if kept {
-        return None;
-    }
+    // Such a tree takes out an entry that holds it by name. A separate entry that reaches the same
+    // folder under another name counts.
     reach.grants.iter().find(|grant| {
         grant.operation == Operation::Write
             && grant.scope == Scope::Root
+            && !(kept && folder.starts_with(&grant.resolved))
             && lies_within(folder, &grant.resolved)
     })
 }
@@ -498,14 +498,16 @@ pub(crate) fn write_grant_that_covers<'a>(
     reach: &'a DirectReach,
     file: &Path,
 ) -> Option<&'a DirectGrant> {
-    if reach.refusals.iter().any(|refusal| refusal.path == file) {
-        return None;
-    }
-    write_grant_that_changes(reach, file).or_else(|| {
+    let denied = reach.refusals.iter().any(|refusal| refusal.path == file);
+    // A `deny` entry on the file takes out each entry that holds the file by this name.
+    let counts = |grant: &DirectGrant| !(denied && file.starts_with(&grant.resolved));
+    let tree = write_grant_that_changes(reach, file).filter(|grant| counts(grant));
+    tree.or_else(|| {
         reach.grants.iter().find(|grant| {
             grant.operation == Operation::Write
+                && counts(grant)
                 && (grant.resolved == file
-                    || grant.scope == Scope::File && lies_within(file, &grant.resolved))
+                    || (denied || grant.scope == Scope::File) && lies_within(file, &grant.resolved))
         })
     })
 }
@@ -1906,6 +1908,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **A separate `write` entry that reaches a kept folder or file under another name counts.**
+    #[test]
+    fn a_write_entry_that_reaches_a_kept_folder_under_another_name_counts() {
+        let fixture = Fixture::new();
+        let home = &fixture.home;
+        std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
+        std::fs::write(home.join("scratch/kept/a"), "").expect("a file in it");
+        std::os::unix::fs::symlink("scratch/kept", home.join("other")).expect("another name");
+        for kept in [
+            "deny = ['~/scratch/kept']",
+            "deny_write = ['~/scratch/kept']",
+            "deny = ['~/scratch/kept/a']",
+        ] {
+            // The second entry is `None`, inside the kept folder, or the folder under another name.
+            for (second, counts) in [
+                (None, false),
+                (Some("scratch/kept"), false),
+                (Some("other"), true),
+            ] {
+                let body = format!("write = ['~/scratch', '~/vendor']\n{kept}");
+                let mut reach = write_reach(&lists(&body), home, &[]);
+                let file = kept.ends_with("/a']");
+                if let Some(name) = second {
+                    reach.grants[1].resolved = home.join(name);
+                }
+                let path = home.join("scratch/kept/a");
+                assert_eq!(
+                    write_grant_that_covers(&reach, &path).is_some(),
+                    counts,
+                    "{second:?} {kept}"
+                );
+                let changes = write_grant_that_changes(&reach, &path).is_some();
+                assert_eq!(changes, counts || file, "{second:?} {kept}");
+            }
+        }
+        // The box refuses a `write` entry inside a denied folder, so it is right not to count it.
+        let refused = fixture.refusal(
+            &fixture.context(),
+            "write = ['~/scratch/kept']\ndeny = ['~/scratch']",
+        );
+        assert!(refused.contains("which no grant reaches"), "{refused}");
     }
 
     /// **A `deny` path closes the place that it resolves to**, unless a process of any table can
