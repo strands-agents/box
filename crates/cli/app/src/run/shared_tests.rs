@@ -354,9 +354,9 @@ fn a_profile_file_that_runs_by_its_path_asks_about_each_version() {
     run(&host, "claude");
 }
 
-/// The text of a profile file does not show where a link that came with its project leads.
+/// The text of a profile file does not show where a link that came with it leads.
 #[test]
-fn a_profile_file_uses_no_link_that_leads_out_of_its_project() {
+fn a_profile_file_uses_no_link_that_can_have_come_with_it() {
     const BESIDE: &str = "${{ profile }}";
     const PROJECT: &str = "${{ workspace.parent.parent }}";
     let grant = |list: &str, folder: &str, path: &str| {
@@ -368,89 +368,83 @@ fn a_profile_file_uses_no_link_that_leads_out_of_its_project() {
              source = \"{folder}/{path}\"\ntarget = \"kept/copy\"\n"
         )
     };
-    for git in [true, false] {
-        let host = FakeHost::new();
-        let home = host.home();
-        let project = home.join("src/clone");
-        let api = project.join("packages/api");
-        std::fs::create_dir_all(&api).expect("a folder to run in");
-        if git {
-            std::fs::create_dir(project.join(".git")).expect("a repository");
-            // a submodule
-            write(&project.join("box/.git"), "gitdir: ../.git/modules/box\n");
+    let host = FakeHost::new();
+    let home = host.home();
+    let project = home.join("src/clone");
+    let api = project.join("packages/api");
+    std::fs::create_dir_all(&api).expect("a folder to run in");
+    // the folder of another project is a repository, and so is the folder above both
+    std::fs::create_dir(home.join("src/.git")).expect("a repository");
+    write(&home.join("secret/key"), "stand-in");
+    let secret = home.join("secret").display().to_string();
+    for folder in ["box", "links"] {
+        let folder = project.join(folder);
+        write(&folder.join("own/note"), "note");
+        link("note", &folder.join("own/again"));
+        link(&secret, &folder.join("out"));
+        link(&format!("{secret}/key"), &folder.join("own/key"));
+        link("own", &folder.join("inside"));
+    }
+    write(&home.join("src/other/note"), "another project");
+    link("../../other", &project.join("links/other"));
+    let file = project.join("box/profile.toml");
+    let argument = file.display().to_string();
+    let text = BY_FILE.replace("policies = [\"rules.dw\"]\n", "");
+    let run_in = |workspace: &Path, argument: &str, rows: &str| {
+        write(
+            &file,
+            &text.replace("[agent]\n", &format!("{rows}[agent]\n")),
+        );
+        let launcher = host.launcher().no_ask(true);
+        let prepared = launcher.prepare(argument, workspace, None);
+        prepared.map(|_| ()).map_err(|error| error.to_string())
+    };
+    let run = |rows: &str| run_in(&api, &argument, rows);
+    for folder in [BESIDE.to_string(), format!("{PROJECT}/links")] {
+        for rows in [
+            grant("read", &folder, "out"),
+            grant("write", &folder, "out"),
+            grant("read", &folder, "inside"),
+            grant("read_file", &folder, "own/key"),
+            copy(&folder, "out/key"),
+            copy(&folder, "own/key"),
+        ] {
+            let error = run(&rows).expect_err(&rows);
+            let reason = "goes through a link that can have come with the profile file";
+            assert!(error.contains(reason), "{rows}: {error}");
         }
-        write(&home.join("secret/key"), "stand-in");
-        let secret = home.join("secret").display().to_string();
-        for folder in ["box", "links"] {
-            write(&project.join(folder).join("own/note"), "note");
-            link(&secret, &project.join(folder).join("out"));
-            link(
-                &format!("{secret}/key"),
-                &project.join(folder).join("own/key"),
-            );
-        }
-        write(&home.join("src/other/note"), "another project");
-        write(&api.join("note"), "note");
-        link("../../other", &project.join("links/other"));
-        link("own/note", &project.join("box/note"));
-        link("../links/own", &project.join("box/shared"));
-        link("../packages/api", &project.join("links/api"));
-        let file = project.join("box/profile.toml");
-        let argument = file.display().to_string();
-        let text = BY_FILE.replace("policies = [\"rules.dw\"]\n", "");
-        let run_in = |workspace: &Path, argument: &str, rows: &str| {
-            write(
-                &file,
-                &text.replace("[agent]\n", &format!("{rows}[agent]\n")),
-            );
-            let launcher = host.launcher().no_ask(true);
-            let prepared = launcher.prepare(argument, workspace, None);
-            prepared.map(|_| ()).map_err(|error| error.to_string())
-        };
-        let run = |rows: &str| run_in(&api, &argument, rows);
-        for folder in [BESIDE.to_string(), format!("{PROJECT}/links")] {
-            for rows in [
-                grant("read", &folder, "out"),
-                grant("write", &folder, "out"),
-                grant("read_file", &folder, "own/key"),
-                copy(&folder, "out/key"),
-                copy(&folder, "own/key"),
-            ] {
-                let error = run(&rows).expect_err(&rows);
-                assert!(error.contains("through a link in it"), "{rows}: {error}");
-            }
-            run(&grant("read", &folder, "own")).expect("a real folder");
-            run(&copy(&folder, "own")).expect("a folder with a link");
-            let storage = home.join(".strands/box/storage/byfile");
-            let copied = storage.join("default/agent/kept/copy");
-            assert!(copied.join("note").exists());
-            assert!(!copied.join("key").exists(), "a link in a copied folder");
-            std::fs::remove_dir_all(storage).expect("forget");
-        }
-        run(&grant("read_file", BESIDE, "note")).expect("a link in the folder");
-        run(&grant("read", BESIDE, "shared")).expect_err("a link out of a submodule");
-        run(&grant("read", PROJECT, "links/other")).expect_err("a link to another project");
-        let inside = run(&grant("read_file", PROJECT, "links/api/note"));
-        assert_eq!(inside.is_ok(), git, "a link in the repository: {inside:?}");
+        run(&grant("read", &folder, "own")).expect("a real folder");
+        run(&copy(&folder, "own")).expect("a folder with links");
+        let storage = home.join(".strands/box/storage/byfile");
+        let copied = storage.join("default/agent/kept/copy");
+        assert!(copied.join("again").exists(), "a link in the copied folder");
+        assert!(!copied.join("key").exists(), "a link out of it");
+        std::fs::remove_dir_all(storage).expect("forget");
+    }
+    run(&grant("read", PROJECT, "links/other")).expect_err("a link to another project");
 
-        let elsewhere = home.join("work/app");
-        std::fs::create_dir_all(&elsewhere).expect("another folder to run in");
-        let named = grant("read", "~/src/clone", "links/out");
-        run_in(&elsewhere, &argument, &named).expect_err("a run in another folder");
-        #[cfg(target_os = "macos")]
-        for alias in ["/.nofollow", "/System/Volumes/Data"] {
-            let real = home.canonicalize().expect("a home folder");
-            let below = format!("{alias}{}", real.display());
-            let argument = format!("{below}/src/clone/box/profile.toml");
-            run_in(&api, &argument, &named).expect_err("the file by another name");
-            let beside = grant("read", BESIDE, "own");
-            run_in(&api, &argument, &beside).expect("one record for the file");
-            let other = grant("read", &format!("{below}/src/clone"), "links/out");
-            run(&other).expect_err("the link by another name");
-        }
+    let elsewhere = home.join("work/app");
+    std::fs::create_dir_all(&elsewhere).expect("another folder to run in");
+    let named = grant("read", "~/src/clone", "links/out");
+    run_in(&elsewhere, &argument, &named).expect_err("a run in another folder");
+    link(&secret, &home.join("mine"));
+    run(&grant("read_file", "~", "mine/key")).expect("a link of the operator");
+    #[cfg(target_os = "macos")]
+    for alias in ["/.nofollow", "/System/Volumes/Data"] {
+        let real = home.canonicalize().expect("a home folder");
+        let below = format!("{alias}{}", real.display());
+        let argument = format!("{below}/src/clone/box/profile.toml");
+        run_in(&api, &argument, &named).expect_err("the file by another name");
+        let beside = grant("read", BESIDE, "own");
+        run_in(&api, &argument, &beside).expect("one record for the file");
+        let other = grant("read", &format!("{below}/src/clone"), "links/out");
+        run(&other).expect_err("the link by another name");
+    }
 
-        // the operator wrote a profile that runs by its name
-        profile(&host, "named", &grant("read", PROJECT, "links/out"));
+    // the operator wrote a profile that runs by its name
+    link(&secret, &home.join(".strands/mine"));
+    for (folder, path) in [(PROJECT, "links/out"), ("~/.strands", "mine")] {
+        profile(&host, "named", &grant("read", folder, path));
         assert_eq!(asked_in(&host, &api, "named"), [""; 0]);
     }
 }

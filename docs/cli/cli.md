@@ -140,8 +140,8 @@ name = "weather-agent"
 ```
 
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
-run in, or in the project's `.box` folder, and outside every write grant. The profile can't use a link
-that came with its project and leads out of it, because its text doesn't show where the link leads.
+run in, or in the project's `.box` folder, and outside every write grant. The profile can't use a
+link that can have come with its project, because its text doesn't show where the link leads.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 

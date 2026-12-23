@@ -132,29 +132,21 @@ impl Refusals {
         }
     }
 
-    /// How a link in [`Self::cloned`] leads `path` out of the innermost Git repository that holds the
-    /// link, or without one out of the link's own folder, if one does.
-    pub(crate) fn leaves_clone(&self, path: &Path) -> Option<String> {
+    /// Why `path` goes through a link in [`Self::cloned`], if it does.
+    pub(crate) fn through_cloned_link(&self, path: &Path) -> Option<String> {
         let cloned = self.cloned.as_ref()?;
-        let mut came = links(path).into_iter();
-        let left = came.find_map(|(holder, target)| {
-            let repository = holder
-                .ancestors()
-                .take_while(|folder| within(folder, cloned))
-                .find(|folder| folder.join(".git").exists());
-            let project = repository.unwrap_or(&holder).to_path_buf();
-            (within(&holder, cloned) && !within(&resolved(&target), &project)).then_some(project)
-        })?;
-        Some(format!(
-            "{} leads out of {} through a link in it, and the text of the profile file does not show \
-             where that link leads",
-            self.shown(path),
-            tilde(&self.home, &left)
-        ))
+        let came = |(holder, _): &(PathBuf, PathBuf)| within(holder, cloned);
+        links(path).iter().any(came).then(|| {
+            format!(
+                "{} goes through a link that can have come with the profile file, whose text does not \
+                 show where the link leads",
+                self.shown(path)
+            )
+        })
     }
 
-    /// How `path` is, holds, or lies in a refused root, as written or real, or leaves a project
-    /// as [`Self::leaves_clone`] says, if it does.
+    /// How `path` is, holds, or lies in a refused root, as written or real, or goes through
+    /// a link as [`Self::through_cloned_link`] says, if it does.
     pub fn reach(&self, path: &Path) -> Option<String> {
         self.refusal(path, true)
     }
@@ -180,7 +172,7 @@ impl Refusals {
             };
             return Some(reason);
         }
-        self.leaves_clone(path)
+        self.through_cloned_link(path)
     }
 }
 
@@ -648,7 +640,7 @@ fn add(
             add(&target, child, root, stack, walk, plan);
             continue;
         }
-        let left = refusals.leaves_clone(&path);
+        let left = refusals.through_cloned_link(&path);
         if let Some(reason) = left.or_else(|| refusals.check(&target).err()) {
             plan.skipped.push((child, reason));
             continue;

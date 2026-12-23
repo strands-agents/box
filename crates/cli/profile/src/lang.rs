@@ -4839,8 +4839,8 @@ impl<S: Sources> Resolver<'_, S> {
     }
 
     /// Refuse a filesystem entry that resolves through a link inside a place a box can write (the
-    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or out of a
-    /// folder that came with the profile file through a link in it.
+    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or through a link
+    /// that can have come with the profile file.
     fn refuse_planted_links(&self, table: &toml::Table) -> Result<(), String> {
         let refusals = self.refusals(table);
         let roots: Vec<PathBuf> = refusals
@@ -4859,7 +4859,7 @@ impl<S: Sources> Resolver<'_, S> {
                     ));
                 }
             }
-            if let Some(reason) = refusals.leaves_clone(path) {
+            if let Some(reason) = refusals.through_cloned_link(path) {
                 return Err(format!(
                     "`{at}` = {written:?}: {reason}; name the path that it leads to"
                 ));
