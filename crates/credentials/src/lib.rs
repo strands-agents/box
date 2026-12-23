@@ -29,7 +29,7 @@ pub use model::{
     SecretSourceCommand,
 };
 pub use opened::{Opened, Phantom, Skipped};
-pub use preflight::credsd_preflight;
+pub use preflight::{credsd_preflight, credsd_token};
 pub use redaction::ResponseRedactor;
 pub use vault::Vault;
 
