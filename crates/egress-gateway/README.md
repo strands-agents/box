@@ -188,8 +188,8 @@ because a response has no target of its own.
 A wildcard host does not widen the port: `*` alone still refuses port `8080`. Host
 matching is case-insensitive; path matching is case-sensitive. `parse` rejects an
 empty host, a bare `*.`, a second `*`, a `*` outside the leading `*.` form, and a
-port that is not a `u16`. The adapter does not start with a pattern whose path holds the
-percent-escape of a character that a path can hold as itself, such as `%40` for `@`.
+port that is not a `u16`. A pattern whose path holds the percent-escape of a character that a
+path can hold as itself, such as `%40` for `@`, matches no request.
 
 ## Default Adapter
 

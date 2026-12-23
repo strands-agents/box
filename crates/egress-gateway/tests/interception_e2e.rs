@@ -1075,39 +1075,6 @@ fn a_path_limited_key_attaches_to_a_path_whose_characters_are_spelled_as_escapes
     }
 }
 
-/// A credential route that spells a character of its path as an escape would match no request, so
-/// the gateway does not start and names the route to write.
-#[test]
-fn a_credential_route_with_an_escaped_character_is_refused_at_start() {
-    for (route, write) in [
-        (
-            "*.example.test:8443/%40cards/v1%3a0%2Fb",
-            Some("*.example.test:8443/@cards/v1:0%2Fb"),
-        ),
-        (
-            "labels.example.test/*%2Bpng",
-            Some("labels.example.test/*+png"),
-        ),
-        ("labels.example.test/my%20cards%2fblue/%C3%A9%3B", None),
-    ] {
-        let pattern = DestinationPattern::parse(route).unwrap();
-        let (store, _) = opaque_store_for(pattern.clone(), "sample-label");
-        let started = MitmInterceptor::start(
-            MitmConfig::default(),
-            CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]),
-            FixedPolicy::allowing(&["labels.example.test"]),
-        );
-        match (started, write) {
-            (Err(refusal), Some(write)) => {
-                let refusal = refusal.to_string();
-                assert!(refusal.contains(&format!("write \"{write}\"")), "{refusal}");
-            }
-            (Ok(_), None) => {}
-            (started, _) => panic!("{route}: {:?}", started.map(|_| "started")),
-        }
-    }
-}
-
 /// A re-route with no path prefix forwards a double-encoded separator, because no join exists.
 #[test]
 fn a_backend_reroute_without_a_prefix_forwards_a_double_encoded_separator() {

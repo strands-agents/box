@@ -17,7 +17,6 @@ use crate::boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
 };
 use crate::error::{ProxyError, Result};
-use crate::mcp::compared_path;
 // `BackendDial` lives in the `tls-intercept`-gated `intercept::mitm` module, and the backend
 // signature pass that uses it runs only there, so keep this socket-free module buildable with
 // `--no-default-features`.
@@ -369,17 +368,6 @@ impl CapabilitySet {
     /// Config-load fail-closed gate: a hard [`Config`](ProxyError::Config) error, never a silent
     /// downgrade.
     pub fn validate(&self) -> Result<()> {
-        for credential in &self.credentials {
-            let written = credential.pattern().as_written();
-            let (host, path) = written.split_at(written.find('/').unwrap_or(written.len()));
-            let compared = compared_path(path);
-            if compared != path {
-                return Err(ProxyError::Config(format!(
-                    "the credential route {written:?} holds a percent-escape that the gateway \
-                     compares as the character it stands for; write \"{host}{compared}\""
-                )));
-            }
-        }
         // One vault per pattern once: a vault registered twice on one pattern attaches its secret
         // twice. `DestinationPattern` is `Eq` but not `Hash`, so a pairwise check rather than a set.
         // O(n^2) over a handful of credential routes — trivially small.

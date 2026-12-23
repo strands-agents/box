@@ -343,7 +343,9 @@ when {
 ```
 
 Box normalizes the path before checking the rules. `context.input.path` excludes the query string.
-For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`.
+For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`. A forbid on
+`http:request` doesn't refuse a WebSocket handshake, so where a policy permits
+[`websocket:connect`](policy/actions.md#network) on the host, repeat the forbid for that action.
 
 A workload can send a character such as `@` or `:` as itself or as its percent-escape, `%40` or
 `%3A`, and most servers read both as one name. Write the character in the rule, and the rule covers
@@ -351,7 +353,9 @@ both: a forbid on `/@internal` also refuses `/%40internal`. This holds for lette
 `-._~!$&'()*+,=:@`, and Box [refuses a rule](#a-literal-that-nothing-can-match) that holds the
 escape of one of them. A character that a URL must escape keeps its escape in the rule, as in
 `/my%20files` and `/Z%C3%BCrich`, and Box refuses the raw character. The server receives the `@` or
-the `%40` that the workload sent.
+the `%40` that the workload sent. A server can still read the two as different names. For Amazon S3,
+`/bucket/a+b` and `/bucket/a%2Bb` name two objects, and a permit or a credential route on the first
+also covers the second.
 
 Servers split some paths in more than one way. A server can treat a repeated slash (`//`), an
 encoded slash (`%2F`), or an encoded backslash (`%5C`) as a directory separator, and it can drop a
