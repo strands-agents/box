@@ -325,6 +325,7 @@ opens:
     part of a URL path, or one part of a dotted token.
   - In an `env` value, a `command`, or the key of a remote server after `box` fills in a variable,
     such as `ops_${TAIL}` in a header.
+  - In any setting with each `${NAME:-default}` read as `default`, such as `ops_${TAIL:-real}`.
 
   `box` doesn't find the value in these forms:
 
@@ -332,11 +333,12 @@ opens:
   - In hex or another encoding.
   - In base64 that is split over lines, or joined to other text by a letter, a digit, `+`, `-`,
     or `_`.
+  - In base64 that holds a `/`, in a URL path.
   - In JSON text that a setting holds as a string, where `\/` stands for `/`.
   - With `+` for a space.
   - Split across two settings.
-  - Split by a variable in an argument, such as `ops_${TAIL}`, because `box` doesn't fill in a
-    variable there.
+  - Split by a variable in an argument or in another setting that `box` doesn't fill in, such as
+    `ops_${TAIL}` in `cwd`.
   - As a number that isn't in quotes.
   - In the name of the server itself.
   - In a file that a setting names, such as an env file. A value in that file stays where the
