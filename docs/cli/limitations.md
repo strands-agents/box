@@ -310,9 +310,9 @@ opens:
 - **The sign-in of your vault stays out, with some gaps.** With a
   [plugin](plugins.md) in the profile, `box` leaves out a server that reads or sets
   a variable that the plugin keeps from the agent, such as `OP_SERVICE_ACCOUNT_TOKEN`, and a server
-  whose settings hold your value of it: the `env` of a local server, its variable names
-  included, its arguments, its `command`, and another setting of it, such as `cwd` or `url`, and a
-  header, the URL, or another setting of a remote server. The agent's copy of that server's
+  whose settings hold your value of it. For a local server, that is its `env`, variable names
+  included, its arguments, its `command`, and any other setting, such as `cwd` or `url`. For a
+  remote server, that is a header, the URL, and any other setting. The agent's copy of that server's
   settings loses each setting that holds the value, and a server whose URL holds it isn't in the
   copy. `box` also leaves out a remote server that takes its key from another variable with that
   value.
@@ -334,11 +334,11 @@ opens:
   - In hex or another encoding.
   - In base64 that is split over lines, or joined to other text by a letter, a digit, `+`, `-`,
     or `_`.
-  - In base64 that holds a `/`, in a URL path.
+  - In base64 that holds a `/`, written as `/` or as `%2F`, in a URL path.
   - In JSON text that a setting holds as a string, where `\/` stands for `/`.
   - With `+` for a space.
   - Completed by a default that a pack writes in another variable syntax.
-  - Split across two settings.
+  - Split across two settings or two arguments.
   - Split by a variable in an argument or in another setting that `box` doesn't fill in, such as
     `ops_${TAIL}` in `cwd`.
   - As a number that isn't in quotes.
