@@ -2,6 +2,9 @@
 
 mod message;
 
+#[cfg(feature = "shell-adapter")]
+pub(crate) use message::quoted;
+
 /// Policy identifier that determined a [`Decision`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleId(String);

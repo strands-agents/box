@@ -1711,9 +1711,7 @@ mod tests {
         let decided = capture.last().expect("the engine decided the spawn");
         assert_eq!(decided.action(), r#"Tool::git::Action::"push""#);
         assert!(
-            refused.starts_with(&format!(
-                "policy denied this operation on '{path}' [default-deny]"
-            )),
+            refused.starts_with("policy denied this operation on 'git' [default-deny]"),
             "{refused}"
         );
     }

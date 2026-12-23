@@ -2937,6 +2937,49 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
     );
 }
 
+/// A denied host program is named by the word the command used, and the decision log names its file.
+#[test]
+fn a_denied_host_program_is_named_as_the_command_spells_it() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_config("spawn-word", NO_BINARY_POLICY, "");
+    let workspace = request.operator_home().join("workspace");
+    let installed = request.operator_home().join("versions/1.2.3");
+    let bin = request.operator_home().join("bin");
+    for directory in [&workspace, &installed, &bin] {
+        std::fs::create_dir_all(directory).expect("a fixture directory");
+    }
+    install_probe_program(&installed, "word-probe");
+    let link = bin.join("word-probe");
+    std::os::unix::fs::symlink(installed.join("word-probe"), &link).expect("the installed link");
+    std::os::unix::fs::symlink(installed.join("word-probe"), workspace.join("probe"))
+        .expect("a link in the workspace");
+    let box_ = request
+        .env("PATH", &format!("{}:/usr/bin:/bin", bin.display()))
+        .expect();
+
+    for word in [
+        "word-probe",
+        "./probe",
+        "./absent-probe",
+        link.to_str().expect("UTF-8"),
+    ] {
+        let output = box_.bash(&format!(r#"zsh -c "{word}""#));
+
+        assert!(
+            stderr(&output).contains(&format!(
+                "policy denied this operation on '{word}' [default-deny]"
+            )),
+            "{output:?}"
+        );
+        assert!(!stderr(&output).contains("versions/1.2.3"), "{output:?}");
+    }
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .expect("the records");
+    assert!(records.contains("versions/1.2.3/word-probe"), "{records}");
+}
+
 /// A `shell:exec` permit is not a `shell:spawn` permit, even unconditional.
 ///
 /// `NO_BINARY_POLICY`'s first rule permits `shell:exec` with no `when` at all. If the two actions

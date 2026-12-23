@@ -126,10 +126,10 @@ Ask the agent to run `git status`. `git` is a program of the surrounding OS, and
 `shell:spawn` permit admits one, so the shell refuses the command with status `126`:
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [default-deny]: No permit policy matched this request.
+strands-shell: effect denied: policy denied this operation on 'git' [default-deny]: No permit policy matched this request.
 ```
 
-`[default-deny]` means no `permit` matched. The path is the binary the command resolved to.
+`[default-deny]` means no `permit` matched. The decision log names the file that `git` resolved to.
 [How a denial reads](../policy.md#how-a-denial-reads) lists every shape and how each caller shows
 it.
 
