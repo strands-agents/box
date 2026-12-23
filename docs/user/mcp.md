@@ -444,20 +444,39 @@ schema from a `box.toml` without that server. For a token, you can instead give 
 AWS has no such stand-in.
 
 `policy generate-schema` also runs the load checks of `box run` on each remote MCP server. A server
-whose `secret`, destinations, or name the loader rejects stops the whole run.
+whose `secret`, destinations, or name the loader rejects stops the whole run. These include the
+checks on a credential for `host.box.internal`: a destination with no port, or with a port that an
+`[[agent.ingress]]` entry uses as its `listen` port or its `workload_port`, stops the run before
+any server is contacted.
 
 `policy generate-schema` reaches a remote server at `/mcp` on its first destination. A server with
 no credential (no `secret` and no `credential` table) uses HTTPS with no port or port 443, and plain
-HTTP with port 80 or any other port, and follows redirects. A server with a `secret` or a
-`credential` table gets its credential as `box run` sends it: over HTTPS on every port of a host
-that is not this machine, or over plain HTTP to `host.box.internal`, which discovery reaches at
-`127.0.0.1` and never through a proxy. Such a server at `127.0.0.1:<port>` or `localhost:<port>`, on
-any port other than 443, stops the run before it connects, and the error names the server and says
-to write it `host.box.internal:<port>`. A request with a credential follows no redirect: a server
-that answers with one stops the run, and the error names the status and the host the redirect points
-at. When such a server on a port other than 443 cannot be reached over HTTPS, the error says so.
+HTTP with port 80 or any other port, and follows redirects. Discovery maps `host.box.internal` to
+`127.0.0.1` only for a server with a credential. With no credential, it looks that name up as it
+does any other host, through a proxy from the environment when one is set, so the server is
+usually not reached; write it `127.0.0.1:<port>`.
+
+A server with a `secret` or a `credential` table gets its credential as `box run` sends it: over
+HTTPS on every port of a host that is not this machine, or over plain HTTP to `host.box.internal`,
+which discovery reaches at `127.0.0.1` and never through a proxy. Such a server at
+`127.0.0.1:<port>` or `localhost:<port>`, on any port other than 443, stops the run when the file
+loads, before a stdio server starts or a server is contacted, and the error names the server and
+says to write it `host.box.internal:<port>`. When such a server on a port other than 443 cannot be
+reached over HTTPS, the error says so.
+
+A request with a credential follows a redirect only when its status is 307 or 308 and it keeps the
+scheme, host, and port of the server's URL, such as a redirect from `/mcp` to `/mcp/`, and it
+follows at most ten of them for one request. The host is compared as the redirect writes it, so
+`mcp.example.com.` with a trailing dot is another host than `mcp.example.com`. Any other redirect
+stops the run: one to another scheme, host, or port, and one with any other status, such as 301,
+302, or 303, which would repeat the request as a `GET`. The error names the status and the host
+the redirect points at.
+
 When a server answers with an HTTP status that is not a success, the discovery error prints at most
-256 characters of the server's reply, and marks a longer reply with `...`.
+256 characters of the server's reply, and marks a longer reply with `...`. Where the reply repeats
+a credential header's value as discovery sent it, or the part of that value after its last space
+(the token of `Bearer <token>`), the error prints `[REDACTED]` in its place. A credential that the
+reply repeats in another form, such as Base64, is printed as the server sent it.
 
 When a server's `secret.ref` names a scheme that a
 [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares, `policy generate-schema`

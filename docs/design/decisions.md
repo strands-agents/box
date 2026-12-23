@@ -694,18 +694,20 @@ available at generation time. A credential placement that the discovery path doe
 produces a named error. Generation sends a credential only where `box run` would carry it, under
 [a secret rides only TLS](#a-secret-rides-only-tls): over HTTPS, or over plain HTTP to
 [`host.box.internal`](#host-box-internal-names-the-surrounding-oss-loopback) alone, and never on to
-a host a redirect names. A server with no credential keeps its scheme and its proxy, and follows
-redirects.
+another scheme, host, or port that a redirect names. A request with a credential follows a 307 or
+308 that keeps all three, which `box run` also carries. A server with no credential keeps its
+scheme and its proxy, and follows redirects.
 
 **Rejected.** Following a redirect and dropping the credential on the way: the HTTP client removes
 only its own credential headers on a cross-host redirect, not a custom header such as `x-api-key`,
-and a redirect target is a host the operator did not name. Rewriting a server with a credential at `127.0.0.1:<port>` to `host.box.internal:<port>`
-quietly: the operator would not learn that `box run` refuses the entry as written.
+and a redirect target is a host the operator did not name. Rewriting a server with a credential at
+`127.0.0.1:<port>` to `host.box.internal:<port>` quietly: the operator would not learn that
+`box run` refuses the entry as written.
 
 **Cost.** A server with a credential that serves plain HTTP on a custom port of another host, or
-that answers `/mcp` with a redirect (even to `/mcp/`), stops generation. A server on this machine
-written `127.0.0.1:<port>` or `localhost:<port>` on a plain-HTTP port must be rewritten
-`host.box.internal:<port>`.
+that answers `/mcp` with a redirect to another scheme, host, or port, or with a 301, 302, or 303,
+stops generation. A server on this machine written `127.0.0.1:<port>` or `localhost:<port>` on a
+plain-HTTP port must be rewritten `host.box.internal:<port>`.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing
