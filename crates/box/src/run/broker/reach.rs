@@ -302,6 +302,11 @@ impl Reach {
         mut self,
         commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     ) -> Self {
+        self.unchangeable.push(Unchangeable::new(
+            &[],
+            &commands.server_places(),
+            SERVER_PROGRAM,
+        ));
         self.commands = commands;
         self
     }
@@ -600,6 +605,9 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
 
 const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path where this box finds the \
      program of an MCP server or of an AWS `credential_process`, which no policy may change";
+
+const SERVER_PROGRAM: &str = "is or holds the program of a stdio MCP server, or a link on the way to \
+     it, which no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
@@ -1316,7 +1324,7 @@ mod linked_command_mutation_tests {
     use std::sync::Arc;
 
     use crate::record::config::Record;
-    use crate::record::config::process::ProcessSpec;
+    use crate::record::config::process::{ContainedMcp, ProcessSpec};
     use crate::run::commands::ConfiguredCommands;
 
     fn fixture() -> (tempfile::TempDir, Reach, PathBuf) {
@@ -1332,6 +1340,27 @@ mod linked_command_mutation_tests {
         std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755))
             .expect("executable command");
         std::fs::hard_link(&command, staging.join("alias")).expect("preexisting hard link");
+        for folder in ["servers", "search"] {
+            std::fs::create_dir(home.join(folder)).expect("a server's folder");
+        }
+        std::fs::write(home.join("servers/notes"), "").expect("a server's program");
+        std::fs::hard_link(home.join("servers/notes"), home.join("output/second"))
+            .expect("a second name of it");
+        let spec = |command: &Path, search: &str| ProcessSpec {
+            file_watching: false,
+            mach: Default::default(),
+            native_filesystem_policy: None,
+            command: vec![command.display().to_string()],
+            workspace: None,
+            env: BTreeMap::from([("PATH".to_string(), search.to_string())]),
+            filesystem: Default::default(),
+            network: None,
+            grammar: None,
+            ingress: Vec::new(),
+        };
+        let server = |command: &Path| ContainedMcp {
+            spec: spec(command, &home.join("search").display().to_string()),
+        };
         let record = Record {
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
@@ -1345,25 +1374,14 @@ mod linked_command_mutation_tests {
             name: "linked-command-reach".to_string(),
             policy: None,
             agent: None,
-            tool: BTreeMap::from([(
-                "reader".to_string(),
-                ProcessSpec {
-                    file_watching: false,
-                    mach: Default::default(),
-                    native_filesystem_policy: None,
-                    command: vec![command.display().to_string()],
-                    workspace: None,
-                    env: Default::default(),
-                    filesystem: Default::default(),
-                    network: None,
-                    grammar: None,
-                    ingress: Vec::new(),
-                },
-            )]),
+            tool: BTreeMap::from([("reader".to_string(), spec(&command, "/usr/bin:/bin"))]),
             egress: Default::default(),
             remote_mcp: Default::default(),
             mcp: Default::default(),
-            contained_mcp: Default::default(),
+            contained_mcp: BTreeMap::from([
+                ("notes".to_string(), server(&home.join("servers/notes"))),
+                ("missing".to_string(), server(Path::new("missing"))),
+            ]),
             telemetry: Default::default(),
             secret_source: Default::default(),
         };
@@ -1383,6 +1401,31 @@ mod linked_command_mutation_tests {
                 result.expect_err("mutation is refused").to_string(),
                 format!("{reported_as}: {reason}")
             );
+        }
+    }
+
+    /// **No interpreter changes a stdio server's program, whatever policy permits**, or creates one
+    /// that is missing.
+    #[test]
+    fn a_stdio_servers_program_refuses_mutation() {
+        let (_temporary, reach, home) = fixture();
+        let other_case = cfg!(target_os = "macos").then_some("search/MISSING");
+        for relative in [
+            "servers/notes",
+            "servers",
+            "output/second",
+            "search/missing",
+            "search",
+        ]
+        .into_iter()
+        .chain(other_case)
+        {
+            mutation_refused_for(&reach, &home.join(relative), relative, SERVER_PROGRAM);
+        }
+        for relative in ["servers/beside", "search/beside"] {
+            reach
+                .approve_mutation(&home.join(relative), relative)
+                .expect("another file of the folder remains reachable");
         }
     }
 

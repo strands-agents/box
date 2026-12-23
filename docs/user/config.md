@@ -882,7 +882,8 @@ deny_write = ["/work/project/.venv"]
 The agent cannot create, change, rename, link, or remove anything below the directory. Like the other lists, `deny_write` governs the agent's own processes. A Shell or Python request through Box is decided by policy, so pair the entry with `forbid` rules on `fs:write`, `fs:delete`, and `fs:move` for the directory. A file below it that also has a hard link in a writable directory can still be changed through that link. Install with copies, such as `UV_LINK_MODE=copy`, or keep the installer's cache outside every write grant. The box does not
 warn that a program below a `deny_write` directory is writable. The startup disclosure lists each
 entry as `deny_write  <path>  (read-only)`. A `[tool.<name>] command` below a `deny_write`
-directory is still refused, as every tool command inside a write grant is.
+directory is still refused, as every tool command inside a write grant is. The program of a local
+MCP server is [accepted there](#configured-command-integrity).
 
 A tool or a local MCP server that writes the directory's parent can still change the directory
 unless its own `[tool.<name>.filesystem]` or `[mcp.<name>.filesystem]` also lists it in
@@ -1110,6 +1111,7 @@ happen after the box directory is created and before the workload starts.
 | A writable grant that reaches the policy file without subtracting it | ``` `write` reaches this box's policy file, <path>. A grant may enclose it only when it is subtracted, and nothing subtracts it here``` |
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
 | A writable grant that reaches a directory on the operator's `PATH` | ``` `write` lets a process change <path>, which is on the search path where this box finds the program of an MCP server or of an AWS `credential_process` by name``` (excerpt). Leave the directory out of `PATH`, or keep it outside write grants. Under a `write` grant, `deny_write` keeps it too. |
+| A writable grant that covers the program of a `stdio` MCP server, the place where a missing one would appear, or a symbolic link on the way to it | ``this write grant can change [mcp.<name>] command <command> or its path, at <path>`` (excerpt). Keep `<path>` outside write grants. Under a `write` grant, `deny_write` of the same table keeps it too, when it lists an existing folder that holds `<path>`. |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
 | With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes`, `limits.memory`, and `limits.cpu` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |
@@ -1223,6 +1225,26 @@ Box checks grants in `[agent]`, every `[tool.<name>]` it does not
 those programs. The program of each [`[secret-source.<scheme>]`](#secret-sourcescheme) table gets
 the same checks. The write-grant refusal names that table. The hard-link refusals and the
 refusals through Strands Shell and Monty say `configured tool command` for it too.
+
+The program of each local `[mcp.<name>]` table gets the write-grant, Strands Shell, and Monty checks,
+with these differences:
+
+- The write-grant check covers each symbolic link on the way to the program. For a bare name it
+  covers each place that Box searches, up to the first program that can run.
+- A `write` grant can hold the program and those links when `deny_write` or `deny` of the same table
+  names an existing directory that holds them.
+- A program that is missing doesn't stop the box. The checks cover the place where it would appear,
+  unless a [tool grammar](tool-grammars.md#which-program-files-a-grammar-binds) has its name: the
+  server then starts only the grammar's own program. A process that can write there can still swap
+  the file between that check and the start.
+- Box doesn't search for hard links of the program. It compares the program's file identity at a
+  start only when a tool grammar has its name, so you can update another server while the box runs.
+  Update it inside its folder. On Linux, `deny_write` doesn't keep a folder that is removed and made
+  again during the run, so the agent can write the new one.
+- Box checks the first element of `command` only, not what that program loads: a script that a later
+  element names, the interpreter in a `#!` line, a module, or a package that `npx` finds in the
+  server's `workspace`. Name the directory that holds such a file in `deny_write` of each table that
+  can write it, or set the server's [`workspace`](mcp.md) to a directory outside every write grant.
 
 | Condition | Refusal text | Next action |
 |---|---|---|

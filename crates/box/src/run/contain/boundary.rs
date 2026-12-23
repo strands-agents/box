@@ -5657,6 +5657,206 @@ write = ["/Users/example/box-demo/aws-tmp"]
         }
     }
 
+    /// The lists of an agent that writes `write` except `deny_write`.
+    fn writing(fixture: &Fixture, [write, deny_write]: [&[&str]; 2]) -> Filesystem {
+        let paths = |names: &[&str]| names.iter().map(|name| fixture.path(name)).collect();
+        Filesystem {
+            read: paths(write),
+            write: paths(write),
+            deny_write: paths(deny_write),
+            ..Filesystem::default()
+        }
+    }
+
+    /// What the start says about one stdio server that runs `command` with `path`, beside an agent
+    /// with the filesystem `lists`.
+    fn judge_a_server(
+        fixture: &Fixture,
+        command: &str,
+        path: &str,
+        lists: Filesystem,
+    ) -> Result<ApprovedReach, String> {
+        let mut server = fixture.spec();
+        server.command = vec![command.to_string()];
+        server.env = BTreeMap::from([("PATH".to_string(), path.to_string())]);
+        server.filesystem = Filesystem::default();
+        let mut agent = fixture.spec();
+        agent.filesystem = lists;
+        let record = Record {
+            agent: Some(agent),
+            contained_mcp: BTreeMap::from([("srv".to_string(), ContainedMcp { spec: server })]),
+            ..fixture.record.clone()
+        };
+        crate::test_support::with_operator_home(fixture.operator.path(), || {
+            ApprovedReach::judge(&record, &[])
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// **No write grant covers a stdio server's program, or a place where one can appear**, unless
+    /// `deny_write` or `deny` keeps that folder. A server whose program is missing still stops no start.
+    #[test]
+    fn a_stdio_servers_program_stays_outside_every_write_grant() {
+        let mut fixture = Fixture::new();
+        let bin = fixture.path("project/.venv/bin");
+        std::fs::create_dir_all(&bin).expect("the program's folder");
+        std::fs::copy(fixture.path("tools/run"), bin.join("direct")).expect("a program");
+        let search = format!("{}:/usr/bin:/bin", bin.display());
+
+        for (command, path) in [
+            (bin.join("direct"), "/usr/bin:/bin"),
+            (bin.join("absent"), "/usr/bin:/bin"),
+            ("direct".into(), &search),
+            ("absent".into(), &search),
+            // found in a later folder, so only the search order lets the first one answer
+            ("sh".into(), &search),
+        ] {
+            let command = command.display().to_string();
+            for write in ["project", "project/.venv"] {
+                let refused =
+                    judge_a_server(&fixture, &command, path, writing(&fixture, [&[write], &[]]))
+                        .expect_err(&format!("{command} under {write}"));
+                assert!(
+                    refused.contains("[agent]")
+                        && refused.contains("[mcp.srv]")
+                        && refused.contains("`deny_write`"),
+                    "{refused}"
+                );
+            }
+            for reach in [
+                [&["project"][..], &["project/.venv"][..]],
+                [&["project/src"][..], &[][..]],
+            ] {
+                judge_a_server(&fixture, &command, path, writing(&fixture, reach))
+                    .unwrap_or_else(|refused| panic!("{command} with {reach:?}: {refused}"));
+            }
+            let denied = Filesystem {
+                deny: vec![fixture.path("project/.venv")],
+                ..writing(&fixture, [&["project"], &[]])
+            };
+            judge_a_server(&fixture, &command, path, denied)
+                .unwrap_or_else(|refused| panic!("{command} below `deny`: {refused}"));
+        }
+        // the search ends at the first program that can run
+        let later = format!("/bin:{}", bin.display());
+        judge_a_server(
+            &fixture,
+            "sh",
+            &later,
+            writing(&fixture, [&["project"], &[]]),
+        )
+        .expect("the writable folder comes after `sh`");
+        // a full path is not searched for
+        let program = fixture.path("tools/run").display().to_string();
+        judge_a_server(
+            &fixture,
+            &program,
+            &search,
+            writing(&fixture, [&["project"], &[]]),
+        )
+        .expect("the program is outside the project");
+
+        // a file grant reaches the program by a second name, although `deny_write` keeps the first
+        let copy = fixture.path("vendor/copy");
+        std::fs::hard_link(bin.join("direct"), &copy).expect("a second name");
+        let lists = Filesystem {
+            read_file: vec![copy.clone()],
+            write_file: vec![copy],
+            ..writing(&fixture, [&["project"], &["project/.venv"]])
+        };
+        let command = bin.join("direct").display().to_string();
+        let refused = judge_a_server(&fixture, &command, &search, lists)
+            .expect_err("the second name is writable");
+        assert!(
+            refused.contains("[mcp.srv]") && !refused.contains("`deny_write`"),
+            "{refused}"
+        );
+
+        // the grant of a tool counts as the agent's does
+        let mut tool = fixture.spec();
+        tool.command = vec![program];
+        tool.filesystem = writing(&fixture, [&["project"], &[]]);
+        fixture.record.tool = BTreeMap::from([("notes".to_string(), tool)]);
+        let refused = judge_a_server(&fixture, &command, &search, Filesystem::default())
+            .expect_err("a tool can write the program");
+        assert!(
+            refused.contains("[tool.notes]") && refused.contains("[mcp.srv]"),
+            "{refused}"
+        );
+    }
+
+    /// Only a missing program that has the name of a tool grammar starts under a write grant, because
+    /// the grammar refuses each later file there.
+    #[test]
+    fn a_tool_grammar_replaces_the_check_of_a_missing_server_program_alone() {
+        let mut fixture = Fixture::new();
+        let mut tool = fixture.spec();
+        tool.command = vec![fixture.path("tools/run").display().to_string()];
+        tool.filesystem = Filesystem::default();
+        tool.grammar = Some(toml::from_str("program = \"late\"").expect("a grammar's program"));
+        fixture.record.tool = BTreeMap::from([("late".to_string(), tool)]);
+        std::fs::create_dir(fixture.path("project/there")).expect("a folder");
+        std::fs::copy(
+            fixture.path("tools/run"),
+            fixture.path("project/there/late"),
+        )
+        .expect("a program");
+        for (command, starts) in [
+            ("project/late", true),
+            ("project/other", false),
+            ("project/there/late", false),
+        ] {
+            let command = fixture.path(command).display().to_string();
+            let lists = writing(&fixture, [&["project"], &[]]);
+            let judged = judge_a_server(&fixture, &command, "/usr/bin:/bin", lists);
+            assert_eq!(judged.is_ok(), starts, "{command}: {:?}", judged.err());
+        }
+    }
+
+    /// **Each place on the way to a stdio server's program is judged, not only its two ends**: each
+    /// link of a chain, and each file that a search tries first, whether one can run there or not.
+    #[test]
+    fn each_place_on_the_way_to_a_stdio_servers_program_stays_outside_every_write_grant() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let at = |name: &str| fixture.path(name).display().to_string();
+        let link = |name: &str, target: &str| {
+            symlink(fixture.path(target), fixture.path(name)).expect("a link")
+        };
+        std::fs::create_dir_all(fixture.path("project/.venv/bin")).expect("a kept folder");
+        std::fs::write(fixture.path("vendor/plain"), "").expect("a file that cannot run");
+        link("project/current", "tools/run");
+        link("tools/entry", "project/current");
+        link("project/.venv/bin/entry", "project/current");
+        link("tools/sh", "project/dist/sh");
+        link("project/plain", "vendor/plain");
+        link("project/lib", "vendor");
+        link("tools/loop", "project/loop");
+        link("project/loop", "tools/loop");
+        let tools = format!("{}:/usr/bin:/bin", at("tools"));
+        let reach = [&["project"][..], &["project/.venv"][..]];
+
+        for (command, place) in [
+            (at("tools/entry"), "project/current"),
+            (at("project/.venv/bin/entry"), "project/current"),
+            ("sh".into(), "project/dist/sh"),
+            (at("project/plain"), "project/plain"),
+            (at("project/lib/absent"), "project/lib"),
+            (at("tools/loop"), "project/loop"),
+            (at("project/src/../../tools/run"), "project/src"),
+        ] {
+            let refused = judge_a_server(&fixture, &command, &tools, writing(&fixture, reach))
+                .expect_err(&command);
+            assert!(refused.contains(&at(place)), "{command}: {refused}");
+        }
+
+        // a link that no process can change can lead into the write grant
+        link("tools/project", "project");
+        let kept = at("tools/project/.venv/bin/absent");
+        judge_a_server(&fixture, &kept, &tools, writing(&fixture, reach))
+            .expect("only a kept folder holds the program");
+    }
+
     /// The agent's boundary ignores tool and MCP grants, and adds one alias per added MCP program.
     #[test]
     fn the_agent_boundary_is_identical_with_and_without_tool_and_mcp_grants() {

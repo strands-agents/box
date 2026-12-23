@@ -80,7 +80,7 @@ impl DirectGrant {
 
     /// Whether this grant lets the process replace `name`, an entry of a folder, which no tree of
     /// `kept` holds.
-    fn can_replace(&self, name: &Path, kept: &[&Path]) -> bool {
+    pub(crate) fn can_replace(&self, name: &Path, kept: &[&Path]) -> bool {
         // by the folder of `name`, because `name` can be a link that leads into `tree`
         let holds = |tree: &Path| {
             name.parent()
@@ -349,7 +349,10 @@ pub(crate) fn direct_grants(
 
 /// Each real directory that a process cannot change, whatever `write` tree holds it. A `deny` entry
 /// can also name a link, whose folder the process may still replace, so it keeps nothing.
-fn kept_trees<'a>(refusals: &'a [Refusal], write_protections: &'a [PathBuf]) -> Vec<&'a Path> {
+pub(crate) fn kept_trees<'a>(
+    refusals: &'a [Refusal],
+    write_protections: &'a [PathBuf],
+) -> Vec<&'a Path> {
     let is_real = |refusal: &&Refusal| {
         refusal
             .path
