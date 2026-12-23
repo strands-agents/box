@@ -471,6 +471,7 @@ pub(crate) fn require_judged_identities(
 pub(crate) fn require_read_links_out_of_write_reach(
     tables: &BTreeMap<String, DirectReach>,
 ) -> Result<(), ConfigError> {
+    let writers = with_closed_refusals(tables);
     for (table, reach) in tables {
         for grant in reach.grants.iter().filter(|grant| grant.is_link()) {
             let refused = |reason: String| ConfigError::Filesystem {
@@ -485,7 +486,7 @@ pub(crate) fn require_read_links_out_of_write_reach(
                 ))
             })?;
             for link in &links {
-                let writer = tables.iter().find_map(|(writer, reach)| {
+                let writer = writers.iter().find_map(|(writer, reach)| {
                     write_grant_that_changes(reach, link).map(|grant| (writer, grant))
                 });
                 if let Some((writer, write)) = writer {
@@ -529,6 +530,73 @@ fn write_grant_that_changes<'a>(reach: &'a DirectReach, link: &Path) -> Option<&
             && grant.scope == Scope::Root
             && lies_within(folder, &grant.resolved)
     })
+}
+
+/// The place that each path of `denied` closes, in the same order, or `None` when its symbolic links
+/// cannot be inspected or a process can change one, so that the path can name another place at the
+/// next start.
+///
+/// `tables` holds every process table of the box. An answer counts only for the table that states the
+/// path, and only for a check of links: the stored [`Refusal`] keeps its path as written.
+pub(crate) fn closed_paths(denied: &[PathBuf], tables: &[&DirectReach]) -> Vec<Option<PathBuf>> {
+    // Without the `deny` entries, so that two of them cannot vouch for each other. A `deny_write`
+    // entry is accepted only as a real path, so it counts.
+    let undenied: Vec<DirectReach> = tables
+        .iter()
+        .map(|reach| DirectReach {
+            command: None,
+            installation: None,
+            grants: reach.grants.clone(),
+            refusals: Vec::new(),
+            write_protections: reach.write_protections.clone(),
+            write_protection_identities: Vec::new(),
+        })
+        .collect();
+    let changes = |link: &PathBuf| {
+        let mut tables = undenied.iter();
+        tables.any(|reach| write_grant_that_changes(reach, link).is_some())
+    };
+    denied
+        .iter()
+        .map(|path| {
+            let (resolved, links) = resolved_through_links(path).ok()?;
+            (!links.iter().any(changes)).then_some(resolved)
+        })
+        .collect()
+}
+
+/// A copy of each reach of `tables` for a check of links alone, with each refusal at the place that it
+/// closes and without each one that does not count.
+fn with_closed_refusals(tables: &BTreeMap<String, DirectReach>) -> BTreeMap<&str, DirectReach> {
+    let every_table: Vec<&DirectReach> = tables.values().collect();
+    tables
+        .iter()
+        .map(|(table, reach)| {
+            let denied: Vec<PathBuf> = reach
+                .refusals
+                .iter()
+                .map(|refusal| refusal.path.clone())
+                .collect();
+            let places = closed_paths(&denied, &every_table);
+            let refusals = reach.refusals.iter().zip(places);
+            let copy = DirectReach {
+                command: None,
+                installation: None,
+                grants: reach.grants.clone(),
+                refusals: refusals
+                    .filter_map(|(refusal, place)| {
+                        Some(Refusal {
+                            path: place?,
+                            ..refusal.clone()
+                        })
+                    })
+                    .collect(),
+                write_protections: reach.write_protections.clone(),
+                write_protection_identities: Vec::new(),
+            };
+            (table.as_str(), copy)
+        })
+        .collect()
 }
 
 /// One path that a secret source protects, with what it names.
@@ -1915,6 +1983,59 @@ mod tests {
             refusal.contains("in a folder that the `[tool.write]` `write` entry"),
             "{refusal}"
         );
+    }
+
+    /// **A `deny` entry spelled through a linked folder keeps the folder that it leads to**, unless a
+    /// process can write the folder of that link, so that a later start can close another folder.
+    #[test]
+    fn a_deny_through_a_link_keeps_a_folder_only_while_no_process_can_change_the_link() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let home = fixture.home.clone();
+        for folder in ["scratch/kept", "scratch/ways"] {
+            std::fs::create_dir(home.join(folder)).expect("a folder in the write tree");
+        }
+        symlink("../../notes/api.md", home.join("scratch/kept/api.md")).expect("a link in it");
+        symlink("scratch", home.join("fixed")).expect("a linked folder outside the write trees");
+        symlink("../scratch", home.join("vendor/changeable")).expect("one inside a write tree");
+        symlink("../kept", home.join("scratch/ways/kept")).expect("one in the agent's own tree");
+        let read = (
+            "[tool.show]",
+            format!(
+                "read_file = [{:?}]",
+                text(&home.join("scratch/kept/api.md"))
+            ),
+        );
+        let writes = |denied: &str| {
+            (
+                "[agent]",
+                format!(
+                    "{}deny = ['~/scratch/ways', {:?}]",
+                    read_write("~/scratch"),
+                    text(&home.join(denied))
+                ),
+            )
+        };
+        let vendor = || ("[tool.vendor]", read_write("~/vendor"));
+        for (denied, more, loads) in [
+            ("scratch/kept", vec![], true),
+            ("fixed/kept", vec![], true),
+            ("vendor/changeable/kept", vec![], true),
+            ("fixed/kept", vec![vendor()], true),
+            ("vendor/changeable/kept", vec![vendor()], false),
+            // The `deny` entry on the folder of this link does not vouch for it.
+            ("scratch/ways/kept", vec![], false),
+        ] {
+            let others = more.len();
+            let mut tables = vec![read.clone(), writes(denied)];
+            tables.extend(more);
+            let refusal = link_refusal(&fixture, &tables);
+            assert_eq!(
+                refusal.is_none(),
+                loads,
+                "{denied} with {others} other writer(s): {refusal:?}"
+            );
+        }
     }
 
     /// **`write` no longer implies `read`**, so naming one path in both is how read-write is stated,
