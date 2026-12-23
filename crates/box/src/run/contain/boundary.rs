@@ -5713,19 +5713,30 @@ write = ["/Users/example/box-demo/aws-tmp"]
             ("sh".into(), &search),
         ] {
             let command = command.display().to_string();
-            for write in ["project", "project/.venv"] {
+            // the refusal names the whole folder of the program, and that folder lifts it
+            for (write, folder) in [
+                ("project", "project/.venv"),
+                ("project/.venv", "project/.venv/bin"),
+            ] {
                 let refused =
                     judge_a_server(&fixture, &command, path, writing(&fixture, [&[write], &[]]))
                         .expect_err(&format!("{command} under {write}"));
+                let advice = format!(
+                    ", or list {} in that process's `deny_write`",
+                    fixture.path(folder).display()
+                );
                 assert!(
                     refused.contains("[agent]")
                         && refused.contains("[mcp.srv]")
-                        && refused.contains("`deny_write`"),
+                        && refused.contains(&advice),
                     "{refused}"
                 );
+                let kept = writing(&fixture, [&[write], &[folder]]);
+                judge_a_server(&fixture, &command, path, kept)
+                    .unwrap_or_else(|refused| panic!("{command} with {folder}: {refused}"));
             }
             for reach in [
-                [&["project"][..], &["project/.venv"][..]],
+                [&["project"][..], &["project/.venv/bin"][..]],
                 [&["project/src"][..], &[][..]],
             ] {
                 judge_a_server(&fixture, &command, path, writing(&fixture, reach))

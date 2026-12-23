@@ -108,10 +108,10 @@ impl DirectGrant {
             }
     }
 
-    /// The folder to list in `deny_write` so that this grant can't change `place` on the search
-    /// path: the one that holds `place`, because a program in `.venv/bin` also loads files of
+    /// The folder to list in `deny_write` so that this grant can't change a program in the folder
+    /// `place`: the one that holds `place`, because a program in `.venv/bin` also loads files of
     /// `.venv`, or `place` itself when the grant is on that one.
-    fn kept_by<'a>(&self, place: &'a Path) -> Option<&'a Path> {
+    pub(crate) fn kept_by<'a>(&self, place: &'a Path) -> Option<&'a Path> {
         let below = |folder: &&Path| {
             self.scope != Scope::File
                 && *folder != self.resolved

@@ -432,16 +432,15 @@ impl ConfiguredCommands {
                 let Some(place) = started.places.iter().find(changes) else {
                     continue;
                 };
-                let or_keep = match grant.scope {
-                    Scope::File => "",
-                    Scope::Root | Scope::Dir => {
-                        ", or list an existing folder that holds it in that process's `deny_write`"
-                    }
-                };
+                let folder = place.parent().and_then(|folder| grant.kept_by(folder));
+                let or_keep = folder.map_or_else(String::new, |folder| {
+                    let folder = folder.display();
+                    format!(", or list {folder} in that process's `deny_write`")
+                });
                 return Err(ConfigError::Filesystem {
                     table: table.to_string(),
                     entry: grant.authored.clone(),
-                    reason: started.starter.refusal(place, or_keep),
+                    reason: started.starter.refusal(place, &or_keep),
                 }
                 .into());
             }
