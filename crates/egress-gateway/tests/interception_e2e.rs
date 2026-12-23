@@ -1779,7 +1779,8 @@ fn a_header_name_with_part_of_a_credential_is_delivered() {
 }
 
 /// A signed route's reply is refused when a header name holds the access key id it was signed
-/// with, or the percent-encoded session token, on a success status as on an error status.
+/// with, or the percent-encoded session token or secret access key, on a success status as on an
+/// error status.
 #[test]
 fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
     let _env = harness::AwsEnvGuard::set(
@@ -1789,9 +1790,11 @@ fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
     );
     // `ECHO_TOKEN` percent-encoded: the text form holds `/`, `+` and `=`, which a name cannot.
     let encoded_token = "FwoGZXIvYXdzEExampleSession%2FToken%2BValue%3D%3D";
+    let encoded_secret_key = "wJalrXUtnFEMI%2FK7MDENG%2BbPxRfiCYEXAMPLEKEY";
     for (status, name) in [
         ("200 OK", "x-asiaechoexample".to_string()),
         ("200 OK", format!("x-{encoded_token}")),
+        ("200 OK", format!("x-{encoded_secret_key}")),
         ("403 Forbidden", format!("x-{encoded_token}")),
     ] {
         let reply = format!(

@@ -562,6 +562,42 @@ mod tests {
             ResponseRedactor::redact_header_all(&redactors, "X").as_deref(),
             Some("[REDACTED]")
         );
+        // With an empty password the user name is the part alone, and is not searched for either.
+        let redactors = [ResponseRedactor::new(
+            &secret("live-key-0123456789:"),
+            &InjectMode::basic_auth(),
+        )];
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-live-key-0123456789"
+        ));
+        assert!(ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-live-key-0123456789:"
+        ));
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "live-key-0123456789").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// A name is searched for every scrubber passed, not only the first.
+    #[test]
+    fn a_header_name_is_searched_for_every_scrubber() {
+        let redactors = [
+            ResponseRedactor::new(&secret("fake-first-value"), &bearer()),
+            ResponseRedactor::new(&secret("fake-second-value"), &bearer()),
+        ];
+        for name in ["x-fake-first-value", "x-fake-second-value"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-fake-third-value"
+        ));
     }
 
     /// A name is searched for the error-only forms whatever the status, so the search runs on the

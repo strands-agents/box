@@ -3,7 +3,7 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, before `for_status` drops a form |
+//! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, and on the streamed path before `for_status` drops a form |
 
 mod credential;
 mod host;
@@ -1026,9 +1026,10 @@ mod tests {
         }
 
         /// A `basic_auth` route whose password is one letter, as for an API that takes its key as
-        /// the user name, still delivers a reply whose header names hold that letter.
+        /// the user name, still delivers a reply whose header names hold that letter, and refuses
+        /// one whose header name holds the base64 value of the whole credential.
         #[test]
-        fn a_short_basic_auth_password_does_not_refuse_ordinary_header_names() {
+        fn header_names_are_checked_for_a_whole_basic_auth_credential_only() {
             let opened = Vault::open(
                 VaultConfig::new(Backend::local(), "tenant").route(
                     RouteSpec::opaque(
@@ -1058,7 +1059,14 @@ mod tests {
             // The base64 value of the pair (24 bytes, so no `=` padding) in a name is still refused.
             headers.append("x-bgl2zs1hcgkta2v5ltaxmjm0nty3odpy", "1");
             let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            assert!(set.apply_to_response(&mut res, &target).is_err());
+            assert_eq!(
+                set.apply_to_response(&mut res, &target),
+                Err(
+                    "credential denied: a response header name holds a credential the response \
+                     is scanned for, which cannot be replaced in place; the response is refused"
+                        .to_string()
+                )
+            );
             assert_eq!(
                 overlapping_response(&set, &target)
                     .controls(200, &mut headers)

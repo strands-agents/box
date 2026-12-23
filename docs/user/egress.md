@@ -117,9 +117,9 @@ Names are not checked for any other spelling of a credential, such as a percent-
 or hex form of a `header` or `query_param` credential, or for a credential the response is not
 scanned for.
 
-A credential of two or three characters sits inside many ordinary header names, so most responses
-on its route are refused. The gateway does not warn about a short credential at startup. Use a
-longer one.
+A credential of three characters or fewer can sit inside an ordinary header name, such as
+`x-request-id`, and every response on its route with such a name is refused. The gateway does not
+warn about a short credential at startup. Use a longer one.
 
 ## Several credentials on one route
 
