@@ -1285,6 +1285,35 @@ mod tests {
             }
         }
 
+        /// A partial response whose header name also holds the route's credential is refused
+        /// for the header name on both response paths.
+        #[test]
+        fn a_partial_response_with_a_credential_in_a_header_name_reports_the_header_name() {
+            let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            let mut req = request("api.example.com", headers);
+            let response = set.apply_exchange_request(&mut req).unwrap();
+
+            let mut reply = HeaderMap::new();
+            reply.append("Content-Range", "bytes 0-9/40");
+            reply.append("x-fake-value-0001", "1");
+            let mut res = InterceptedResponse::http(206, reply.clone(), b"part".to_vec());
+            assert_eq!(
+                response.controls(206, &mut reply).unwrap_err(),
+                ResponseRefusal::HeaderName
+            );
+            assert_eq!(
+                set.apply_to_response(&mut res, &Target::new("api.example.com", 443)),
+                Err(
+                    "credential denied: a response header name holds a credential the response \
+                     is scanned for, which cannot be replaced in place; the response is refused"
+                        .to_string()
+                )
+            );
+        }
+
         /// The response of a write on a credential route is refused when it is partial, though
         /// the write kept its range fields.
         #[test]

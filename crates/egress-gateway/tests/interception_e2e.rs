@@ -2609,6 +2609,38 @@ const HEADER_NAME_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r
      x-strands-box-egress: refused\r\ncontent-length: 68\r\n\r\n\
      response blocked by egress control: a header name holds a credential";
 
+/// A partial reply whose header name also holds the route's credential gets the header-name
+/// refusal, and the same reply without that header gets the plain one.
+#[test]
+fn a_partial_reply_with_a_credential_in_a_header_name_gets_the_header_name_refusal() {
+    let host = "api.echo.test";
+    for (reply, refusal) in [
+        (
+            &b"HTTP/1.1 206 Partial Content\r\nx-fake-operatorvalue42: 1\r\nContent-Range: bytes 0-1/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"[..],
+            HEADER_NAME_REFUSAL,
+        ),
+        (
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            PARTIAL_REPLY_REFUSAL,
+        ),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+        assert_eq!(client.read_response(), refusal);
+    }
+}
+
 /// A reply whose header name holds only part of the route's credential is delivered, with the
 /// whole credential in the header's value replaced as before.
 #[test]
