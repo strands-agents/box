@@ -248,8 +248,9 @@ The first three roles are for a server at a URL, and the last two for a server o
 - A `target` cannot overlap a `[[storage.files]]` target, except a `fill` row. Rows that share a
   target use the same `kind`, and one row's section is not inside another's.
 - `box` reads no file in your project, in `~/.strands/box`, in a folder the agent can write, or in a
-  folder that a [plugin](plugins.md) keeps on your machine. A file or a key your machine does not
-  have reads as no servers.
+  folder that a [plugin](plugins.md) keeps on your machine. It also reads no file that it reaches
+  through a link in one of the first three. The run goes on, and `box` prints the reason. A file or a
+  key your machine does not have reads as no servers.
 
 [MCP servers](../design/cli/profiles.md#mcp-servers) says how `box` declares a server, fills in
 its variables, and why it declares none for some, and
@@ -311,8 +312,17 @@ optional = true
   from `~/.strands/box`, or from a folder the agent can write, except a shipped pack's own files. It copies
   nothing from a path that a [plugin](plugins.md) keeps on your machine, a shipped pack's files
   included.
-- **Links.** `box profile show` lists each link in a copied folder that it follows and each entry
+- **Links.** `box` leaves out a link that ends in one of those places. It also leaves out a link that
+  passes through your project, `~/.strands/box`, or a folder the agent can write, wherever the link
+  ends. The way to a shipped pack's own files is the exception. A `source` that passes through one of
+  those three is read as absent when its row has `optional = true`, with a line that says why and how to
+  bring the file in, so the row's `set` values still apply. Without `optional = true`, it stops the run,
+  unless storage already holds a copy and the row has no `sync` or `fill`. The run then uses that copy
+  and prints the line. Deleting the copy also deletes what the agent changed in it.
+  `box profile show` lists each link in a copied folder that it follows and each entry
   it leaves out, including each one that `exclude` names. `box run` prints each entry it leaves out.
+  In a folder that is copied once, a link that you correct later comes in only after you delete the
+  copy in storage.
 - **A file that changes during the copy.** A first copy reaches storage only when none of its
   files changed while `box` copied them, so a database and its journal come from one moment. When
   one changes, `box` tries again, three times in all. When it keeps changing, the run stops before
@@ -429,6 +439,8 @@ such as `agent/config/skills/review.md`.
 | `already in storage` | The copy exists and the row has no `sync`, so the next run leaves it as it is. A `fill` row still adds the values that its `fills` line names. | To take a fresh copy, delete the copy from storage. |
 | `absent on this host` | The row is `optional` and your machine does not have the source, so the run copies nothing. | Nothing, unless you expected the file. |
 | `absent on this host, so it will hold only what it sets` | The row is `optional` and has `set` rows, and your machine does not have the source. The run writes a new file that holds only the values that the row sets. | Nothing. |
+| `left out of the copy` | The row is `optional`, and its source passes through your project, `~/.strands/box`, or a folder the agent can write. The run copies nothing from it. | Link straight to the file. When the file is there, a `link` line gives the reason. |
+| `left out of the copy, so it will hold only what it sets` | The same, for a row that has `set` rows. The run writes a new file that holds only the values that the row sets. | Link straight to the file, as the `link` line says. |
 | `holds none of the settings it keeps` | A `fill` row's source holds none of its `keep` values, so the run adds nothing. | Nothing. |
 | `in sync with the host` | A `sync` row's copy matches your file. | Nothing. |
 | `will update <path> from the host` | You changed or added the file, and the box did not change its copy, so the next run copies your version. | Nothing. |
@@ -436,6 +448,7 @@ such as `agent/config/skills/review.md`.
 | `keeps the box's edit of <path>` | The box changed or deleted its copy, and you did not change the file, so the next run keeps the box's edit. | To take your version, delete the copy from storage, or edit your file. |
 | `keeps the box's copy of <path>, which differs from the host` | `box` has no record of an earlier copy of the row, and the copy differs from your file. The next run keeps the copy, and your next edit of the file replaces it. | To take your version now, delete the copy from storage. |
 | `keeps <path>, which the host no longer has` | You deleted the file, and the copy keeps it. | To remove it from the box, delete it from storage. |
+| `keeps <path> from an earlier copy, which box no longer copies from the host` | Your machine still has the file, or a link that `box` does not follow, even when that link points at nothing now. The copy leaves it out, and the `link` line says why. The box still holds what an earlier run copied, and each run says so until you delete it. | To remove it from the box, delete it from storage. To have it copied again, fix what the `link` line names. |
 | `cannot update <path>: <why>` | `box` cannot bring the file up to date, for the reason that `<why>` gives, and leaves the copy as it is. | Fix what `<why>` names. |
 
 When a run brings a `sync` copy up to date, it prints what it did, such as

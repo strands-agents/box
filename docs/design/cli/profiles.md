@@ -451,8 +451,9 @@ work in this order:
 
 1. **Read.** Each row's `file` is JSON or TOML, as its `kind` says. `box` follows the `key` list to a
    table of servers by name. A missing file or key gives no servers. A file that fails the source
-   check, or that is, holds, or lies in a `reads` or `deny` path of a declared secret source, or
-   that does not parse, is not read, and the report names it with the reason. A later
+   check, a step on the way to it included, or that is, holds, or lies in a `reads` or `deny` path
+   of a declared secret source, or that does not parse, is not read, and the report names it with
+   the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
@@ -703,6 +704,9 @@ candidate it can run, and lists each candidate it passed over and why.
 - A `[[storage.files]]` source is, holds, or lies in the workspace, the run's storage, `~/.strands/box`
   (except `box`'s own packs), a write grant, or a `reads` or `deny` path of a declared secret
   source, as written or real. A tool's link row stops the same way.
+- A source that is not `optional` passes through the workspace, the run's storage, `~/.strands/box`,
+  or a write grant on the way to a file outside it, and its copy is not in storage, or the row has
+  `sync` or `fill`.
 - A source that is not `optional` is missing, and its target is not in storage.
 - Two rows name one target, or one target lies inside another. When one row has a `when`, the
   error names both targets and the input that turns that row off.

@@ -1524,8 +1524,7 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
             )?;
             links.extend(
                 update
-                    .skipped
-                    .iter()
+                    .newly_skipped(storage)
                     .map(|(path, why)| (tilde(home, path), format!("not copied: {why}"))),
             );
             copies.push((
@@ -1549,10 +1548,20 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
                 }
                 "already in storage".to_string()
             }
-            State::Absent if file.edit.as_ref().is_some_and(|edit| !edit.set.is_empty()) => {
-                "absent on this host, so it will hold only what it sets".to_string()
+            State::Absent => {
+                let left_out = storage.skipped.iter().any(|(path, _)| *path == file.source);
+                let host = if left_out {
+                    "left out of the copy"
+                } else {
+                    "absent on this host"
+                };
+                match &file.edit {
+                    Some(edit) if !edit.set.is_empty() => {
+                        format!("{host}, so it will hold only what it sets")
+                    }
+                    _ => host.to_string(),
+                }
             }
-            State::Absent => "absent on this host".to_string(),
             State::WillCopy(plan) => {
                 if let Some(kept) = &plan.kept {
                     for (what, paths) in [

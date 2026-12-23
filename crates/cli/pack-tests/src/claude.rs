@@ -510,6 +510,83 @@ fn a_claude_profile_takes_host_edits_on_each_run_and_keeps_the_boxs_memory() {
 }
 
 #[test]
+fn a_claude_run_names_an_earlier_copy_of_instructions_that_it_now_leaves_out_with_one_reason() {
+    let host = FakeHost::new();
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let shared = host.home().join("shared.md");
+    let step = host.project().join("CLAUDE.md");
+    let source = host.home().join(".claude/CLAUDE.md");
+    std::fs::create_dir_all(source.parent().expect("a folder")).expect("a folder");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    let point_at = |to: &std::path::Path| {
+        let _ = std::fs::remove_file(&source);
+        std::os::unix::fs::symlink(to, &source).expect("a link");
+    };
+    let reason = "~/.claude/CLAUDE.md passes through the workspace, ~/project; box copies nothing \
+                  through there; to bring it in, link straight to a place outside it";
+    // The status and the `link` lines of the instructions in `box profile show`, then what a run
+    // prints about them.
+    let observe = || {
+        let preview = host
+            .launcher()
+            .preview("claude", &host.project())
+            .expect("a preview");
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .expect("a launch");
+        let status = preview
+            .copies
+            .iter()
+            .find(|(from, ..)| from == "~/.claude/CLAUDE.md")
+            .map(|(_, _, what)| what.clone())
+            .expect("the row");
+        (
+            status,
+            preview.links,
+            launch.not_copied().to_vec(),
+            launch.synced().to_vec(),
+        )
+    };
+    let nothing = |status: &str| (status.to_string(), Vec::new(), Vec::new(), Vec::new());
+
+    point_at(&step);
+    assert_eq!(
+        observe(),
+        nothing("absent on this host"),
+        "a file that is not there and has no earlier copy gives no line"
+    );
+
+    std::fs::write(&shared, "shared").expect("instructions");
+    point_at(&shared);
+    assert_eq!(observe(), nothing("will copy"));
+
+    point_at(&step);
+    let earlier = "agent/config/CLAUDE.md from an earlier copy, which box no longer copies from";
+    let advice = "delete it in storage to take it out of the box";
+    let kept = (
+        format!("keeps {earlier} the host; {advice}"),
+        vec![(
+            "~/.claude/CLAUDE.md".to_string(),
+            format!("not copied: {reason}"),
+        )],
+        vec![("~/.claude/CLAUDE.md".to_string(), reason.to_string())],
+        vec![format!("kept {earlier} ~/.claude/CLAUDE.md; {advice}")],
+    );
+    assert_eq!(observe(), kept);
+    std::fs::remove_file(&shared).expect("the link leads to nothing");
+    assert_eq!(observe(), kept, "the link leads to nothing");
+    std::fs::write(&shared, "shared").expect("instructions");
+    assert_eq!(observe(), kept, "the link leads somewhere again");
+}
+
+#[test]
 fn a_second_project_of_a_claude_profile_gets_its_own_trust_and_project_servers() {
     let host = FakeHost::new();
     host.profile()

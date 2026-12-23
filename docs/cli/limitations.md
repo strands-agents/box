@@ -251,9 +251,11 @@ the next run copies your file again. That throws away what the agent changed in 
 
 A skill that is a link to a folder elsewhere comes in too, unless that folder is in your project,
 in `~/.strands/box`, in a folder the agent can write, or in a folder that a
-[plugin](plugins.md) keeps on your machine. `box` leaves those out and prints a
-line for each one when the run starts. So don't link a folder with secrets into your skills: `box` copies what
-the link points to.
+[plugin](plugins.md) keeps on your machine. A link that passes through your project or a folder the
+agent can write doesn't come in either, even when it ends outside, because the agent can change
+where it leads. `box` leaves all of these out and prints a line for each one when the run starts. To
+bring such a skill in, link straight to its folder. Keep the skills you link outside every project
+folder. Don't link a folder with secrets into your skills: `box` copies what the link points to.
 
 To turn a copy off, set the agent pack's option under `[options]`, such as
 `claude.import-skills = false`. `box profile show` lists the options a profile takes. An agent pack
@@ -267,7 +269,11 @@ machine, from the files its pack names, and gives them to the agent in the box. 
 profile, for example, reads the servers in `~/.claude.json`: your own, and the ones you added for
 the current project. `box` doesn't read the MCP settings in your project, such as `.mcp.json`,
 because the agent can change those in the box. To bring in one of those servers, add it to your
-own configuration instead.
+own configuration instead. `box` also doesn't read a file of yours that it reaches through a link in
+your project or in a folder the agent can write, because the agent can change where that link leads.
+It prints a `did not read` line for it when the run starts. Servers that an earlier run saved stay
+in the agent's settings, but they get no access from `box` by themselves. Link straight to the file
+instead.
 
 This affects only a profile with import on. Import is off until you set the agent pack's option
 under `[options]`, such as `claude.import-mcp = true`. To stop, set it to `false`: the servers

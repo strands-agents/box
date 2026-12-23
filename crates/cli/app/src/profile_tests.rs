@@ -11305,6 +11305,226 @@ fn a_storage_files_source_where_a_box_can_write_is_refused() {
 }
 
 #[test]
+fn a_storage_files_source_through_the_project_is_left_out_when_it_is_optional() {
+    let scene = Scene::new();
+    let step = scene.workspace().join("CLAUDE.md");
+    let shared = scene.home().join("shared.md");
+    let source = scene.home().join("CLAUDE.md");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    std::os::unix::fs::symlink(&step, &source).expect("a link into the project");
+    let row = |optional: bool| {
+        format!(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"${{{{ home }}}}/CLAUDE.md\"\n\
+             target = \"config/CLAUDE.md\"\noptional = {optional}"
+        )
+    };
+    let storage = |optional| {
+        scene
+            .resolve(&profile(&row(optional)))
+            .expect("a run")
+            .storage
+    };
+    for optional in [true, false] {
+        let storage = storage(optional);
+        assert_eq!((storage.files.len(), storage.skipped.len()), (1, 0));
+    }
+
+    std::fs::write(&shared, "shared").expect("the file that the project links to");
+    let reason = "~/CLAUDE.md passes through the workspace, ~/work/project; box copies nothing \
+                  through there; to bring it in, link straight to a place outside it";
+    let left_out = storage(true);
+    assert_eq!(
+        crate::storage_sync::copy_state(&left_out.files[0], &left_out).expect("a state"),
+        crate::storage_files::State::Absent,
+        "the row stays, so its `set` values still reach the copy"
+    );
+    assert_eq!(left_out.skipped, [(source.clone(), reason.to_string())]);
+    assert_eq!(
+        scene.refusal(&row(false)),
+        format!("`storage.files[0] source`: {reason}")
+    );
+
+    std::fs::remove_file(&source).expect("remove");
+    std::os::unix::fs::symlink(&shared, &source).expect("a link straight to the file");
+    let straight = storage(true);
+    let mut named = straight.files[0].clone();
+    named.source = shared;
+    let copy = crate::storage_sync::copy_state(&straight.files[0], &straight).expect("a state");
+    assert!(
+        matches!(copy, crate::storage_files::State::WillCopy(_)),
+        "the advice brings the file in: {copy:?}"
+    );
+    assert_eq!(
+        copy,
+        crate::storage_sync::copy_state(&named, &straight).expect("a state"),
+        "the link gives the copy that the shared file itself gives"
+    );
+    assert!(straight.skipped.is_empty(), "{straight:?}");
+}
+
+#[test]
+fn a_required_source_through_the_project_stops_the_run_unless_its_copy_is_used_as_it_is() {
+    let scene = Scene::new();
+    let shared = scene.home().join("shared.json");
+    let step = scene.workspace().join("settings.json");
+    std::fs::write(&shared, r#"{"theme": "dark"}"#).expect("the file that the project links to");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    std::os::unix::fs::symlink(&step, scene.home().join("settings.json")).expect("a link");
+    let row = |source: &str, keys: &str| {
+        format!(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"{source}\"\ntarget = \"config/settings.json\"\n{keys}"
+        )
+    };
+    let through = "${{ home }}/settings.json";
+    let reason = "~/settings.json passes through the workspace, ~/work/project; box copies nothing \
+                  through there; to bring it in, link straight to a place outside it";
+    let stops = |keys: &str| {
+        assert_eq!(
+            scene.refusal(&row(through, keys)),
+            format!("`storage.files[0] source`: {reason}"),
+            "{keys}"
+        );
+    };
+    let set = "kind = \"json\"\n[[storage.files.set]]\nkey = [\"checks\"]\nvalue = \"off\"";
+    let fill = "kind = \"json\"\nkeep = [[\"theme\"]]\nfill = true";
+    for keys in ["", set, "sync = true", fill] {
+        stops(keys);
+    }
+
+    let target = scene.storage().join("agent/config/settings.json");
+    std::fs::create_dir_all(target.parent().expect("a folder")).expect("a folder");
+    let run = scene.home().join(".strands/box/r/r");
+    std::fs::create_dir_all(&run).expect("a run folder");
+    for (keys, copy) in [("", r#"{"own":1}"#), (set, r#"{"checks":"off","own":1}"#)] {
+        std::fs::write(&target, r#"{"own":1}"#).expect("a copy in storage");
+        let storage = scene
+            .resolve(&profile(&row(through, keys)))
+            .expect("a run")
+            .storage;
+        assert_eq!(
+            storage.skipped,
+            [(
+                scene.home().join("settings.json"),
+                format!("{reason}, then delete the copy in storage to take a fresh one")
+            )],
+            "{keys}"
+        );
+        crate::storage_sync::copy_files(&storage, &run, &scene.home(), &scene.home())
+            .expect("the copies");
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).expect("the copy"))
+                .expect("JSON");
+        let expected: serde_json::Value = serde_json::from_str(copy).expect("JSON");
+        assert_eq!(stored, expected, "{keys}");
+    }
+    for keys in ["sync = true", fill] {
+        stops(keys);
+    }
+    let inside = scene.refusal(&row("${{ workspace }}/settings.json", ""));
+    assert!(
+        inside.contains("lies in the workspace"),
+        "a source in the project stops the run with a copy in storage too: {inside}"
+    );
+}
+
+#[test]
+fn a_required_source_that_appears_through_the_project_after_the_load_is_not_copied() {
+    let scene = Scene::new();
+    let shared = scene.home().join("shared.md");
+    let step = scene.workspace().join("notes.md");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    std::os::unix::fs::symlink(&step, scene.home().join("notes.md")).expect("a link");
+    let storage = scene
+        .resolve(&profile(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"${{ home }}/notes.md\"\ntarget = \"config/notes.md\"",
+        ))
+        .expect("the load passes a source that leads to nothing")
+        .storage;
+    assert_eq!((storage.files.len(), storage.skipped.len()), (1, 0));
+
+    std::fs::write(&shared, "shared").expect("the file that the project links to");
+    let run = scene.home().join(".strands/box/r/r");
+    std::fs::create_dir_all(&run).expect("a run folder");
+    let error = crate::storage_sync::copy_files(&storage, &run, &scene.home(), &scene.home())
+        .expect_err("a refusal");
+    assert!(
+        error.to_string().contains(
+            "~/notes.md passes through the workspace, ~/work/project; box copies nothing through \
+             there"
+        ),
+        "{error}"
+    );
+    assert!(!storage.files[0].target.exists(), "nothing reaches storage");
+}
+
+#[test]
+fn a_left_out_source_says_how_to_bring_the_file_in() {
+    let scene = Scene::new();
+    let step = scene.workspace().join("settings.json");
+    let shared = scene.home().join("shared.json");
+    let source = scene.home().join("settings.json");
+    let link = |to: &Path| {
+        let _ = std::fs::remove_file(&source);
+        std::os::unix::fs::symlink(to, &source).expect("a link");
+    };
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    let storage = |keys: &str| {
+        let row = format!(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"${{{{ home }}}}/settings.json\"\n\
+             target = \"config/settings.json\"\noptional = true\n{keys}"
+        );
+        scene.resolve(&profile(&row)).expect("a run").storage
+    };
+    let run = scene.home().join(".strands/box/r/r");
+    std::fs::create_dir_all(&run).expect("a run folder");
+    let copy = |storage: &crate::lang::Storage| {
+        std::fs::create_dir_all(&storage.root).expect("the storage folder");
+        crate::storage_sync::copy_files(storage, &run, &scene.home(), &scene.home())
+            .expect("the copies");
+    };
+    let straight = "link straight to a place outside it";
+    let fresh = "link straight to a place outside it, then delete the copy in storage to take a \
+                 fresh one";
+    let set = "kind = \"json\"\n[[storage.files.set]]\nkey = [\"checks\"]\nvalue = \"off\"";
+    let fill = "kind = \"json\"\nkeep = [[\"theme\"]]\nfill = true";
+    // `fill` adds what the copy lacks, so it keeps the value that the copy holds.
+    for (keys, new_copy, stored_copy, value) in [
+        ("", straight, fresh, "light"),
+        ("sync = true", straight, straight, "light"),
+        (fill, straight, straight, "dark"),
+        (set, fresh, fresh, "light"),
+    ] {
+        std::fs::write(&shared, r#"{"theme": "dark"}"#).expect("the shared file");
+        for (advice, expected) in [(new_copy, "dark"), (stored_copy, value)] {
+            link(&step);
+            let left_out = storage(keys);
+            let target = left_out.files[0].target.clone();
+            assert!(
+                left_out.skipped[0].1.ends_with(advice),
+                "{keys}: {left_out:?}"
+            );
+            copy(&left_out);
+
+            link(&shared);
+            if advice == fresh {
+                std::fs::remove_file(&target).expect("delete the copy");
+            }
+            let followed = storage(keys);
+            assert!(followed.skipped.is_empty(), "{keys}: {followed:?}");
+            copy(&followed);
+            let text = std::fs::read_to_string(&target).expect("the copy");
+            assert!(text.contains(expected), "{keys}: {text}");
+            std::fs::write(&shared, r#"{"theme": "light"}"#).expect("a host edit");
+        }
+        std::fs::remove_dir_all(storage(keys).root).expect("remove the storage");
+    }
+}
+
+#[test]
 fn a_copy_from_boxs_own_packs_passes_only_where_no_box_can_write_them() {
     let scene = Scene::new();
     let installed = scene.home().join(".strands/box/packages/1/resources/packs");
@@ -12994,6 +13214,72 @@ fn an_mcp_source_where_a_box_can_write_is_not_read_and_the_run_goes_on() {
         )
     );
     assert!(unread[1].1.starts_with("it is not JSON"), "{unread:?}");
+}
+
+#[test]
+fn an_mcp_source_reached_through_the_project_is_not_read_and_the_run_goes_on() {
+    let scene = Scene::new();
+    let row = |file: &str| {
+        format!(
+            "[[mcp-servers]]\nfile = \"${{{{ home }}}}/{file}\"\nkind = \"json\"\n\
+             key = [\"mcpServers\"]\n"
+        )
+    };
+    scene.share(
+        "agent",
+        &[row(".agent.json"), row(".agent/mcp.json")].concat(),
+    );
+    let shared = scene.home().join("shared");
+    let step = scene.workspace().join("shared");
+    let link = |to: &Path, at: &Path| {
+        let _ = std::fs::remove_file(at);
+        std::os::unix::fs::symlink(to, at).expect("a link");
+    };
+    link(&shared, &step);
+    // One source is a link itself, and one lies in a folder that is a link.
+    let point_at = |folder: &Path| {
+        link(&folder.join("own.json"), &scene.home().join(".agent.json"));
+        link(folder, &scene.home().join(".agent"));
+    };
+    let detect = || {
+        let (resolved, compiled) = scene
+            .compile_using(
+                &profile("packs = [\"@box/agent\"]\n[agent]\ncommand = [\"/bin/x\"]"),
+                &mut Fixed,
+                "/usr/bin:/bin",
+            )
+            .expect("a run goes on");
+        (
+            resolved.servers.unread_lines(&scene.home()),
+            ["own.example.com", "team.example.com"].map(|host| compiled.box_toml.contains(host)),
+        )
+    };
+
+    let unread = ["~/.agent.json", "~/.agent/mcp.json"].map(|file| {
+        let reason = format!(
+            "{file} passes through the workspace, ~/work/project; box reads no MCP configuration \
+             through there; to have it read, link straight to a place outside it"
+        );
+        (file.to_string(), reason)
+    });
+    point_at(&step);
+    assert_eq!(
+        detect(),
+        (unread.to_vec(), [false, false]),
+        "a link that leads to nothing"
+    );
+
+    std::fs::create_dir_all(&shared).expect("a folder");
+    for (file, server) in [("own.json", "own"), ("mcp.json", "team")] {
+        let text = format!(
+            r#"{{"mcpServers": {{"{server}": {{"url": "https://{server}.example.com"}}}}}}"#
+        );
+        std::fs::write(shared.join(file), text).expect("a host file");
+    }
+    assert_eq!(detect(), (unread.to_vec(), [false, false]));
+
+    point_at(&shared);
+    assert_eq!(detect(), (Vec::new(), [true, true]), "the advice works");
 }
 
 #[test]

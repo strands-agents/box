@@ -2429,6 +2429,88 @@ places = [
 }
 
 #[test]
+fn a_starter_skips_a_file_that_it_reaches_through_the_current_directory() {
+    let fixture = Fixture::new();
+    let home = fixture.root.join("home");
+    std::fs::create_dir_all(&home).expect("a home");
+    // `box` resolves the home, and the temporary folder of macOS lies behind a link.
+    let home = home.canonicalize().expect("canonical");
+    let project = fixture.root.join("project");
+    let shared = home.join("shared");
+    std::fs::create_dir_all(&project).expect("a project");
+    std::os::unix::fs::symlink(&shared, project.join("shared")).expect("a link out of the project");
+    let moved = DETECTING.replace(
+        "file = \"~/.agent/settings.json\"",
+        "file = \"~/.agent/settings.json\", directory-env = \"AGENT_HOME\"",
+    );
+    let moved_home = home.join("agent-link");
+    // The settings folder is a link, by its own name and as a variable names it.
+    for (starter, folder, variable) in [
+        (DETECTING, home.join(".agent"), None),
+        (
+            &moved,
+            moved_home.clone(),
+            Some(moved_home.to_str().expect("UTF-8")),
+        ),
+    ] {
+        fixture.agent(starter);
+        let variables: Vec<(&str, &str)> = variable
+            .map(|value| ("AGENT_HOME", value))
+            .into_iter()
+            .chain([("REGION", "north-3")])
+            .collect();
+        let detect = |to: &Path| {
+            let _ = std::fs::remove_file(&folder);
+            std::os::unix::fs::symlink(to, &folder).expect("a linked settings folder");
+            let (answered, lines) = fixture
+                .detected(Call {
+                    with: &["cloud"],
+                    options: &[("cloud.account", "1")],
+                    variables: &variables,
+                    ..Call::default()
+                })
+                .expect("a starter");
+            let region = option(&answered, "cloud.region").map(str::to_string);
+            let name = folder.file_name().expect("a name").to_str().expect("UTF-8");
+            let reason = format!(
+                "~/{name}/settings.json passes through the current directory, {}; detection reads \
+                 nothing through there; to have it read, link straight to a place outside it",
+                project.display()
+            );
+            let skipped = lines.iter().any(|line| line.contains(&reason));
+            assert_eq!(
+                skipped,
+                lines.iter().any(|line| line.contains("passes through")),
+                "{lines:?}"
+            );
+            (region, skipped)
+        };
+        let _ = std::fs::remove_dir_all(&shared);
+        assert_eq!(
+            detect(&project.join("shared")),
+            (Some("north-3".to_string()), true),
+            "a link that leads to nothing"
+        );
+        std::fs::create_dir_all(&shared).expect("a shared folder");
+        std::fs::write(
+            shared.join("settings.json"),
+            r#"{"env": {"REGION": "west-2"}}"#,
+        )
+        .expect("settings");
+        assert_eq!(
+            detect(&project.join("shared")),
+            (Some("north-3".to_string()), true),
+            "the next place gives the value"
+        );
+        assert_eq!(
+            detect(&shared),
+            (Some("west-2".to_string()), false),
+            "the advice works"
+        );
+    }
+}
+
+#[test]
 fn a_place_that_a_with_pack_routes_as_a_credential_stops_the_step() {
     let fixture = Fixture::new();
     fixture.pack(
