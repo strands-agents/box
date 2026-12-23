@@ -608,18 +608,23 @@ impl Vault {
         if !matches!(inject, InjectMode::BasicAuth) {
             return;
         }
-        // The part measured is the part the gateway replaces on its own in a response: the
-        // password, the user name when the password is empty, or the whole value when it holds
-        // no `:`. An empty pair has no such part.
-        let (measured, what) = match secret.as_str().split_once(':') {
-            None => (secret.as_str(), "credential, which has no `:`,"),
-            Some(("", "")) => return,
-            Some((user, "")) => (user, "user name, with an empty password,"),
-            Some((_, password)) => (password, "password"),
-        };
-        if measured.chars().count() >= SHORT_PASSWORD_CHARS {
+        // The lengths measured are those of the forms the gateway replaces in a response, so
+        // `wire_forms` stays the one place that lists them. The shortest is the password, the
+        // user name when the password is empty, or the whole value otherwise.
+        let forms = crate::legs::wire_forms(inject, secret.as_str());
+        if forms
+            .iter()
+            .all(|form| form.chars().count() >= SHORT_PASSWORD_CHARS)
+        {
             return;
         }
+        // The split only picks the words that name the short part.
+        let what = match secret.as_str().split_once(':') {
+            None => "credential, which has no `:`,",
+            Some(("", "")) => "credential, with an empty user name and password,",
+            Some((_, "")) => "user name, with an empty password,",
+            Some(_) => "password",
+        };
         self.warn_at_open(&format!(
             "{destination} sends a basic_auth {what} shorter than {SHORT_PASSWORD_CHARS} \
              characters. The route still opens. A random value of at least \
@@ -2116,9 +2121,8 @@ mod tests {
             basic_auth_open_warnings(
                 "long-user.example.com",
                 "0123456789abcdef-user:0123456789abcde"
-            )
-            .len(),
-            1
+            ),
+            [short_basic_auth_line("long-user.example.com", "password")]
         );
     }
 
@@ -2152,11 +2156,16 @@ mod tests {
         );
     }
 
-    /// An empty user name and password have no part to measure, so nothing warns.
+    /// With an empty user name and password the whole value, `:`, is measured.
     #[test]
-    fn an_empty_basic_auth_pair_does_not_warn() {
-        let warnings = basic_auth_open_warnings("empty.example.com", ":");
-        assert!(warnings.is_empty(), "{warnings:?}");
+    fn an_empty_basic_auth_pair_warns() {
+        assert_eq!(
+            basic_auth_open_warnings("empty.example.com", ":"),
+            [short_basic_auth_line(
+                "empty.example.com",
+                "credential, with an empty user name and password,"
+            )]
+        );
     }
 
     /// Only `basic_auth` placement is checked.
@@ -2250,8 +2259,8 @@ mod tests {
     #[test]
     fn a_short_basic_auth_password_warns_once_per_destination_in_a_process() {
         assert_eq!(
-            basic_auth_open_warnings("twice.example.com", "u:fake-pass").len(),
-            1
+            basic_auth_open_warnings("twice.example.com", "u:fake-pass"),
+            [short_basic_auth_line("twice.example.com", "password")]
         );
         assert!(basic_auth_open_warnings("twice.example.com", "u:fake-pass").is_empty());
     }
