@@ -1765,7 +1765,10 @@ fn request_line_echo_upstream(host: &str, chunked: bool) -> TlsUpstream {
                 first.len()
             )
             .unwrap();
-            // The gateway reads the first chunk before the second is sent.
+            // The pause lets the gateway read the first chunk before the second is sent, so
+            // the copy arrives in two reads. On a host too slow for it, both chunks can
+            // arrive in one read: the test still passes, since the expected body is the same
+            // at any split, and that run checks only the one-read case.
             tls.flush().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(100));
             write!(tls, "{:X}\r\n{rest}\r\n0\r\n\r\n", rest.len()).unwrap();
