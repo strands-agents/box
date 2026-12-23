@@ -419,6 +419,7 @@ async fn start_mcp_server(
             &credential_reads,
         )
         .await?;
+        boundary.disclose();
         let leaf = launcher
             .spawn(boundary)
             .await

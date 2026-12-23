@@ -1570,8 +1570,9 @@ session is active. That folder is not in the `reads` of the example, so a worklo
 your temporary folder can reach it. To close that, add the full path of the folder to `deny`.
 
 `policy generate-schema` reads the secret of a remote MCP server in the same way. It checks the
-program files and prints the lines only when a server names a secret in a declared scheme. It
-does both before it starts a stdio MCP server.
+program files and prints the lines when a server names a secret in a declared scheme. When the file
+declares a stdio MCP server, it checks them too, with no line. It does both before it starts a stdio
+MCP server.
 
 Each of these stops the box before the workload starts:
 
@@ -1618,7 +1619,8 @@ table names, in `[agent]`, each `[tool.<name>]` table that the run does not
 [leave out](#a-tool-whose-program-is-not-installed), and each local `[mcp.<name>]` table. It
 checks each one before it starts a program for the first time, in `box run` and in
 `policy generate-schema`, so a box that fails a check never runs the program.
-`policy generate-schema` leaves no tool out, so it checks each `[tool.<name>]` table.
+When a remote MCP server names a secret in a declared scheme, `policy generate-schema` leaves no tool
+out, so it checks each `[tool.<name>]` table.
 
 **The program file.** Box keeps the program file away from the workload as it does for a
 [configured tool program](#configured-command-integrity). The program file is element 0 of

@@ -148,7 +148,6 @@ impl ApprovedReach {
     }
 
     /// Every approved direct grant, beside the table that states it.
-    #[cfg(target_os = "linux")]
     pub(crate) fn grants(&self) -> impl Iterator<Item = (&str, &DirectGrant)> {
         self.tables.iter().flat_map(|(table, reach)| {
             reach
@@ -297,6 +296,8 @@ pub(crate) enum EgressMode {
     /// credential injection, and per-request `net:*` policy for this process; filesystem containment
     /// still applies.
     Native,
+    /// No network at all, for a server that starts outside a run, where no gateway listens.
+    Closed,
 }
 
 impl EgressMode {
@@ -506,7 +507,7 @@ impl Boundary {
         // egress joins the host network and needs no gateway relay, so its list is empty — otherwise
         // the relay would block waiting for a listening descriptor the trampoline never sends.
         let served_ports = match launch.egress {
-            EgressMode::Native => Vec::new(),
+            EgressMode::Native | EgressMode::Closed => Vec::new(),
             EgressMode::Gateway => vec![attachment.proxy_port, attachment.telemetry_port],
         };
         // Native egress bypasses the gateway (AllowAll); the default routes through it (Localhost on
@@ -519,6 +520,7 @@ impl Boundary {
             // public internet, the VPC, and the host's own services. Every other containment axis
             // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
             EgressMode::Native => Network::AllowAll,
+            EgressMode::Closed => Network::Blocked,
             EgressMode::Gateway => Network::Localhost {
                 connect: served_ports.clone(),
                 listen: ingress
@@ -840,7 +842,7 @@ impl Boundary {
                 EgressMode::Gateway => environment::Route::Gateway {
                     trust_bundle: trust_bundle.as_deref(),
                 },
-                EgressMode::Native => environment::Route::Native,
+                EgressMode::Native | EgressMode::Closed => environment::Route::NoGateway,
             },
         })?;
         let target_environment = serde_json::to_string(&composed)
@@ -1717,9 +1719,9 @@ pub(crate) mod environment {
         /// Through the gateway: every proxy name, and every trust name at the gateway's CA when the
         /// gateway has one.
         Gateway { trust_bundle: Option<&'a Path> },
-        /// Direct: no proxy name and no CA name, so the spec's own `env` and the client's
-        /// defaults decide.
-        Native,
+        /// Direct, or no network: no proxy name and no CA name, so the spec's own `env` and the
+        /// client's defaults decide.
+        NoGateway,
     }
 
     /// Compose the environment the process receives: phantoms beneath the spec's variables beneath
@@ -1773,7 +1775,7 @@ pub(crate) mod environment {
                     environment.insert(name.to_string(), value.clone());
                 }
             }
-            Route::Gateway { trust_bundle: None } | Route::Native => {}
+            Route::Gateway { trust_bundle: None } | Route::NoGateway => {}
         }
         Ok(environment)
     }

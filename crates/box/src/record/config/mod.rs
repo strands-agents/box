@@ -486,17 +486,29 @@ impl RunContract {
 
     /// Read the selected configuration and settle the agent's workspace against `invocation`.
     pub(crate) fn read(path: &Path, invocation: &Path) -> Result<Self, BoxError> {
+        Self::read_placed(path, invocation, |box_dir| {
+            crate::record::layout::create_box_directory_if_absent(box_dir)?;
+            Ok(box_dir.to_path_buf())
+        })
+    }
+
+    /// As [`read`](Self::read), with the box in the directory that `place` gives for the declared
+    /// `box_dir`.
+    pub(crate) fn read_placed(
+        path: &Path,
+        invocation: &Path,
+        place: impl FnOnce(&Path) -> Result<PathBuf, BoxError>,
+    ) -> Result<Self, BoxError> {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
         let file = ConfigFile::parse(&text, source.path())?;
         let grammars = grammar::tool_grammars(&file.tool)?;
-        let box_directory = file.box_dir.clone();
-        if !box_directory.is_absolute() {
+        if !file.box_dir.is_absolute() {
             return Err(ConfigError::Contract {
-                reason: format!("`box_dir` must be absolute: {}", box_directory.display()),
+                reason: format!("`box_dir` must be absolute: {}", file.box_dir.display()),
             }
             .into());
         }
-        crate::record::layout::create_box_directory_if_absent(&box_directory)?;
+        let box_directory = place(&file.box_dir)?;
         let workspace = file
             .agent
             .as_ref()
@@ -604,6 +616,20 @@ impl RunContract {
             }
         }
         Ok(())
+    }
+
+    /// The request behind `policy generate-schema`, whose policy can be absent or unfinished,
+    /// because the schema helps to write it.
+    pub(crate) fn into_schema_request(
+        mut self,
+        root: &crate::record::layout::BoxRoot,
+    ) -> Result<ConfigureRequest, BoxError> {
+        let policy = self.file.policy_path(self.source.path());
+        self.file.policy = None;
+        let mut request = self.into_request(root)?;
+        // so no server can write the policy's place
+        request.record.policy = policy;
+        Ok(request)
     }
 
     pub(crate) fn into_request(
