@@ -136,7 +136,8 @@ with `expected ipaddr but saw String`.
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
 
-A rule on `path` has caveats for repeated slashes and `%2F`.
+Where a decision depends on `path`, Box refuses a path that servers split in more than one way, such
+as one with `//`, `%2F`, or `;`.
 [Forbid one URL path on a host](../policy.md#forbid-one-url-path-on-a-host) lists them.
 
 `host.box.internal` is your machine's loopback, decided as `ip4 = "127.0.0.1"`; see
