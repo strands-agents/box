@@ -286,6 +286,23 @@ fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuse `path` in the storage or run folder of a box home, where agents and tools write.
+fn refuse_in_box_storage(path: &Path, host: &Host) -> Result<(), Error> {
+    let folder = host
+        .box_homes()
+        .iter()
+        .flat_map(|home| [home.join("storage"), runs_root(home)])
+        .map(|folder| resolved(&folder))
+        .find(|folder| crate::host::within(path, folder));
+    match folder {
+        Some(folder) => Err(Error::ProfileInBoxStorage {
+            path: path.to_path_buf(),
+            folder,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
 /// collection that the operator's `config.toml` lists.
 pub(crate) fn lookup(host: &Host) -> Result<Lookup, Error> {
@@ -774,9 +791,11 @@ impl Launcher {
             }
         }
         refuse_in_workspace(&file, workspace)?;
+        refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
             refuse_in_workspace(&policy, workspace)?;
+            refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
         let policy = profile.load_policies()?;
