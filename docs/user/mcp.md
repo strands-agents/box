@@ -522,6 +522,19 @@ it:
    [filesystem](#filesystem) and [network](#network).
 3. Start a new run. Box starts the server again the next time the agent connects to it.
 
+Box also closes the connection itself when it can't accept a message from the server, such as a line
+that isn't JSON, or when the server doesn't take its input in time. Until Box has accepted a tool list
+from the server, a list that fails or doesn't arrive in time also closes every connection to that
+server. Box first answers each request still waiting on a connection it closes, also with code
+`-32000`:
+
+```text
+Box closed the connection to MCP server "<name>" before this request was answered
+```
+
+A waiting `tools/list` can get the `failed during <step>` error instead, and a request whose own reply
+was malformed can get an error that names the problem. This close is not a `B0404`.
+
 Box treats a server that exits after the agent closes its input as the end of the session, so that
 exit is not a `B0404`.
 
