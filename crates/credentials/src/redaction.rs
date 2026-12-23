@@ -290,12 +290,30 @@ impl ResponseRedactor {
         rotation.generation = generation;
         let inject = rotation.inject.clone();
         let redacted = rotation.token.redactable();
+        let mut added: Vec<Arc<Secret>> = Vec::new();
+        for secret in &redacted {
+            // Every scrubber of a credential searches for its literal form.
+            let known = self.forms().any(|(known, _)| known == secret.as_str())
+                || added.iter().any(|known| known.as_str() == secret.as_str());
+            if !known {
+                added.push(Arc::clone(secret));
+            }
+        }
+        // The new scrubbers go on first, at the end of the chain, so the bytes a removed scrubber
+        // held pass through them too.
+        let mut nodes = self
+            .next
+            .take()
+            .map(|rest| Self::unlink(*rest))
+            .unwrap_or_default();
+        if let Some(added) = Self::for_credentials(&added, &inject) {
+            nodes.extend(Self::unlink(added));
+        }
         let mut released = Vec::new();
         // Later scrubbers hold earlier bytes, so the chain is walked from its end: each removed
         // scrubber's bytes then reach the kept ones after it in stream order.
         let mut kept: Option<Box<Self>> = None;
-        let fed = self.next.take().map(|rest| Self::unlink(*rest));
-        for mut node in fed.unwrap_or_default().into_iter().rev() {
+        for mut node in nodes.into_iter().rev() {
             let dropped = node.token.as_ref().is_some_and(|token| {
                 !redacted
                     .iter()
@@ -313,24 +331,6 @@ impl ResponseRedactor {
             }
         }
         self.next = kept;
-        let mut added: Vec<Arc<Secret>> = Vec::new();
-        for secret in redacted {
-            // Every scrubber of a credential searches for its literal form.
-            let known = self.forms().any(|(known, _)| known == secret.as_str())
-                || added.iter().any(|known| known.as_str() == secret.as_str());
-            if !known {
-                added.push(secret);
-            }
-        }
-        if let Some(added) = Self::for_credentials(&added, &inject) {
-            let mut nodes = self
-                .next
-                .take()
-                .map(|rest| Self::unlink(*rest))
-                .unwrap_or_default();
-            nodes.extend(Self::unlink(added));
-            self.next = Self::link(nodes).map(Box::new);
-        }
         released
     }
 
