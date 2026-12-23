@@ -21,7 +21,7 @@ use crate::error::{BoxError, ConfigError};
 use crate::record::config::process::{Filesystem, Grant};
 use crate::record::config::secret_source::{ProtectedPath, Spelled};
 use crate::record::layout::{
-    lies_within, resolved_through_links, resolved_to_its_deepest_existing_ancestor,
+    lies_within, resolved_through_links, resolved_to_its_deepest_existing_ancestor, respelled_under,
 };
 
 /// One host path a process's own syscalls reach, with no policy decision in the path.
@@ -515,20 +515,21 @@ fn write_grant_that_changes<'a>(reach: &'a DirectReach, link: &Path) -> Option<&
     let folder = link.parent()?;
     // A denied or write-protected tree stays in place inside a write grant, with each folder above
     // it. The folder is resolved, so a tree that holds it by name is not reached through a link.
-    let kept = reach
-        .refusals
-        .iter()
-        .filter(|refusal| refusal.scope == Scope::Root)
-        .map(|refusal| &refusal.path)
-        .chain(&reach.write_protections)
-        .any(|tree| folder.starts_with(tree));
-    if kept {
-        return None;
-    }
+    let keeps = |name: &Path| {
+        let denied = reach.refusals.iter();
+        denied
+            .filter(|refusal| refusal.scope == Scope::Root)
+            .map(|refusal| &refusal.path)
+            .chain(&reach.write_protections)
+            .any(|tree| name.starts_with(tree))
+    };
+    let kept = keeps(folder);
+    // A separate entry can reach a kept folder under another name. It counts, unless a tree keeps
+    // the folder under that name too.
     reach.grants.iter().find(|grant| {
         grant.operation == Operation::Write
             && grant.scope == Scope::Root
-            && lies_within(folder, &grant.resolved)
+            && respelled_under(folder, &grant.resolved).is_some_and(|name| !(kept && keeps(&name)))
     })
 }
 
@@ -2035,6 +2036,120 @@ mod tests {
                 loads,
                 "{denied} with {others} other writer(s): {refusal:?}"
             );
+        }
+    }
+
+    /// **A `write` entry that reaches a closed folder under another name counts**, unless that name is
+    /// closed too.
+    #[test]
+    fn a_write_entry_that_reaches_a_closed_folder_under_another_name_counts() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let home = fixture.home.clone();
+        std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
+        // Links give the folder its other names here: `other`, and `above/kept`.
+        symlink("scratch/kept", home.join("other")).expect("another name for the folder");
+        symlink("scratch", home.join("above")).expect("another name for the folder above it");
+        let link = home.join("scratch/kept/api.md");
+        let reads = fixture.reach(&fixture.context(), "read = ['~/scratch']");
+        assert_eq!(
+            write_grant_that_changes(&reads, &link),
+            None,
+            "a process that reads"
+        );
+        // The `write` entries, the closed names of the folder, and the entry that counts.
+        let cases: [(&[&str], &[&str], Option<&str>); 9] = [
+            (&["scratch"], &[], Some("scratch")),
+            (&["scratch"], &["scratch/kept"], None),
+            (&["scratch/kept"], &["scratch/kept"], None),
+            (&["scratch", "other"], &["scratch/kept"], Some("other")),
+            (&["scratch", "above"], &["scratch/kept"], Some("above")),
+            (&["scratch", "other"], &["scratch/kept", "other"], None),
+            (&["scratch", "above"], &["scratch/kept", "above/kept"], None),
+            // The folder is open under its real name, so a closed second name takes out no entry.
+            (&["other"], &["other"], Some("other")),
+            (&["above"], &["above/kept"], Some("above")),
+        ];
+        for list in ["deny", "deny_write"] {
+            for (entries, closed, counts) in cases {
+                let mut reach = fixture.reach(&fixture.context(), &read_write("~/vendor"));
+                reach
+                    .grants
+                    .retain(|grant| grant.operation == Operation::Write);
+                let grant = reach.grants.remove(0);
+                reach.grants = entries
+                    .iter()
+                    .map(|entry| DirectGrant {
+                        resolved: home.join(entry),
+                        ..grant.clone()
+                    })
+                    .collect();
+                let closed_paths = closed.iter().map(|name| home.join(name));
+                if list == "deny" {
+                    reach.refusals = closed_paths
+                        .map(|path| Refusal {
+                            path,
+                            scope: Scope::Root,
+                            judged: None,
+                        })
+                        .collect();
+                } else {
+                    reach.write_protections = closed_paths.collect();
+                }
+                assert_eq!(
+                    write_grant_that_changes(&reach, &link).map(|grant| grant.resolved.clone()),
+                    counts.map(|entry| home.join(entry)),
+                    "write {entries:?}, {list} {closed:?}"
+                );
+            }
+        }
+    }
+
+    /// **A read entry through a link in a closed folder is refused when a separate `write` entry
+    /// reaches that folder under another name**, and it loads when that name is closed too.
+    #[test]
+    fn a_read_entry_through_a_link_in_a_folder_closed_under_one_name_is_refused() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let home = fixture.home.clone();
+        std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
+        symlink("../../notes/api.md", home.join("scratch/kept/api.md")).expect("a link in it");
+        symlink("scratch/kept", home.join("other")).expect("another name for the folder");
+        let entry = text(&home.join("scratch/kept/api.md"));
+        for (list, both, loads) in [
+            ("deny", false, false),
+            ("deny_write", false, false),
+            ("deny_write", true, true),
+        ] {
+            let show = fixture.reach(&fixture.context(), &format!("read_file = [{entry:?}]"));
+            let trees = "['~/scratch', '~/vendor']";
+            let mut agent = fixture.reach(
+                &fixture.context(),
+                &format!("read = {trees}\nwrite = {trees}\n{list} = ['~/scratch/kept']"),
+            );
+            // The entry `~/vendor` stands for one that reaches the folder under its other name.
+            for grant in &mut agent.grants {
+                if grant.operation == Operation::Write && grant.resolved == home.join("vendor") {
+                    grant.resolved = home.join("other");
+                }
+            }
+            if both {
+                agent.write_protections.push(home.join("other"));
+            }
+            let tables = BTreeMap::from([
+                ("[agent]".to_string(), agent),
+                ("[tool.show]".to_string(), show),
+            ]);
+            let refusal = require_read_links_out_of_write_reach(&tables)
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(refusal.is_none(), loads, "{list}, both {both}: {refusal:?}");
+            if let Some(refusal) = refusal {
+                assert!(
+                    refusal.contains("in a folder that the `[agent]` `write` entry \"~/vendor\""),
+                    "{refusal}"
+                );
+            }
         }
     }
 
