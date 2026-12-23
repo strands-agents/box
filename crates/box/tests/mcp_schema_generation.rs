@@ -1914,7 +1914,7 @@ fn generate_schema_refuses_a_write_grant_over_a_source_program() {
              [agent.filesystem]\nread = [{tools:?}]\nwrite = [{tools:?}]\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
             program.display().to_string(),
             tools = tools.display().to_string()
@@ -1976,7 +1976,7 @@ fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              pass-secret-env = [\"VAULT_TOKEN\"]\nreads = [{store_text:?}]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
             program.display().to_string()
         ),
@@ -2100,7 +2100,7 @@ fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n\
              secret.placement = \"query_param\"\nsecret.param = \"key\"\n",
             program.display().to_string()
@@ -2164,7 +2164,7 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.local]\ntype = \"stdio\"\ncommand = [{:?}]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
             program.display().to_string(),
             server.display().to_string()
