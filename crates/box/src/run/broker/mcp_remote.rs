@@ -133,8 +133,8 @@ async fn discover(
 /// The builder of the discovery client for `url`. The host is read as `reqwest` will dial it, so
 /// the check and the connection see one host. With a key (`keyed`), the client follows no
 /// redirect, reaches `host.box.internal` only at `127.0.0.1` and never through a proxy, as in a
-/// box, and refuses plain HTTP to any other host. With no key, it is the client discovery has
-/// always used.
+/// box, and refuses plain HTTP to any other host. With no key, it follows redirects and the proxy
+/// variables.
 fn client(url: &str, keyed: bool) -> io::Result<reqwest::ClientBuilder> {
     let parsed = reqwest::Url::parse(url).map_err(other)?;
     let mut builder = reqwest::Client::builder().timeout(DISCOVERY_TIMEOUT);
@@ -198,12 +198,37 @@ async fn post(
         let value = HeaderValue::from_str(value).map_err(other)?;
         request = request.header(name, value);
     }
-    request.send().await.map_err(other)
+    request.send().await.map_err(|error| {
+        let custom_https_port = reqwest::Url::parse(url).is_ok_and(|parsed| {
+            parsed.scheme() == "https" && parsed.port().is_some_and(|port| port != 443)
+        });
+        // Only a destination with a credential gets HTTPS on a port other than 443.
+        if custom_https_port {
+            io::Error::other(format!(
+                "{error}; a server with a credential on a host that is not this machine is reached \
+                 over HTTPS on every port"
+            ))
+        } else {
+            other(error)
+        }
+    })
 }
 
 /// Read one JSON-RPC message from a response that is either `application/json` or an SSE stream.
 async fn reply(response: reqwest::Response) -> io::Result<Value> {
     let status = response.status();
+    // A redirect names only the host it points at: its path or query can hold anything.
+    let redirect = if status.is_redirection() {
+        response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| response.url().join(location).ok())
+            .and_then(|target| target.host_str().map(|host| format!(" to host {host}")))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let event_stream = response
         .headers()
         .get(CONTENT_TYPE)
@@ -212,7 +237,7 @@ async fn reply(response: reqwest::Response) -> io::Result<Value> {
     let body = response.text().await.map_err(other)?;
     if !status.is_success() {
         return Err(invalid(format!(
-            "MCP server returned HTTP {status}: {}",
+            "MCP server returned HTTP {status}{redirect}: {}",
             body.trim()
         )));
     }
@@ -408,7 +433,7 @@ mod tests {
             .no_proxy()
             .build()
             .expect("a client");
-        let auth = [("x-api-key".to_string(), "sk_test_custom_port".to_string())];
+        let auth = [("x-api-key".to_string(), "fake-custom-port-key".to_string())];
         let tools = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -426,7 +451,7 @@ mod tests {
         );
         assert!(
             seen.iter()
-                .all(|request| request.key.as_deref() == Some("sk_test_custom_port")),
+                .all(|request| request.key.as_deref() == Some("fake-custom-port-key")),
             "every request carries the key"
         );
     }

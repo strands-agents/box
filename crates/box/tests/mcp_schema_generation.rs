@@ -962,7 +962,7 @@ fn generate_schema_with_a_remote_keyed_by(destination: &str, key: &str) -> (bool
         .arg("--output-dir")
         .arg(home_path.join("schemas"))
         .env("HOME", &home_path)
-        .env("MCP_TOKEN", "sk_live_discovery_secret_4a7f")
+        .env("MCP_TOKEN", "fake-discovery-key")
         .current_dir(&home_path)
         .output()
         .expect("run the schema command");
@@ -972,42 +972,57 @@ fn generate_schema_with_a_remote_keyed_by(destination: &str, key: &str) -> (bool
     )
 }
 
-/// **A remote MCP server's key never follows a redirect**: discovery stops at the redirect, and
-/// the host it names gets no request.
+/// **A remote MCP server's key never follows a redirect**: for each redirect status, discovery
+/// stops at the redirect, the error names the status and the host it points at, and that host
+/// gets no request.
 #[test]
 fn generate_schema_sends_a_remote_mcp_key_to_no_redirect_target() {
     use std::io::Write as _;
 
-    let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
-    target.set_nonblocking(true).expect("a non-blocking target");
-    let location = format!("http://{}/mcp", target.local_addr().expect("an address"));
-    let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
-    let destination = origin.local_addr().expect("an address").to_string();
-    std::thread::spawn(move || {
-        for stream in origin.incoming() {
-            let mut stream = stream.expect("accept a request");
-            read_http_json(&stream);
-            let head = format!(
-                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\n\
-                 Content-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            stream
-                .write_all(head.as_bytes())
-                .expect("write the redirect");
-        }
-    });
+    for status in [
+        "301 Moved Permanently",
+        "302 Found",
+        "303 See Other",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+    ] {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
+        target.set_nonblocking(true).expect("a non-blocking target");
+        let location = format!(
+            "http://{}/mcp?session=1",
+            target.local_addr().expect("an address")
+        );
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let destination = origin.local_addr().expect("an address").to_string();
+        std::thread::spawn(move || {
+            for stream in origin.incoming() {
+                let mut stream = stream.expect("accept a request");
+                read_http_json(&stream);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nLocation: {location}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream
+                    .write_all(head.as_bytes())
+                    .expect("write the redirect");
+            }
+        });
 
-    let (success, stderr) = generate_schema_with_a_keyed_remote(&host_loopback(&destination));
-    assert!(!success, "{stderr}");
-    assert!(stderr.contains("HTTP 307"), "{stderr}");
-    assert!(
-        !stderr.contains("sk_live_discovery_secret_4a7f"),
-        "{stderr}"
-    );
-    assert!(
-        matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-        "the redirect target got a connection"
-    );
+        let (success, stderr) = generate_schema_with_a_keyed_remote(&host_loopback(&destination));
+        assert!(!success, "{status}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "cannot discover MCP server \"remote\": MCP server returned HTTP {status} to host \
+                 127.0.0.1:"
+            )),
+            "{status}: {stderr}"
+        );
+        assert!(!stderr.contains("session=1"), "{status}: {stderr}");
+        assert!(
+            matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "{status}: the redirect target got a connection"
+        );
+    }
 }
 
 /// **A remote MCP server's key goes over plain HTTP only to `host.box.internal`**: a key on a
@@ -1034,9 +1049,18 @@ fn generate_schema_sends_a_remote_mcp_key_over_plain_http_only_to_host_box_inter
                 "{destination}: {stderr}"
             );
         }
-        for (destination, url) in [
-            ("mcp.example.test:80", "https://mcp.example.test:80/mcp"),
-            ("mcp.example.test:8443", "https://mcp.example.test:8443/mcp"),
+        for (destination, url, hint) in [
+            ("mcp.example.test", "https://mcp.example.test/mcp", false),
+            (
+                "mcp.example.test:80",
+                "https://mcp.example.test:80/mcp",
+                true,
+            ),
+            (
+                "mcp.example.test:8443",
+                "https://mcp.example.test:8443/mcp",
+                true,
+            ),
         ] {
             let (success, stderr) = generate_schema_with_a_remote_keyed_by(destination, key);
             assert!(!success, "nothing serves {destination}: {stderr}");
@@ -1046,11 +1070,44 @@ fn generate_schema_sends_a_remote_mcp_key_over_plain_http_only_to_host_box_inter
                 )),
                 "{destination}: {stderr}"
             );
+            assert_eq!(
+                stderr.contains(
+                    "a server with a credential on a host that is not this machine is reached \
+                     over HTTPS on every port"
+                ),
+                hint,
+                "the hint is for a port other than 443 only: {destination}: {stderr}"
+            );
         }
     }
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "a refused server got a connection"
+    );
+}
+
+/// **A remote MCP server's key reaches `host.box.internal.`, spelled with a trailing dot, at
+/// `127.0.0.1`**: the loader drops the dot, as it does for every destination, so discovery and
+/// the load checks read `host.box.internal`, and each request carries the key.
+#[test]
+fn generate_schema_sends_a_key_to_host_box_internal_spelled_with_a_trailing_dot() {
+    let tools = json!([{"name": "inspect", "inputSchema": {"type": "object"}}]);
+    let (destination, requests) = remote_mcp_server(tools);
+    let port = destination.rsplit_once(':').expect("a port").1;
+    let (success, stderr) = generate_schema_with_a_remote_keyed_by(
+        &format!("host.box.internal.:{port}"),
+        "secret = { ref = \"env://MCP_TOKEN\" }\n",
+    );
+    assert!(success, "{stderr}");
+    let authorizations = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive the remote MCP trace")
+        .into_iter()
+        .map(|request| request["http.authorization"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        authorizations,
+        vec![Some("Bearer fake-discovery-key".to_string()); 3]
     );
 }
 
@@ -1156,7 +1213,7 @@ fn host_box_internal_beside_a_proxy(key: &str) -> (Vec<String>, String) {
         .arg("--output-dir")
         .arg(home_path.join("schemas"))
         .env("HOME", &home_path)
-        .env("MCP_TOKEN", "sk_live_discovery_secret_4a7f")
+        .env("MCP_TOKEN", "fake-discovery-key")
         .env("HTTP_PROXY", &proxy_url)
         .env("http_proxy", &proxy_url)
         .env("ALL_PROXY", &proxy_url)
@@ -1249,7 +1306,7 @@ fn generate_schema_reads_through_a_declared_source(switch: &str) {
     std::fs::write(
         &program,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf 'sk_live_discovery_secret_4a7f\\n'\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf 'fake-discovery-key\\n'\n",
             runs.display()
         ),
     )
@@ -1310,14 +1367,11 @@ fn generate_schema_reads_through_a_declared_source(switch: &str) {
         .collect::<Vec<_>>();
     assert_eq!(
         authorizations,
-        vec![Some("Bearer sk_live_discovery_secret_4a7f".to_string()); 3]
+        vec![Some("Bearer fake-discovery-key".to_string()); 3]
     );
     for artifact in ["actions.cedarschema", "events.dwschema"] {
         let text = std::fs::read_to_string(directory.join(artifact)).expect("the artifact");
-        assert!(
-            !text.contains("sk_live_discovery_secret_4a7f"),
-            "{artifact}"
-        );
+        assert!(!text.contains("fake-discovery-key"), "{artifact}");
     }
 }
 

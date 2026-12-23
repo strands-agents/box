@@ -694,7 +694,8 @@ available at generation time. A credential placement that the discovery path doe
 produces a named error. Generation sends a credential only where `box run` would carry it, under
 [a secret rides only TLS](#a-secret-rides-only-tls): over HTTPS, or over plain HTTP to
 [`host.box.internal`](#host-box-internal-names-the-surrounding-oss-loopback) alone, and never on to
-a host a redirect names. A server with no credential is reached as before.
+a host a redirect names. A server with no credential keeps its scheme and its proxy, and follows
+redirects.
 
 **Rejected.** Following a redirect and dropping the credential on the way: the HTTP client removes
 only its own credential headers on a cross-host redirect, not a custom header such as `x-api-key`,
