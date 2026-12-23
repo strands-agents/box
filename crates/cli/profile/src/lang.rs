@@ -4839,8 +4839,8 @@ impl<S: Sources> Resolver<'_, S> {
     }
 
     /// Refuse a filesystem entry that resolves through a link inside a place a box can write (the
-    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or out of the
-    /// folder of the profile file through a link in it.
+    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or out of a
+    /// folder that came with the profile file through a link in it.
     fn refuse_planted_links(&self, table: &toml::Table) -> Result<(), String> {
         let refusals = self.refusals(table);
         let roots: Vec<PathBuf> = refusals
@@ -4859,13 +4859,43 @@ impl<S: Sources> Resolver<'_, S> {
                     ));
                 }
             }
-            if let Some(reason) = refusals.leaves_profile(path) {
+            if let Some(reason) = refusals.leaves_clone(path) {
                 return Err(format!(
                     "`{at}` = {written:?}: {reason}; name the path that it leads to"
                 ));
             }
         }
         Ok(())
+    }
+
+    /// The folders that can have come with a profile file outside the box home: the outermost Git
+    /// repository that holds the file, or else its own folder and the outermost folder that holds the
+    /// workspace, below the home folder.
+    fn cloned(&self) -> Vec<PathBuf> {
+        let inputs = &self.inputs;
+        let [home, box_home, profile, workspace] = [
+            inputs.home,
+            inputs.box_home,
+            inputs.profile,
+            inputs.workspace,
+        ]
+        .map(resolved);
+        if within(&profile, &box_home) {
+            return Vec::new();
+        }
+        let outermost = |folder: &Path, wanted: fn(&Path) -> bool| {
+            let below_home = folder.ancestors().take_while(|it| !within(&home, it));
+            below_home
+                .filter(|it| wanted(it))
+                .last()
+                .map(Path::to_path_buf)
+        };
+        match outermost(&profile, |folder| folder.join(".git").exists()) {
+            Some(repository) => vec![repository],
+            None => std::iter::once(profile)
+                .chain(outermost(&workspace, |_| true))
+                .collect(),
+        }
     }
 
     /// Refuse a `program` input at `[agent] command` element 0 that is a node script, because
@@ -4972,7 +5002,7 @@ impl<S: Sources> Resolver<'_, S> {
                 .collect(),
             shipped: None,
             protected: Vec::new(),
-            profile_folder: None,
+            cloned: Vec::new(),
         };
         let shipped = self
             .inputs
@@ -4984,7 +5014,7 @@ impl<S: Sources> Resolver<'_, S> {
             roots,
             shipped,
             protected: self.credentials.protected(self.inputs.home),
-            profile_folder: Some(resolved(self.inputs.profile)),
+            cloned: self.cloned(),
         }
     }
 

@@ -48,8 +48,8 @@ pub struct Refusals {
     pub shipped: Option<PathBuf>,
     /// Each path that a secret source protects, which no copy or link reads.
     pub protected: Vec<Protected>,
-    /// The real folder of the profile file, whose links can have come with it.
-    pub profile_folder: Option<PathBuf>,
+    /// The real folders whose links can have come with a profile file outside the box home.
+    pub cloned: Vec<PathBuf>,
 }
 
 /// A path that a secret source lists in `reads` or `deny`, which Box Core keeps from every
@@ -132,22 +132,23 @@ impl Refusals {
         }
     }
 
-    /// How a link in the folder of the profile file leads `path` out of that folder, if one does.
-    pub(crate) fn leaves_profile(&self, path: &Path) -> Option<String> {
-        let folder = self.profile_folder.as_ref()?;
-        let leaves = !within(&resolved(path), folder)
-            && links(path).iter().any(|(holder, _)| within(holder, folder));
-        leaves.then(|| {
-            format!(
-                "{} leads out of the folder of this profile file, {}, through a link in it",
-                self.shown(path),
-                tilde(&self.home, folder)
-            )
-        })
+    /// How a link in a folder of [`Self::cloned`] leads `path` out of that folder, if one does.
+    pub(crate) fn leaves_clone(&self, path: &Path) -> Option<String> {
+        let real = resolved(path);
+        let links = links(path);
+        let left = self.cloned.iter().find(|folder| {
+            !within(&real, folder) && links.iter().any(|(holder, _)| within(holder, folder))
+        })?;
+        Some(format!(
+            "{} leads out of {} through a link in it, and the text of the profile file does not show \
+             where that link leads",
+            self.shown(path),
+            tilde(&self.home, left)
+        ))
     }
 
-    /// How `path` is, holds, or lies in a refused root, as written or real, or leaves the folder
-    /// of the profile file through a link in it, if it does.
+    /// How `path` is, holds, or lies in a refused root, as written or real, or leaves a folder
+    /// of [`Self::cloned`] through a link in it, if it does.
     pub fn reach(&self, path: &Path) -> Option<String> {
         self.refusal(path, true)
     }
@@ -173,7 +174,7 @@ impl Refusals {
             };
             return Some(reason);
         }
-        self.leaves_profile(path)
+        self.leaves_clone(path)
     }
 }
 
@@ -641,7 +642,7 @@ fn add(
             add(&target, child, root, stack, walk, plan);
             continue;
         }
-        let left = refusals.leaves_profile(&path);
+        let left = refusals.leaves_clone(&path);
         if let Some(reason) = left.or_else(|| refusals.check(&target).err()) {
             plan.skipped.push((child, reason));
             continue;
@@ -1066,7 +1067,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
-                profile_folder: None,
+                cloned: Vec::new(),
             }
         }
 

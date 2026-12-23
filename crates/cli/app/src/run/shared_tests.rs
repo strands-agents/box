@@ -354,62 +354,86 @@ fn a_profile_file_that_runs_by_its_path_asks_about_each_version() {
     run(&host, "claude");
 }
 
-/// The text of a profile file does not show where a link beside it leads.
+/// The text of a profile file does not show where a link that came with its project leads.
 #[test]
-fn a_profile_file_uses_no_link_that_leads_out_of_its_folder() {
-    let host = FakeHost::new();
-    let home = host.home();
-    let folder = home.join("src/repo/box");
-    let app = home.join("src/repo/app");
-    std::fs::create_dir_all(&app).expect("a folder to run in");
-    let file = folder.join("profile.toml");
-    let argument = file.display().to_string();
-    write(&home.join("secret/key"), "stand-in");
-    write(&folder.join("own/note"), "note");
-    let secret = home.join("secret").display().to_string();
-    link(&secret, &folder.join("out"));
-    link(&format!("{secret}/key"), &folder.join("own/key"));
-    link("own/note", &folder.join("note"));
-    let copy = |source: &str| {
+fn a_profile_file_uses_no_link_that_leads_out_of_its_project() {
+    const BESIDE: &str = "${{ profile }}";
+    const PROJECT: &str = "${{ workspace.parent.parent }}";
+    let grant = |list: &str, folder: &str, path: &str| {
+        format!("[agent.filesystem]\n{list} = [\"{folder}/{path}\"]\n")
+    };
+    let copy = |folder: &str, path: &str| {
         format!(
             "[storage]\ndirectories = [\"kept\"]\n[[storage.files]]\n\
-             source = \"${{{{ profile }}}}/{source}\"\ntarget = \"kept/copy\"\n"
+             source = \"{folder}/{path}\"\ntarget = \"kept/copy\"\n"
         )
     };
-    let grant = |list: &str, path: &str| {
-        format!("[agent.filesystem]\n{list} = [\"${{{{ profile }}}}/{path}\"]\n")
-    };
-    let text = BY_FILE.replace("policies = [\"rules.dw\"]\n", "");
-    let run = |rows: &str| {
-        write(
-            &file,
-            &text.replace("[agent]\n", &format!("{rows}[agent]\n")),
-        );
-        let launcher = host.launcher().no_ask(true);
-        let prepared = launcher.prepare(&argument, &app, None);
-        prepared.map(|_| ()).map_err(|error| error.to_string())
-    };
-    for rows in [
-        grant("read", "out"),
-        grant("write", "out"),
-        grant("read_file", "own/key"),
-        copy("out/key"),
-        copy("own/key"),
-    ] {
-        let error = run(&rows).expect_err(&rows);
-        let reason = "leads out of the folder of this profile file, ~/src/repo/box, through a link";
-        assert!(error.contains(reason), "{rows}: {error}");
+    for git in [true, false] {
+        let host = FakeHost::new();
+        let home = host.home();
+        let project = home.join("src/clone");
+        let api = project.join("packages/api");
+        std::fs::create_dir_all(&api).expect("a folder to run in");
+        if git {
+            std::fs::create_dir(project.join(".git")).expect("a repository");
+            // a submodule
+            write(&project.join("box/.git"), "gitdir: ../.git/modules/box\n");
+        }
+        write(&home.join("secret/key"), "stand-in");
+        let secret = home.join("secret").display().to_string();
+        for folder in ["box", "links"] {
+            write(&project.join(folder).join("own/note"), "note");
+            link(&secret, &project.join(folder).join("out"));
+            link(
+                &format!("{secret}/key"),
+                &project.join(folder).join("own/key"),
+            );
+        }
+        write(&home.join("src/other/note"), "another project");
+        link("../../other", &project.join("links/other"));
+        link("own/note", &project.join("box/note"));
+        link("../links/own", &project.join("box/shared"));
+        let file = project.join("box/profile.toml");
+        let argument = file.display().to_string();
+        let text = BY_FILE.replace("policies = [\"rules.dw\"]\n", "");
+        let run = |rows: &str| {
+            write(
+                &file,
+                &text.replace("[agent]\n", &format!("{rows}[agent]\n")),
+            );
+            let launcher = host.launcher().no_ask(true);
+            let prepared = launcher.prepare(&argument, &api, None);
+            prepared.map(|_| ()).map_err(|error| error.to_string())
+        };
+        for folder in [BESIDE.to_string(), format!("{PROJECT}/links")] {
+            for rows in [
+                grant("read", &folder, "out"),
+                grant("write", &folder, "out"),
+                grant("read_file", &folder, "own/key"),
+                copy(&folder, "out/key"),
+                copy(&folder, "own/key"),
+            ] {
+                let error = run(&rows).expect_err(&rows);
+                assert!(error.contains("through a link in it"), "{rows}: {error}");
+            }
+            run(&grant("read", &folder, "own")).expect("a real folder");
+            run(&copy(&folder, "own")).expect("a folder with a link");
+            let storage = home.join(".strands/box/storage/byfile");
+            let copied = storage.join("default/agent/kept/copy");
+            assert!(copied.join("note").exists());
+            assert!(!copied.join("key").exists(), "a link in a copied folder");
+            std::fs::remove_dir_all(storage).expect("forget");
+        }
+        run(&grant("read_file", BESIDE, "note")).expect("a link in the folder");
+        let shared = run(&grant("read", BESIDE, "shared"));
+        assert_eq!(shared.is_ok(), git, "a link in the repository");
+        let other = run(&grant("read", PROJECT, "links/other"));
+        assert_eq!(other.is_err(), git, "a link to another repository");
+
+        // the operator wrote a profile that runs by its name
+        profile(&host, "named", &grant("read", PROJECT, "links/out"));
+        assert_eq!(asked_in(&host, &api, "named"), [""; 0]);
     }
-    for rows in [
-        grant("read", "own"),
-        grant("read_file", "note"),
-        copy("own"),
-    ] {
-        run(&rows).unwrap_or_else(|error| panic!("{rows}: {error}"));
-    }
-    let copied = home.join(".strands/box/storage/byfile/default/agent/kept/copy");
-    assert!(copied.join("note").exists());
-    assert!(!copied.join("key").exists(), "a link in a copied folder");
 }
 
 /// A box that runs meanwhile can change a file after `box` has parsed it.

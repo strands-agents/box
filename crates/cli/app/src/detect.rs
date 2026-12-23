@@ -355,7 +355,7 @@ pub(crate) fn refusals(
         roots: fixed.chain(grants).collect(),
         shipped: None,
         protected: Vec::new(),
-        profile_folder: None,
+        cloned: Vec::new(),
     }
 }
 
