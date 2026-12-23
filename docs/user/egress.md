@@ -104,6 +104,8 @@ the server for the whole response, and it refuses a response that is only a part
 | The same request, when the server still answers with a part | Refuses the response with `response blocked by egress control`. A response is a part when its status is `206`, when it has a `Content-Range` header, or when its `Content-Type` is `multipart/byteranges`. This applies whether or not the request carried one of the four headers. The request has already reached the server. |
 | Only an `aws://` route signs it | Keeps all four headers and delivers a partial response, so S3 ranged reads work. The signature covers the headers, so the gateway can't remove one. |
 | An `aws://` route signs it and another credential of the route goes on it | Removes the four headers before it signs, and refuses a partial response. |
+| A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
+| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
 | No route matches it | Changes nothing. |
 
 The first time a request loses one of these headers, Box prints one warning for the route's host.

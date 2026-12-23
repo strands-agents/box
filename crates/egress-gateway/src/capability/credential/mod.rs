@@ -695,6 +695,25 @@ pub(super) mod tests {
         }
     }
 
+    /// A range field sent on two lines is removed from both.
+    #[test]
+    fn a_range_field_sent_twice_is_removed_from_a_request_on_a_credential_route() {
+        let (capability, phantom) = header_capability("api.github.com", "fake-value-0001");
+        let mut headers = HeaderMap::new();
+        headers.append("Range", "bytes=0-9");
+        headers.append("Authorization", format!("Bearer {phantom}"));
+        headers.append("range", "bytes=10-19");
+        let req = request("api.github.com", headers);
+        assert_eq!(
+            edited_headers(&capability, &req),
+            [
+                ("accept-encoding", "identity"),
+                ("authorization", "Bearer fake-value-0001"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+    }
+
     /// A request off the route keeps its range fields.
     #[test]
     fn a_request_off_the_route_keeps_its_range_fields() {
@@ -730,6 +749,11 @@ pub(super) mod tests {
                 "{name}"
             );
         }
+        // A 416 that says how long the resource is carries the field too.
+        assert_eq!(
+            partial_response(416, &headers_of(&[("Content-Range", "bytes */40")])),
+            Some("a Content-Range field")
+        );
         for value in [
             "multipart/byteranges",
             "Multipart/ByteRanges; boundary=part",
@@ -761,6 +785,7 @@ pub(super) mod tests {
             headers_of(&[("Accept-Ranges", "bytes")]),
             headers_of(&[("Content-Type", "multipart/form-data; boundary=part")]),
             headers_of(&[("Content-Type", "text/plain; note=multipart/byteranges")]),
+            headers_of(&[("X-Note", "multipart/byteranges")]),
         ] {
             for status in [200, 204, 304, 416] {
                 assert_eq!(partial_response(status, &headers), None, "{status}");

@@ -3,7 +3,7 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A response is scanned as one body, so a request whose response is scanned leaves without its range fields, and a partial response to it is refused; a request that only a signer edits keeps its fields and its partial response, because the signature covers them | `credential::whole_response_edits` removes the fields before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` decides the refusal on both response paths |
+//! | A response is scanned as one body, so a request whose response is scanned leaves without its range fields, and a partial response to it is refused; a request that only a signer edits keeps its fields and its partial response, because the signature covers them | `credential::whole_response_edits` removes the fields before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a partial response; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
 
 mod credential;
 mod host;
