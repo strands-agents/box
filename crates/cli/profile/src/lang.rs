@@ -4838,11 +4838,12 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(())
     }
 
-    /// Refuse a filesystem entry that resolves through a link inside a place a box can write: the
-    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`.
+    /// Refuse a filesystem entry that resolves through a link inside a place a box can write (the
+    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or out of the
+    /// folder of the profile file through a link in it.
     fn refuse_planted_links(&self, table: &toml::Table) -> Result<(), String> {
-        let roots: Vec<PathBuf> = self
-            .refusals(table)
+        let refusals = self.refusals(table);
+        let roots: Vec<PathBuf> = refusals
             .roots
             .iter()
             .map(|(root, _)| resolved(root))
@@ -4857,6 +4858,11 @@ impl<S: Sources> Resolver<'_, S> {
                         root.display()
                     ));
                 }
+            }
+            if let Some(reason) = refusals.leaves_profile(path) {
+                return Err(format!(
+                    "`{at}` = {written:?}: {reason}; name the path that it leads to"
+                ));
             }
         }
         Ok(())
@@ -4966,6 +4972,7 @@ impl<S: Sources> Resolver<'_, S> {
                 .collect(),
             shipped: None,
             protected: Vec::new(),
+            profile_folder: None,
         };
         let shipped = self
             .inputs
@@ -4977,6 +4984,7 @@ impl<S: Sources> Resolver<'_, S> {
             roots,
             shipped,
             protected: self.credentials.protected(self.inputs.home),
+            profile_folder: Some(resolved(self.inputs.profile)),
         }
     }
 

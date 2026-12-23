@@ -354,6 +354,64 @@ fn a_profile_file_that_runs_by_its_path_asks_about_each_version() {
     run(&host, "claude");
 }
 
+/// The text of a profile file does not show where a link beside it leads.
+#[test]
+fn a_profile_file_uses_no_link_that_leads_out_of_its_folder() {
+    let host = FakeHost::new();
+    let home = host.home();
+    let folder = home.join("src/repo/box");
+    let app = home.join("src/repo/app");
+    std::fs::create_dir_all(&app).expect("a folder to run in");
+    let file = folder.join("profile.toml");
+    let argument = file.display().to_string();
+    write(&home.join("secret/key"), "stand-in");
+    write(&folder.join("own/note"), "note");
+    let secret = home.join("secret").display().to_string();
+    link(&secret, &folder.join("out"));
+    link(&format!("{secret}/key"), &folder.join("own/key"));
+    link("own/note", &folder.join("note"));
+    let copy = |source: &str| {
+        format!(
+            "[storage]\ndirectories = [\"kept\"]\n[[storage.files]]\n\
+             source = \"${{{{ profile }}}}/{source}\"\ntarget = \"kept/copy\"\n"
+        )
+    };
+    let grant = |list: &str, path: &str| {
+        format!("[agent.filesystem]\n{list} = [\"${{{{ profile }}}}/{path}\"]\n")
+    };
+    let text = BY_FILE.replace("policies = [\"rules.dw\"]\n", "");
+    let run = |rows: &str| {
+        write(
+            &file,
+            &text.replace("[agent]\n", &format!("{rows}[agent]\n")),
+        );
+        let launcher = host.launcher().no_ask(true);
+        let prepared = launcher.prepare(&argument, &app, None);
+        prepared.map(|_| ()).map_err(|error| error.to_string())
+    };
+    for rows in [
+        grant("read", "out"),
+        grant("write", "out"),
+        grant("read_file", "own/key"),
+        copy("out/key"),
+        copy("own/key"),
+    ] {
+        let error = run(&rows).expect_err(&rows);
+        let reason = "leads out of the folder of this profile file, ~/src/repo/box, through a link";
+        assert!(error.contains(reason), "{rows}: {error}");
+    }
+    for rows in [
+        grant("read", "own"),
+        grant("read_file", "note"),
+        copy("own"),
+    ] {
+        run(&rows).unwrap_or_else(|error| panic!("{rows}: {error}"));
+    }
+    let copied = home.join(".strands/box/storage/byfile/default/agent/kept/copy");
+    assert!(copied.join("note").exists());
+    assert!(!copied.join("key").exists(), "a link in a copied folder");
+}
+
 /// A box that runs meanwhile can change a file after `box` has parsed it.
 #[test]
 fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {

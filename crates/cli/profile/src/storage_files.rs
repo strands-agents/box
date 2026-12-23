@@ -15,6 +15,7 @@ use crate::files::{
     remove_if_present, rename_at, unlink_at,
 };
 use crate::host::{canonical, resolved, tilde, within};
+use crate::lang::links;
 use crate::storage_edit::{Edit, Failure, Kept, shown};
 use crate::storage_sync::{Entry, entry};
 
@@ -47,6 +48,8 @@ pub struct Refusals {
     pub shipped: Option<PathBuf>,
     /// Each path that a secret source protects, which no copy or link reads.
     pub protected: Vec<Protected>,
+    /// The real folder of the profile file, whose links can have come with it.
+    pub profile_folder: Option<PathBuf>,
 }
 
 /// A path that a secret source lists in `reads` or `deny`, which Box Core keeps from every
@@ -129,7 +132,22 @@ impl Refusals {
         }
     }
 
-    /// How `path` is, holds, or lies in a refused root, as written or real, if it does.
+    /// How a link in the folder of the profile file leads `path` out of that folder, if one does.
+    pub(crate) fn leaves_profile(&self, path: &Path) -> Option<String> {
+        let folder = self.profile_folder.as_ref()?;
+        let leaves = !within(&resolved(path), folder)
+            && links(path).iter().any(|(holder, _)| within(holder, folder));
+        leaves.then(|| {
+            format!(
+                "{} leads out of the folder of this profile file, {}, through a link in it",
+                self.shown(path),
+                tilde(&self.home, folder)
+            )
+        })
+    }
+
+    /// How `path` is, holds, or lies in a refused root, as written or real, or leaves the folder
+    /// of the profile file through a link in it, if it does.
     pub fn reach(&self, path: &Path) -> Option<String> {
         self.refusal(path, true)
     }
@@ -155,7 +173,7 @@ impl Refusals {
             };
             return Some(reason);
         }
-        None
+        self.leaves_profile(path)
     }
 }
 
@@ -623,7 +641,8 @@ fn add(
             add(&target, child, root, stack, walk, plan);
             continue;
         }
-        if let Err(reason) = refusals.check(&target) {
+        let left = refusals.leaves_profile(&path);
+        if let Some(reason) = left.or_else(|| refusals.check(&target).err()) {
             plan.skipped.push((child, reason));
             continue;
         }
@@ -1047,6 +1066,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
+                profile_folder: None,
             }
         }
 

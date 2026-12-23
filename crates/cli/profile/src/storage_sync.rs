@@ -951,6 +951,7 @@ mod tests {
                     ],
                     shipped: None,
                     protected: Vec::new(),
+                    profile_folder: None,
                 },
             }
         }

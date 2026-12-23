@@ -700,7 +700,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
-can change it; name the real path. A missing required path can resolve but
+can change it; name the real path. A link in the profile file's folder that leads out of that folder
+fails too. A missing required path can resolve but
 Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
 with its text. Use an entry table for a path that is optional or
 conditional:

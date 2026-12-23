@@ -1678,6 +1678,7 @@ fn read_sources(
         roots: Vec::new(),
         shipped: None,
         protected: Vec::new(),
+        profile_folder: None,
     };
     for layer in layers(&candidates, request, saved)? {
         let mut table = layer.table;
