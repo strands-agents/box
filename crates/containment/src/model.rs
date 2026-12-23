@@ -14,7 +14,7 @@ type Result<T> = std::result::Result<T, ContainmentError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
-    /// Run one file, or any program under a directory; renders a metadata read and never contents.
+    /// Run one file, or any program under a directory; Linux also exposes their contents to reads.
     Exec,
     /// Read bytes from a file, or the entry names of a directory.
     Read,

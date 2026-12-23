@@ -31,6 +31,12 @@ impl CredentialCapability {
         Self { pattern, store }
     }
 
+    #[cfg(feature = "tls-intercept")]
+    pub(super) fn restricts_path_on(&self, destination: &credentials::Destination<'_>) -> bool {
+        self.pattern.restricts_path_on(destination)
+            || (self.pattern.matches(destination) && self.store.restricts_path_on(destination))
+    }
+
     /// The destination pattern selecting which requests this capability governs — a
     /// `credentials::DestinationPattern`, so the proxy and the vault use the **same** matcher.
     pub(super) fn pattern(&self) -> &DestinationPattern {
