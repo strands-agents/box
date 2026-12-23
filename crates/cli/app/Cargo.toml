@@ -38,7 +38,7 @@ toml_edit = "0.25"
 unicode-segmentation = "1"
 
 [dev-dependencies]
-jsonschema = { version = "0.61.1", default-features = false }
+jsonschema = { version = "0.66.1", default-features = false }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 strands-box-cli-telemetry = { path = "../telemetry", features = ["test-transport"] }
 nix = { version = "0.28", features = ["resource", "signal"] }
