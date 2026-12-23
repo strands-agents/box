@@ -173,9 +173,13 @@ box: error: cannot create /Users/you/.strands/box/storage/claude/default/tool/ca
 ```
 
 `box` updates the links and copies in a tool's storage before each run, so your user needs to read,
-write, and search each folder there. The message can also start with `cannot open`, `cannot link`,
-`cannot list`, or `cannot remove`. For `cannot link` and `cannot remove`, the folder to fix is the
-one that holds the path in the message. Run `chmod u+rwx <folder>`, then run the box again.
+write, and search each folder there. The start of the message tells you which folder to fix:
+
+- `cannot create`, `cannot open`, or `cannot list`: the folder in the message. If `chmod` fails on it,
+  or the message stays the same, fix the folder above it.
+- `cannot inspect`, `cannot link`, or `cannot remove`: the folder that holds the path in the message.
+
+Run `chmod u+rwx <folder>`, then run the box again.
 
 ### A run in an earlier box stops on a clock error
 
