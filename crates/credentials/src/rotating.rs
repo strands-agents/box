@@ -65,6 +65,11 @@ impl Deadline {
         now.monotonic >= self.monotonic || now.wall >= self.wall
     }
 
+    /// Whether both clocks have reached the deadline, for a deadline where passing late is safe.
+    fn passed_on_both(&self, now: Moment) -> bool {
+        now.monotonic >= self.monotonic && now.wall >= self.wall
+    }
+
     fn earlier(self, other: Self) -> Self {
         Self {
             monotonic: self.monotonic.min(other.monotonic),
@@ -302,7 +307,10 @@ impl TokenState {
     }
 
     fn prune(&mut self, now: Moment) {
-        self.retired.retain(|token| !token.forget.passed(now));
+        // A token is forgotten only once both clocks pass its deadline: a wall-clock step forward
+        // alone must not stop redacting a token its issuer still accepts.
+        self.retired
+            .retain(|token| !token.forget.passed_on_both(now));
     }
 }
 
@@ -335,13 +343,13 @@ impl RotatingToken {
         state
             .current
             .iter()
-            .filter(|token| !token.forget.passed(now))
+            .filter(|token| !token.forget.passed_on_both(now))
             .chain(&state.retired)
             .map(|token| Arc::clone(&token.secret))
             .collect()
     }
 
-    /// Changes each time a token is read or dropped, so a scrubber can add the new set.
+    /// Changes each time a read succeeds, so a scrubber can add the token it read.
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -600,10 +608,15 @@ pub(crate) mod tests {
     /// dropped first is the one whose grace ends first.
     #[test]
     fn retired_tokens_are_bounded_and_pruned_after_their_grace() {
+        let base = Instant::now();
+        let at = |seconds: u64| Moment {
+            monotonic: base + Duration::from_secs(seconds),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+        };
         let token = |value: &str, expires: u64| {
             let secret = Secret::new(zeroize::Zeroizing::new(value.into()), "credsd://t").unwrap();
-            let at = format!("1970-01-01T00:{:02}:{:02}Z", expires / 60, expires % 60);
-            CachedToken::new(secret, &at, epoch(0)).unwrap()
+            let expires_at = format!("1970-01-01T00:{:02}:{:02}Z", expires / 60, expires % 60);
+            CachedToken::new(secret, &expires_at, at(0)).unwrap()
         };
         let mut state = TokenState {
             current: None,
@@ -617,8 +630,8 @@ pub(crate) mod tests {
             reporting: false,
         };
         for (index, expires) in [100, 200, 300, 400, 500, 600].into_iter().enumerate() {
-            state.retire(token(&format!("t{index}"), expires), epoch(0));
-            state.retire(token(&format!("t{index}"), expires), epoch(0));
+            state.retire(token(&format!("t{index}"), expires), at(0));
+            state.retire(token(&format!("t{index}"), expires), at(0));
         }
         let kept = |state: &TokenState| {
             let mut kept: Vec<String> = state
@@ -634,9 +647,16 @@ pub(crate) mod tests {
             ["t2", "t3", "t4", "t5"],
             "a repeat is kept once"
         );
-        state.prune(epoch(300 + RETIRED_GRACE.as_secs() - 1));
+        state.prune(at(300 + RETIRED_GRACE.as_secs() - 1));
         assert_eq!(kept(&state), ["t2", "t3", "t4", "t5"]);
-        state.prune(epoch(300 + RETIRED_GRACE.as_secs()));
+        // The wall clock alone stepping past the grace keeps the token; both clocks drop it.
+        let grace_end = 300 + RETIRED_GRACE.as_secs();
+        state.prune(Moment {
+            monotonic: base + Duration::from_secs(grace_end - 1),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(grace_end + 3600),
+        });
+        assert_eq!(kept(&state), ["t2", "t3", "t4", "t5"]);
+        state.prune(at(grace_end));
         assert_eq!(kept(&state), ["t3", "t4", "t5"]);
     }
 

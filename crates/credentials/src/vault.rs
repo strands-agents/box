@@ -1705,6 +1705,71 @@ mod tests {
         assert_eq!(body, b"first [REDACTED], then [REDACTED]");
     }
 
+    /// A token read while a response streams is found in bytes any scrubber of the chain still
+    /// holds, not only the first.
+    #[test]
+    fn a_token_read_mid_response_is_hidden_across_a_later_scrubbers_held_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let third = "third-token-that-is-much-longer";
+        let socket = credsd_answering(
+            "rotate-split",
+            [
+                token_reply(r#""1970-01-01T00:01:40Z""#)
+                    .replace("ghp_vault_example", "first-token"),
+                token_reply(r#""1970-01-01T00:03:20Z""#)
+                    .replace("ghp_vault_example", "second-token"),
+                token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", third),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // The chain is [second-token, first-token].
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(format!("{}{}", "x".repeat(40), &third[..20]).as_bytes());
+        clock.set(180);
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        rotating_token(&vault, "first.example.com").wait_settled();
+        assert_eq!(attached(&vault, request), format!("Bearer {third}"));
+        body.extend(redactor.push(&third.as_bytes()[20..]));
+        body.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{}[REDACTED]", "x".repeat(40))
+        );
+    }
+
+    /// A replaced token stays redacted until both clocks pass its grace, so a wall-clock step
+    /// forward alone does not stop redacting it.
+    #[test]
+    fn a_wall_clock_step_does_not_stop_redacting_a_replaced_token_early() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-wallstep", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // 86 s of real time have passed, so the first token is valid until 100 s; the wall clock
+        // alone steps to 200 s.
+        clock.set_split(86, 200);
+        let leaks = vault
+            .redact_leaks(Inbound {
+                destination: dest("first.example.com", 443, "/"),
+                headers: &[],
+                body: b"old first-token",
+            })
+            .and_then(|found| found.body().map(<[u8]>::to_vec));
+        assert_eq!(leaks.as_deref(), Some(&b"old [REDACTED]"[..]));
+    }
+
     #[test]
     fn an_optional_token_is_redacted_from_a_response_to_a_request_without_it() {
         let clock = crate::rotating::tests::ManualClock::install();

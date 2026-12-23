@@ -29,7 +29,10 @@ pub struct ResponseRedactor {
 
 /// A rotating token a scrubber follows, and the token generation it last covered.
 struct Rotation {
-    token: Arc<RotatingToken>,
+    /// Asserted unwind-safe so the public scrubber keeps `UnwindSafe` and `RefUnwindSafe`: the
+    /// scrubber only reads the token's generation and its held set, and every lock on the token
+    /// recovers from poisoning.
+    token: std::panic::AssertUnwindSafe<Arc<RotatingToken>>,
     inject: InjectMode,
     generation: u64,
 }
@@ -254,15 +257,15 @@ impl ResponseRedactor {
         }
         let mut redactor = Self::for_credentials(&secrets, inject)?;
         redactor.rotation = Some(Box::new(Rotation {
-            token: Arc::clone(token),
+            token: std::panic::AssertUnwindSafe(Arc::clone(token)),
             inject: inject.clone(),
             generation,
         }));
         Some(redactor)
     }
 
-    /// After the followed token was read again, scan for each token not yet scanned for, after
-    /// this scrubber and before the ones it feeds, so every byte still held passes through them.
+    /// After the followed token was read again, scan for each token not yet scanned for, at the end
+    /// of the chain, so every byte any scrubber still holds passes through them.
     fn follow_rotation(&mut self) {
         let Some(rotation) = self.rotation.as_mut() else {
             return;
@@ -285,10 +288,12 @@ impl ResponseRedactor {
         let Some(added) = Self::for_credentials(&added, &inject) else {
             return;
         };
-        let mut nodes = Self::unlink(added);
-        if let Some(rest) = self.next.take() {
-            nodes.extend(Self::unlink(*rest));
-        }
+        let mut nodes = self
+            .next
+            .take()
+            .map(|rest| Self::unlink(*rest))
+            .unwrap_or_default();
+        nodes.extend(Self::unlink(added));
         self.next = Self::link(nodes).map(Box::new);
     }
 
@@ -993,6 +998,14 @@ mod tests {
             released = ready;
         }
         assert_eq!(redactor.finish(), received[released..]);
+    }
+
+    /// A scrubber, including one that follows a rotating token, stays `UnwindSafe` and
+    /// `RefUnwindSafe`, as it was before it could hold one.
+    #[test]
+    fn a_scrubber_is_unwind_safe() {
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<ResponseRedactor>();
     }
 
     /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.

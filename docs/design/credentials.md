@@ -160,9 +160,11 @@ concurrent requests wait for one shared refresh. A failed refresh keeps serving 
 it expires, and only then refuses the request. Box waits longer after each failed refresh, from 1
 to 10 seconds, so a failing daemon is not called on every request. Each response is
 scrubbed with the token its request carried, even after another request has refreshed it, and with
-each token Box replaced or let expire until 30 seconds past that token's expiry, because the issuer
-can still accept it. Box keeps at most four replaced tokens. A response that is still arriving when
-Box reads a new token is scrubbed for the new one from its next chunk. A response to a request that
+each token Box replaced or let expire, until both the monotonic and the wall clock pass 30 seconds
+after that token's expiry, because the issuer can still accept it. Box keeps at most four replaced
+tokens. A response that is still arriving when Box reads a new token is scrubbed for the new one
+from its next chunk, and keeps scanning for each token added that way until it completes, so a
+response that stays open across many reads scans for more tokens. A response to a request that
 carried no placeholder for an optional token route is scrubbed for the same tokens. Two
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
