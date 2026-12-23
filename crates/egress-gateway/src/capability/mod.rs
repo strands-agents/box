@@ -1464,6 +1464,58 @@ mod tests {
             }
         }
 
+        /// A header name that holds the credential of a route refuses a response from another
+        /// path of that route's host and port on both paths, as it does on the route. A response
+        /// from another port of the host is not scanned, so it is delivered with its headers.
+        #[test]
+        fn a_routes_credential_in_a_header_name_is_refused_on_its_host_and_port_only() {
+            let (capability, _) = header_capability("api.echo.example/v1/", "Abc123xyz");
+            let set = CapabilitySet::new(vec![capability]);
+            for (port, path, refused) in [
+                (443, "/other", true),
+                (80, "/other", true),
+                (8443, "/v1/last", false),
+                (8443, "/other", false),
+            ] {
+                let mut target = Target::new("api.echo.example", port);
+                target.path = path.to_string();
+                let mut headers = HeaderMap::new();
+                headers.append("content-type", "text/plain");
+                headers.append("x-abc123xyz-echo", "1");
+                let original = headers.clone();
+                let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
+                let whole = set.apply_to_response(&mut baseline, &target);
+                let mut req = request("api.echo.example", HeaderMap::new());
+                req.target = target;
+                let streamed = set
+                    .apply_exchange_request(&mut req)
+                    .unwrap()
+                    .controls(200, &mut headers);
+                if refused {
+                    assert_eq!(
+                        whole,
+                        Err(
+                            "credential denied: a response header name holds a credential the \
+                             response is scanned for, which cannot be replaced in place; the \
+                             response is refused"
+                                .to_string()
+                        ),
+                        "{port}{path}"
+                    );
+                    assert_eq!(
+                        streamed.unwrap_err(),
+                        ResponseRefusal::HeaderName,
+                        "{port}{path}"
+                    );
+                } else {
+                    assert_eq!(whole, Ok(()), "{port}{path}");
+                    assert!(streamed.unwrap().redactors.is_empty(), "{port}{path}");
+                }
+                assert_eq!(headers, original, "{port}{path}");
+                assert_eq!(baseline.headers, original, "{port}{path}");
+            }
+        }
+
         /// A header name that holds only part of the credential, and a value that holds all of it,
         /// do not refuse the response: the value is replaced as before.
         #[test]

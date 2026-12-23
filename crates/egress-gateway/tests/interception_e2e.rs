@@ -2103,6 +2103,44 @@ const HEADER_NAME_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r
      x-strands-box-egress: refused\r\ncontent-length: 68\r\n\r\n\
      response blocked by egress control: a header name holds a credential";
 
+/// A reply on another path of a route's host and port whose header name holds the route's
+/// credential is refused like one on the route. The same reply from another port of the host is
+/// delivered as the server sent it.
+#[test]
+fn a_credential_echoed_as_a_header_name_on_another_path_is_refused_and_on_another_port_is_not() {
+    const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nx-fake-route-value-0001-echo: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REPLY_AS_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nx-fake-route-value-0001-echo: 1\r\nContent-Length: 2\r\n\r\nok";
+    let host = "api.echo.test";
+    for other_port in [false, true] {
+        let upstream = TlsUpstream::start_with_response(host, REPLY);
+        let port = upstream.port();
+        let pattern = if other_port {
+            format!("{host}:{}/v1/", port.wrapping_add(1))
+        } else {
+            format!("{host}:{port}/v1/")
+        };
+        let pattern = DestinationPattern::parse(&pattern).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", "/last", &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "other port {other_port}: the request reached the server"
+        );
+        if other_port {
+            assert_eq!(response, REPLY_AS_DELIVERED);
+        } else {
+            assert_eq!(response, HEADER_NAME_REFUSAL);
+        }
+    }
+}
+
 /// A reply whose header name holds only part of the route's credential is delivered, with the
 /// whole credential in the header's value replaced as before.
 #[test]

@@ -151,7 +151,8 @@ A response that splits a credential across two header names, or across a name an
 delivered.
 
 A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
-response on its route with such a name is refused. That includes a short key stored as `<key>:`
+response from [its route's host and port](#responses-from-a-routes-host) with such a name is
+refused. That includes a short key stored as `<key>:`
 or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
 
 ## Several credentials on one route
