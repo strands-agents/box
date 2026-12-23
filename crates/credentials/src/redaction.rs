@@ -540,18 +540,18 @@ mod tests {
     #[test]
     fn a_header_name_is_searched_for_a_whole_basic_auth_credential_only() {
         let redactors = [ResponseRedactor::new(
-            &secret("live-key-0123456789:X"),
+            &secret("fake-key-0123456789:X"),
             &InjectMode::basic_auth(),
         )];
         // The password alone is one letter that `x-request-id` holds in another case.
-        for name in ["x-request-id", "X", "live-key-0123456789"] {
+        for name in ["x-request-id", "X", "fake-key-0123456789"] {
             assert!(
                 !ResponseRedactor::finds_in_header_name(&redactors, name),
                 "{name}"
             );
         }
-        // The whole pair, and `bGl2ZS1rZXktMDEyMzQ1Njc4OTpY`, its base64 value.
-        for name in ["LIVE-KEY-0123456789:x", "x-bgl2zs1rzxktmdeymzq1njc4otpy"] {
+        // The whole pair, and `ZmFrZS1rZXktMDEyMzQ1Njc4OTpY`, its base64 value.
+        for name in ["FAKE-KEY-0123456789:x", "x-zmfrzs1rzxktmdeymzq1njc4otpy"] {
             assert!(
                 ResponseRedactor::finds_in_header_name(&redactors, name),
                 "{name}"
@@ -564,19 +564,19 @@ mod tests {
         );
         // With an empty password the user name is the part alone, and is not searched for either.
         let redactors = [ResponseRedactor::new(
-            &secret("live-key-0123456789:"),
+            &secret("fake-key-0123456789:"),
             &InjectMode::basic_auth(),
         )];
         assert!(!ResponseRedactor::finds_in_header_name(
             &redactors,
-            "x-live-key-0123456789"
+            "x-fake-key-0123456789"
         ));
         assert!(ResponseRedactor::finds_in_header_name(
             &redactors,
-            "x-live-key-0123456789:"
+            "x-fake-key-0123456789:"
         ));
         assert_eq!(
-            ResponseRedactor::redact_header_all(&redactors, "live-key-0123456789").as_deref(),
+            ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
             Some("[REDACTED]")
         );
     }

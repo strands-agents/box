@@ -1034,7 +1034,7 @@ mod tests {
                 VaultConfig::new(Backend::local(), "tenant").route(
                     RouteSpec::opaque(
                         DestinationPattern::parse("api.example.com").unwrap(),
-                        env_locator("live-api-key-012345678:X"),
+                        env_locator("fake-api-key-012345678:X"),
                         InjectMode::basic_auth(),
                     )
                     .phantom_check(PhantomCheck::Advisory),
@@ -1057,7 +1057,7 @@ mod tests {
                 .unwrap();
             assert_eq!(live, headers);
             // The base64 value of the pair (24 bytes, so no `=` padding) in a name is still refused.
-            headers.append("x-bgl2zs1hcgkta2v5ltaxmjm0nty3odpy", "1");
+            headers.append("x-zmfrzs1hcgkta2v5ltaxmjm0nty3odpy", "1");
             let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
             assert_eq!(
                 set.apply_to_response(&mut res, &target),
