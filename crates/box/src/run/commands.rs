@@ -1,4 +1,5 @@
-//! The configured programs whose identities belong to one run: each tool, and each secret source.
+//! The configured programs that no workload may change during one run: of each tool, of each secret
+//! source, and of each stdio MCP server.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -9,11 +10,15 @@ use containment::{Operation, Scope};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::Record;
-use crate::record::config::filesystem::DirectReach;
+use crate::record::config::filesystem::{DirectReach, kept_trees};
+use crate::record::config::grammar::called_name;
+use crate::record::config::process::ProcessSpec;
 use crate::record::config::secret_source::SecretSourceEntry;
 use crate::record::layout::{
-    disk_identity, lies_within, open_without_following, resolved_through_links,
+    disk_identity, end_and_way, lies_within, open_without_following, resolved_through_links,
 };
+
+use super::contain::executable::{candidates, resolve};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
@@ -23,6 +28,18 @@ pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
+    /// The program of each stdio `[mcp.<name>]` table.
+    servers: Vec<ServerProgram>,
+}
+
+/// The program of one stdio MCP server, which starts on demand, so a run does not pin its file.
+#[derive(Debug)]
+struct ServerProgram {
+    table: String,
+    /// The program as `command` spells it.
+    program: String,
+    /// Each place where a change makes `program` start another file, whether one is there or not.
+    places: Vec<PathBuf>,
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -145,7 +162,17 @@ impl ConfiguredCommands {
             })
             .collect::<Result<_, BoxError>>()?;
         let sources = Self::source_programs(&record.secret_source)?;
-        Ok(Self { tools, sources })
+        let servers = record
+            .contained_mcp
+            .iter()
+            .filter(|(_, server)| !grammar_refuses_a_late_program(record, &server.spec))
+            .map(|(name, server)| ServerProgram::of(format!("[mcp.{name}]"), &server.spec))
+            .collect();
+        Ok(Self {
+            tools,
+            sources,
+            servers,
+        })
     }
 
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.
@@ -153,8 +180,8 @@ impl ConfiguredCommands {
         entries: &BTreeMap<String, SecretSourceEntry>,
     ) -> Result<Self, BoxError> {
         Ok(Self {
-            tools: BTreeMap::new(),
             sources: Self::source_programs(entries)?,
+            ..Self::default()
         })
     }
 
@@ -198,7 +225,7 @@ impl ConfiguredCommands {
         !self.sources.is_empty()
     }
 
-    /// Each program that no workload may change: of a tool, and of a secret source.
+    /// Each program that no write grant may hold: of a tool, and of a secret source.
     fn protected(&self) -> impl Iterator<Item = &Arc<ConfiguredCommand>> {
         self.tools.values().chain(self.sources.values())
     }
@@ -298,6 +325,12 @@ impl ConfiguredCommands {
         }
     }
 
+    /// Each place that decides which file a stdio server's `command` starts.
+    pub(crate) fn server_places(&self) -> Vec<PathBuf> {
+        let places = self.servers.iter().flat_map(|server| &server.places);
+        places.cloned().collect()
+    }
+
     pub(crate) fn mutation_refusal(&self, path: &Path) -> Option<CommandMutationRefusal> {
         if self.protected().any(|command| command.enclosed_by(path)) {
             return Some(CommandMutationRefusal::CommandOrAncestor);
@@ -346,6 +379,38 @@ impl ConfiguredCommands {
                     .into());
                 }
             }
+            // `deny_write` and `deny` keep the program of a stdio server, and of no tool or source
+            let kept = kept_trees(&reach.refusals, &reach.write_protections);
+            for server in &self.servers {
+                let changes = |place: &&PathBuf| match grant.scope {
+                    // by identity, because the file can be a second name of the program
+                    Scope::File => lies_within(place, &grant.resolved),
+                    Scope::Root | Scope::Dir => grant.can_replace(place, &kept),
+                };
+                let Some(place) = server.places.iter().find(changes) else {
+                    continue;
+                };
+                let or_keep = match grant.scope {
+                    Scope::File => "",
+                    Scope::Root | Scope::Dir => {
+                        ", or list an existing folder that holds it in that process's `deny_write`"
+                    }
+                };
+                return Err(ConfigError::Filesystem {
+                    table: table.to_string(),
+                    entry: grant.authored.clone(),
+                    reason: format!(
+                        "this write grant can change {} command {} or its path, at {}. Keep the \
+                         program of each stdio MCP server, and each link on the way to it, outside \
+                         every process's write grants{or_keep}, or give `command` the full \
+                         path of a program outside them",
+                        server.table,
+                        server.program,
+                        place.display(),
+                    ),
+                }
+                .into());
+            }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if grant.scope != Scope::File {
                 let identities = self.mutable_aliases(&grant.resolved);
@@ -383,6 +448,36 @@ impl ConfiguredCommands {
             .map(|command| command.identity)
             .collect()
     }
+}
+
+impl ServerProgram {
+    /// The program of the stdio server that `spec` states in `table`; one that cannot run refuses
+    /// its own start later, and not the box.
+    fn of(table: String, spec: &ProcessSpec) -> Self {
+        Self {
+            table,
+            program: spec.program().to_string(),
+            places: candidates(Path::new(spec.program()), &spec.search_path())
+                .iter()
+                .flat_map(|candidate| {
+                    let (end, mut places) = end_and_way(candidate);
+                    places.push(end);
+                    places
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Whether the program of the stdio server `server` is missing and has the name of an installed
+/// tool grammar, which refuses each file that appears later under that name.
+fn grammar_refuses_a_late_program(record: &Record, server: &ProcessSpec) -> bool {
+    resolve(server.program(), &server.search_path()).is_err()
+        && record
+            .tool
+            .values()
+            .filter_map(|tool| tool.grammar.as_ref()?.program())
+            .any(|program| program == called_name(server))
 }
 
 impl ConfiguredCommand {
@@ -697,7 +792,7 @@ mod tests {
                 policy: None,
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
-                program_search_directories: Vec::new(),
+                search_path: crate::record::config::filesystem::SearchPath::default(),
                 source_paths: &[],
             },
         )

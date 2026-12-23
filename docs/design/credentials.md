@@ -397,10 +397,26 @@ cache keyed by profile: it serves a cached credential while valid, resolves agai
 on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
 restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
 again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
-by a timeout, so a stuck `credential_process` helper cannot wedge the worker. The identity each form
+by a timeout, so a stuck request cannot wedge the worker. The identity each form
 signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
 [the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
 in [the egress guide](../user/egress.md#credential-sources).
+
+**Box runs each `credential_process` helper itself**, with the runner of a
+[declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
+`sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
+project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
+`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
+`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
+which file a profile names, so it can't refuse a grant over a helper file outside those folders.
+
+When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
+sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared
+secret source is stopped instead.
+
+The SDK still decides which profile answers: Box gives it one more profile file, in memory, that names
+a Box provider as the source of each profile with a helper. So a role that takes its first credentials
+from such a profile works as before.
 
 <a id="credentials-in-a-leaf-box"></a>
 
