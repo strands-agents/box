@@ -93,9 +93,33 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
-A response whose header name holds the credential, in any letter case, is refused with `403`,
-because a name can't hold `[REDACTED]`. For `basic_auth`, names are checked for the whole
-`user:password` text and its base64 value, not for the password or user name alone.
+### A credential in a response header name
+
+The gateway replaces a credential in a response's header values and body. A header name can't hold
+`[REDACTED]`, so a response whose header name holds a credential the response is scanned for is
+refused with `403`. The name matches in any letter case, with or without other text around the
+credential. The body is `response blocked by egress control: a header name holds a credential`,
+and it does not name the header.
+
+The request has already been sent when the response is refused. A `POST` has taken effect on the
+server, and a retry sends it again.
+
+Names are checked for the same credentials as the values and the body of that response, in these
+forms:
+
+| Route | Forms a name is checked for |
+|---|---|
+| `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
+| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
+| Any other | The credential as stored. |
+
+Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
+or hex form of a `header` or `query_param` credential, or for a credential the response is not
+scanned for.
+
+A credential of two or three characters sits inside many ordinary header names, so most responses
+on its route are refused. The gateway does not warn about a short credential at startup. Use a
+longer one.
 
 ## Several credentials on one route
 
@@ -631,7 +655,8 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a response with the credential in a header name. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

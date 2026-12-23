@@ -1702,10 +1702,11 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
-/// The secret is refused when an upstream echoes it as a response header name, in any letter case,
-/// because a name cannot be masked in place.
+/// A reply whose header name holds the route's credential, in any letter case and with or without
+/// other text around it, is refused, because a name cannot be replaced in place. The request has
+/// already reached the server.
 #[test]
-fn a_secret_echoed_as_a_header_name_is_refused() {
+fn a_credential_echoed_as_a_header_name_is_refused() {
     for name in [
         "fake-OperatorValue42",
         "FAKE-OPERATORVALUE42",
@@ -1736,18 +1737,99 @@ fn a_secret_echoed_as_a_header_name_is_refused() {
         assert_eq!(
             upstream.last_request().header("authorization").as_deref(),
             Some("Bearer fake-OperatorValue42"),
-            "the request carried the secret"
+            "{name}: the request reached the server with the credential"
         );
-        assert!(
-            response.starts_with("HTTP/1.1 403"),
-            "{name}: the reply must be refused: {response:?}"
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{name}");
+    }
+}
+
+/// The whole reply the workload gets when a response header name holds a credential.
+const HEADER_NAME_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\
+     x-strands-box-egress: refused\r\ncontent-length: 68\r\n\r\n\
+     response blocked by egress control: a header name holds a credential";
+
+/// A reply whose header name holds only part of the route's credential is delivered, with the
+/// whole credential in the header's value replaced as before.
+#[test]
+fn a_header_name_with_part_of_a_credential_is_delivered() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nx-fake-operatorvalue4: fake-OperatorValue42\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+    let response = client.read_response();
+
+    assert_eq!(
+        response,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nx-fake-operatorvalue4: [REDACTED]\r\n\
+         transfer-encoding: chunked\r\n\r\nok"
+    );
+}
+
+/// A signed route's reply is refused when a header name holds the access key id it was signed
+/// with, or the percent-encoded session token, on a success status as on an error status.
+#[test]
+fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    // `ECHO_TOKEN` percent-encoded: the text form holds `/`, `+` and `=`, which a name cannot.
+    let encoded_token = "FwoGZXIvYXdzEExampleSession%2FToken%2BValue%3D%3D";
+    for (status, name) in [
+        ("200 OK", "x-asiaechoexample".to_string()),
+        ("200 OK", format!("x-{encoded_token}")),
+        ("403 Forbidden", format!("x-{encoded_token}")),
+    ] {
+        let reply = format!(
+            "HTTP/1.1 {status}\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
         );
-        assert!(
-            !response
-                .to_ascii_lowercase()
-                .contains("fake-operatorvalue42"),
-            "{name}: the secret must not reach the workload: {response:?}"
+        let host = "s3.us-east-1.amazonaws.com";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
         );
+        let port = upstream.port();
+        let aws_auth = Locator::structured(
+            [("source".to_string(), "aws".to_string())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let store = Arc::new(
+            Vault::open(
+                VaultConfig::new(Backend::local(), "t")
+                    .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+            )
+            .unwrap()
+            .into_vault(),
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "{status} {name}: the signed request reached the server"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{status} {name}");
     }
 }
 
