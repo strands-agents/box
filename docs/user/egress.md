@@ -182,8 +182,8 @@ So every request to such a host is treated the same way, whether or not it match
   asks for is refused on every path and port of that host.
 - A streamed response holds back its last bytes until more bytes or the end of the response
   arrive: one byte fewer than the credential's length, for each credential the host is scanned
-  for. A stream that sends one short event and then waits, such as a server-sent event or a long
-  poll, delivers the end of that event late.
+  for, and for each of its forms under `basic_auth`. A stream that sends one short event and then
+  waits, such as a server-sent event or a long poll, delivers the end of that event late.
 
 The gateway does not scan for:
 
