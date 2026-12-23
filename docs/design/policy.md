@@ -433,8 +433,8 @@ The inert-rule check sorts each rule into one of three classes:
   the gateway's own path canonicalizer returns another spelling for it or refuses it, or when it is
   neither `*` nor a path that starts with `/`, because the gateway presents no such path. The
   warning names the canonical spelling unless that spelling holds a form the gateway refuses where
-  access depends on the path. So does a `forbid` on `shell:spawn` that compares `program` and not
-  `program_path`, because `program` holds the first word after expansion.
+  access depends on the path. A `forbid` on `shell:spawn` that compares `program` and not
+  `program_path` warns too, because `program` holds the first word after expansion.
   A `like` pattern that starts with `/` and can match the home or a path
   under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
   the absolute spelling and a decision reports the home as `~/…`, but it still matches paths

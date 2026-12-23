@@ -143,7 +143,8 @@ pub enum PolicyWarning {
         rule: String,
         /// The literal as written.
         literal: String,
-        /// The spelling to write, or why no request path can be the literal.
+        /// The canonical spelling to write, or why none is named: no request path can be the
+        /// literal, or the gateway may refuse a request with its canonical spelling.
         advice: String,
     },
     /// A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and not
