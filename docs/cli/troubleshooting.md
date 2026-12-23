@@ -273,7 +273,8 @@ stops before it runs the program at all. Set it to a program outside your projec
 + source = "~/.ssh/id_ed25519"
 + target = "config/key"
 
-box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+box: The text above has 12 lines. Scroll up if this window does not show all of them.
+"~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
 Check each file first. Run `my-app` anyway?
 ```
 
