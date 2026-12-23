@@ -3036,7 +3036,8 @@ it let through is recorded as a denial, marked unenforced, before the effect sta
 not record the raw engine verdict, because a floor can refuse what policy permitted and a bootstrap
 pass can permit what policy denied. The record names every policy that determined it, in
 `strands.box.policy.determining.ids`, and a cause in `strands.box.policy.cause`, one of `permitted`,
-`forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
+`forbidden`, `no_match`, `policy_pending`, `invalid_arguments`, `internal_fault`, and
+`enforcement`.
 
 <a id="every-box-record-is-both-a-span-and-a-log-record"></a>
 ### Each decision and control record is both a span and a log record

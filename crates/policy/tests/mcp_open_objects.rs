@@ -242,7 +242,7 @@ fn closed_objects_and_invalid_declared_fields_remain_refused() {
             matches!(
                 decision,
                 Decision::Deny {
-                    reason: DenyReason::InternalFault,
+                    reason: DenyReason::InvalidArguments,
                     ..
                 }
             ),
@@ -433,7 +433,7 @@ fn open_union_members_do_not_match_only_by_dropping_every_field() {
                 matches!(
                     decision,
                     Decision::Deny {
-                        reason: DenyReason::InternalFault,
+                        reason: DenyReason::InvalidArguments,
                         ..
                     }
                 ),
@@ -513,7 +513,7 @@ fn array_union_members_do_not_match_by_dropping_their_elements_fields() {
                     matches!(
                         decision,
                         Decision::Deny {
-                            reason: DenyReason::InternalFault,
+                            reason: DenyReason::InvalidArguments,
                             ..
                         }
                     ),
@@ -635,7 +635,7 @@ fn constraint_only_root_unions_preserve_declared_policy_fields() {
                 matches!(
                     decision,
                     Decision::Deny {
-                        reason: DenyReason::InternalFault,
+                        reason: DenyReason::InvalidArguments,
                         ..
                     }
                 ),
@@ -713,7 +713,7 @@ fn root_union_discriminators_preserve_declared_property_paths() {
                 matches!(
                     decision,
                     Decision::Deny {
-                        reason: DenyReason::InternalFault,
+                        reason: DenyReason::InvalidArguments,
                         ..
                     }
                 ),

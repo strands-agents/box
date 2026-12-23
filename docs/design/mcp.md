@@ -368,6 +368,9 @@ The server receives the original arguments. Policy and per-tool history see only
 fields, so a rule cannot restrict arbitrary keys inside a free-form object. A rule can still
 restrict declared sibling fields or test whether the object is present. Generated input objects are
 records, so policies that use entity tag operations on these arguments fail validation.
+A call whose arguments fail the generated schema is refused as `invalid_arguments`, distinct from
+an explicit policy denial and from `internal_fault`. The refusal carries bounded schema detail and
+omits argument values and undeclared property names.
 
 During staging, Box adds the schema to the policy engine and validates the policy against it.
 The engine then loads and enforces the rule above. A later list that changes the

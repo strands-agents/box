@@ -52,8 +52,96 @@ pub enum DenyReason {
     NoMatch,
     /// The complete authored policy bundle is not installed.
     PolicyPending,
+    /// MCP tool arguments failed the generated schema.
+    InvalidArguments,
     /// Request construction or policy evaluation failed.
     InternalFault,
+}
+
+/// Stable kind of an MCP argument-schema refusal.
+pub const MCP_ARGUMENT_VALIDATION: &str = "mcp_argument_validation";
+
+/// Bounded, value-free detail for one MCP argument-schema refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgumentValidation {
+    path: String,
+    category: &'static str,
+    expected: Option<&'static str>,
+    actual: Option<&'static str>,
+}
+
+impl ArgumentValidation {
+    /// The most bytes a reported field path may carry.
+    pub const PATH_LIMIT: usize = 256;
+
+    /// Build one refusal from a schema path and the types that failed to match.
+    #[must_use]
+    pub(crate) fn new(
+        path: impl Into<String>,
+        category: &'static str,
+        expected: Option<&'static str>,
+        actual: Option<&'static str>,
+    ) -> Self {
+        Self {
+            path: bound_path(path.into()),
+            category,
+            expected,
+            actual,
+        }
+    }
+
+    /// The stable error kind a caller reads.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        MCP_ARGUMENT_VALIDATION
+    }
+
+    /// The schema field path, using declared names and array indexes only.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The failure category, such as `type_mismatch` or `missing_required`.
+    #[must_use]
+    pub fn category(&self) -> &'static str {
+        self.category
+    }
+
+    /// The JSON or extension type the schema required, when one applies.
+    #[must_use]
+    pub fn expected(&self) -> Option<&'static str> {
+        self.expected
+    }
+
+    /// The JSON type the call supplied, when a value was present.
+    #[must_use]
+    pub fn actual(&self) -> Option<&'static str> {
+        self.actual
+    }
+
+    /// The detail as JSON-RPC `error.data`, omitting empty optional fields.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut object = serde_json::Map::new();
+        object.insert("kind".to_string(), self.kind().into());
+        object.insert("path".to_string(), self.path.clone().into());
+        object.insert("category".to_string(), self.category.into());
+        if let Some(expected) = self.expected {
+            object.insert("expected".to_string(), expected.into());
+        }
+        if let Some(actual) = self.actual {
+            object.insert("actual".to_string(), actual.into());
+        }
+        serde_json::Value::Object(object)
+    }
+}
+
+fn bound_path(path: String) -> String {
+    match path.char_indices().nth(ArgumentValidation::PATH_LIMIT) {
+        Some((end, _)) => format!("{}…", &path[..end]),
+        None => path,
+    }
 }
 
 /// Authorization verdict for one request.
@@ -81,6 +169,8 @@ pub enum Decision {
         attribution: Vec<PolicyAttribution>,
         /// What the request named, as the decision log spells it.
         resource: String,
+        /// Safe MCP argument-schema detail, present only for [`DenyReason::InvalidArguments`].
+        validation: Option<Box<ArgumentValidation>>,
     },
 }
 
@@ -117,13 +207,18 @@ impl std::fmt::Debug for Decision {
                 reason,
                 rule,
                 resource,
+                validation,
                 ..
-            } => formatter
-                .debug_struct("Deny")
-                .field("reason", reason)
-                .field("rule", rule)
-                .field("resource", resource)
-                .finish(),
+            } => {
+                let mut deny = formatter.debug_struct("Deny");
+                deny.field("reason", reason)
+                    .field("rule", rule)
+                    .field("resource", resource);
+                if let Some(validation) = validation {
+                    deny.field("validation", validation);
+                }
+                deny.finish()
+            }
         }
     }
 }
@@ -156,6 +251,19 @@ impl Decision {
         }
     }
 
+    /// The structured MCP argument-schema detail, when this denial is that refusal.
+    #[must_use]
+    pub fn argument_validation(&self) -> Option<&ArgumentValidation> {
+        match self {
+            Self::Deny {
+                reason: DenyReason::InvalidArguments,
+                validation,
+                ..
+            } => validation.as_deref(),
+            _ => None,
+        }
+    }
+
     /// In log-only mode, a `forbid` or no-`permit` denial of a `recorded` request as `Allow` with
     /// `would_deny`; every other verdict unchanged.
     #[must_use]
@@ -166,6 +274,7 @@ impl Decision {
                 rule,
                 attribution,
                 resource,
+                validation: _,
             } if log_only && recorded => Self::Allow {
                 rule,
                 attribution,
@@ -195,12 +304,14 @@ impl Decision {
                 reason,
                 rule,
                 attribution,
+                validation,
                 ..
             } => Self::Deny {
                 reason,
                 rule,
                 attribution,
                 resource,
+                validation,
             },
         }
     }
@@ -211,6 +322,17 @@ impl Decision {
             rule: RuleId::default_deny(),
             attribution: Vec::new(),
             resource: String::new(),
+            validation: None,
+        }
+    }
+
+    pub(crate) fn invalid_arguments(validation: ArgumentValidation) -> Self {
+        Self::Deny {
+            reason: DenyReason::InvalidArguments,
+            rule: RuleId::default_deny(),
+            attribution: Vec::new(),
+            resource: String::new(),
+            validation: Some(Box::new(validation)),
         }
     }
 
@@ -220,6 +342,7 @@ impl Decision {
             rule: RuleId::default_deny(),
             attribution: Vec::new(),
             resource: String::new(),
+            validation: None,
         }
     }
 
@@ -229,6 +352,7 @@ impl Decision {
             rule: RuleId::policy_pending(),
             attribution: Vec::new(),
             resource: String::new(),
+            validation: None,
         }
     }
 }
@@ -243,6 +367,7 @@ mod tests {
             rule: RuleId::default_deny(),
             attribution: Vec::new(),
             resource: String::new(),
+            validation: None,
         }
     }
 
@@ -268,11 +393,20 @@ mod tests {
                 "a denial with no request id still denies"
             );
         }
-        for held in [Decision::policy_pending(), Decision::internal_fault()] {
+        for held in [
+            Decision::policy_pending(),
+            Decision::internal_fault(),
+            Decision::invalid_arguments(ArgumentValidation::new(
+                "query",
+                "type_mismatch",
+                Some("string"),
+                Some("integer"),
+            )),
+        ] {
             assert_eq!(
                 held.clone().unenforced_when(true, true),
                 held,
-                "a pending policy or a fault still denies"
+                "a pending policy, a fault, or invalid arguments still deny"
             );
         }
     }

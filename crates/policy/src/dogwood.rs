@@ -494,7 +494,7 @@ impl DogwoodEngine {
         request_schema: &RequestSchema,
         request: ActionRequest<'_>,
         identity: &ActionIdentity,
-    ) -> Result<Option<serde_json::Value>, PolicyError> {
+    ) -> Result<Option<serde_json::Value>, crate::mcp_input::ConformFailure> {
         let ActionRequest::Request(Request::McpCall {
             arguments: Some(arguments),
             ..
@@ -699,7 +699,15 @@ impl DogwoodEngine {
         let conformed_arguments =
             match Self::conformed_arguments(request_schema, request, &identity) {
                 Ok(arguments) => arguments,
-                Err(error) => {
+                Err(crate::mcp_input::ConformFailure::Invalid(detail)) => {
+                    diagnostics::diag!(
+                        P0202,
+                        "MCP tool arguments failed schema validation ({}); denying",
+                        detail.category()
+                    );
+                    return (Decision::invalid_arguments(detail), None, None);
+                }
+                Err(crate::mcp_input::ConformFailure::Fault(error)) => {
                     diagnostics::diag!(P0202, "{error}; denying");
                     return (Decision::internal_fault(), None, None);
                 }
@@ -993,6 +1001,7 @@ impl DogwoodEngine {
                     rule: RuleId::default_deny(),
                     attribution,
                     resource: String::new(),
+                    validation: None,
                 }),
                 offset,
             ));
@@ -1022,6 +1031,7 @@ impl DogwoodEngine {
                         rule,
                         attribution,
                         resource: String::new(),
+                        validation: None,
                     }
                 }
             }),
@@ -3591,6 +3601,7 @@ when temporal {
                     rule,
                     attribution,
                     resource: String::new(),
+                    validation: None,
                 }
             };
             assert_eq!(
@@ -3686,6 +3697,7 @@ when temporal {
                     rule: RuleId::default_deny(),
                     attribution: Vec::new(),
                     resource: String::new(),
+                    validation: None,
                 },
                 "open mode {mode} must retain the consumed budget after clock rollback"
             );
@@ -3767,6 +3779,7 @@ when temporal {
             rule: RuleId::default_deny(),
             attribution: Vec::new(),
             resource: String::new(),
+            validation: None,
         };
         let request_id = permitted_http_request(&engine);
 
@@ -4095,6 +4108,7 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
                 rule: RuleId::default_deny(),
                 attribution: Vec::new(),
                 resource: String::new(),
+                validation: None,
             },
             "the outcome kept at shutdown counts after a restart with no request in between"
         );

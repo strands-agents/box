@@ -1746,7 +1746,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
         assert!(matches!(
             refine_with_schema(&authority, &first, &second_arguments),
             Decision::Deny {
-                reason: DenyReason::InternalFault,
+                reason: DenyReason::InvalidArguments,
                 ..
             }
         ));

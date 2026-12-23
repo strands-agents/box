@@ -173,7 +173,7 @@ there and reads it as midnight in its own zone acts on a different instant. Box 
 duration such as `PT1H30M` or `P2W`, with a day as 24 hours, but not one with years or months,
 whose length varies. Both drop digits past the millisecond, so `2024-01-01T00:00:00.0001Z` reads
 as `datetime("2024-01-01")`: compare with `<` or `>=` at a boundary. A value that is not one is
-refused with `internal_fault`. If the argument's union also allows a plain string, the value fills
+refused with `invalid_arguments`. If the argument's union also allows a plain string, the value fills
 that member instead, so a rule that must also hold for such values has to guard that member too.
 Per-tool history holds the same Cedar value, for an argument and for a field of the tool's
 `structuredContent`.
@@ -183,7 +183,10 @@ An object argument exposes its declared properties to policy. If its schema allo
 from policy input and per-tool history. For a free-form object with no declared properties, a rule
 can check that the argument is present with `has`, but cannot inspect its contents. Box refuses extra
 fields when the object declares `additionalProperties: false`. Required fields and the types of
-declared fields remain checked. Box reports `internal_fault` when arguments fail these checks.
+declared fields remain checked. Box reports `invalid_arguments` when arguments fail these checks,
+with a JSON-RPC `error.data` object whose `kind` is `mcp_argument_validation`. That object names the
+declared field path, the failure category, and the expected and actual JSON types. It does not
+include argument values or undeclared property names.
 These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
 Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
 `oneOf` without a `type` field. Put the restriction on the object schema itself.
@@ -369,6 +372,7 @@ that `forbid` and the per-tool action. The agent gets each refusal as an MCP err
 | A refusal that says `[default-deny]` | No `mcp:call` permit names the server. |
 | A refusal that says `[default-deny]`, and the startup warning `a per-tool rule never loaded` printed | Box cannot enforce a per-tool rule and refuses the calls it can identify. See [When a rule cannot load](#when-a-rule-cannot-load) for causes and fixes. |
 | A refusal that names an `@id` | That `forbid` matched, on `mcp:call` or on the per-tool action. |
+| A refusal whose JSON-RPC `error.data.kind` is `mcp_argument_validation` | The call's arguments failed the tool's generated schema. Read `path`, `category`, `expected`, and `actual`. The refusal does not include the argument values. |
 
 <details>
 <summary>Resource address errors</summary>

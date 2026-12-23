@@ -35,7 +35,8 @@ pub(crate) use error::PROXY_FAILURE_VALUE;
 pub use error::{PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};
 pub use mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
-    mcp_denial_response, refuse_duplicate_mcp_keys,
+    mcp_denial_data, mcp_denial_response, mcp_denial_response_with_data, mcp_permission_denied,
+    refuse_duplicate_mcp_keys,
 };
 pub use seams::{Emitter, StubEmitter};
 

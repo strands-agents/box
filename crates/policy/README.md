@@ -18,7 +18,7 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+A standalone build of this package exports **67 names with `--all-features`, and 60 by default.**
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
 
@@ -32,6 +32,7 @@ which add seven names.
 | `RequestId` | Opaque identifier returned for a recorded request and carried into its outcome. |
 | `ApprovedPath`, `PathResolver`, `PathRefusal` | The resolved path a `Request::Fs` demands, the only public minter of one, and why a mint fails. |
 | `Decision`, `DenyReason`, `RuleId` | Authorization verdict and determining rule. |
+| `ArgumentValidation`, `MCP_ARGUMENT_VALIDATION` | Safe, bounded detail for an MCP argument-schema refusal, and its stable error kind. |
 | `Outcome`, `Delivery`, `FsResult` | One completed effect, submitted as history. |
 | `PendingToolResponse`, `McpReply` | The per-tool `::response` an allowed `tools/call` owes, from `refine_tool_call` to `record_tool_response` (or `record_tool_reply`, which reads the reply frame and its `structuredContent`), and how the call ended. `McpReply::as_str` spells the end as `output.reply` does. |
 | `EffectivePolicy`, `ENGINE_ID` | Active engine and source identity. |

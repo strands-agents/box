@@ -97,6 +97,7 @@ pub(crate) struct EffectiveDecision {
     verdict: EffectiveVerdict,
     reason: Option<String>,
     cause: DecisionCause,
+    validation: Option<policy::ArgumentValidation>,
     attribution: Vec<PolicyAttribution>,
     subject: Option<telemetry::Subject>,
     /// Whether Box applied the verdict; `false` for a denial log-only mode let through.
@@ -195,6 +196,7 @@ impl EffectiveDecision {
                 verdict: EffectiveVerdict::Deny,
                 reason: Some(deny_reason(reason).to_string()),
                 cause: decision_cause(reason),
+                validation: None,
                 attribution: decision.attribution().to_vec(),
                 enforced: false,
                 would_deny: would_deny_ids([decision]),
@@ -208,6 +210,7 @@ impl EffectiveDecision {
                 verdict: EffectiveVerdict::Permit,
                 reason: None,
                 cause: DecisionCause::Permitted,
+                validation: None,
                 attribution: decision.attribution().to_vec(),
                 enforced: true,
                 would_deny: Vec::new(),
@@ -221,6 +224,7 @@ impl EffectiveDecision {
                 verdict: EffectiveVerdict::Deny,
                 reason: Some(deny_reason(reason).to_string()),
                 cause: decision_cause(reason),
+                validation: decision.argument_validation().cloned(),
                 attribution: decision.attribution().to_vec(),
                 enforced: true,
                 would_deny: Vec::new(),
@@ -243,6 +247,7 @@ impl EffectiveDecision {
             verdict: EffectiveVerdict::Permit,
             reason: None,
             cause: DecisionCause::Enforcement,
+            validation: None,
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
@@ -265,6 +270,7 @@ impl EffectiveDecision {
             verdict: EffectiveVerdict::Deny,
             reason: Some(reason.into()),
             cause: DecisionCause::Enforcement,
+            validation: None,
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
@@ -352,10 +358,16 @@ impl EffectiveDecision {
             verdict: EffectiveVerdict::Permit,
             reason: None,
             cause: DecisionCause::Enforcement,
+            validation: None,
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
         }
+    }
+
+    /// Safe MCP argument-schema detail, when this denial is that refusal.
+    pub(crate) fn argument_validation(&self) -> Option<&policy::ArgumentValidation> {
+        self.validation.as_ref()
     }
 
     fn into_record(self) -> DecisionRecord {
@@ -386,13 +398,23 @@ impl EffectiveDecision {
         } else {
             record.with_would_deny(self.would_deny)
         };
-        record
+        let record = record
             .correlated(self.correlation)
             .caused_by(self.cause)
             .determined_by(self.attribution.iter().map(|entry| {
                 telemetry::DeterminingPolicy::new(&policy_identifier(entry))
                     .described(entry.description.as_deref())
-            }))
+            }));
+        match self.validation {
+            Some(validation) => record.with_validation(telemetry::ArgumentValidationRecord::new(
+                validation.kind(),
+                validation.path(),
+                validation.category(),
+                validation.expected(),
+                validation.actual(),
+            )),
+            None => record,
+        }
     }
 
     #[cfg(test)]
@@ -1296,6 +1318,7 @@ fn decision_cause(reason: &DenyReason) -> DecisionCause {
         DenyReason::Forbidden => DecisionCause::Forbidden,
         DenyReason::NoMatch => DecisionCause::NoMatch,
         DenyReason::PolicyPending => DecisionCause::PolicyPending,
+        DenyReason::InvalidArguments => DecisionCause::InvalidArguments,
         DenyReason::InternalFault => DecisionCause::InternalFault,
     }
 }
@@ -1306,6 +1329,9 @@ fn deny_reason(reason: &DenyReason) -> &'static str {
         DenyReason::Forbidden => "a forbid rule matched",
         DenyReason::NoMatch => "no permit matched",
         DenyReason::PolicyPending => "the complete policy bundle is not installed",
+        DenyReason::InvalidArguments => {
+            "the arguments did not match the tool schema, so the call was refused"
+        }
         DenyReason::InternalFault => "the request could not be evaluated, so it was refused",
     }
 }
@@ -1726,6 +1752,7 @@ mod tests {
             (DenyReason::Forbidden, "forbidden"),
             (DenyReason::NoMatch, "no_match"),
             (DenyReason::InternalFault, "internal_fault"),
+            (DenyReason::InvalidArguments, "invalid_arguments"),
             (DenyReason::PolicyPending, "policy_pending"),
         ] {
             let raw = Decision::Deny {
@@ -1733,6 +1760,7 @@ mod tests {
                 reason: reason.clone(),
                 attribution: Vec::new(),
                 resource: "resource".to_string(),
+                validation: None,
             };
             let effective = EffectiveDecision::from_policy("action", "resource", &raw);
             assert_eq!(

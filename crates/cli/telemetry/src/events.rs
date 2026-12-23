@@ -494,6 +494,7 @@ mod tests {
                 "forbidden",
                 "no_match",
                 "policy_pending",
+                "invalid_arguments",
                 "internal_fault",
                 "enforcement",
                 "unknown",
@@ -521,7 +522,7 @@ mod tests {
         assert_eq!(polling["event"], "polling/1");
         assert_eq!(polling["data"]["interval_duration_ms"], 60_000);
         let decisions = polling["data"]["decisions"].as_array().unwrap();
-        assert_eq!(decisions.len(), 84);
+        assert_eq!(decisions.len(), 96);
         assert!(decisions.iter().all(|row| row["count"] == 1));
         for key in ["v", "installation_id", "run_id", "context"] {
             assert_eq!(polling[key], run[key], "{key}");
