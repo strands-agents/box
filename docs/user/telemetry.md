@@ -143,8 +143,8 @@ request. A literal key is refused, and so is a `file://` reference. An `op://` r
 unless a table declares `op`.
 
 A target whose credential uses `basic_auth` placement, such as `langfuse`, gets the same `B0602`
-warning as an egress route when its secret key is shorter than 16 characters. The target still
-receives its data. See [placement](egress.md#placement).
+warning as an egress route for a short secret key. The target still receives its data. See
+[placement](egress.md#placement).
 
 A credential needs an `https://` destination, unless the destination is loopback.
 

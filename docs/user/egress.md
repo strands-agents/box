@@ -94,8 +94,8 @@ replaces a short or common password wherever it appears in a response. On any ot
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
 Box warns at open when a `basic_auth` password, the user name when the password is empty, or the
-whole credential when it has no `:`, is shorter than 16 characters. It counts characters, not
-bytes, and checks nothing else about the value. The route still opens. The line names the
+whole credential when it has no `:` or is `:` alone, is shorter than 16 characters. It counts
+characters, not bytes, and checks nothing else about the value. The route still opens. The line names the
 destination, so a route with two destinations prints two lines. Each line prints once in a
 process, so an application that opens the same route again does not see it twice:
 

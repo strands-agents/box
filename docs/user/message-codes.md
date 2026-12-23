@@ -207,7 +207,7 @@ is what you intended.
 
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
-| `B0602` | warning | A credential capability reported a condition that does not stop the run. | Read the condition in the text. For a bare `aws://` route, name a profile as `aws://PROFILE`. For a wildcard signed route, name each host. For a short `basic_auth` password, use a random one of at least 16 characters; see [placement](egress.md#placement). See [credential sources](egress.md#credential-sources). |
+| `B0602` | warning | A credential capability reported a condition that does not stop the run. | Read the condition in the text. For a bare `aws://` route, name a profile as `aws://PROFILE`. For a wildcard signed route, name each host. For a short `basic_auth` password, use a longer random one; see [placement](egress.md#placement). See [credential sources](egress.md#credential-sources). |
 
 <a id="b07"></a>
 
