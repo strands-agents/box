@@ -2476,7 +2476,10 @@ fn other_real_path(path: &Path) -> PathBuf {
 #[test]
 fn a_file_below_a_link_in_the_root_keeps_its_long_real_path() {
     let servers = Path::new("/Network/Servers");
-    let real = std::fs::canonicalize(servers).expect("macOS has the folder");
+    let Ok(real) = std::fs::canonicalize(servers) else {
+        eprintln!("skipping: this Mac has no {}", servers.display());
+        return;
+    };
     assert_eq!(real, Path::new("/System/Volumes/Data/Network/Servers"));
     assert_eq!(crate::host::canonical(servers), Some(real));
 }
