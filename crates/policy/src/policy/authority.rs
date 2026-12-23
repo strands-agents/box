@@ -507,6 +507,10 @@ impl Authority {
             .live
             .lock()
             .map_err(|_| std::io::Error::other("policy authority lock poisoned"))?;
+        // `decide` repeats the check, and records there what a trial lets through
+        if self.lets_denials_through(&live) {
+            return Ok(());
+        }
         live.engine
             .request_schema()
             .http_paths
@@ -568,7 +572,7 @@ impl Authority {
                 }
                 // A reload may have replaced the policy since the pre-credential check. Repeat only
                 // the read-only path check under this same lock as the single durable authorization.
-                if let ActionRequest::Request(Request::Http {
+                let ambiguous = if let ActionRequest::Request(Request::Http {
                     host,
                     port,
                     method,
@@ -578,8 +582,8 @@ impl Authority {
                     websocket,
                 }) = request
                     && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
-                    && live
-                        .engine
+                {
+                    live.engine
                         .request_schema()
                         .http_paths
                         .check(
@@ -594,13 +598,19 @@ impl Authority {
                             },
                         )
                         .is_err()
-                {
+                } else {
+                    false
+                };
+                let log_only = self.lets_denials_through(&live);
+                if ambiguous && !log_only {
                     return (Decision::no_match(), None);
                 }
-                let (decision, request_id) = live.engine.decide(governed, principal, request);
+                let (mut decision, request_id) = live.engine.decide(governed, principal, request);
+                if ambiguous && decision.is_allow() {
+                    decision = Decision::no_match();
+                }
                 (
-                    decision
-                        .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
+                    decision.unenforced_when(log_only, request_id.is_some()),
                     request_id,
                 )
             }

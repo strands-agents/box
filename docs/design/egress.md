@@ -189,7 +189,9 @@ or `;`, the gateway checks whether credential selection, access to this destinat
 history rule that reads the recorded path depends on the path. It returns HTTP 403 before credential
 edits if any of them requires a single interpretation. The policy check does not record a request.
 At admission, Box checks the installed policy again in case it changed during preparation,
-then records the usual decision. Host-wide access can preserve these forms.
+then records the usual decision. Host-wide access can preserve these forms. In log-only mode, only
+credential selection refuses such a path: Box lets the request through where policy depends on the
+path, and records the denial that an enforced policy makes.
 
 The forwarded request retains its query, including an explicitly empty `?`. This applies to plain
 HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `/report` remains

@@ -362,15 +362,17 @@ path prefix.
 A permit can't name one of these forms. With `context.input.path like "/projects/a%2Fb/*"` as the
 only permit, Box refuses `/projects/a%2Fb/issues`. npm needs such names: it asks the registry for
 `@types/node` as `/@types%2fnode`, so with a path rule on `registry.npmjs.org`, Box refuses each
-package that has a scope. For a server that needs such names, permit the host and the method instead.
+package that has a scope. Amazon Bedrock needs them for a model that you name by an ARN with a slash.
+For a server that needs such names, permit the host and the method instead.
 
 Write a forbid on the path and its children, as the example does. A pattern on the end of the path,
 such as `context.input.path like "*/drafts"`, permits `/catalog/drafts/` and
 `/catalog/drafts/export`.
 
 Box compares names exactly, letter case included. A server can be less strict, and serve
-`/catalog/drafts` for `/catalog/Drafts` or `/catalog/drafts.json`. So permit the paths that the
-workload needs, rather than forbid the ones it doesn't.
+`/catalog/drafts` for `/catalog/Drafts`, for `/catalog/drafts.json`, or for a name with a character
+that only looks like a slash. So permit the paths that the workload needs, rather than forbid the
+ones it doesn't.
 
 ### Bind a credential to one host and one method
 
@@ -492,7 +494,7 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - a rule that fails to evaluate (`internal_fault`);
 - an MCP tool whose rule can never validate;
 - an [HTTP path that servers split in more than one way](#forbid-one-url-path-on-a-host), where a
-  rule reads the path;
+  credential route names a path or a backend adds a path prefix;
 - the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later
