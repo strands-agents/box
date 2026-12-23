@@ -20,6 +20,12 @@ Ask Core for its lists and policy checks; copying them creates a second contract
 - Pack behavior tests belong in `strands-box-cli-pack-tests`. Some still use private CLI fixtures,
   so also run the corresponding `strands-box-cli --lib <pack>` tests when changing a shipped pack.
   Profile-language tests stay with the profile crate.
+- Test a primitive, not a pack's values. A test earns its place when it fails for a change in Rust
+  code: resolution, an install layout, an import, a refusal, a skip reason, a merge rule. Use a
+  made-up pack where one will do. Leave out a test that only repeats a value, path, variable, or
+  host from a shipped `pack.toml`: the pack is the record of that value, and the test would change
+  with every edit to it. Keep a test of what a shipped pack must keep out of the box, such as a
+  sign-in file, a variable from the host, or a write to the project.
 - For a prompt or terminal change, follow [interactive testing](../../docs/dev/interactive-testing.md)
   and drive a pseudo-terminal. Captured stdout does not prove the interactive behavior works.
   [Manual testing](../../docs/dev/manual-testing.md) covers trying a PR build.

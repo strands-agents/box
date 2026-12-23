@@ -320,8 +320,8 @@ placeholder.
 Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. All four texts hold the same `## Your shell` section and the same sentences about when a change
 takes effect. The shell section tells the agent that its shell runs under a policy and is not a full
 bash, and to try a simpler, portable form when a result is unexpected or empty. It names no command
-and no task, and it leaves the refusal advice to "When the box refuses". The pack tests fail when one
-text differs. Shorten or remove the shell section when the Shell gaps that it covers are fixed.
+and no task, and it leaves the refusal advice to "When the box refuses". Shorten or remove the shell
+section when the Shell gaps that it covers are fixed.
 
 **Rejected.** A `[[storage.files]]` copy into `config/rules`, `config/CLAUDE.md`, or Codex's
 `AGENTS.md`: a copy is made once and then belongs to the box
