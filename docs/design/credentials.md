@@ -160,18 +160,12 @@ concurrent requests wait for one shared refresh. A failed refresh keeps serving 
 it expires, and only then refuses the request. Box waits longer after each failed refresh, from 1
 to 10 seconds, so a failing daemon is not called on every request. Each response is
 scrubbed with the token its request carried, even after another request has refreshed it, and with
-each token Box replaced or let expire, until both the monotonic and the wall clock pass 30 seconds
-after that token's expiry, because the issuer can still accept it. Box drops none of them before
-that, and warns once for a credential, with `B0602`, when it keeps more than four. A response that
-is still arriving when Box reads a new token is scrubbed for the new one from its next chunk, and
-its headers are masked for every token Box keeps when they arrive. At
-that read it also stops scanning for each token that is past its 30 seconds, except the first form
-it looked for when the response began, so a response that stays open scans for the tokens Box still
-keeps and not for every token it ever held. A token the daemon issues a second time is kept until
-the later of its two expiries plus 30 seconds. Each token scanned for holds back the end of a streamed response, by the
-token's length less one byte, or up to five times its length on a `query_param` route, until more
-bytes arrive or the response ends. A response to a request that
-carried no placeholder for an optional token route is scrubbed for the same tokens. Two
+each token Box replaced or let expire, for 30 seconds past that token's expiry, because the issuer
+can still accept it. [Credential sources](../user/egress.md#credential-sources) on the user page
+states how long each token is replaced, which responses that covers, and how much of a streamed
+response is held back. Every placement but `basic_auth` finds all of a route's tokens in one scan
+of the original bytes, so the held tail is as long as the longest form and a token that starts
+with another is replaced whole; `basic_auth` keeps one pass for each form of each token. Two
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 

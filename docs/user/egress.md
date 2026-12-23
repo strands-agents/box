@@ -348,16 +348,26 @@ route has an expiry, each replacement must include a valid future expiry.
 The gateway replaces the token with `[REDACTED]` in a response from the route's destinations. It
 also replaces each earlier token of the route, until 30 seconds past the expiry the daemon gave for
 that token on both clocks. This includes a response to a request that carried no placeholder on a
-route with `secret.required = false`, and a response that was still arriving when Box read a new
-token. For each token it looks for, the gateway keeps back the end of a streamed response until
-more bytes arrive or the response ends: the token's length less one byte, or up to five times its
-length with `query_param`. A long event stream is delayed by that much for each token. Box keeps
-every earlier token for its 30 seconds, with no upper limit on their number, and warns once with
-`B0602` when it keeps more than four for one credential, which takes tokens that live for seconds.
-Each kept token adds one search and one kept-back end to every response of the route. A response
-looks for the first token it started with until the response ends, also after that token's 30
-seconds, so text equal to that token stays replaced in it. A response that is open when a token
-passes its 30 seconds stops looking for it when Box next reads a token.
+route with `secret.required = false`. It also includes a response that was still arriving when Box
+read a new token, even if Box had no token to look for when that response began: the gateway looks
+for the new token in the bytes it still keeps back and in every later one.
+
+The gateway keeps back the end of a streamed response until more bytes arrive or the response ends.
+It keeps back the length of the longest token it looks for, less one byte, or up to five times that
+length with `query_param`. The number of tokens doesn't change that. With `basic_auth`, the gateway
+looks for the pair, its base64 text, and the password one after another, and keeps back the length
+of each of them, less one byte, for every token. A long event stream is delayed by that much.
+
+Box keeps every earlier token for its 30 seconds, with no upper limit on their number, and warns
+once with `B0602` when it keeps more than four for one credential, which takes tokens that live for
+seconds. Each kept token adds one search to every response of the route. A token the daemon gives
+a second time is replaced until 30 seconds past the later of its two expiries. Box keeps earlier
+tokens in memory only: a new `box run` looks for the token it reads at startup and the ones it
+reads after that, and not for a token an earlier run held.
+
+A response looks for the token its request carried until the response ends, also after that
+token's 30 seconds. A response that is open when another token passes its 30 seconds stops looking
+for that token when Box next reads one.
 
 The gateway does not look for an earlier token after its 30 seconds. A server whose clock is more
 than 30 seconds behind the daemon's, or one that accepts a token past the expiry the daemon gave,
