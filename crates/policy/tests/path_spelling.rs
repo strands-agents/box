@@ -1,4 +1,4 @@
-//! A rule's path, host, and resource uri literals are judged at load against the spelling a decision
+//! A rule's path, host, request path, and resource uri literals are judged at load against the spelling a decision
 //! reads.
 
 use std::path::PathBuf;
@@ -446,6 +446,127 @@ fn a_filesystem_path_rule_stays_off_an_http_request_with_the_same_path() {
         "the filesystem rule leaves the request to the permit"
     );
     assert!(requests(&engine, "/v1/notes"));
+}
+
+/// A rule on a request path refuses an escape of each character that a path also holds as it is,
+/// RFC 3986 `pchar` without `;`, and loads each other escape.
+#[test]
+fn a_request_path_rule_refuses_an_escape_only_of_a_character_a_path_holds_as_it_is() {
+    let home = Home::new();
+    let plain = "-._~!$&'()*+,=:@";
+    let open = |name: &str, paths: &[String]| {
+        home.open(
+            name,
+            &format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ {paths:?}.contains(context.input.path) }};"#
+            ),
+        )
+    };
+    for character in plain.chars().chain("aZ7".chars()) {
+        let octet = u32::from(character);
+        let reason = refusal(open("refused", &[format!("/a%{octet:02X}b")]));
+        let write = format!("write \"/a{character}b\"");
+        assert!(reason.contains(&write), "{reason}");
+    }
+    let others: Vec<String> = (0..=u8::MAX)
+        .filter(|octet| !octet.is_ascii_alphanumeric() && !plain.as_bytes().contains(octet))
+        .flat_map(|octet| [format!("/a%{octet:02X}b"), format!("/a%{octet:02x}b")])
+        .collect();
+    let engine = open("loads", &others).expect("each other escape loads");
+    assert!(engine.warnings().is_empty());
+}
+
+/// Each shape that compares a request path, in a condition and in a history clause, names the
+/// spelling to write.
+#[test]
+fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_write() {
+    let home = Home::new();
+    let history = |clause: &str| format!("when temporal {{ formerly within 1h ( {clause} ) }}");
+    for (index, (action, clause, write)) in [
+        (
+            "http:request",
+            r#"when { context.input.path == "/%40team/v1%3a0/a%2Fb%20c" }"#.to_string(),
+            r#""/@team/v1:0/a%2Fb%20c""#,
+        ),
+        (
+            "http:request",
+            r#"when { context.input.path like "*/%40team/*/%2A\*%C3%A9" }"#.to_string(),
+            r#""*/@team/*/\*\*%C3%A9""#,
+        ),
+        (
+            "websocket:connect",
+            r#"unless { ["/live", "/%40live"].contains(context.input.path) }"#.to_string(),
+            r#""/@live""#,
+        ),
+        (
+            "net:connect",
+            history(r#"Box::Action::"http:request"::response{ input.path: "/%40team" }"#),
+            r#""/@team""#,
+        ),
+        (
+            "net:connect",
+            history(
+                r#"exists (path: String). (
+                    Box::Action::"websocket:connect"::request{ input.path: path }
+                    && path == "/%40team"
+                )"#,
+            ),
+            r#""/@team""#,
+        ),
+        (
+            "http:request",
+            history(
+                r#"Box::Action::"net:connect"::request{ input.host: context.input.host }
+                && context.input.path == "/%40team""#,
+            ),
+            r#""/@team""#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = |clause: &str| {
+            format!(
+                r#"@id("team") forbid(principal, action == Box::Action::"{action}", resource)
+                {clause};"#
+            )
+        };
+        let reason = refusal(home.open(&format!("escaped-{index}"), &rule(&clause)));
+        assert!(reason.contains(r#"rule @id("team")"#), "{clause}: {reason}");
+        assert!(
+            reason.contains(&format!("write {write}")),
+            "{clause}: {reason}"
+        );
+
+        let plain = clause
+            .replace("%40", "@")
+            .replace("%3a", ":")
+            .replace("%2A", r"\*");
+        home.open(&format!("plain-{index}"), &rule(&plain))
+            .unwrap_or_else(|error| panic!("{plain} must load: {error}"));
+    }
+}
+
+/// Another action's `path` names a file or a tool argument, where `%40` is three characters.
+#[test]
+fn an_escaped_character_in_a_path_that_is_no_request_path_loads() {
+    let home = Home::new();
+    for (index, rule) in [
+        r#"forbid(principal, action == Box::Action::"fs:read", resource)
+        when { context.input.path == "/srv/%40team" };"#,
+        r#"forbid(principal, action == Box::Action::"fs:read", resource)
+        when temporal { formerly within 1h (
+            Box::Action::"fs:read"::response{ input.path: "/srv/%40team" }
+            && context.input.path == "/srv/%40team"
+        ) };"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        home.open(&format!("file-{index}"), rule)
+            .unwrap_or_else(|error| panic!("{rule} must load: {error}"));
+    }
 }
 
 #[test]

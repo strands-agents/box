@@ -230,6 +230,9 @@ decides that. A policy that permits every host under `amazonaws.com` lets the wo
 a host someone else created, with or without a credential.
 
 A path prefix matches by whole segment: `api.example.com/v1` covers `/v1/chat` and not `/v10/chat`.
+It matches a character such as `@` or `:` in the request as itself or as its percent-escape:
+`api.example.com/@team` covers `/%40team/chat`. The server receives the spelling that the workload
+sent.
 When a route names a path, Box refuses a request to that host and port whose path servers split in
 more than one way, such as `/v1//chat` or `/v1%2Fchat`. A route that names only the host covers those
 paths. [Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) lists the forms.
@@ -591,6 +594,7 @@ itself was not measured.
 | A destination host or a `backends.url` host ends in a number, such as `10.5` | Write an IPv4 address as four decimal numbers with no leading zero, such as `10.0.0.5`. |
 | A destination host or a `backends.url` host is longer than DNS allows | Write a host whose labels hold at most 63 bytes, and whose name holds at most 253. |
 | A `backends.url` host is a host that another entry re-routes, or a remote MCP server's host | Point the backend at a host that no other entry re-routes and that serves no declared MCP server. |
+| A destination path holds the percent-escape of a character that a URL path can hold as itself, such as `%40` for `@` | Write the character, as in `api.example.com/@team`. The refusal gives the destination to write. |
 | Two routes, or two entries in one route, match the same destination | Narrow one of them, for example by path or port. |
 | A route names an http MCP server's host | Put the credential on the `[mcp.<name>]` table. |
 | An entry declares more than one backend | Keep one backend. Routing across several is not yet available. |

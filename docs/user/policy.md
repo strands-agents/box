@@ -345,6 +345,13 @@ when {
 Box normalizes the path before checking the rules. `context.input.path` excludes the query string.
 For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`.
 
+A workload can send a character such as `@` or `:` as itself or as its percent-escape, `%40` or
+`%3A`, and most servers read both as one name. Write the character in the rule, and the rule covers
+both: a forbid on `/@internal` also refuses `/%40internal`. This holds for letters, digits, and
+`-._~!$&'()*+,=:@`, and Box [refuses a rule](#a-literal-that-nothing-can-match) that holds the escape
+of one of them. A character that a URL must escape keeps its escape in the rule, as in `/my%20files`
+and `/Z%C3%BCrich`. The server receives the `@` or the `%40` that the workload sent.
+
 Servers split some paths in more than one way. A server can treat a repeated slash (`//`), an
 encoded slash (`%2F`), or an encoded backslash (`%5C`) as a directory separator, and it can drop a
 `;` with the text after it. Box refuses a request with one of these forms, before attaching a
@@ -887,6 +894,24 @@ spelling. A `forbid` on a `file:` resource needs the pattern form in
 [the MCP design page](../design/mcp.md#policy-levels), `like "file://*/data/secret.txt"`, to cover a
 server that ignores the host.
 
+The path of an `http:request` or a `websocket:connect` reaches policy with a character such as `@`
+or `:` in place of its percent-escape.
+[Forbid one URL path on a host](#forbid-one-url-path-on-a-host) lists the characters:
+
+```text
+@id("no_internal")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.path like "/%40internal/*" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_internal") compares context.input.path with the pattern "/%40internal/*", and a request path is reported in its canonical spelling; write "/@internal/*"
+```
+
+The check also covers a request path that a `when temporal` clause compares. It judges nothing else
+in a request path: a literal with a query, a raw space, or a lowercase escape such as `%c3` loads
+and never matches.
+
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
 own `has` guard, so a rule that covers both families gives each one its own clause:
@@ -994,10 +1019,10 @@ that pattern misses the mapped addresses it looks aimed at. But `::ffff:a9fe:a9f
 address it does match, so the load cannot prove it inert. Check an `ip6` pattern against the table
 above.
 
-A `when temporal` clause is not judged either. History keeps the spelling each event was recorded
-with, so a temporal clause can still need an older one. Earlier shell events can carry an absolute
-`cwd` below the operator's home. A predicate on `~/project` does not match those events, and Box does
-not translate their stored values.
+Apart from a request path, a `when temporal` clause is not judged either. History keeps the spelling
+each event was recorded with, so a temporal clause can still need an older one. Earlier shell events
+can carry an absolute `cwd` below the operator's home. A predicate on `~/project` does not match
+those events, and Box does not translate their stored values.
 
 An absolute `cwd` predicate below the operator home can match older events but misses new
 `shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
@@ -1009,6 +1034,10 @@ Plan how to preserve active budgets before upgrading a box with these predicates
 **A box can hold address events that this vocabulary cannot read.** An event recorded by an earlier
 build carries one address field, and a predicate on `ip4` or `ip6` does not match it. There is no
 rewind, so a counting rule that spans such a build starts its count again.
+
+**A box can also hold request paths in an older spelling.** An event that an earlier build recorded
+with an escape, such as `/%40team`, does not match a predicate on `/@team`, so that request does not
+count.
 
 Two spellings load with a warning. The first compares `program` with a path. `program` holds the
 name the first word resolved to; a binary of the surrounding OS is a `shell:spawn`, and its resolved

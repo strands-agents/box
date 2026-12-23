@@ -1069,6 +1069,7 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
     refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
+    refuse_inert_request_paths(&parsed, &[])?;
     Ok(parsed
         .policies()
         .map(|policy| ExpandedPolicy {
@@ -1532,6 +1533,7 @@ pub(crate) fn check_against(
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
     refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
+    refuse_inert_request_paths(&parsed, positions)?;
     let canonical_policies = parsed
         .policies()
         .map(|policy| policy.expanded_source())
@@ -1971,6 +1973,136 @@ fn reply_literals(condition: &dogwood_language::temporal_ast::Condition, out: &m
             reply_terms(right, out);
         }
         ConditionKind::Tp { .. } | ConditionKind::Call(_) | ConditionKind::SigilRef { .. } => {}
+    }
+}
+
+/// Refuse a temporal clause that compares a request path with a literal no recorded path equals.
+fn refuse_inert_request_paths(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    for policy in parsed.policies() {
+        let own_path = decides_only_requests(&policy.scope());
+        let mut literals = Vec::new();
+        for condition in policy.temporal_conditions() {
+            request_path_literals(condition, own_path, &mut literals);
+        }
+        for literal in literals {
+            let compared = crate::spelling::compared_request_path(literal);
+            if compared == literal {
+                continue;
+            }
+            let index = authored_index(positions, policy.index());
+            let source = policy.expanded_source();
+            let id = annotated_id(&source);
+            let text = format!(
+                "{} (rule {}): a temporal clause compares `input.path` with {literal:?}, {}",
+                parsed_rule_name(&source, id.as_deref()),
+                index.saturating_add(1),
+                crate::spelling::request_path_advice(&compared)
+            );
+            return Err(Refused::new(
+                PolicyError::Spelling(text.clone()),
+                vec![Finding::new(text).with_rules(vec![RuleRef::new(index, id)])],
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a parsed head names actions and every one is a request that carries a URL path.
+fn decides_only_requests(scope: &dogwood_language::PolicyScope) -> bool {
+    let actions = match scope.action() {
+        dogwood_language::ActionConstraint::Any => return false,
+        dogwood_language::ActionConstraint::Eq(action) => std::slice::from_ref(action),
+        dogwood_language::ActionConstraint::In(actions) => actions.as_slice(),
+    };
+    actions.iter().all(|action| {
+        action.type_name().to_string() == FIXED_ACTION_NAMESPACE.join("::")
+            && is_request_action(action.id().unescaped())
+    })
+}
+
+/// Whether a fixed action's `input.path` is a URL path.
+fn is_request_action(action: &str) -> bool {
+    [false, true]
+        .map(crate::schema::http_action_id)
+        .contains(&action)
+}
+
+/// Collect every literal a temporal condition compares with a recorded request path, or with the
+/// rule's own path when `own_path` says that is a request path.
+fn request_path_literals<'a>(
+    condition: &'a dogwood_language::temporal_ast::Condition,
+    own_path: bool,
+    out: &mut Vec<&'a str>,
+) {
+    use dogwood_language::temporal_ast::{ConditionKind, Term};
+    let mut bound = Vec::new();
+    let mut compared = Vec::new();
+    visit_conditions(condition, &mut |kind| match kind {
+        ConditionKind::Predicate(predicate)
+            if predicate.namespace == FIXED_ACTION_NAMESPACE
+                && is_request_action(&predicate.action) =>
+        {
+            for argument in &predicate.args {
+                match &argument.value {
+                    Term::String(literal) if argument.name == "input.path" => out.push(literal),
+                    Term::Var(name) if argument.name == "input.path" => bound.push(name),
+                    _ => {}
+                }
+            }
+        }
+        ConditionKind::Comparison { left, right, .. } => {
+            compared.extend([(left, right), (right, left)]);
+        }
+        _ => {}
+    });
+    for (read, literal) in compared {
+        let reads_path = match read {
+            Term::Var(name) => bound.contains(&name),
+            Term::ContextField(field) => own_path && field == &["input", "path"],
+            _ => false,
+        };
+        if let (true, Term::String(literal)) = (reads_path, literal) {
+            out.push(literal);
+        }
+    }
+}
+
+/// Call `visit` on a temporal condition and on every condition inside it, in an aggregate too.
+fn visit_conditions<'a>(
+    condition: &'a dogwood_language::temporal_ast::Condition,
+    visit: &mut dyn FnMut(&'a dogwood_language::temporal_ast::ConditionKind),
+) {
+    use dogwood_language::temporal_ast::{AggExprKind, ConditionKind, Term};
+    visit(&condition.kind);
+    match &condition.kind {
+        ConditionKind::And { left, right }
+        | ConditionKind::Or { left, right }
+        | ConditionKind::Since { left, right, .. } => {
+            visit_conditions(left, visit);
+            visit_conditions(right, visit);
+        }
+        ConditionKind::Not { inner: body }
+        | ConditionKind::Formerly { body, .. }
+        | ConditionKind::Previous { body, .. }
+        | ConditionKind::Exists { body, .. }
+        | ConditionKind::Refine { base: body, .. } => visit_conditions(body, visit),
+        ConditionKind::Comparison { left, right, .. } => {
+            for term in [left, right] {
+                if let Term::Agg(aggregate) = term
+                    && let AggExprKind::Sum { body, .. } | AggExprKind::Count { body, .. } =
+                        &aggregate.kind
+                {
+                    visit_conditions(body, visit);
+                }
+            }
+        }
+        ConditionKind::Predicate(_)
+        | ConditionKind::Tp { .. }
+        | ConditionKind::Call(_)
+        | ConditionKind::SigilRef { .. } => {}
     }
 }
 

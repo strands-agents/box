@@ -1,11 +1,13 @@
-//! Load-time judgement of the path, program, host, address, and resource uri literals a rule compares.
+//! Load-time judgement of the path, program, host, address, request path, and resource uri literals a rule compares.
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
-use egress_gateway::{canonicalize_resource_uri, is_bindable_host, normalize_host};
+use egress_gateway::{
+    HttpPathContext, canonicalize_resource_uri, is_bindable_host, normalize_host,
+};
 use serde_json::Value;
 
 use crate::PolicyError;
@@ -291,14 +293,17 @@ pub(crate) fn judge_naming(
         }
         let excluded = unless.comparisons;
         for (attribute, comparison) in found.comparisons {
-            let Some(checks) = scope.checks(&attribute) else {
-                continue;
-            };
-            let finding = match comparison {
-                Comparison::Equals(literal) => judge_literal(&attribute, &literal, &homes, checks),
-                Comparison::Like(elements) => {
+            let finding = match (scope.checks(&attribute), comparison) {
+                (Some(checks), Comparison::Equals(literal)) => {
+                    judge_literal(&attribute, &literal, &homes, checks)
+                }
+                (Some(checks), Comparison::Like(elements)) => {
                     judge_pattern(&attribute, &elements, &homes, &pattern_homes, checks)
                 }
+                (None, comparison) if scope == Scope::Network && attribute == PATH => {
+                    judge_request_path(&comparison)
+                }
+                (None, _) => continue,
             };
             match finding {
                 Finding::Sound => {}
@@ -845,6 +850,65 @@ fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
         }
         _ => Finding::Sound,
     }
+}
+
+/// A request path literal or pattern, which is inert when it holds an escape that
+/// [`compared_request_path`] decodes.
+fn judge_request_path(comparison: &Comparison) -> Finding {
+    let (subject, written, compared) = match comparison {
+        Comparison::Equals(literal) => ("", literal.clone(), compared_request_path(literal)),
+        Comparison::Like(elements) => {
+            let compared: Vec<PatternElement> = elements
+                .iter()
+                .map(|element| match element {
+                    PatternElement::Literal(text) => {
+                        PatternElement::Literal(compared_request_path(text))
+                    }
+                    PatternElement::Wildcard => PatternElement::Wildcard,
+                })
+                .collect();
+            ("the pattern ", render(elements), render(&compared))
+        }
+    };
+    if compared == written {
+        return Finding::Sound;
+    }
+    Finding::Inert(format!(
+        "compares context.input.{PATH} with {subject}\"{written}\", {}",
+        request_path_advice(&compared)
+    ))
+}
+
+/// Why a request path literal other than its [`compared_request_path`] is refused, and what to write.
+pub(crate) fn request_path_advice(compared: &str) -> String {
+    format!("and a request path is reported in its canonical spelling; write \"{compared}\"")
+}
+
+/// `text` as a decision reads it in a request path: each escape decoded that the gateway reads as
+/// ambiguous while it reads the character itself as unambiguous.
+pub(crate) fn compared_request_path(text: &str) -> String {
+    let ambiguous = |path: String| HttpPathContext::ambiguous_spelling(&path).is_some();
+    let mut parts = text.split('%');
+    let mut compared = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let plain = part
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok().map(char::from))
+            .filter(|plain| {
+                ambiguous(format!("/%{}", &part[..2])) && !ambiguous(format!("/{plain}"))
+            });
+        match plain {
+            Some(plain) => {
+                compared.push(plain);
+                compared.push_str(&part[2..]);
+            }
+            None => {
+                compared.push('%');
+                compared.push_str(part);
+            }
+        }
+    }
+    compared
 }
 
 /// An address literal a pinned destination can equal under `attribute`, which it can only when
