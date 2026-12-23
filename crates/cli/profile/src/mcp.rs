@@ -3137,7 +3137,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
-                cloned: Vec::new(),
+                cloned: None,
             }
         }
 

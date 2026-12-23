@@ -801,6 +801,7 @@ impl Launcher {
             source,
         };
         let file = std::fs::canonicalize(argument).map_err(unreadable)?;
+        let file = canonical(&file).unwrap_or(file);
         let text = std::fs::read_to_string(&file).map_err(unreadable)?;
         observe(text.as_bytes());
         let profile = Profile::parse(&text, &file, crate::VERSION)?;

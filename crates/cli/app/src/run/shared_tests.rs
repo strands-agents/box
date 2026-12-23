@@ -390,21 +390,24 @@ fn a_profile_file_uses_no_link_that_leads_out_of_its_project() {
             );
         }
         write(&home.join("src/other/note"), "another project");
+        write(&api.join("note"), "note");
         link("../../other", &project.join("links/other"));
         link("own/note", &project.join("box/note"));
         link("../links/own", &project.join("box/shared"));
+        link("../packages/api", &project.join("links/api"));
         let file = project.join("box/profile.toml");
         let argument = file.display().to_string();
         let text = BY_FILE.replace("policies = [\"rules.dw\"]\n", "");
-        let run = |rows: &str| {
+        let run_in = |workspace: &Path, argument: &str, rows: &str| {
             write(
                 &file,
                 &text.replace("[agent]\n", &format!("{rows}[agent]\n")),
             );
             let launcher = host.launcher().no_ask(true);
-            let prepared = launcher.prepare(&argument, &api, None);
+            let prepared = launcher.prepare(argument, workspace, None);
             prepared.map(|_| ()).map_err(|error| error.to_string())
         };
+        let run = |rows: &str| run_in(&api, &argument, rows);
         for folder in [BESIDE.to_string(), format!("{PROJECT}/links")] {
             for rows in [
                 grant("read", &folder, "out"),
@@ -425,10 +428,26 @@ fn a_profile_file_uses_no_link_that_leads_out_of_its_project() {
             std::fs::remove_dir_all(storage).expect("forget");
         }
         run(&grant("read_file", BESIDE, "note")).expect("a link in the folder");
-        let shared = run(&grant("read", BESIDE, "shared"));
-        assert_eq!(shared.is_ok(), git, "a link in the repository");
-        let other = run(&grant("read", PROJECT, "links/other"));
-        assert_eq!(other.is_err(), git, "a link to another repository");
+        run(&grant("read", BESIDE, "shared")).expect_err("a link out of a submodule");
+        run(&grant("read", PROJECT, "links/other")).expect_err("a link to another project");
+        let inside = run(&grant("read_file", PROJECT, "links/api/note"));
+        assert_eq!(inside.is_ok(), git, "a link in the repository: {inside:?}");
+
+        let elsewhere = home.join("work/app");
+        std::fs::create_dir_all(&elsewhere).expect("another folder to run in");
+        let named = grant("read", "~/src/clone", "links/out");
+        run_in(&elsewhere, &argument, &named).expect_err("a run in another folder");
+        #[cfg(target_os = "macos")]
+        for alias in ["/.nofollow", "/System/Volumes/Data"] {
+            let real = home.canonicalize().expect("a home folder");
+            let below = format!("{alias}{}", real.display());
+            let argument = format!("{below}/src/clone/box/profile.toml");
+            run_in(&api, &argument, &named).expect_err("the file by another name");
+            let beside = grant("read", BESIDE, "own");
+            run_in(&api, &argument, &beside).expect("one record for the file");
+            let other = grant("read", &format!("{below}/src/clone"), "links/out");
+            run(&other).expect_err("the link by another name");
+        }
 
         // the operator wrote a profile that runs by its name
         profile(&host, "named", &grant("read", PROJECT, "links/out"));

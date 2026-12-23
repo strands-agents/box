@@ -48,8 +48,8 @@ pub struct Refusals {
     pub shipped: Option<PathBuf>,
     /// Each path that a secret source protects, which no copy or link reads.
     pub protected: Vec<Protected>,
-    /// The real folders whose links can have come with a profile file outside the box home.
-    pub cloned: Vec<PathBuf>,
+    /// The real folder whose links can have come with a profile file outside the box home.
+    pub cloned: Option<PathBuf>,
 }
 
 /// A path that a secret source lists in `reads` or `deny`, which Box Core keeps from every
@@ -132,23 +132,29 @@ impl Refusals {
         }
     }
 
-    /// How a link in a folder of [`Self::cloned`] leads `path` out of that folder, if one does.
+    /// How a link in [`Self::cloned`] leads `path` out of the innermost Git repository that holds the
+    /// link, or without one out of the link's own folder, if one does.
     pub(crate) fn leaves_clone(&self, path: &Path) -> Option<String> {
-        let real = resolved(path);
-        let links = links(path);
-        let left = self.cloned.iter().find(|folder| {
-            !within(&real, folder) && links.iter().any(|(holder, _)| within(holder, folder))
+        let cloned = self.cloned.as_ref()?;
+        let mut came = links(path).into_iter();
+        let left = came.find_map(|(holder, target)| {
+            let repository = holder
+                .ancestors()
+                .take_while(|folder| within(folder, cloned))
+                .find(|folder| folder.join(".git").exists());
+            let project = repository.unwrap_or(&holder).to_path_buf();
+            (within(&holder, cloned) && !within(&resolved(&target), &project)).then_some(project)
         })?;
         Some(format!(
             "{} leads out of {} through a link in it, and the text of the profile file does not show \
              where that link leads",
             self.shown(path),
-            tilde(&self.home, left)
+            tilde(&self.home, &left)
         ))
     }
 
-    /// How `path` is, holds, or lies in a refused root, as written or real, or leaves a folder
-    /// of [`Self::cloned`] through a link in it, if it does.
+    /// How `path` is, holds, or lies in a refused root, as written or real, or leaves a project
+    /// as [`Self::leaves_clone`] says, if it does.
     pub fn reach(&self, path: &Path) -> Option<String> {
         self.refusal(path, true)
     }
@@ -1067,7 +1073,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
-                cloned: Vec::new(),
+                cloned: None,
             }
         }
 

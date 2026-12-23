@@ -4868,34 +4868,16 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(())
     }
 
-    /// The folders that can have come with a profile file outside the box home: the outermost Git
-    /// repository that holds the file, or else its own folder and the outermost folder that holds the
-    /// workspace, below the home folder.
-    fn cloned(&self) -> Vec<PathBuf> {
-        let inputs = &self.inputs;
-        let [home, box_home, profile, workspace] = [
-            inputs.home,
-            inputs.box_home,
-            inputs.profile,
-            inputs.workspace,
-        ]
-        .map(resolved);
-        if within(&profile, &box_home) {
-            return Vec::new();
-        }
-        let outermost = |folder: &Path, wanted: fn(&Path) -> bool| {
-            let below_home = folder.ancestors().take_while(|it| !within(&home, it));
-            below_home
-                .filter(|it| wanted(it))
-                .last()
-                .map(Path::to_path_buf)
-        };
-        match outermost(&profile, |folder| folder.join(".git").exists()) {
-            Some(repository) => vec![repository],
-            None => std::iter::once(profile)
-                .chain(outermost(&workspace, |_| true))
-                .collect(),
-        }
+    /// The outermost folder below the home folder that holds a profile file outside the box home, whose
+    /// links can have come with the file.
+    fn cloned(&self) -> Option<PathBuf> {
+        let [home, box_home, profile] =
+            [self.inputs.home, self.inputs.box_home, self.inputs.profile].map(resolved);
+        profile
+            .ancestors()
+            .take_while(|folder| !within(&home, folder) && !within(&profile, &box_home))
+            .last()
+            .map(Path::to_path_buf)
     }
 
     /// Refuse a `program` input at `[agent] command` element 0 that is a node script, because
@@ -5002,7 +4984,7 @@ impl<S: Sources> Resolver<'_, S> {
                 .collect(),
             shipped: None,
             protected: Vec::new(),
-            cloned: Vec::new(),
+            cloned: None,
         };
         let shipped = self
             .inputs

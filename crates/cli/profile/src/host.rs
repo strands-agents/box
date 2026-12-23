@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -257,8 +257,20 @@ pub fn check_box_home() -> Result<(), Error> {
     box_home(std::env::var_os(BOX_HOME_VARIABLE), Path::new("")).map(|_| ())
 }
 
+/// The real path of `path`, without the folders below which macOS names most files again.
 pub fn canonical(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok()
+    let real = std::fs::canonicalize(path).ok()?;
+    let below = ["/.nofollow", "/System/Volumes/Data"]
+        .iter()
+        .find_map(|alias| real.strip_prefix(alias).ok());
+    let identity = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    below
+        .map(|rest| Path::new("/").join(rest))
+        .filter(|name| identity(name) == identity(&real))
+        .map_or(Some(real), |name| canonical(&name))
 }
 
 /// `path` with each link in its deepest existing ancestor followed, and the absent rest kept.
