@@ -538,17 +538,59 @@ impl ResponseRedactor {
             .collect()
     }
 
+    /// The forms a header name is searched for on behalf of each rotating token this chain
+    /// follows: every form of the token the request carried and of each token kept now.
+    fn followed_name_forms(&self) -> Vec<Zeroizing<String>> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .filter_map(|redactor| redactor.rotation.as_deref())
+            .flat_map(|rotation| {
+                let together = crate::legs::scans_tokens_together(&rotation.inject);
+                let wanted = rotation.wanted();
+                wanted
+                    .iter()
+                    .flat_map(|secret| -> Vec<Zeroizing<String>> {
+                        if together {
+                            crate::legs::spellings(&rotation.inject, secret.as_str())
+                                .into_iter()
+                                .map(|spelling| spelling.text)
+                                .collect()
+                        } else {
+                            crate::legs::wire_forms(&rotation.inject, secret.as_str())
+                                .into_iter()
+                                .filter(|form| form.in_names)
+                                .map(|form| form.text)
+                                .collect()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Whether this scrubber's forms belong to a rotating token, whose header-name forms are
+    /// read from the token when the headers arrive.
+    fn follows_a_token(&self) -> bool {
+        self.rotation.is_some() || self.token.is_some()
+    }
+
     /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
     /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
     /// password of a `basic_auth` pair whose user name is not empty. Every spelling of a
-    /// `query_param` credential that the values and the body are scanned for counts.
+    /// `query_param` credential that the values and the body are scanned for counts. A rotating
+    /// token counts as it is kept when this is called, not as it was when the scrubber was made.
     pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
+        // A header is checked before the first body chunk, so the tokens a rotating token keeps
+        // are listed here rather than by `follow_rotation`.
+        let followed: Vec<Zeroizing<String>> = redactors
+            .iter()
+            .flat_map(Self::followed_name_forms)
+            .collect();
         // Compare in place, so no case-folded copy of a credential is made. An empty form is
         // skipped: it would match every name, and `windows` refuses a width of zero. A scrubber
         // that scans several forms together keeps them apart from its own, which is then empty.
-        let mut name_forms = redactors.iter().flat_map(|redactor| {
+        let fixed_forms = redactors.iter().flat_map(|redactor| {
             std::iter::successors(Some(redactor), |node| node.next.as_deref())
-                .filter(|node| node.in_names)
+                .filter(|node| node.in_names && !node.follows_a_token())
                 .flat_map(|node| {
                     let joint = node.joint.as_deref().map(|joint| joint.forms.as_slice());
                     let single = joint.is_none().then(|| node.secret.as_str());
@@ -560,6 +602,7 @@ impl ResponseRedactor {
                 })
                 .filter(|form| !form.is_empty())
         });
+        let mut name_forms = fixed_forms.chain(followed.iter().map(|form| form.as_str()));
         name_forms.any(|form| {
             name.as_bytes()
                 .windows(form.len())

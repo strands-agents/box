@@ -2596,6 +2596,116 @@ mod tests {
         assert_eq!(body, b"x C%2FD%20E y [REDACTED] z");
     }
 
+    /// Whether a header named `name` is refused for the tokens `scrubber` follows.
+    fn name_is_refused(scrubber: &ResponseRedactor, name: &str) -> bool {
+        ResponseRedactor::finds_in_header_name(std::slice::from_ref(scrubber), name)
+    }
+
+    /// A header name is checked for the tokens Box keeps when the headers arrive: the held one,
+    /// one read after the scrubber was made, an earlier one within its grace, and not an earlier
+    /// one past it.
+    #[test]
+    fn a_header_name_is_checked_for_the_tokens_kept_when_the_headers_arrive() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-names", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let scrubber = vault.response_redactor(request.destination).unwrap();
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+        assert!(!name_is_refused(&scrubber, "x-second-token"));
+        assert!(!name_is_refused(&scrubber, "x-first-toke"));
+
+        // Box reads the second token after the scrubber was made, and still keeps the first.
+        rotate(&vault, &clock, request);
+        assert!(name_is_refused(&scrubber, "X-Second-Token-Echo"));
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+
+        // One second before the first token's grace ends, and then at its end.
+        clock.set(129);
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+        clock.set(130);
+        assert!(!name_is_refused(&scrubber, "x-first-token"));
+        assert!(name_is_refused(&scrubber, "x-second-token"));
+        // A scrubber made now looks for the same tokens.
+        let later = vault.response_redactor(request.destination).unwrap();
+        assert!(!name_is_refused(&later, "x-first-token"));
+        assert!(name_is_refused(&later, "x-second-token"));
+    }
+
+    /// A header name stays checked for the token the request carried after that token's grace.
+    #[test]
+    fn a_header_name_is_checked_for_the_token_the_request_carried_past_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-names-carried", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, carried) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let carried = carried.unwrap();
+        rotate(&vault, &clock, request);
+        clock.set(130);
+        assert!(name_is_refused(&carried, "x-first-token"));
+        assert!(name_is_refused(&carried, "x-second-token"));
+    }
+
+    /// On a `basic_auth` token route a header name is checked for the base64 value of each kept
+    /// pair and for a user name that is the whole credential, and not for a password beside a
+    /// user name.
+    #[test]
+    fn a_basic_auth_header_name_is_checked_for_each_kept_token_in_its_name_forms() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        // 24 bytes, so its base64 value has no `=` padding.
+        let (first, second) = ("fake-user:first-pass-012", "second-key-0123:");
+        let vault = rotating_vault_of(
+            "rotate-names-basic",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", second),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let scrubber = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let first_base64 = format!("x-{}", base64_of(first).to_ascii_lowercase());
+        assert!(name_is_refused(&scrubber, &first_base64));
+        assert!(!name_is_refused(&scrubber, "x-first-pass-012"));
+        assert!(!name_is_refused(&scrubber, "x-second-key-0123"));
+
+        read_next(&token, &clock, 85, first, second);
+        assert!(name_is_refused(&scrubber, "x-second-key-0123"));
+        assert!(name_is_refused(&scrubber, &first_base64));
+        assert!(!name_is_refused(&scrubber, "x-first-pass-012"));
+
+        clock.set(130);
+        assert!(!name_is_refused(&scrubber, &first_base64));
+        assert!(name_is_refused(&scrubber, "x-second-key-0123"));
+    }
+
+    /// On a `query_param` token route a header name is checked for each encoded spelling of
+    /// the held token and of one read after the scrubber was made.
+    #[test]
+    fn a_query_param_header_name_is_checked_for_each_spelling_of_a_kept_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let vault = rotating_vault_of(
+            "rotate-names-query",
+            [
+                ("1970-01-01T00:01:40Z", "b a b"),
+                ("2099-01-01T00:00:00Z", "c/d e"),
+            ],
+            InjectMode::query_param("api_key").unwrap(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let scrubber = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        assert!(name_is_refused(&scrubber, "x-b+a+b"));
+        assert!(!name_is_refused(&scrubber, "x-c%2fd+e"));
+        read_next(&token, &clock, 85, "b a b", "c/d e");
+        assert!(name_is_refused(&scrubber, "x-c%2fd+e"));
+        assert!(name_is_refused(&scrubber, "x-b%2520a%2520b"));
+    }
+
     #[test]
     fn credsd_refresh_is_shared_audited_backed_off_and_pins_each_response() {
         let clock = crate::rotating::tests::ManualClock::install();
