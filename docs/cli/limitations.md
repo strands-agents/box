@@ -325,7 +325,8 @@ opens:
     part of a URL path, or one part of a dotted token.
   - In an `env` value, a `command`, or the key of a remote server after `box` fills in a variable,
     such as `ops_${TAIL}` in a header.
-  - In any setting with each `${NAME:-default}` read as `default`, such as `ops_${TAIL:-real}`.
+  - In any setting with each `${NAME:-default}` or `{env:NAME:-default}` read as `default`, such
+    as `ops_${TAIL:-real}`.
 
   `box` doesn't find the value in these forms:
 
@@ -336,6 +337,7 @@ opens:
   - In base64 that holds a `/`, in a URL path.
   - In JSON text that a setting holds as a string, where `\/` stands for `/`.
   - With `+` for a space.
+  - Completed by a default that a pack writes in another variable syntax.
   - Split across two settings.
   - Split by a variable in an argument or in another setting that `box` doesn't fill in, such as
     `ops_${TAIL}` in `cwd`.

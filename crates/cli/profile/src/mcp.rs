@@ -2539,14 +2539,18 @@ fn base64_decoded(word: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `text` with each `${NAME:-default}` replaced by `default`, as a variable that is not set fills
-/// it in, when `text` holds one.
+/// `text` with each `${NAME:-default}` and `{env:NAME:-default}` replaced by `default`, as a
+/// variable that is not set fills it in, when `text` holds one.
 fn with_defaults(text: &str) -> Option<String> {
     let mut filled = String::with_capacity(text.len());
     let mut rest = text;
     let mut found = false;
-    while let Some(at) = rest.find("${") {
-        let after = &rest[at + 2..];
+    while let Some((at, open)) = ["${", "{env:"]
+        .iter()
+        .filter_map(|open| Some((rest.find(open)?, open.len())))
+        .min()
+    {
+        let after = &rest[at + open..];
         let length = after
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(after.len());
@@ -2561,7 +2565,7 @@ fn with_defaults(text: &str) -> Option<String> {
                 found = true;
             }
             _ => {
-                filled.push_str(&rest[..at + 2]);
+                filled.push_str(&rest[..at + open]);
                 rest = after;
             }
         }
@@ -2573,7 +2577,8 @@ fn with_defaults(text: &str) -> Option<String> {
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
 /// variable, its source)`. A value holds it as written, in percent-encoded form, or in a base64
-/// word, each also with every `${NAME:-default}` read as `default`, and in no other form.
+/// word, each also with every `${NAME:-default}` or `{env:NAME:-default}` read as `default`, and
+/// in no other form.
 fn held_credential<'a>(
     env: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     sources: &impl Sources,
@@ -2769,7 +2774,16 @@ fn stdio(
     launchers: &mut Launchers<'_>,
 ) -> Result<Converted, String> {
     if let Some(reason) = reads_credential(fields, roles, syntax, context) {
-        return Err(reason);
+        // The reason names the variable, and a name that holds the value is not printed.
+        let named = reason.split([' ', ',']).nth(1).unwrap_or_default();
+        let held = held_credential(std::iter::once(("", named)), &*sources, context.credentials);
+        return Err(match held {
+            Some((_, variable, source)) => format!(
+                "reads a variable whose name holds the value of {variable}, which {source}, so \
+                 no server in the box gets its value"
+            ),
+            None => reason,
+        });
     }
     let expands = |field: &str| roles.get(field).is_some_and(|role| role.expands());
     let read = std::cell::RefCell::new(BTreeSet::new());
@@ -6989,7 +7003,7 @@ mod tests {
     #[test]
     fn a_vault_credential_that_a_default_completes_is_found() {
         let mut host = Host::new();
-        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"), ("SET", "other")];
         host.credentials = vault_credentials();
         host.program("bin/tool", "/bin/sh");
         let (skipped, imported, copy) = detect_claude_servers(
@@ -6997,13 +7011,23 @@ mod tests {
             r#"{"s": {
                 "header": {"url": "https://h.example.com/mcp", "headers": {"X-Key": "ops_${UNSET:-real}"}},
                 "local": {"command": "tool", "args": ["--local"], "env": {"X": "ops_${UNSET:-real}"}},
+                "local-set": {"command": "tool", "args": ["--set"], "env": {"X": "ops_${SET:-real}"}},
                 "argument": {"command": "tool", "args": ["--key=ops_${UNSET:-real}"]},
+                "encoded": {"url": "https://e.example.com/mcp", "headers": {"X-Key": "Basic ${UNSET:-dXNlcjpvcHNfcmVhbA==}"}},
+                "form": {"url": "https://f.example.com/mcp", "headers": {"X-Key": "ops_{env:UNSET:-real}"}},
                 "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
             }}"#,
         );
         assert_eq!(
             skipped,
-            ["argument", "header", "local"],
+            [
+                "argument",
+                "encoded",
+                "form",
+                "header",
+                "local",
+                "local-set"
+            ],
             "imported {imported:?}"
         );
         assert_eq!(
@@ -7011,7 +7035,10 @@ mod tests {
             serde_json::json!({
                 "header": {"url": "https://h.example.com/mcp"},
                 "local": {"command": "tool", "args": ["--local"]},
+                "local-set": {"command": "tool", "args": ["--set"]},
                 "argument": {"command": "tool"},
+                "encoded": {"url": "https://e.example.com/mcp"},
+                "form": {"url": "https://f.example.com/mcp"},
                 "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
             })
         );
@@ -7019,6 +7046,10 @@ mod tests {
         assert_eq!(
             with_defaults("${A:-1}${B}${1:-x}${C:-}${D:-2").as_deref(),
             Some("1${B}${1:-x}${D:-2")
+        );
+        assert_eq!(
+            with_defaults("{env:A:-1}{env:B}${C:-2}{env:").as_deref(),
+            Some("1{env:B}2{env:")
         );
     }
 
@@ -7116,7 +7147,7 @@ mod tests {
                 "fragment": {"url": "https://f.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA#top"},
                 "letter": {"url": "https://l.example.com/mcp?auth=dXNlcjpvcHNfcmVh%62A%3D%3D"},
                 "userinfo": {"url": "https://dXNlcjpvcHNfcmVhbA@u.example.com/mcp"},
-                "path": {"url": "https://p.example.com/dXNlcjpvcHNfcmVhbA/mcp"}
+                "path": {"url": "https://p.example.io/dXNlcjpvcHNfcmVhbA/mcp"}
             }}"#,
         );
         assert_eq!(
@@ -7383,7 +7414,10 @@ mod tests {
     #[test]
     fn a_reason_for_a_local_servers_env_prints_no_vault_credential() {
         let mut host = Host::new();
-        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops-real")];
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops-real"),
+            ("OP_CONNECT_TOKEN", "ops_session"),
+        ];
         host.credentials = vault_credentials();
         host.program("bin/tool", "/bin/sh");
         let claude = host.file(
@@ -7393,6 +7427,8 @@ mod tests {
                 "loads": {"command": "tool", "args": ["--loads"], "env": {"PYTHON_ops-real": "1"}},
                 "home": {"command": "tool", "args": ["--home"], "env": {"HOME": "ops-real"}},
                 "both": {"command": "tool", "args": ["--both"], "env": {"ops-real": "ops-real"}},
+                "reads": {"command": "tool", "args": ["--k=${OP_SESSION_ops_session}"]},
+                "reads-env": {"command": "tool", "args": ["--e"], "env": {"X": "${OP_SESSION_ops_session}"}},
                 "other": {"command": "tool", "args": ["--other"], "env": {"HOME": "ops-other"}}
             }}"#,
         );
@@ -7406,6 +7442,9 @@ mod tests {
         );
         let mut mcp = toml::Table::new();
         let servers = host.detect(&[claude_row], &mut mcp);
+        let read = "reads a variable whose name holds the value of OP_CONNECT_TOKEN, which the \
+                    plugin @box/1password passes to its program as a credential, so no server in \
+                    the box gets its value";
         let named = "the name of a variable in its env holds the value of \
                      OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
                      program as a credential, so no server in the box gets its value";
@@ -7425,8 +7464,11 @@ mod tests {
                     "other",
                     "its HOME \"ops-other\" is not a full path, which the box refuses"
                 ),
+                ("reads", read),
+                ("reads-env", read),
             ]
         );
+        assert!(!format!("{:?}", servers.skipped).contains("ops_session"));
     }
 
     #[test]

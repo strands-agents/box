@@ -890,7 +890,7 @@ environment fields, so the agent starts the declared server. Import also omits t
 fields of a stdio entry whose `env` holds the value of a variable that a secret source's
 `pass-secret-env` entry covers, or sets such a variable, and the `args` of one whose argument,
 as written, holds that value. It omits each other field of an entry, local or remote, that holds
-that value, and the whole entry when its `url` holds it or when it is no table. It finds that
+that value, and the whole entry when its `url` holds it or when it is no table and holds it. It finds that
 value in the forms that the limitations page lists, and in no other
 ([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)). Otherwise the entry keeps its
 environment fields and its arguments, and keys in them are readable by the agent. When a profile table with a `type`
