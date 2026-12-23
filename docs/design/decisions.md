@@ -505,9 +505,10 @@ At each start, Box compares the folder of each link on the way to the file with 
 of the agent, each tool, and each stdio MCP server. It refuses the entry when one of them covers
 that folder, because the entry must keep naming the file that the operator chose. The check is the
 same for an entry that was a plain file at an earlier start and is now a link. A folder that the
-writing process holds under `deny` or `deny_write` doesn't count. The refusal names the link and the
-`write` entry. The operator checks the file and names it by a path with no link. The check has
-[limits](limitations.md#protections-box-doesnt-provide).
+writing process holds under `deny` or `deny_write` doesn't count. A `deny` path through a symbolic
+link counts at the place that it resolves to, unless a process of the box can change one of its
+links. The refusal names the link and the `write` entry. The operator checks the file and names it
+by a path with no link. The check has [limits](limitations.md#protections-box-doesnt-provide).
 
 A link inside a credential store is refused, because the store exception resolves the entry again at
 each spawn, and the link could be pointed at another file of the store during a run. A write, exec,
