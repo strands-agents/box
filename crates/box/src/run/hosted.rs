@@ -4465,7 +4465,48 @@ while :; do :; done"#
         }
     }
 
-    /// A local MCP server's start reads its credential stores in the spelling a tool's start does.
+    /// **A rule on a credential store decides the folder that the store is a link to**, inside the
+    /// home and outside it, with `HOME` as the real path and as a link, because a box grants only
+    /// that folder's own path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rule_over_a_linked_credential_store_decides_the_folder_it_leads_to() {
+        for target in ["home/dotfiles/aws", "keys/aws"] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let base = directory.path().canonicalize().expect("canonical");
+            let home = base.join("home");
+            let folder = base.join(target);
+            std::fs::create_dir_all(folder.join("sso")).expect("the folder of the store");
+            std::fs::create_dir_all(&home).expect("a home");
+            std::os::unix::fs::symlink(&folder, home.join(".aws")).expect("a linked store");
+            let linked = base.join("home-link");
+            std::os::unix::fs::symlink(&home, &linked).expect("a link to the home");
+            let folder = folder.display().to_string();
+
+            for action in [
+                r#"Box::Action::"shell:spawn""#,
+                r#"Tool::git::Action::"status""#,
+            ] {
+                for (entry, literal, denied) in [
+                    (folder.clone(), "~/.aws", true),
+                    (format!("{folder}/sso"), "~/.aws/sso", true),
+                    (folder.clone(), "~/.ssh", false),
+                ] {
+                    for home in [&home, &linked] {
+                        assert_eq!(
+                            credential_rule_denies(home, &entry, literal, action).await,
+                            Ok(denied),
+                            "{action}, HOME {}, entry {entry:?}, rule on {literal:?}",
+                            home.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A local MCP server's start reads its credential stores in the spelling a tool's start does,
+    /// also a store that is a link.
     #[cfg(unix)]
     #[test]
     fn a_local_servers_credential_stores_are_spelled_under_the_home() {
@@ -4473,9 +4514,12 @@ while :; do :; done"#
         let operator = directory.path().canonicalize().expect("canonical");
         let root = crate::record::layout::testing::box_root(&operator, "stores");
         std::fs::create_dir(operator.join(".aws")).expect("a credential store");
+        let keys = operator.join("keys");
+        std::fs::create_dir(&keys).expect("the folder of a linked store");
+        std::os::unix::fs::symlink(&keys, operator.join(".ssh")).expect("a linked store");
         let mut record = record_with_mcp(&root, Vec::new());
         let mut spec = record.agent.clone().expect("agent spec");
-        spec.filesystem.read = vec![operator.join(".aws")];
+        spec.filesystem.read = vec![operator.join(".aws"), keys];
         spec.filesystem.write = vec![PathBuf::from("~/.aws/")];
         record.contained_mcp.insert(
             "alpha".to_string(),
@@ -4498,7 +4542,10 @@ while :; do :; done"#
             None,
         );
 
-        assert_eq!(launcher.credential_reads("alpha", &operator), ["~/.aws"]);
+        assert_eq!(
+            launcher.credential_reads("alpha", &operator),
+            ["~/.aws", "~/.ssh"]
+        );
     }
 
     /// **A tool starts in the caller's directory only inside its own reach**: the agent's workspace

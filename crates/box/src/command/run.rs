@@ -1147,6 +1147,32 @@ mod tests {
         );
     }
 
+    /// The entry of a linked store is announced with the text of `box.toml`, which names the folder.
+    #[cfg(unix)]
+    #[test]
+    fn startup_announces_the_folder_that_a_linked_credential_store_leads_to() {
+        let directory = tempfile::tempdir().expect("an operator home");
+        let home = directory.path().canonicalize().expect("canonical");
+        std::fs::create_dir_all(home.join("dotfiles/aws")).expect("the folder of the store");
+        std::os::unix::fs::symlink(home.join("dotfiles/aws"), home.join(".aws"))
+            .expect("a linked store");
+        let record = record_with(
+            None,
+            BTreeMap::from([(
+                "aws-suite".to_string(),
+                spec("aws", &["~/dotfiles/aws", "~/dotfiles"], &[]),
+            )]),
+        );
+        let mut output = Vec::new();
+
+        write_credential_stores(&record, &home, &mut output).expect("the announcement writes");
+
+        assert_eq!(
+            String::from_utf8(output).expect("the announcement is UTF-8"),
+            "strands-box: note[B0202]: [tool.aws-suite]: exposes ~/dotfiles/aws (read)\n"
+        );
+    }
+
     /// Only a log-only box is disclosed, and the line names what the trial exposes.
     #[test]
     fn startup_discloses_log_only_mode_and_what_it_exposes() {

@@ -201,6 +201,9 @@ Both actions use `~` for the operator's home and `~/…` for a directory below i
 that home stays absolute. The decision, request event, and outcome event use the same spelling.
 `input.credential_reads`, on `shell:spawn` and on the actions of a tool grammar, names each store
 the same way, so a rule on `~/.aws` holds whether `box.toml` spells the entry `~/.aws` or absolute.
+When `~/.aws` is a link, `box.toml` names the folder that it leads to, and the field still says
+`~/.aws`. The function that names the store, `containment::credential_store_names`, reads the list that
+the grant check reads.
 The [startup notice](../user/message-codes.md) keeps the spelling of `box.toml`.
 For `shell:spawn`, Box uses the selected absolute directory to start the program. A tool grammar maps
 a command line to a policy action for that tool. For programs launched through Strands Shell, that

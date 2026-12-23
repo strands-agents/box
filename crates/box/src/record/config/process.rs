@@ -447,44 +447,30 @@ impl ProcessSpec {
     /// them in `context.input.credential_reads`.
     pub(crate) fn credential_reads(&self, operator_home: &Path) -> Vec<String> {
         let mut reads = Vec::new();
-        for (_, _, reported) in self.credential_stores(operator_home) {
-            if !reads.contains(&reported) {
-                reads.push(reported);
+        for (_, _, names) in self.credential_stores(operator_home) {
+            for name in names {
+                if !reads.contains(&name) {
+                    reads.push(name);
+                }
             }
         }
         reads
     }
 
-    /// Each entry that names a credential store, with its list and its [`reported_entry`] spelling.
-    fn credential_stores(&self, operator_home: &Path) -> Vec<(Grant, &Path, String)> {
-        // An absolute entry is under the canonical home, and `HOME` can be a link to it.
-        let canonical = operator_home.canonicalize().ok();
-        let homes: Vec<&Path> = std::iter::once(operator_home)
-            .chain(canonical.as_deref())
-            .collect();
+    /// Each entry that names a credential store, with its list and the names of the store, judged at
+    /// the home that the grant is judged at.
+    fn credential_stores(&self, operator_home: &Path) -> Vec<(Grant, &Path, Vec<String>)> {
+        let home = crate::record::layout::canonical(operator_home);
         self.filesystem
             .entries()
             .filter(|(kind, _)| !matches!(kind, Grant::Deny | Grant::DenyWrite))
             .filter_map(|(kind, entry)| {
-                let reported = reported_entry(entry, operator_home, &homes)?;
-                containment::home_relative_path_refusal(&reported)
-                    .is_some()
-                    .then_some((kind, entry, reported))
+                let named = under_home(entry.to_str()?, &home)?;
+                let names = containment::credential_store_names(&named, &home);
+                (!names.is_empty()).then_some((kind, entry, names))
             })
             .collect()
     }
-}
-
-/// `entry` as a policy decision spells a path under one of `homes`: `~/…`, with no `.` or empty
-/// segment and no trailing slash. `None` when the entry is under none of them.
-fn reported_entry(entry: &Path, operator_home: &Path, homes: &[&Path]) -> Option<String> {
-    let named: PathBuf = under_home(entry.to_str()?, operator_home)?
-        .components()
-        .collect();
-    homes
-        .iter()
-        .map(|home| policy::reported_under(&named, home))
-        .find(|reported| reported.starts_with("~/"))
 }
 
 /// Refuse a spelling no list may carry: empty, patterned, relative, or naming a box's own authority.

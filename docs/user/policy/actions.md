@@ -184,8 +184,9 @@ more:
 In `credential_reads`, the entries `~/.aws`, `~/.aws/`, and `/home/dev/.aws` all read as `~/.aws` when
 the home is `/home/dev`. A rule that compares the field with
 another spelling [refuses to load](../policy.md#a-literal-that-nothing-can-match). Each member is the
-path that the entry names, so the entry `~/.aws/credentials` reads as `~/.aws/credentials`, and a rule
-on `~/.aws` doesn't match it.
+name of the store and the rest of the path inside it, so the entry `~/.aws/credentials` reads as
+`~/.aws/credentials`, and a rule on `~/.aws` doesn't match it. In a rule, write the name of the store, such as `~/.aws`, also when
+`~/.aws` is a link to another folder and `box.toml` names that folder.
 
 On `shell:spawn`, `cwd` names the program's launch directory. For programs launched through
 Strands Shell, the selected `[tool.<name>]` or `[agent]` table's `workspace` takes precedence.

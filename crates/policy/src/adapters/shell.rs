@@ -97,6 +97,10 @@ impl ShellPolicyInterceptor {
 
     /// Construct the reporting handle with credential paths for selected host binaries, each
     /// absolute or `~/…`.
+    ///
+    /// Pass a store that is a link, or that is in a folder that is a link, by its own name, as
+    /// `containment::credential_store_names` gives it. The handle follows a link in `home`, and
+    /// none below it.
     pub fn into_handle_reporting_under_with_spawn_credentials(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -117,6 +121,9 @@ impl ShellPolicyInterceptor {
 
     /// Construct the handle that decides the start of a declared stdio MCP server, reporting every
     /// path under `home` as `~/<relative>` when there is one.
+    ///
+    /// Pass a store that is a link, or that is in a folder that is a link, by its own name, as
+    /// `containment::credential_store_names` gives it.
     pub fn into_server_start_handle(
         policy: Arc<PolicyEngine>,
         principal: Principal,
