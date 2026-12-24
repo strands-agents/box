@@ -95,6 +95,9 @@ by, because `box` puts a small script there once the agent runs. So `TMPDIR` mus
 for a script, another `TMPDIR`, or such a path. It cannot see that an agent starts its server by
 another path, and that server gets no port.
 
+There the agent runs from a path in `TMPDIR`. Its libraries load as before, but an agent that looks for
+its other files beside its own path, such as a resource folder, does not find them.
+
 On a Mac another program can call the port, so the server needs a password. It must listen on
 `127.0.0.1`. A server in Node, Python, Go or Java sets a socket option that the box refuses there, and
 fails with `Operation not permitted` until its code stops that. One that Bun runs works, unless its

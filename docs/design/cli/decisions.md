@@ -1429,6 +1429,7 @@ the agent's sandbox: it reads and writes files and starts commands without the a
 **Cost.** Each run starts a server, and a run cannot join the server of another. An agent that starts
 its server by another path, or names its port in another form, needs a change here. The agent must be
 allowed to run a file in its `TMPDIR`, where the script is, and the path of `box` can hold no space and no `#`.
+An agent that looks for its own files beside the path that it was started by finds none in that folder.
 Another run or another program can have the profile's port, and that run then uses another one.
 When the server dies, an agent that calls the port again sends its password to a program that took the
 port, as it does without a box; `box` can't tell that from an agent that ends its server first.
