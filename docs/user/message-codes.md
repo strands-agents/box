@@ -80,6 +80,7 @@ The box prints these warnings when it loads a policy, and then it starts.
 | `P0102` | warning | A `program` literal holds a path separator, so it matches only that spelling of the program. | Compare `context.input.program_path` to match the resolved binary. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 | `P0103` | warning | A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply. | Write the cap as a `forbid`. See [a cap written as a permit](policy.md#a-cap-written-as-a-permit). |
 | `P0104` | warning | A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out. | To cover what the pattern reaches under the home, also compare with the home-relative form the warning names, such as `like "~/project/*"` and `like "~/*/project/*"` for `/Users/*/project/*`, or with `"~"` and `like "~/*"` when the pattern reaches the whole home. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
+| `P0105` | warning | A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and not `program_path`, so another spelling of the same program compares differently. | Add a comparison of `context.input.program_path`, the resolved file, beside the one on `program`, in the form the warning shows. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 
 <a id="p02"></a>
 

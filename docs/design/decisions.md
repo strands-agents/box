@@ -2085,7 +2085,8 @@ rule. Admission also happens after parsing, expansion, and resolution of the fir
 only then is the real program known. A nested command is its own decision, so `find -exec` over N
 matches raises N decisions plus the outer one. Do not add a second admission call at an entry point,
 because it counts one submission twice. A `forbid` on command text is a weak control because one
-effect has many spellings. Write a rule on the resolved `program` or use path-scoped `fs:*` rules.
+effect has many spellings. Write a rule on the resolved program, which is `program` on `shell:exec`
+and `program_path` on `shell:spawn`, or use path-scoped `fs:*` rules.
 
 <a id="a-resolved-token-binds-the-object-it-names"></a>
 ### A resolved token binds the object it names, so a symlink swap cannot divert an effect

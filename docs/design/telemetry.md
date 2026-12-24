@@ -109,8 +109,9 @@ and produces none on its behalf. A harness that exports no metrics contributes n
 
 Box reserves the `strands.box.` attribute namespace. See [`strands.box.` is reserved, and the
 collector strips it at every level](decisions.md#the-strands-box-namespace-is-reserved). Before
-routing a payload, the receiver removes attributes with that prefix at every level. It renames
-scopes that claim Box's namespace and marks each resource as agent data.
+routing a payload, the receiver removes attributes with that prefix at every level, including a
+key inside a nested value at any depth and inside a log record's body. It renames scopes that claim
+Box's namespace and marks each resource as agent data.
 
 An OpenTelemetry resource is a group of attributes that identifies a producer. It contains the
 scopes and records within a payload. Box marks its own resources as Box data, and readers use that

@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
-use crate::schema::action::FS_OTHER;
+use crate::schema::action::{FS_OTHER, SHELL_SPAWN};
 use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
@@ -136,6 +136,12 @@ pub enum PolicyWarning {
         /// Both rules, by `@id` when each has one, and why the budget may be inert.
         finding: String,
     },
+    /// A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and not
+    /// `program_path`, so another spelling of the same program compares differently.
+    SpawnForbidOnProgramAlone {
+        /// The rule, by `@id` when it has one.
+        rule: String,
+    },
 }
 
 impl PolicyWarning {
@@ -146,6 +152,7 @@ impl PolicyWarning {
             Self::ProgramSpelledAsPath { .. } => diagnostics::Code::P0102,
             Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
             Self::PatternAboveHome { .. } => diagnostics::Code::P0104,
+            Self::SpawnForbidOnProgramAlone { .. } => diagnostics::Code::P0105,
         }
     }
 }
@@ -206,6 +213,17 @@ impl std::fmt::Display for PolicyWarning {
                  resolved binary"
             ),
             Self::InertTemporalPermit { finding } => formatter.write_str(finding),
+            // The advised comparison reads `program_path` behind a `has` guard, so it loads under
+            // a scope that also names `shell:exec`, which carries no `program_path`.
+            Self::SpawnForbidOnProgramAlone { rule } => write!(
+                formatter,
+                "{rule} forbids a shell:spawn by context.input.{PROGRAM} and not \
+                 context.input.{PROGRAM_PATH}; {PROGRAM} holds the first word after expansion, so \
+                 another spelling of the same program compares differently; add a comparison of \
+                 context.input.{PROGRAM_PATH}, the resolved file, beside it, as in \
+                 context.input.{PROGRAM} == \"git\" || (context.input has {PROGRAM_PATH} && \
+                 context.input.{PROGRAM_PATH} like \"*/git\")"
+            ),
         }
     }
 }
@@ -292,6 +310,37 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
+        // A comparison the rule negates only narrows what it exempts, and a pattern that starts
+        // with a wildcard already reaches a path spelling. A second negation restores the
+        // comparison. The load lowers an `unless` body and a `!=` to a negated `when`.
+        let mut negated = Collected::default();
+        for condition in est["conditions"].as_array().into_iter().flatten() {
+            collect_negated(
+                &condition["body"],
+                condition["kind"] == "unless",
+                &mut negated,
+            );
+        }
+        let names_program = |comparisons: &[(String, Comparison)]| {
+            comparisons
+                .iter()
+                .filter(|(name, comparison)| {
+                    name == PROGRAM
+                        && !matches!(comparison, Comparison::Like(elements)
+                            if elements.first() == Some(&PatternElement::Wildcard))
+                })
+                .count()
+        };
+        if policy.effect() == cedar_policy::Effect::Forbid
+            && names_spawn(policy)
+            && names_program(&found.comparisons) > names_program(&negated.comparisons)
+            && !found
+                .comparisons
+                .iter()
+                .any(|(name, _)| name == PROGRAM_PATH)
+        {
+            warnings.push(PolicyWarning::SpawnForbidOnProgramAlone { rule: rule.clone() });
+        }
         for (attribute, comparison) in found.comparisons {
             let finding = match (scope.checks(&attribute), comparison) {
                 (Some(checks), Comparison::Equals(literal)) => {
@@ -355,6 +404,18 @@ pub(crate) fn judge_naming(
         }
     }
     Ok(warnings)
+}
+
+/// Whether the rule's scope names `shell:spawn`.
+fn names_spawn(policy: &Policy) -> bool {
+    let uids = match policy.action_constraint() {
+        ActionConstraint::Any => return false,
+        ActionConstraint::Eq(uid) => vec![uid],
+        ActionConstraint::In(uids) => uids,
+    };
+    uids.iter().any(|uid| {
+        uid.type_name().to_string() == BOX_ACTION_TYPE && uid.id().escaped() == SHELL_SPAWN
+    })
 }
 
 /// Whether every action in the rule's scope is `fs:other`.
@@ -1642,34 +1703,39 @@ fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
-            if let Some(operands) = fields.get("==") {
-                compare(&operands["left"], &operands["right"], out);
-            }
-            if let Some(operands) = fields.get("like")
-                && let Some(attribute) = input_attribute(&operands["left"])
-                && let Some(elements) = pattern_elements(&operands["pattern"])
-            {
-                out.judged.insert(std::ptr::from_ref(&operands["left"]));
-                out.comparisons
-                    .push((attribute, Comparison::Like(elements)));
-            }
-            if let Some(operands) = fields.get("contains") {
-                for member in set_members(&operands["left"]) {
-                    compare(member, &operands["right"], out);
-                }
-            }
-            for method in ["containsAny", "containsAll"] {
-                if let Some(operands) = fields.get(method) {
-                    for member in set_members(&operands["left"]) {
-                        for other in set_members(&operands["right"]) {
-                            compare(member, other, out);
-                        }
-                    }
-                }
-            }
+            collect_here(fields, out);
             fields.values().for_each(|value| collect(value, out));
         }
         _ => {}
+    }
+}
+
+/// The comparisons one expression makes itself, leaving out those of the expressions inside it.
+fn collect_here(fields: &serde_json::Map<String, Value>, out: &mut Collected) {
+    if let Some(operands) = fields.get("==") {
+        compare(&operands["left"], &operands["right"], out);
+    }
+    if let Some(operands) = fields.get("like")
+        && let Some(attribute) = input_attribute(&operands["left"])
+        && let Some(elements) = pattern_elements(&operands["pattern"])
+    {
+        out.judged.insert(std::ptr::from_ref(&operands["left"]));
+        out.comparisons
+            .push((attribute, Comparison::Like(elements)));
+    }
+    if let Some(operands) = fields.get("contains") {
+        for member in set_members(&operands["left"]) {
+            compare(member, &operands["right"], out);
+        }
+    }
+    for method in ["containsAny", "containsAll"] {
+        if let Some(operands) = fields.get(method) {
+            for member in set_members(&operands["left"]) {
+                for other in set_members(&operands["right"]) {
+                    compare(member, other, out);
+                }
+            }
+        }
     }
 }
 
@@ -1697,6 +1763,25 @@ fn compare(left: &Value, right: &Value, out: &mut Collected) {
         for right_member in set_members(right) {
             compare(left_member, right_member, out);
         }
+    }
+}
+
+/// Every comparison under an odd number of `!`, counting `negated` as one, as [`collect`] reads it.
+fn collect_negated(node: &Value, negated: bool, out: &mut Collected) {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_negated(item, negated, out)),
+        Value::Object(fields) => {
+            if negated {
+                collect_here(fields, out);
+            }
+            let negated = negated != fields.contains_key("!");
+            fields
+                .values()
+                .for_each(|value| collect_negated(value, negated, out));
+        }
+        _ => {}
     }
 }
 
@@ -2128,6 +2213,89 @@ mod tests {
                 .to_string()
                 .contains("context.input.program_path")
         );
+    }
+
+    #[test]
+    fn a_spawn_forbid_on_program_alone_warns_and_names_program_path() {
+        for scope in [
+            r#"action == Box::Action::"shell:spawn""#,
+            r#"action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"]"#,
+        ] {
+            for condition in [
+                r#"context.input.program == "git""#,
+                r#"context.input.program like "g*""#,
+                r#"["git", "gh"].contains(context.input.program)"#,
+                r#"context.input.program == "git" && context.input has arg1 && context.input.arg1 == "push""#,
+                r#"!(!(context.input.program == "git"))"#,
+            ] {
+                let policies = parsed(&format!(
+                    r#"@id("no_git")
+                    forbid(principal, {scope}, resource)
+                    when {{ {condition} }};"#
+                ));
+                let warnings = judge(&policies, &anchored()).expect("a warning, not a refusal");
+                assert_eq!(
+                    warnings,
+                    vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                        rule: "rule @id(\"no_git\")".to_string()
+                    }],
+                    "{scope} {condition}"
+                );
+                assert_eq!(warnings[0].code(), diagnostics::Code::P0105);
+                assert!(
+                    warnings[0].to_string().ends_with(
+                        "add a comparison of context.input.program_path, the resolved file, \
+                         beside it, as in context.input.program == \"git\" || (context.input has \
+                         program_path && context.input.program_path like \"*/git\")"
+                    ),
+                    "{}",
+                    warnings[0]
+                );
+            }
+        }
+        // A comparison in `unless` does not hide one in `when`.
+        let both = parsed(
+            r#"@id("no_git")
+            forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program like "g*" }
+            unless { context.input.program == "gh" };"#,
+        );
+        assert_eq!(
+            judge(&both, &anchored()).expect("a warning, not a refusal"),
+            vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                rule: "rule @id(\"no_git\")".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_permit_a_forbid_that_compares_program_path_and_a_shell_exec_rule_have_no_spawn_warning() {
+        for source in [
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" && context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" || context.input.program_path like "*/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input has arg1 && context.input.arg1 == "push" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               unless { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { !(context.input.program == "git") };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program like "*git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:exec", resource)
+               when { context.input.program == "rm" };"#,
+        ] {
+            assert_eq!(
+                judge(&parsed(source), &anchored()).expect("the rule loads"),
+                vec![],
+                "{source}"
+            );
+        }
     }
 
     #[test]

@@ -287,7 +287,7 @@ a failure with no later pass, or once the last pass is more than an hour old, it
 @description("Run the tests first.")
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program == "git" &&
+  (context.input.program == "git" || context.input.program_path like "*/git") &&
   context.input has arg1 && context.input.arg1 == "commit"
 }
 unless temporal {
@@ -1060,9 +1060,9 @@ rewind, so a counting rule that spans such a build starts its count again.
 with an escape, such as `/%40team`, does not match a predicate on `/@team`, so that request does not
 count.
 
-Two spellings load with a warning. The first compares `program` with a path. `program` holds the
-name the first word resolved to; a binary of the surrounding OS is a `shell:spawn`, and its resolved
-path is in `program_path`:
+The three spellings below load with a warning. The first compares `program` with a path. On
+`shell:exec`, `program` holds the name the first word resolved to; a binary of the surrounding OS is
+a `shell:spawn`, and its resolved path is in `program_path`:
 
 ```text
 @id("no_bin_rm")
@@ -1072,6 +1072,26 @@ when { context.input.program == "/bin/rm" };
 
 ```text
 rule @id("no_bin_rm") compares context.input.program with "/bin/rm", which matches only a first word spelled that way; compare context.input.program_path to match the resolved binary
+```
+
+The second is a `forbid` on `shell:spawn` that compares `program` and not `program_path`. On
+`shell:spawn`, `program` holds the first word after expansion, so the rule matches `git` and misses
+`/usr/bin/git`. `program_path` is the same for every spelling of one file, so add a comparison of
+it beside the one on `program`, as in
+`context.input.program == "git" || context.input.program_path like "*/git"`. The warning shows that
+comparison behind `context.input has program_path`. The guard is needed only when the rule also
+names an action that carries no `program_path`, such as `shell:exec`. A comparison that the rule
+negates, in an `unless` clause or with `!=` or `!`, or a pattern that starts with a wildcard,
+prints no warning:
+
+```text
+@id("no_git")
+forbid (principal, action == Box::Action::"shell:spawn", resource)
+when { context.input.program == "git" };
+```
+
+```text
+rule @id("no_git") forbids a shell:spawn by context.input.program and not context.input.program_path; program holds the first word after expansion, so another spelling of the same program compares differently; add a comparison of context.input.program_path, the resolved file, beside it, as in context.input.program == "git" || (context.input has program_path && context.input.program_path like "*/git")
 ```
 
 A pattern that names the operator's home after a wildcard may match nothing:
