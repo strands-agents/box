@@ -1,5 +1,7 @@
 # Crate coding conventions (mechanical checklist)
 
+For changes that operators or library callers can observe, use the [public interface review tenets](../CONTRIBUTING.md#review-a-public-interface-change).
+
 House style for a crate under `crates/`, derived from the established siblings
 (`containment`, `credentials`, `egress-gateway`). Owned crates live under
 `crates/<name>/`. **The product name is part of the package name**, so the
