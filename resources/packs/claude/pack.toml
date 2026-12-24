@@ -409,12 +409,13 @@ exec = [
     "${{ inputs.claude.path }}",
     { path = "/usr/bin/plutil", optional = true, when = "macos" },
 ]
-# Files in Claude Code's own folder that a later run acts on without asking. The folder is the
-# agent's to write and every project of the profile shares it, so without these entries what one
-# run wrote there would decide what a run in another project does. The agent is Claude Code, so
-# Claude Code in the box neither reads nor writes them, and a file an earlier run left stays out of
-# its reach. The box's shell and Python follow your policy, not this list
-# (docs/design/cli/decisions.md#a-tool-pack-brings-the-agents-denials-for-its-tool).
+# Files in Claude Code's own folder that a later run acts on without asking, and that no per-run
+# reset reaches. The agent is Claude Code, so Claude Code in the box neither reads nor writes
+# them, and a file an earlier run left stays out of its reach. These entries do not keep a
+# profile's projects apart: settings.json in the same folder still carries a statusLine command
+# or a plugin from one run to the next. The box's shell and Python follow your policy, not this
+# list. No entry in docs/design/cli/decisions.md covers a pack that refuses the agent a file in
+# its own storage yet.
 deny = [
     # The saved copy of the settings an organization sets on Anthropic's servers, and the two
     # records of your consent to them. Claude Code applies the saved copy as policy, with its
