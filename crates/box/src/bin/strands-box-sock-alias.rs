@@ -861,8 +861,6 @@ fn timed_out(operation: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    // REMOVED: `the_python_alias_names_match_the_layouts`.
-
     use super::*;
 
     /// Shell command text, as a shell alias sends it.

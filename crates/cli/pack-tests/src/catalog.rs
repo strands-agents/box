@@ -121,8 +121,8 @@ fn the_plugin_list_links_each_shipped_plugin_readme() {
 }
 
 // docs/cli/limitations.md: "read the pack's README, which says how its agent asks". decisions.md,
-// an agent pack tells its agent about the box: "Each pack keeps its own text", and "The pack tests
-// fail when one text differs".
+// an agent pack tells its agent about the box: "Each pack keeps its own text", and "All four texts
+// hold the same `## Your shell` section and the same sentences about when a change takes effect".
 #[test]
 fn each_agent_pack_has_a_readme_and_gives_its_agent_each_shared_note() {
     let mut problems = Vec::new();

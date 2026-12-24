@@ -74,8 +74,7 @@ the process working directory. Box canonicalizes it before use.
 **The operator home is not a workspace, and `run` refuses it.** A policy scoped to
 the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/config`, `~/.ssh`, and
 every harness's stored credentials, through an interpreter that runs outside containment. The
-refusal tells the operator to make a directory for the workspace and to work there, and
-`the_operator_home_is_not_a_project` pins it.
+refusal tells the operator to make a directory for the workspace and to work there.
 
 The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
 `[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
@@ -454,11 +453,13 @@ credentials, and the signed leg strips whatever it signed with before signing ag
 
 **Both `aws://` forms resolve through the AWS SDK.** `aws://PROFILE` resolves only the named
 profile: its static keys, `credential_process`, assume-role, or web identity. It never reads the
-ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than signing as
-the ambient identity. A bare `aws://` resolves the default chain under the host's ambient identity,
-with a warning ([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and
-`aws login` profiles are refused (the `sso` provider is compiled out), and the refusal names the
-missing provider.
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
+names one of them or the container endpoint as its `credential_source`, and a missing profile is
+refused rather than signing as the ambient identity. A bare `aws://` resolves the default chain
+under the host's ambient identity, with a warning
+([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and `aws login`
+profiles are refused (the `sso` provider is compiled out), and the refusal names the missing
+provider.
 
 Because either form reads `credential_process`, which the trusted process runs outside containment,
 an `aws://` route is a remote-code-execution path when the workload can write `~/.aws`; the shipped
@@ -627,7 +628,7 @@ that boundary honest:
 | The alias image has no serving role at all | The workload can exec the alias, so a `--serve` flag would let it start its own Shell with no policy. The role is gone rather than guarded |
 | The alias derives its socket from its own path | An argument would let the workload aim requests at a socket it controls |
 | The hosted Shell has no network of its own | It is not behind the proxy, so egress there would bypass the only governed route |
-| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. `a_snapshotted_bind_refuses_to_serve` pins that a bind which drifts from its snapshot refuses to serve |
+| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. |
 
 The floors are not the bind scope. The product-state floor refuses the box product directory and
 every authority source this run loaded, whatever a rule permits. The authority-source floor refuses mutations to the exact configuration and

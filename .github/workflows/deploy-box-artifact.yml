@@ -101,7 +101,6 @@ jobs:
       contents: read
     outputs:
       release_sha: ${{ steps.scan.outputs.release_sha }}
-      prev_tag: ${{ steps.scan.outputs.prev_tag }}
       new_tag: ${{ steps.scan.outputs.new_tag }}
       linux_preview: ${{ steps.scan.outputs.linux_preview }}
       prerelease: ${{ steps.scan.outputs.prerelease }}

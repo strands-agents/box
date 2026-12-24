@@ -5,7 +5,7 @@ name: CI
 #
 #   core    Box Core: everything under crates/ outside crates/cli/, and its test harnesses.
 #           Runs Core's unit tests and lint (rust-test-lint.yml), containment, and the CLI's
-#           Linux tests and macOS engine suite (cli-test.yml, suite `core`), because the CLI
+#           Linux tests and its engine suite (cli-test.yml, suite `core`), because the CLI
 #           builds on Core.
 #   cli     The box CLI: crates/cli/, resources/, the test-corpus files its tests read, its
 #           installer, and its scripts. Runs cli-test.yml (all). A CLI-only change skips Core's

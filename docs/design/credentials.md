@@ -159,7 +159,14 @@ A refresh before expiry runs in the background while requests keep the old token
 concurrent requests wait for one shared refresh. A failed refresh keeps serving the old token until
 it expires, and only then refuses the request. Box waits longer after each failed refresh, from 1
 to 10 seconds, so a failing daemon is not called on every request. Each response is
-scrubbed with the token its request carried, even after another request has refreshed it. Two
+scrubbed with the token its request carried, even after another request has refreshed it, and with
+each token Box replaced or let expire, for 30 seconds past that token's expiry, because the issuer
+can still accept it. [Credential sources](../user/egress.md#credential-sources) on the user page
+states how long each token is replaced, which responses that covers, and how much of a streamed
+response is held back. Every placement but `basic_auth` finds all of a route's tokens in one scan
+of the original bytes, so the held tail is the longest form's length less one byte and a token
+that starts with another is replaced whole; `basic_auth` keeps one pass for each form of each
+token. Two
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 
@@ -242,14 +249,22 @@ flowchart TD
    no route goes on with nothing added. A route with [several credentials](#several-credentials-on-one-route)
    runs each of them.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
-   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed.
+   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed. Unless the
+   request is only signed, the gateway also makes a `GET` or `HEAD` [ask for the whole response](../user/egress.md#ranged-requests-on-a-credential-route).
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
-   For an `env://` route, it replaces each copy of the real secret in the headers and the body with
-   `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
-   gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
-   route is scanned the same way.
+   Unless the request is only signed, it also refuses [a response that is a range of bytes](../user/egress.md#ranged-requests-on-a-credential-route).
+   For an `env://` route, it replaces each copy of the real secret in the header values and the body
+   with `[REDACTED]`. A header name can't hold the marker, so a response whose header name holds a
+   credential the response is scanned for, in any letter case, is refused with `403` after the
+   request was sent. Names are checked against the same list of scrubbers as the values and the
+   body, in the forms
+   [the user page lists](../user/egress.md#a-credential-in-a-response-header-name).
+   With `basic_auth`, the secret reaches the server in more than one form, so the gateway replaces
+   [each form the user page lists](../user/egress.md#placement). With `query_param`, it also
+   replaces [the encoded spellings the user page lists](../user/egress.md#placement). A credsd
+   token route is scanned the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key
    the request was signed with, which it keeps with the request until the response completes. In a
    response with status 400 or above it also replaces their percent-encoded forms and S3's
@@ -389,16 +404,34 @@ gateway replaces that signature, so the placeholder keys never reach AWS.
 and the signing path is synchronous. A bare `aws://` resolves the default chain (the host's ambient
 identity). `aws://PROFILE` resolves only the named profile, through a profile-only provider: it
 reads that profile's static keys, `credential_process`, assume-role, or web identity, never the
-ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than falling
-through to the ambient identity. The worker owns a current-thread runtime and a refresh
-cache keyed by profile: it serves a cached credential while valid, resolves again near expiry, and
-on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
-restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
-again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
-by a timeout, so a stuck `credential_process` helper cannot wedge the worker. The identity each form
-signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
-[the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
-in [the egress guide](../user/egress.md#credential-sources).
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
+names the environment, the container endpoint or instance metadata as its `credential_source`, and
+a missing profile is refused rather than falling through to the ambient identity. The worker owns a
+current-thread runtime and a refresh cache keyed by profile: it serves a cached credential while
+valid, resolves again near expiry, and on a failed refresh serves a still-valid cached one rather
+than dropping it. When the host was restored from a snapshot or cloned since a resolve, the cache
+drops that credential and resolves again, because the old one belongs to the identity of the
+machine that took the snapshot. Each resolve is bounded by a timeout, so a stuck request cannot
+wedge the worker. The identity each form signs with, the SSO exclusion, and the writable-`~/.aws`
+cost are stated in
+[the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view
+is in [the egress guide](../user/egress.md#credential-sources).
+
+**Box runs each `credential_process` helper itself**, with the runner of a
+[declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
+`sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
+project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
+`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
+`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
+which file a profile names, so it can't refuse a grant over a helper file outside those folders.
+
+When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
+sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared
+secret source is stopped instead.
+
+The SDK still decides which profile answers: Box gives it one more profile file, in memory, that names
+a Box provider as the source of each profile with a helper. So a role that takes its first credentials
+from such a profile works as before.
 
 <a id="credentials-in-a-leaf-box"></a>
 
@@ -449,7 +482,8 @@ instead. With `always`, a plain `git ls-remote` works.
 | A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
+| A copy of an `env://` secret in a response is redacted | A short secret that also matches other text in a response: every match is replaced. Box warns at open about a short `basic_auth` secret; see [placement](../user/egress.md#placement). A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
+| A copy of a credsd token is redacted from a response of its route while Box holds it, and until 30 seconds past the expiry the daemon gave for it | A token returned later than that: by an issuer whose clock is more than 30 seconds behind the daemon's, or by one that accepts a token past the expiry the daemon gave. A response from a destination outside the token's route. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
@@ -464,6 +498,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | Each request | A signed request to a host with no readable service and region, or an AWS profile that doesn't resolve | 403, `blocked by egress control` |
 | Each request | Policy refuses `http:request` | 403 that names the rule |
 | Response | A compressed response to a credentialed request | `response blocked by egress control` |
+| Response | A response header name that holds a credential the response is scanned for | 403, `response blocked by egress control: a header name holds a credential`, after the request was sent |
 
 ## Example: a coding agent with three credentials
 

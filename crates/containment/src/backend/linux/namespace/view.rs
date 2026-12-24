@@ -177,9 +177,10 @@ impl MountView {
                 source: Some(PathBuf::from(device)),
                 target: PathBuf::from(device),
                 kind: MountKind::Bind,
-                // `/dev/null` is written by almost everything; the write lands in
-                // the kernel's sink, not in a file the workload can read back.
-                writable: true,
+                // `/dev/null` is written by almost everything, and a device takes that write
+                // through a read-only mount. A writable mount would add only changes to the
+                // node's own mode and times, which no workload needs.
+                writable: false,
                 executable: false,
                 origin: MountOrigin::Scaffold,
             });
@@ -220,7 +221,8 @@ impl MountView {
             }
 
             // A pathname socket grant needs the socket *file* present, or `connect(2)` fails with
-            // `ENOENT` before any authorization is consulted. Brought in writable.
+            // `ENOENT` before any authorization is consulted. Brought in read-only: `connect(2)`
+            // succeeds through a read-only mount, and the socket's mode and times stay as they are.
             if granted.operation == Operation::Connect {
                 for target in granted.reachable_paths().iter().map(|path| in_view(path)) {
                     if dedup.insert(target.clone()) {
@@ -228,7 +230,7 @@ impl MountView {
                             source: Some(resolved.clone()),
                             target,
                             kind: MountKind::Bind,
-                            writable: true,
+                            writable: false,
                             executable: false,
                             origin: MountOrigin::Socket,
                         });
@@ -304,7 +306,13 @@ impl MountView {
                         origin: MountOrigin::Grant,
                     });
                 } else if let Some(existing) = entries.iter_mut().find(|e| e.target == target) {
-                    existing.writable |= writable;
+                    // A write grant on one of Box's own device nodes needs no writable mount:
+                    // the device takes the write through the read-only one.
+                    let scaffold_device = existing.origin == MountOrigin::Scaffold
+                        && DEVICE_NODES
+                            .iter()
+                            .any(|device| Path::new(device) == existing.target);
+                    existing.writable |= writable && !scaffold_device;
                     existing.executable |= executable;
                 }
             }
@@ -859,9 +867,6 @@ impl MountView {
                 } else {
                     libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC
                 };
-                // **`writable` was ignored here until 2026-08-19, and every fresh mount was
-                // writable.** That was harmless while the only fresh mounts were `/proc`, `/tmp`,
-                // and the root while the launcher builds it.
                 if !entry.writable {
                     fresh_flags |= libc::MS_RDONLY;
                 }
@@ -1118,11 +1123,20 @@ impl MountView {
                     )?;
                     require_mount_flags(&mounted, entry.writable, entry.executable, false)?;
                 } else {
+                    // Box's own device nodes stay usable under a read-only mount; a granted
+                    // device stays usable only under a write grant.
+                    let scaffold_device = device && entry.origin == MountOrigin::Scaffold;
                     match (entry.writable, entry.executable) {
                         // An exec grant, its loader, or a library: read-only, and runnable.
                         (false, true) => remount_read_only(&mounted_path, mountpoint)?,
                         // Every other read-only bind: a read grant confers no exec.
-                        (false, false) => remount_read_only_noexec(&mounted_path, mountpoint)?,
+                        (false, false) => {
+                            if scaffold_device {
+                                remount_read_only_device_noexec(&mounted_path, mountpoint)?;
+                            } else {
+                                remount_read_only_noexec(&mounted_path, mountpoint)?;
+                            }
+                        }
                         // The pair the floor warns about, lowered as stated.
                         (true, true) => remount_writable_executable(&mounted_path, mountpoint)?,
                         (true, false) => {
@@ -1139,7 +1153,7 @@ impl MountView {
                         &mounted,
                         entry.writable,
                         entry.executable,
-                        device && entry.writable && !entry.executable,
+                        !entry.executable && (scaffold_device || device && entry.writable),
                     )?;
                 }
                 target_pin.require_same_mount(&target, &previous, &mounted)?;
@@ -1395,6 +1409,13 @@ fn require_mounted_identity(
         )));
     }
     Ok(())
+}
+
+/// Remount a *device-node* bind read-only and no-exec, keeping the device usable.
+fn remount_read_only_device_noexec(target: &Path, subtree: &Path) -> Result<(), ContainmentError> {
+    const FLAGS: libc::c_ulong =
+        libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NOEXEC | libc::MS_NOSUID;
+    remount_recursive(target, subtree, FLAGS, "read-only no-exec (device)")
 }
 
 /// Remount a writable *device-node* bind no-exec, keeping the device usable.
@@ -3276,7 +3297,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_socket_grants_plan_one_writable_non_executable_socket() {
+    fn duplicate_socket_grants_plan_one_read_only_non_executable_socket() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("broker.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -3297,7 +3318,7 @@ mod tests {
                 source: Some(path.canonicalize().unwrap()),
                 target: path.canonicalize().unwrap(),
                 kind: MountKind::Bind,
-                writable: true,
+                writable: false,
                 executable: false,
                 origin: MountOrigin::Socket,
             }

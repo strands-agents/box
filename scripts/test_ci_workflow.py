@@ -44,14 +44,16 @@ class CliTestWorkflowTests(unittest.TestCase):
     def test_it_keeps_the_job_names(self):
         for name, title in [
             ("build-test-lint", "Build, test, lint"),
+            ("engine-linux-arm64", "Engine suite, Linux ARM64"),
             ("macos", "macOS checks"),
         ]:
             with self.subTest(job=name):
                 self.assertIn(f"    name: {title}\n", job(CLI_TEST, name))
 
     def test_each_suite_selects_its_jobs(self):
-        # Both suites run the Linux job, so a Core change runs the CLI's tests of Core's API.
-        self.assertNotIn("\n    if: ", job(CLI_TEST, "build-test-lint"))
+        # Both suites run the Linux jobs, so a Core change runs the CLI's tests of Core's API.
+        for name in ("build-test-lint", "engine-linux-arm64"):
+            self.assertNotIn("\n    if: ", job(CLI_TEST, name))
         self.assertIn("    if: inputs.macos\n", job(CLI_TEST, "macos"))
 
     def test_an_unknown_suite_is_refused(self):
@@ -68,7 +70,7 @@ class CliTestWorkflowTests(unittest.TestCase):
         # that saves the Rust cache is cache poisoning, so, as in rust-test-lint.yml, only a push
         # to main saves it, and that run checks out github.sha.
         text = CLI_TEST.read_text()
-        for name in ("build-test-lint", "macos", "package"):
+        for name in ("build-test-lint", "engine-linux-arm64", "macos", "package"):
             source = job(CLI_TEST, name)
             self.assertEqual(source.count("uses: actions/checkout@"), 1)
             self.assertIn("          ref: ${{ inputs.ref || github.sha }}\n", source)

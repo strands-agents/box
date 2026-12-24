@@ -17,6 +17,9 @@ servers (`kiro.import-mcp`, see [Your MCP servers](#your-mcp-servers)), then the
 
 To switch later, set `kiro.sign-in` under `[options]` in `~/.strands/box/profiles/<profile>/profile.toml`.
 
+Before each run, `box` sets Kiro CLI's sign-in portal (`auth.portalUrl`) and auth service
+(`api.kiroauth.service`) in the box's `cli.json` to Kiro's own addresses.
+
 ## Set up the runtime folder first
 
 Kiro CLI unpacks part of itself before it runs, and the box won't run files the agent can change.
@@ -87,7 +90,8 @@ on your machine. The default agent comes in with the first copy of `cli.json`, s
 already ran, delete `home/.kiro/settings/cli.json` in the profile's storage folder,
 `~/.strands/box/storage/<profile>/default/agent/`, before the next run. Turning the input off again
 leaves the copied agents in the box, with any keys in their files: to take them out, set it to
-`false` and delete `home/.kiro/agents` and `home/.kiro/settings/cli.json` in that folder.
+`false` and delete `home/.kiro/agents` and `home/.kiro/settings/cli.json` in that folder. Until you
+do, each `box run` says that `~/.kiro/agents` was not copied and names the folder to delete.
 
 It is off by default, because each agent's file comes in whole:
 
@@ -219,6 +223,7 @@ These don't work in the box yet:
 - Kiro CLI's older engine (`--v2`).
 - The MCP servers of a power you bring in.
 - A Kiro profile outside the `us-east-1` region. The packs open only Kiro's `us-east-1` hosts.
+- A sign-in portal or auth service set in the box's `cli.json`. Each run sets both back.
 - Hooks. Kiro CLI starts each hook through `/bin/sh` and ignores `SHELL`, and a box doesn't run
   `/bin/sh`, so no hook runs: not one in an agent you bring in, and not one in the project.
 

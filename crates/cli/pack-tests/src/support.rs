@@ -3,9 +3,8 @@
 pub(crate) use std::path::{Path, PathBuf};
 
 pub(crate) use strands_box_cli::test_support::{
-    Trees, box_toml, brew_program, codex_settings, copy_tree, macos_cargo, no_agent, operator_pack,
-    pack, profiles_root, resolution, resources, run_folder, script_with, strings, text, tool,
-    trial,
+    Trees, box_toml, brew_program, copy_tree, macos_cargo, no_agent, operator_pack, pack,
+    profiles_root, resolution, resources, run_folder, script_with, strings, text, tool, trial,
 };
 pub(crate) use strands_box_cli::{Error, FakeHost, Terminal, Trial, Trialed};
 pub(crate) use strands_box_cli_profile::fixtures::{binary, executable, script, write};
@@ -20,20 +19,6 @@ pub(crate) fn agent_command(generated: &Trialed) -> Vec<String> {
         .iter()
         .map(|element| element.as_str().expect("a string element").to_string())
         .collect()
-}
-
-pub(crate) fn box_guidance(host: &FakeHost) -> [String; 4] {
-    let guidance = resources().join("packs/claude/box.md");
-    let profile = profiles_root(&host.home().join(".strands/box")).join("claude");
-    let profile = profile.display();
-    [
-        "--append-system-prompt-file".to_string(),
-        guidance.display().to_string(),
-        "--append-system-prompt".to_string(),
-        format!(
-            "This run's box profile is the folder {profile}, and its file is {profile}/profile.toml."
-        ),
-    ]
 }
 
 pub(crate) fn string_list(value: Option<&toml::Value>) -> Vec<String> {
