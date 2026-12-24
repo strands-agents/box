@@ -19,7 +19,9 @@ use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, remove_if_present};
-use crate::host::{Host, box_home_base, canonical, default_box_home, resolved, tilde};
+use crate::host::{
+    Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
+};
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
@@ -284,6 +286,23 @@ fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Refuse `path` in the storage or run folder of a box home, where agents and tools write.
+fn refuse_in_box_storage(path: &Path, host: &Host) -> Result<(), Error> {
+    let folder = host
+        .box_homes()
+        .iter()
+        .flat_map(|home| [home.join("storage"), runs_root(home)])
+        .map(|folder| resolved(&folder))
+        .find(|folder| crate::host::within(path, folder));
+    match folder {
+        Some(folder) => Err(Error::ProfileInBoxStorage {
+            path: path.to_path_buf(),
+            folder,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
@@ -742,7 +761,7 @@ impl Launcher {
             path: PathBuf::from(argument),
             source,
         };
-        let file = std::fs::canonicalize(argument).map_err(unreadable)?;
+        let file = canonicalize(Path::new(argument)).map_err(unreadable)?;
         let text = std::fs::read_to_string(&file).map_err(unreadable)?;
         observe(text.as_bytes());
         let profile = Profile::parse(&text, &file, crate::VERSION)?;
@@ -774,9 +793,11 @@ impl Launcher {
             }
         }
         refuse_in_workspace(&file, workspace)?;
+        refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
             refuse_in_workspace(&policy, workspace)?;
+            refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
         let policy = profile.load_policies()?;
@@ -1508,11 +1529,16 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
         .map(|(path, reason)| (tilde(home, path), format!("not copied: {reason}")))
         .collect();
     let mut parts = Vec::new();
-    let record = if storage.files.iter().any(|file| file.sync) {
+    let record = if storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty() {
         storage_sync::load(&storage.root)?
     } else {
         storage_sync::Record::default()
     };
+    links.extend(
+        storage_sync::left_copies(storage, &record, home)
+            .into_iter()
+            .map(|(path, reason)| (path, format!("not copied: {reason}"))),
+    );
     for file in &storage.files {
         if file.sync && file.edit.is_some() && std::fs::symlink_metadata(&file.target).is_ok() {
             let (update, _) = storage_sync::update_values(
@@ -2783,6 +2809,43 @@ fn answer_yes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_names_a_left_copy_when_the_only_synced_row_is_off() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let home = directory.path().canonicalize().expect("canonical");
+        let root = home.join(".strands/box/storage/agent/default");
+        std::fs::create_dir_all(root.join("config/notes")).expect("a folder");
+        std::fs::write(root.join("config/notes/a.md"), "kept").expect("a copy");
+        std::fs::write(
+            root.join(storage_sync::RECORD),
+            r#"{"version":1,"rows":{"config/notes":{"a.md":{"sha256":"0","size":4}}}}"#,
+        )
+        .expect("a record");
+        let storage = Storage {
+            root: root.clone(),
+            turned_off: vec![crate::lang::TurnedOff {
+                source: home.join("notes"),
+                target: root.join("config/notes"),
+                relative: "config/notes".into(),
+                turn_on: None,
+            }],
+            ..Storage::default()
+        };
+
+        let lines = describe_copies(&storage, &home).expect("the copies");
+
+        assert_eq!(
+            lines.links,
+            [(
+                "~/notes".to_string(),
+                "not copied: this profile no longer copies it, and the copy an earlier run made \
+                 stays in the box: delete ~/.strands/box/storage/agent/default/config/notes to \
+                 take it out"
+                    .to_string()
+            )]
+        );
+    }
 
     #[test]
     fn operator_packs_come_from_the_box_home() {

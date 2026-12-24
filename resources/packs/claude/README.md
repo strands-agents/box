@@ -7,13 +7,14 @@ walks through a first run. This page covers what's different about Claude Code.
 
 `box profile create claude` asks which model provider Claude Code uses, then the region, whether
 to bring in your MCP servers (`claude.import-mcp`), whether to run your command hooks
-(`claude.import-hooks`), and the policy. When your Claude Code settings already name Bedrock, the
+(`claude.import-hooks`), whether to bring in your subagents (`claude.import-agents`), and the
+policy. When your Claude Code settings already name Bedrock, the
 provider question starts with Bedrock selected and still lists the Anthropic API and a Claude
 subscription. It skips the region question when your settings already answer it, as
 [Starters](../../../docs/cli/starters.md#start-from-the-agents-settings)
-shows. It always asks the MCP and hooks questions at a terminal, because each one shows a warning
-first; pass `--option claude.import-mcp=false` or `--option claude.import-hooks=false` to answer
-one ahead of time.
+shows. It always asks the MCP, hooks, and subagents questions at a terminal, because each one
+shows a warning first; pass `--option claude.import-mcp=false`, `--option claude.import-hooks=false`,
+or `--option claude.import-agents=false` to answer one ahead of time.
 
 `box` doesn't read Claude Code's managed settings, the files an admin puts in
 `/Library/Application Support/ClaudeCode/`. If your provider is set there, answer the question
@@ -79,8 +80,9 @@ first. With `false`, the default, the profile changes nothing and your settings 
 The first time you run a profile, `box` copies these into the profile's storage, and Claude Code
 reads them from there in every project:
 
-- Your `~/.claude` `CLAUDE.md`, `rules`, `skills`, `commands`, `agents`, `output-styles`,
-  `themes`, and `keybindings.json`.
+- Your `~/.claude` `CLAUDE.md`, `rules`, `skills`, `commands`, `output-styles`, `themes`, and
+  `keybindings.json`. Your subagents in `~/.claude/agents` stay out unless you
+  [turn them on](#your-subagents).
 - From `~/.claude/settings.json`, only your display preferences, such as `theme`, `outputStyle`,
   `editorMode`, and `tui` (`default` or `fullscreen`), your model (`model`), and your permission
   mode and rules.
@@ -183,6 +185,36 @@ To import your servers again, follow the
 [manual refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 In step 4, remove the complete top-level `mcpServers` property from `config/.claude.json` for
 your own servers, or `projects["<project path>"].mcpServers` for one project's servers.
+
+## Your subagents
+
+Claude Code in a box doesn't get your subagents in `~/.claude/agents` unless you turn them on. To
+bring them in, set this under `[options]` in the profile:
+
+```toml
+claude.import-agents = true
+```
+
+`box` then copies `~/.claude/agents` into the box and brings it up to date with your machine on
+each run. It is off by default, because each subagent's file comes in whole, with the
+`mcpServers` and `hooks` in its frontmatter, and `box` checks neither. The agent can read any key
+written in a subagent's file, such as an `Authorization` header or an `env` value. Keep keys out
+of those files, or leave the input off.
+
+Before this input, `box` copied `~/.claude/agents` into every Claude Code profile. That copy stays
+in the profile's storage until you delete it, and turning the input off leaves a copy in place too.
+To take it out, delete `config/agents` in each profile's storage folder,
+`~/.strands/box/storage/<profile>/default/agent/`, and change any key that was written in one of
+your subagent files. Until you do, each `box run` that finds a file `box` copied there prints this
+line, with the profile's name in the path:
+
+```text
+box: did not copy ~/.claude/agents: this profile no longer copies it, and the copy an earlier run made stays in the box: set `claude.import-agents = true` under `[options]` to copy it again, or delete ~/.strands/box/storage/<profile>/default/agent/config/agents to take it out
+```
+
+A link to `~/.claude/agents` from a folder that does come in, such as `~/.claude/skills/team`,
+brings your subagent files in through that folder, whatever `claude.import-agents` says. Keep such
+links out of the folders that `box` copies.
 
 ## Your hooks
 

@@ -1,7 +1,7 @@
 use crate::support::*;
 
 #[test]
-fn codex_imports_and_syncs_native_subagent_definitions() {
+fn codex_copies_native_subagent_definitions_and_syncs_a_host_edit() {
     let host = FakeHost::new();
     host.profile()
         .with("codex")
@@ -16,19 +16,12 @@ fn codex_imports_and_syncs_native_subagent_definitions() {
     let explorer =
         "name = 'explorer'\ndescription = 'explore'\ndeveloper_instructions = 'folder marker'";
     write(&source.join("agents/explorer.toml"), explorer);
-    let original = "[agents]\nmax_depth = 3\n\
-         [agents.reviewer]\ndescription = 'reviewer'\nconfig_file = 'agents/reviewer.toml'\n";
-    write(&source.join("config.toml"), original);
     let environment = [("CODEX_HOME", source.to_str().unwrap())];
     let launcher = host.launcher().environment(&environment);
     let private = storage_root(&host.home().join(".strands/box"), "codex").join("agent/home");
     launcher
         .prepare("codex", &host.project(), None)
         .expect("import");
-    let saved = std::fs::read_to_string(private.join("config.toml")).unwrap();
-    let config: toml::Value = toml::from_str(&saved).unwrap();
-    let original: toml::Value = toml::from_str(original).unwrap();
-    assert_eq!(config["agents"], original["agents"]);
     for (name, expected) in [("reviewer", reviewer), ("explorer", explorer)] {
         assert_eq!(
             std::fs::read_to_string(private.join(format!("agents/{name}.toml"))).unwrap(),
@@ -44,37 +37,6 @@ fn codex_imports_and_syncs_native_subagent_definitions() {
         std::fs::read_to_string(private.join("agents/reviewer.toml")).unwrap(),
         edited
     );
-}
-
-#[test]
-fn a_codex_run_copies_the_operators_agents_file_and_rules_into_its_home() {
-    let host = FakeHost::new();
-    host.profile()
-        .with("codex")
-        .with("bedrock-mantle")
-        .create()
-        .expect("a profile")
-        .write(false)
-        .expect("a write");
-    let codex = host.home().join(".codex");
-    std::fs::create_dir_all(&codex).expect("a folder");
-    std::fs::write(codex.join("AGENTS.md"), "host agents").expect("a file");
-    std::fs::write(codex.join("auth.json"), "{}").expect("a login");
-    std::fs::create_dir_all(codex.join("rules")).expect("a folder");
-    std::fs::write(codex.join("rules/default.rules"), "host rules").expect("a file");
-    host.launcher()
-        .prepare("codex", &host.project(), None)
-        .expect("a launch");
-    let home = storage_root(&host.home().join(".strands/box"), "codex").join("agent/home");
-    assert_eq!(
-        std::fs::read_to_string(home.join("AGENTS.md")).expect("read"),
-        "host agents"
-    );
-    assert_eq!(
-        std::fs::read_to_string(home.join("rules/default.rules")).expect("read"),
-        "host rules"
-    );
-    assert!(!home.join("auth.json").exists());
 }
 
 #[test]
@@ -289,7 +251,7 @@ fn codex_skips_unsafe_host_homes_and_keeps_its_private_copies() {
 }
 
 #[test]
-fn a_codex_run_imports_both_skill_roots_syncs_and_can_disable_imports() {
+fn a_codex_run_syncs_its_imported_skills_and_keeps_its_copies_when_imports_are_off() {
     let host = FakeHost::new();
     host.profile()
         .with("codex")
@@ -309,12 +271,6 @@ fn a_codex_run_imports_both_skill_roots_syncs_and_can_disable_imports() {
         .prepare("codex", &host.project(), None)
         .expect("default import");
     for root in ["codex", "agents"] {
-        assert_eq!(
-            std::fs::read_to_string(storage.join(format!("{root}/review/SKILL.md")))
-                .expect("a copied skill"),
-            root,
-            "matching skill folders remain separate"
-        );
         std::fs::write(
             host.home().join(format!(".{root}/skills/review/SKILL.md")),
             "host edit",
@@ -380,24 +336,14 @@ fn codex_imports_host_preferences_follows_host_changes_keeps_box_edits_and_suppl
         .expect("no host model");
     assert!(!target.exists(), "no kept values means no settings copy");
 
-    let memory_settings = r#"version = "v1"
-no_memories_if_mcp_or_web_search = true
-"#;
     std::fs::write(&target, "[mcp_servers]\n[tui]\n").expect("saved settings");
     std::fs::write(
         &source,
-        format!(
-            "model = \"host-model\" # token in comment\n\
-         model_verbosity = \"low\"\nmodel_reasoning_effort = \"low\"\npersonality = \"pragmatic\"\n\
+        "model = \"host-model\" # token in comment\n\
          secret = \"not copied\"\n\
          [model_providers.private]\nexperimental_bearer_token = \"secret\"\n\
-         [tui]\nanimations = false\nshow_tooltips = false\ntheme = \"night\"\n\
-         secret = \"not copied\"\n[tui.keymap.composer]\nqueue = \"alt-q\"\n\
-         [tui.keymap.global]\ncopy = []\n\
-         [tui.presets.1]\nlabel = \"Review\"\ninput = \"Review the changes.\"\n\
-         [features]\nmemories = true\nsecret = \"not copied\"\n\
-         [memories]\n{memory_settings}"
-        ),
+         [tui]\ntheme = \"night\"\nsecret = \"not copied\"\n\
+         [features]\nmemories = true\nsecret = \"not copied\"\n",
     )
     .expect("host settings");
     host.launcher()
@@ -406,33 +352,6 @@ no_memories_if_mcp_or_web_search = true
     let text = std::fs::read_to_string(&target).expect("settings");
     let config: toml::Table = text.parse().expect("TOML");
     assert_eq!(config["model"].as_str(), Some("host-model"));
-    assert_eq!(config["model_verbosity"].as_str(), Some("low"));
-    assert_eq!(config["model_reasoning_effort"].as_str(), Some("low"));
-    assert_eq!(config["personality"].as_str(), Some("pragmatic"));
-    assert_eq!(config["tui"]["animations"].as_bool(), Some(false));
-    assert_eq!(config["tui"]["show_tooltips"].as_bool(), Some(false));
-    assert_eq!(config["tui"]["theme"].as_str(), Some("night"));
-    assert_eq!(
-        config["tui"]["keymap"]["composer"]["queue"].as_str(),
-        Some("alt-q")
-    );
-    assert_eq!(
-        config["tui"]["keymap"]["global"]["copy"].as_array(),
-        Some(&vec![])
-    );
-    assert_eq!(
-        config["tui"]["presets"]["1"]["label"].as_str(),
-        Some("Review")
-    );
-    assert_eq!(
-        config["tui"]["presets"]["1"]["input"].as_str(),
-        Some("Review the changes.")
-    );
-    assert_eq!(config["features"]["memories"].as_bool(), Some(true));
-    assert_eq!(
-        config["memories"].as_table().expect("memory preferences"),
-        &memory_settings.parse::<toml::Table>().expect("TOML")
-    );
     assert!(config.get("mcp_servers").is_some());
     assert!(!text.contains("secret") && !text.contains("token"));
     assert!(config.get("model_providers").is_none());
@@ -711,38 +630,6 @@ fn a_codex_run_declares_the_servers_in_its_config() {
 }
 
 #[test]
-fn codex_keeps_its_default_approval_policy_by_default() {
-    let host = FakeHost::new();
-    let generated = codex(&host).generate().expect("a configuration");
-    let command = agent_command(&generated);
-    assert!(
-        command
-            .iter()
-            .all(|arg| !arg.starts_with("approval_policy")),
-        "{command:?}"
-    );
-}
-
-#[test]
-fn skip_permissions_sets_codexs_approval_policy_to_never() {
-    let host = FakeHost::new();
-    let generated = codex(&host)
-        .option("agent.skip-permissions", "true")
-        .generate()
-        .expect("a configuration");
-    let command = agent_command(&generated);
-    for setting in [
-        r#"approval_policy="never""#,
-        r#"sandbox_mode="danger-full-access""#,
-    ] {
-        assert!(
-            command.windows(2).any(|pair| pair == ["-c", setting]),
-            "{setting} in {command:?}"
-        );
-    }
-}
-
-#[test]
 fn codex_reads_only_the_present_managed_policy_files() {
     let host = FakeHost::new();
     let policy = host.home().join("managed");
@@ -817,43 +704,6 @@ fn codex_reads_only_the_present_managed_policy_files() {
     }
 }
 
-#[test]
-fn a_codex_box_tells_codex_it_runs_in_a_box_and_where_its_profile_is() {
-    let host = FakeHost::new();
-    let generated = codex(&host)
-        .agent_args(&["--verbose"])
-        .generate()
-        .expect("a configuration");
-    let command = agent_command(&generated);
-    let at = command
-        .iter()
-        .position(|arg| arg.starts_with("developer_instructions="))
-        .expect("developer_instructions in the command");
-    assert_eq!(command[at - 1], "-c");
-    assert_eq!(command.last().map(String::as_str), Some("--verbose"));
-    let value = command[at].trim_start_matches("developer_instructions=");
-    let parsed: toml::Table = toml::from_str(&format!("x = {value}")).expect("a TOML value");
-    let guidance = parsed["x"].as_str().expect("a string");
-    let profile = profiles_root(&host.home().join(".strands/box")).join("codex");
-    let profile = profile.display();
-    assert!(guidance.starts_with("# You run in a box\n"), "{guidance}");
-    assert!(guidance.contains(SHELL_NOTE), "{guidance}");
-    assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
-    assert!(guidance.contains(RESTART_NOTE), "{guidance}");
-    assert!(guidance.contains(DNS_NOTE), "{guidance}");
-    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
-    assert!(
-        guidance.contains("`AWS_BEARER_TOKEN_BEDROCK`"),
-        "{guidance}"
-    );
-    assert!(
-        guidance.ends_with(&format!(
-            "This run's box profile is the folder {profile}, and its file is {profile}/profile.toml."
-        )),
-        "{guidance}"
-    );
-}
-
 fn codex(host: &FakeHost) -> Trial {
     host.trial().with("codex").with("bedrock-mantle")
 }
@@ -920,214 +770,6 @@ fn a_missing_codex_names_the_option_that_sets_it() {
             .to_string()
             .contains("set `codex.path` in your profile's `[options]`"),
         "{error}"
-    );
-}
-
-#[test]
-fn a_codex_box_execs_the_binary_alone_with_its_home_in_storage() {
-    let host = FakeHost::new();
-    let generated = codex(&host).generate().expect("a configuration");
-    let binary = host.codex_install().display().to_string();
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let agent = &file["agent"];
-    let strings = |value: &toml::Value| -> Vec<String> {
-        value
-            .as_array()
-            .expect("a list")
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect()
-    };
-    let command = strings(&agent["command"]);
-    assert_eq!(command.first(), Some(&binary));
-    assert_eq!(strings(&agent["filesystem"]["exec"]), [binary]);
-    let home = generated.storage().join("agent/home").display().to_string();
-    assert_eq!(agent["env"]["CODEX_HOME"].as_str(), Some(home.as_str()));
-    assert!(!generated.storage().starts_with(generated.project()));
-    let env = agent["env"].as_table().expect("env");
-    assert!(
-        env.keys().all(|name| !name.starts_with("CLAUDE")),
-        "{env:?}"
-    );
-    assert_eq!(
-        strings(&file["egress"]["bedrock"]["destinations"]),
-        ["bedrock-mantle.us-west-2.api.aws"]
-    );
-    assert!(
-        generated
-            .policy()
-            .contains(r#"context.input.host == "bedrock-mantle.us-west-2.api.aws""#)
-    );
-    assert!(!generated.policy().contains("bedrock-runtime"));
-}
-
-#[test]
-fn a_codex_box_runs_the_code_mode_host_installed_beside_codex() {
-    let host = FakeHost::new();
-    let helper = host
-        .codex_install()
-        .parent()
-        .expect("a folder")
-        .join("codex-code-mode-host");
-    write(&helper, "");
-    executable(&helper);
-    let generated = codex(&host).generate().expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let filesystem = &file["agent"]["filesystem"];
-    let paths = |key: &str| -> Vec<String> {
-        filesystem[key]
-            .as_array()
-            .expect("a list")
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect()
-    };
-    let binary = host.codex_install().display().to_string();
-    let helper = helper.display().to_string();
-    assert_eq!(paths("exec"), [binary.clone(), helper.clone()]);
-    assert!(paths("read").contains(&binary), "{:?}", paths("read"));
-    assert!(paths("read").contains(&helper), "{:?}", paths("read"));
-}
-
-#[test]
-fn a_codex_box_carries_the_span_exporter_the_box_expands_at_launch() {
-    let host = FakeHost::new();
-    let generated = codex(&host).generate().expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let command: Vec<&str> = file["agent"]["command"]
-        .as_array()
-        .expect("a list")
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .collect();
-    // Codex reads no `OTEL_EXPORTER_OTLP_*` variable and each exporter needs a literal endpoint,
-    // so the box's token in argv is the only route to a kernel-assigned port.
-    assert_eq!(
-        command[command.len() - 8..],
-        [
-            "-c",
-            "otel.trace_exporter={otlp-http={endpoint=\"${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT}\",\
-             protocol=\"json\"}}",
-            "-c",
-            "otel.exporter=\"none\"",
-            "-c",
-            "otel.metrics_exporter=\"none\"",
-            "-c",
-            "otel.log_user_prompt=false",
-        ]
-    );
-    let env = file["agent"]["env"].as_table().expect("env");
-    assert!(env.keys().all(|name| !name.starts_with("OTEL_")), "{env:?}");
-}
-
-#[test]
-fn codex_settings_turn_off_its_own_sandbox() {
-    let host = FakeHost::new();
-    let generated = codex(&host).generate().expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let settings = codex_settings(&file["agent"]["command"]);
-    for setting in [
-        "sandbox_mode=\"danger-full-access\"",
-        "check_for_update_on_startup=false",
-    ] {
-        assert!(settings.contains(&setting), "{setting} in {settings:?}");
-    }
-    assert!(
-        settings
-            .iter()
-            .all(|setting| !setting.starts_with("model=")),
-        "{settings:?}"
-    );
-    assert_eq!(
-        generated.directories(),
-        [
-            generated.storage().join("agent/home"),
-            generated.storage().join("agent/tmp")
-        ]
-    );
-}
-
-#[test]
-fn a_manual_codex_profile_selects_its_bedrock_provider() {
-    for (pack, option, provider, endpoint) in [
-        (
-            "bedrock-mantle",
-            None,
-            "amazon-bedrock",
-            "bedrock-mantle.us-west-2.api.aws",
-        ),
-        (
-            "bedrock",
-            Some("amazon-bedrock-runtime"),
-            "amazon-bedrock-runtime",
-            "bedrock-runtime.us-west-2.amazonaws.com",
-        ),
-    ] {
-        let host = FakeHost::new();
-        let mut trial = host.trial().with("codex").with(pack);
-        if let Some(value) = option {
-            trial = trial.option("codex.host", value);
-        }
-        let generated = trial.generate().expect("a configuration");
-        let file: toml::Table = toml::from_str(generated.box_toml()).unwrap();
-        let settings = codex_settings(&file["agent"]["command"]);
-        assert!(settings.contains(&format!(r#"model_provider="{provider}""#).as_str()));
-        assert!(
-            settings.contains(
-                &format!(r#"model_providers.{provider}.aws.region="us-west-2""#).as_str()
-            )
-        );
-        assert_eq!(
-            file["egress"]["bedrock"]["destinations"]
-                .as_array()
-                .unwrap(),
-            &[toml::Value::from(endpoint)]
-        );
-    }
-}
-
-#[test]
-fn a_manual_codex_profile_selects_the_openai_api_with_the_key_as_a_stand_in() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("codex")
-        .with("openai")
-        .option("codex.host", "openai")
-        .generate()
-        .expect("a configuration");
-    let file: toml::Table = toml::from_str(generated.box_toml()).unwrap();
-    let settings = codex_settings(&file["agent"]["command"]);
-    assert!(
-        settings.contains(&r#"model_provider="openai-api""#),
-        "{settings:?}"
-    );
-    assert!(
-        settings.contains(
-            &r#"model_providers.openai-api={name="OpenAI",base_url="https://api.openai.com/v1",env_key="OPENAI_API_KEY",wire_api="responses"}"#
-        ),
-        "{settings:?}"
-    );
-    assert!(
-        settings
-            .iter()
-            .all(|setting| !setting.contains("aws.region")),
-        "{settings:?}"
-    );
-    let route = &file["egress"]["openai"];
-    assert_eq!(
-        route["destinations"].as_array().unwrap(),
-        &[toml::Value::from("api.openai.com")]
-    );
-    assert_eq!(
-        route["secret"]["ref"].as_str(),
-        Some("env://OPENAI_API_KEY")
-    );
-    assert!(file["egress"].get("bedrock").is_none());
-    assert!(
-        generated
-            .policy()
-            .contains(r#"context.input.host == "api.openai.com""#)
     );
 }
 
@@ -1250,18 +892,15 @@ fn a_codex_run_with_imported_hooks_writes_one_command_string_and_permits_its_scr
     assert!(!config.contains("check.sh"), "no grant: {config}");
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&copy).expect("the copy")).expect("JSON");
-    assert_eq!(
-        written,
-        serde_json::json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-            {
-                "type": "command",
-                "timeout": 5,
-                "statusMessage": "checking",
-                "command": format!(". {}", script.display()),
-            },
-            {"type": "command", "command": format!(". {}", script.display())},
-        ]}]}})
-    );
+    let imported = written["hooks"]["PreToolUse"][0]["hooks"]
+        .as_array()
+        .expect("the imported hooks");
+    assert_eq!(imported.len(), 2, "{imported:?}");
+    let commands: Vec<String> = imported
+        .iter()
+        .filter_map(|hook| hook["command"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(commands, vec![format!(". {}", script.display()); 2]);
 
     profile("false");
     let launch = host

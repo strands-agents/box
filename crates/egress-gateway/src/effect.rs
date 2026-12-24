@@ -3,6 +3,8 @@
 use std::io;
 use std::net::SocketAddr;
 
+use crate::mcp::{ambiguous_split, compared_path, decodes_to_utf8};
+
 /// The MCP call on an `HttpRequest` whose destination is a configured remote MCP server.
 ///
 /// `server` is **config-assigned** (the name of the matched destination, keyed by the host the
@@ -217,8 +219,53 @@ pub struct McpListReply<'a> {
     pub body: &'a [u8],
 }
 
+/// The non-path inputs to an HTTP path restriction, available before credentials are attached.
+#[derive(Clone, Copy, Debug)]
+pub struct HttpPathContext<'a> {
+    /// The admitted destination host.
+    pub host: &'a str,
+    /// The admitted destination port.
+    pub port: u16,
+    /// The workload's HTTP method.
+    pub method: &'a str,
+    /// The number of bytes in the body to be forwarded.
+    pub body_bytes: usize,
+    /// Whether Box intercepted TLS.
+    pub intercepted: bool,
+    /// Whether the request is a WebSocket upgrade.
+    pub websocket: bool,
+}
+
+impl HttpPathContext<'_> {
+    /// What in a canonical URL path servers can read as another path, or `None` when they agree on it.
+    pub fn ambiguous_spelling(path: &str) -> Option<&'static str> {
+        if path.contains("//") {
+            return Some("a repeated slash, which a server can merge");
+        }
+        ambiguous_split(path)
+            .or_else(|| {
+                (!decodes_to_utf8(path))
+                    .then_some("an escape that is not UTF-8, which servers decode differently")
+            })
+            .or_else(|| {
+                (compared_path(path) != path).then_some(
+                    "an escape of a character that a path also holds as it is, which a server can \
+                     decode",
+                )
+            })
+    }
+}
+
 /// Intercepts an outbound effect immediately before the proxy performs it.
 pub trait EffectInterceptor: Send + Sync {
+    /// Check an ambiguous HTTP path before credential edits, without claiming a permit or recording a request.
+    fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "interceptor cannot verify path-independent access",
+        ))
+    }
+
     /// Obtain the permit that must receive the effect's terminal outcome.
     fn intercept(&self, effect: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>>;
 
@@ -348,5 +395,31 @@ mod tests {
 
         assert_eq!(recorded.load(Ordering::SeqCst), 0);
         assert_eq!(indeterminate.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_name_in_any_language_is_read_alike_and_an_escape_that_is_not_utf8_is_not() {
+        for path in [
+            "/",
+            "/wiki/Z%C3%BCrich",
+            "/docs/%E8%B3%87%E6%96%99.pdf",
+            "/repos/o/r/contents/My%20File.md",
+            "/model/a.b-v1:0/converse",
+            "/a+b/a..b",
+        ] {
+            assert_eq!(HttpPathContext::ambiguous_spelling(path), None, "{path}");
+        }
+        for path in [
+            "/labels//blue",
+            "/labels%3Fblue",
+            "/labels%23blue",
+            "/labels%C0%AFblue",
+            "/labels%3Ablue",
+        ] {
+            assert!(
+                HttpPathContext::ambiguous_spelling(path).is_some(),
+                "{path}"
+            );
+        }
     }
 }

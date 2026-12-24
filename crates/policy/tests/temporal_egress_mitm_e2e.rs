@@ -630,3 +630,165 @@ when temporal {{
         "a dial that opened must record `output.connected: true`"
     );
 }
+
+/// A rule on a request path, and a history rule on it, decide a request alike whether the path
+/// spells a character as it is or as its percent-escape. The server receives the workload's spelling.
+#[test]
+fn a_rule_covers_a_path_whose_characters_are_spelled_as_escapes() {
+    let host = "registry.spelling.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let policy = Arc::new(
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("path-spelling.dw"),
+            text: format!(
+                r#"{TRANSPORT_POLICY}
+permit(principal, action == Box::Action::"http:request", resource);
+@id("reserved")
+forbid(principal, action == Box::Action::"http:request", resource)
+when {{ context.input.path like "/@:=,+!$&'()\*/*" }};
+@id("after-the-notes")
+forbid(principal, action == Box::Action::"http:request", resource)
+when {{ context.input.path == "/after" }}
+when temporal {{
+    formerly within 1h (
+        Box::Action::"http:request"::response{{ input.path: "/notes/v1:0", output.status: 200 }}
+    )
+}};
+"#
+            ),
+        }])
+        .expect("the path rules load"),
+    );
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        policy,
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let records = StubEmitter::new();
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        interceptor,
+        Box::new(records.clone()),
+        None,
+    )
+    .expect("proxy starts");
+    let status = |path: &str| {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", path, &[], b"");
+        client.read_status()
+    };
+
+    let received = |path: &str| {
+        let raw = upstream.last_request().raw;
+        assert!(raw.starts_with(&format!("GET {path} ")), "{raw}");
+    };
+
+    assert_eq!(status("/after"), 200, "no notes are read yet");
+    for path in [
+        "/@:=,+!$&'()*/cards",
+        "/%40%3A%3D%2C%2B%21%24%26%27%28%29%2A/cards",
+        "/%40:%3d,%2b!%24&%27(%29*/cards",
+    ] {
+        assert_eq!(status(path), 403, "{path}");
+    }
+    for path in ["/%40types/my%20cards%C3%A9", "/notes/v1%3a0"] {
+        assert_eq!(status(path), 200, "{path}");
+        received(&path.replace("%3a", "%3A"));
+    }
+    assert_eq!(
+        status("/after"),
+        403,
+        "the recorded path is the one a rule compares"
+    );
+    assert!(
+        records
+            .records()
+            .iter()
+            .any(|record| record.path == "/notes/v1:0"),
+        "the decision record holds the compared path"
+    );
+}
+
+/// A rule on a request path loads exactly when the gateway reports a request sent to that path
+/// under the same spelling.
+#[test]
+fn a_request_path_rule_loads_exactly_when_the_gateway_reports_its_spelling() {
+    let host = "files.spelling.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::new(
+            support::open_policy(vec![Policy {
+                origin: PathBuf::from("transport.dw"),
+                text: format!(
+                    r#"{TRANSPORT_POLICY}
+permit(principal, action == Box::Action::"http:request", resource);"#
+                ),
+            }])
+            .expect("the host-wide policy loads"),
+        ),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let records = StubEmitter::new();
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        interceptor,
+        Box::new(records.clone()),
+        None,
+    )
+    .expect("proxy starts");
+
+    let pieces = [
+        "b", ".", "..", "/", "//", "@", "*", ";c", "%40", "%3b", "%2F", "%2f", "%7E", "%C3%A9",
+        "%c3%a9", "%20", " ", "é", "|", "%", "?q", "#top",
+    ];
+    let paths = pieces
+        .iter()
+        .flat_map(|first| ["", "/.", "/b"].map(|second| format!("/a/{first}{second}")));
+    let (mut reported, mut respelled) = (Vec::new(), Vec::new());
+    for path in paths {
+        let before = records.records().len();
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &path, &[], b"");
+        client.read_status();
+        let same = records.records()[before..]
+            .iter()
+            .any(|record| record.decision == AuditDecision::Allow && record.path == path);
+        if same { &mut reported } else { &mut respelled }.push(path);
+    }
+    assert!(reported.len() > 10 && respelled.len() > 10);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("OPTIONS", "*", &[], b"");
+    assert_eq!(client.read_status(), 200);
+    assert_eq!(records.records().last().unwrap().path, "*");
+    reported.push("*".to_string());
+
+    let open = |paths: &[String]| {
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("paths.dw"),
+            text: format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+when {{ {paths:?}.contains(context.input.path) }};"#
+            ),
+        }])
+    };
+    open(&reported).expect("a path the gateway reports loads");
+    for path in respelled {
+        assert!(open(std::slice::from_ref(&path)).is_err(), "{path} loads");
+    }
+}
