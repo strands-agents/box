@@ -96,7 +96,7 @@ impl ShellPolicyInterceptor {
     }
 
     /// Construct the reporting handle with credential paths for selected host binaries, each
-    /// absolute or `~/…`.
+    /// `~/…`, or absolute below `home`.
     ///
     /// Pass a store that is a link, or that is in a folder that is a link, by its own name, as
     /// `containment::credential_store_names` gives it. The handle follows a link in `home`, and
@@ -177,7 +177,10 @@ fn reported_path(path: &str, home: Option<&Path>) -> String {
     ApprovedPath::under_home(path, home).reported().into_owned()
 }
 
-/// `spawn_credentials` with each store spelled as a decision reads it under `home`.
+/// `spawn_credentials` with each store below `home` spelled `~/…`, as a decision reads it.
+///
+/// Another path is the name of no store. It stays absolute, so the field is still present, and the
+/// load refuses a rule that names it.
 fn reported_stores(
     mut spawn_credentials: BTreeMap<String, Vec<String>>,
     home: Option<&Path>,
@@ -1333,10 +1336,10 @@ mod tests {
     }
 
     /// A caller can pass a store absolute, as it passes `program_path`: each handle that has a home
-    /// spells it `~/…` for the rule, and leaves a store outside the home absolute.
+    /// spells it `~/…` for the rule.
     #[tokio::test]
     async fn a_store_passed_absolute_matches_a_home_relative_rule() {
-        for (rule, permitted) in [("~/.aws", true), ("/mnt/keys", true), ("~/.ssh", false)] {
+        for (rule, permitted) in [("~/.aws", true), ("~/.ssh", false)] {
             let source = format!(
                 r#"permit(principal, action == Box::Action::"shell:spawn", resource)
                    when {{ context.input has credential_reads
@@ -1354,7 +1357,7 @@ mod tests {
             .expect("policy opens");
             let stores = BTreeMap::from([(
                 "/usr/bin/aws".to_string(),
-                vec!["/home/dev/./.aws/".to_string(), "/mnt/keys".to_string()],
+                vec!["/home/dev/./.aws/".to_string()],
             )]);
             let (principal, governed) = (Principal::agent(), GovernedBox::assigned("example"));
             let agent = ShellPolicyInterceptor::into_handle_reporting_under_with_spawn_credentials(

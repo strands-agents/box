@@ -200,7 +200,7 @@ and `metadata` trees. Box uses the agent's workspace for other caller directorie
 Both actions use `~` for the operator's home and `~/…` for a directory below it. A directory outside
 that home stays absolute. The decision, request event, and outcome event use the same spelling.
 `input.credential_reads`, on `shell:spawn` and on the actions of a tool grammar, names each store
-the same way, so a rule on `~/.aws` holds whether `box.toml` spells the entry `~/.aws` or absolute.
+by its `~/…` name, so a rule on `~/.aws` holds whether `box.toml` spells the entry `~/.aws` or absolute.
 When `~/.aws` is a link, `box.toml` names the folder that it leads to, and the field still says
 `~/.aws`. The function that names the store, `containment::credential_store_names`, reads the list that
 the grant check reads.
@@ -418,7 +418,8 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`, and, on `shell:spawn` and on a
   grammar action, `program_path` and each literal that a rule compares `credential_reads` with: an
-  absolute literal below the operator's home must use `~/…` instead.
+  absolute literal below the operator's home must use `~/…` instead. Every credential store has a
+  `~/…` name, so for `credential_reads` Box also refuses a literal outside that home.
   The home is judged under each name it has: as stated and as canonical. The macOS
   `/System/Volumes/Data` firmlink adds a name on macOS only; see
   [the operator home](../user/policy.md#a-literal-that-nothing-can-match).

@@ -788,7 +788,19 @@ policy uses an unsupported clause: rule @id("project_read") reads context.input.
 
 `credential_reads` is a set, so a rule compares it with string literals through `.contains`,
 `.containsAny`, `.containsAll`, `==`, or `!=`, as in `["~/.aws"].containsAll(context.input.credential_reads)`,
-or tests it with `.isEmpty()`. A rule that reads it another way does not load.
+or tests it with `.isEmpty()`. A rule that reads it another way does not load. Every credential store
+has a name under the operator's home, so a path outside the home, or under another person's home, does
+not load either:
+
+```text
+@id("no_keys")
+forbid (principal, action == Box::Action::"shell:spawn", resource)
+when { context.input has credential_reads && context.input.credential_reads.contains("/mnt/keys") };
+```
+
+```text
+policy compares an inert literal: rule @id("no_keys") compares context.input.credential_reads with "/mnt/keys", and a credential store is named from the operator home as ~/…, also when it is a link; write the name of the store, such as "~/.aws"
+```
 
 A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
 `"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for

@@ -631,15 +631,18 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
             Finding::Sound
         };
     }
+    if attribute == CREDENTIAL_READS && !is_below_home(literal, homes) {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with \"{literal}\", and a credential store is \
+             named from the operator home as ~/…, also when it is a link; write the name of the \
+             store, such as \"~/.aws\""
+        ));
+    }
     if checks.path && !is_anchored(literal) {
         return Finding::Inert(format!(
             "compares context.input.{attribute} with \"{literal}\", and a path is spelled from \
              the root as /… or from the operator home as ~/…; {}",
-            if attribute == CREDENTIAL_READS {
-                ROOTED_ADVICE.to_string()
-            } else {
-                relative_advice(literal)
-            }
+            relative_advice(literal)
         ));
     }
     if checks.path && has_dot_segment(literal, true, true) {
@@ -1176,6 +1179,18 @@ fn home_prefix<'h>(literal: &str, homes: &'h [String]) -> Option<&'h str> {
                     .is_some_and(|rest| rest.starts_with('/'))
         })
         .map(String::as_str)
+}
+
+/// Whether `literal`, in any spelling, names a path below the operator home and not the home itself.
+fn is_below_home(literal: &str, homes: &[String]) -> bool {
+    if let Some(rest) = literal.strip_prefix("~/") {
+        return resolved_under_home(rest).is_some_and(|resolved| !resolved.is_empty());
+    }
+    let normalized = crate::path::normalize_virtual(literal);
+    let normalized = normalized.to_string_lossy();
+    literal.starts_with('/')
+        && home_prefix(&normalized, homes)
+            .is_some_and(|home| home_relative(&normalized, home, false) != "~")
 }
 
 /// `literal` respelled `~/…` under `home`; a pattern prefix keeps its trailing slash.

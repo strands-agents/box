@@ -4505,6 +4505,37 @@ while :; do :; done"#
         }
     }
 
+    /// **The load refuses a rule on the folder outside the home that a credential store leads to**,
+    /// with `HOME` as the real path and as a link, because a decision reads the name of the store.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rule_on_a_store_folder_outside_the_home_does_not_load() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base = directory.path().canonicalize().expect("canonical");
+        let (home, folder) = (base.join("home"), base.join("keys/aws"));
+        std::fs::create_dir_all(&folder).expect("the folder of the store");
+        std::fs::create_dir_all(&home).expect("a home");
+        std::os::unix::fs::symlink(&folder, home.join(".aws")).expect("a linked store");
+        let linked = base.join("home-link");
+        std::os::unix::fs::symlink(&home, &linked).expect("a link to the home");
+        let folder = folder.display().to_string();
+
+        for action in [
+            r#"Box::Action::"shell:spawn""#,
+            r#"Tool::git::Action::"status""#,
+        ] {
+            for home in [&home, &linked] {
+                let refused = credential_rule_denies(home, &folder, &folder, action)
+                    .await
+                    .expect_err("the load refuses the folder");
+                assert!(
+                    refused.contains("write the name of the store, such as \"~/.aws\""),
+                    "{refused}"
+                );
+            }
+        }
+    }
+
     /// A local MCP server's start reads its credential stores in the spelling a tool's start does,
     /// also a store that is a link.
     #[cfg(unix)]

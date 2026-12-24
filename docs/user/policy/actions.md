@@ -183,7 +183,7 @@ more:
 
 In `credential_reads`, the entries `~/.aws`, `~/.aws/`, and `/home/dev/.aws` all read as `~/.aws` when
 the home is `/home/dev`. A rule that compares the field with
-another spelling [refuses to load](../policy.md#a-literal-that-nothing-can-match). Each member is the
+another spelling, or with a path outside the home, [refuses to load](../policy.md#a-literal-that-nothing-can-match). Each member is the
 name of the store and the rest of the path inside it, so the entry `~/.aws/credentials` reads as
 `~/.aws/credentials`, and a rule on `~/.aws` doesn't match it. In a rule, write the name of the store, such as `~/.aws`, also when
 `~/.aws` is a link to another folder and `box.toml` names that folder.

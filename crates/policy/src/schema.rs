@@ -358,8 +358,8 @@ pub(crate) mod attr {
     /// URL path on `http:request`/`net:response`, and the collision already caused a
     /// measured over-denial.
     pub(crate) const PROGRAM_PATH: &str = "program_path";
-    /// `context.input.credential_reads` — the credential stores exposed to one leaf, spelled as
-    /// `path` is: `~/…` under the operator's home.
+    /// `context.input.credential_reads` — the credential stores exposed to one leaf, each by its
+    /// `~/…` name under the operator's home.
     pub(crate) const CREDENTIAL_READS: &str = "credential_reads";
     /// `context.input.arg1` — first argument after the program (`shell:exec`, `shell:spawn`).
     pub(crate) const ARG1: &str = "arg1";

@@ -14,8 +14,19 @@ const SCOPES: [&str; 5] = [
     r#"action == Tool::git::Action::"unmodeled""#,
 ];
 
+/// The advice for a literal that is no name of a credential store.
+const STORE_ADVICE: &str = "write the name of the store, such as \"~/.aws\"";
+
 /// Load one rule over `scope` for an operator whose home is `/home/op`.
 fn check(scope: &str, condition: &str) -> PolicyCheck {
+    check_for(
+        &Operator::unanchored().anchored_at("/home/op"),
+        scope,
+        condition,
+    )
+}
+
+fn check_for(operator: &Operator, scope: &str, condition: &str) -> PolicyCheck {
     let table: toml::Table = toml::from_str(
         "format = 1\nversion = 1\nname = \"git\"\nprogram = \"git\"\n\
          [shell.status]\nusage = \"git status\"\n[shell.push]\nusage = \"git push [<remote>]\"\n",
@@ -23,7 +34,7 @@ fn check(scope: &str, condition: &str) -> PolicyCheck {
     .expect("the grammar parses");
     let grammar = ToolGrammar::from_table(table, "tool.git.grammar").expect("the grammar loads");
     PolicyEngine::check_with_grammars(
-        &Operator::unanchored().anchored_at("/home/op"),
+        operator,
         &[Policy {
             origin: PathBuf::from("policy.dw"),
             text: format!(
@@ -66,9 +77,18 @@ fn a_spelling_no_decision_reads_is_refused_with_the_one_to_write() {
             ("~/.aws/", "write \"~/.aws\""),
             ("~/./.aws", "write \"~/.aws\""),
             ("~//.aws", "write \"~/.aws\""),
-            ("/mnt/keys/", "write \"/mnt/keys\""),
-            ("$HOME/.aws", "write \"/…\" or \"~/…\""),
-            (".aws", "write \"/…\" or \"~/…\""),
+            ("/home/op/./.aws", "write \"~/.aws\""),
+            // Outside the home, under the home of another operator, the home itself, and relative.
+            ("/mnt/keys", STORE_ADVICE),
+            ("/mnt/keys/", STORE_ADVICE),
+            ("/mnt//keys", STORE_ADVICE),
+            ("/home/other/.aws", STORE_ADVICE),
+            ("/home/op", STORE_ADVICE),
+            ("~", STORE_ADVICE),
+            ("~/", STORE_ADVICE),
+            ("$HOME/.aws", STORE_ADVICE),
+            (".aws", STORE_ADVICE),
+            ("", STORE_ADVICE),
         ] {
             let text = refusal(
                 scope,
@@ -81,6 +101,26 @@ fn a_spelling_no_decision_reads_is_refused_with_the_one_to_write() {
                 "{scope} {literal}: {text}"
             );
         }
+    }
+}
+
+/// A load with no home cannot say which `~/…` name an absolute path has, and still refuses it.
+#[test]
+fn an_absolute_store_is_refused_by_a_load_with_no_home() {
+    for scope in SCOPES {
+        let checked = check_for(
+            &Operator::unanchored(),
+            scope,
+            r#"context.input.credential_reads.contains("/home/op/.aws")"#,
+        );
+        let [finding] = checked.errors() else {
+            panic!("{scope}: expected one refusal, got {:?}", checked.errors());
+        };
+        assert!(
+            finding.message().ends_with(STORE_ADVICE),
+            "{scope}: {}",
+            finding.message()
+        );
     }
 }
 
@@ -135,9 +175,6 @@ fn a_rule_a_decision_can_match_loads() {
             r#"context.input.credential_reads.contains("~/.aws/sso/cache")"#,
             r#"["~/.aws", "~/.ssh"].containsAll(context.input.credential_reads)"#,
             r#"context.input.credential_reads == ["~/.aws"]"#,
-            // A path outside the home, and the home of another operator.
-            r#"context.input.credential_reads.contains("/mnt/keys")"#,
-            r#"context.input.credential_reads.contains("/home/other/.aws")"#,
         ] {
             assert_loads(scope, condition);
         }
