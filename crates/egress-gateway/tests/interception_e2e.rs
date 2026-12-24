@@ -2916,6 +2916,101 @@ fn a_credential_echoed_as_a_header_name_on_another_path_is_refused_and_on_anothe
     }
 }
 
+/// A ranged `GET` to another path of a route's host and port reaches the server without its range
+/// fields, and a partial reply to it is refused like one on the route. On another port of the host
+/// the request keeps its fields and the partial reply is delivered as the server sent it.
+#[test]
+fn a_ranged_request_on_another_path_loses_its_range_fields_and_on_another_port_keeps_them() {
+    let host = "api.echo.test";
+    for other_port in [false, true] {
+        let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+        let port = upstream.port();
+        let pattern = if other_port {
+            format!("{host}:{}/v1/", port.wrapping_add(1))
+        } else {
+            format!("{host}:{port}/v1/")
+        };
+        let pattern = DestinationPattern::parse(&pattern).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/file",
+            &[
+                ("Range", "bytes=0-18"),
+                ("If-Range", "\"v1\""),
+                ("Request-Range", "bytes=0-18"),
+                ("x-ms-range", "bytes=0-18"),
+            ],
+            b"",
+        );
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        let kept: Vec<&str> = RANGE_FIELDS
+            .into_iter()
+            .filter(|name| seen.header(name).is_some())
+            .collect();
+        if other_port {
+            assert_eq!(kept, RANGE_FIELDS);
+            assert_eq!(response, PARTIAL_RESPONSE_DELIVERED);
+        } else {
+            assert_eq!(kept, [""; 0]);
+            assert_eq!(response, PARTIAL_REPLY_REFUSAL);
+        }
+    }
+}
+
+/// A request that only a signer edits keeps its range fields and its partial reply on a host and
+/// port that another route's credential is scanned on, as it does where no other route names the
+/// host.
+#[test]
+fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let other = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(other, store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/bucket/key",
+        &[("Range", "bytes=0-18"), ("If-Range", "\"v1\"")],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range").as_deref(), Some("bytes=0-18"));
+    assert_eq!(seen.header("if-range").as_deref(), Some("\"v1\""));
+    assert!(seen.header("authorization").is_some(), "a signed request");
+    assert_eq!(response, PARTIAL_RESPONSE_DELIVERED_SCANNED);
+}
+
 /// A partial reply whose header name also holds the route's credential gets the header-name
 /// refusal, and the same reply without that header gets the plain one.
 #[test]
