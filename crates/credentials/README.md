@@ -140,8 +140,8 @@ every sandbox, so call it for each `aws://` reference before the workload starts
 `folders`, and each folder of the operator's `PATH` that doesn't exist from the workload. `folders`
 becomes the `PATH` of the helper, and `left_out` holds each folder of the operator's `PATH` that a
 workload can write, with the reason that the error for a helper found only there gives. From the first
-call on, the process runs a helper only when a call answered for its profile and its line. A line that
-only a shell can read is an error.
+call on, the process runs a helper only when a call answered for its profile and its line. A line that is
+more than a program with its arguments is an error.
 
 A soft outcome means the vault comes up and the route appears in `skipped()`. A hard one aborts
 the open. A present value is always judged on content, so an empty, whitespace-only, non-UTF-8,

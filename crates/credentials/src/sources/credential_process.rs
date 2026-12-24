@@ -68,10 +68,10 @@ pub fn aws_helper_files(
     let files = named_files(&line, folders).ok_or_else(|| {
         CredentialError::Credential(format!(
             "Box can't tell which files the credential_process of profile {profile:?} runs, \
-             because only a shell can read its line. It holds a command substitution, a file pattern \
-             such as `*` or `{{a,b}}`, a `~user`, a `${{…}}` form, a variable that is not set or that \
-             the line sets, a new `PATH`, or `cd` or a path that starts with `./` or `../`. Put the \
-             line in a script, and write the full path of the script there"
+             because its line is more than a program with its arguments. It holds shell syntax such as \
+             `|`, `>`, `$` or `*`, sets a variable before the program, or names a path below \
+             `./`, `../` or `~user`. Put the line in a script, and write the full path of the script \
+             there"
         ))
     })?;
     if let Some((name, (folder, reason))) = found_only_in(&line, folders, left_out) {

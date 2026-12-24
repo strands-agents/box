@@ -420,10 +420,9 @@ again.
 `aws_helper_files` then takes the folders that are left, and answers which profile's helper runs for an
 `aws://` reference and which files its line names. The runner starts that helper with the same folders. The
 box crate refuses a write grant over one of those files, as over the program of a declared secret source.
-Box reads the line as `/bin/sh` does, and also each line inside a quoted word, because `sh -c` runs one. A
-part that only a shell can read stops the box. A quoted word can also be a filter for another program, so
-there a value that Box doesn't know stops the box only where it can change which file starts: where it
-touches a path, where it gives the name of a program, or where the line sets it.
+The line can only be a program with its arguments. Shell syntax stops the box, also inside quotes, because
+`sh -c` reads a quoted word again. So Box needs no shell parser of its own, and what it reads is what
+`/bin/sh` runs. AWS documents the setting as a program with its arguments too, and a script holds the rest.
 The AWS configuration can still gain a helper during the run, so the runner starts a
 helper only when `aws_helper_files` answered for its profile and its line. The refusal sits there because
 the AWS files are read again on each resolve, long after the write grants were judged.

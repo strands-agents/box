@@ -437,25 +437,15 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
   keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
   either, whatever policy permits.
-- Box follows `source_profile` from the profile that `aws://` names to the helper that runs. It reads
-  quotes, `~/`, `$NAME`, and `${NAME}` in the line as the shell does. A quoted word can hold a line too,
-  as in `sh -c '<line>'`, so Box also reads each line inside the line.
-- `box run` stops when Box can't tell which files the line names. Put such a line in a script, and write
-  the full path of the script in the profile. The line can't hold:
-  - a command substitution, or a `${...}` form other than `${NAME}`
-  - `$NAME`, when `NAME` isn't set in the environment of `box run` or the line itself sets it
-  - a file pattern outside quotes, such as `*` or `{a,b}`, or a `~user`
-  - a new value for `PATH`
-  - `cd` or `pushd`, or a path that starts with `./` or `../`
-- A quoted word can also be text for another program, such as a filter for `jq`. So these stop
-  `box run` in a quoted word only in the places given here, and Box counts each file that the text names:
-  - a command substitution, where it gives the name of a program or touches a path
-  - a variable that isn't set, where it touches a path or the line sets it with `NAME=`
-  - a file pattern, below a folder that exists
+- Box follows `source_profile` from the profile that `aws://` names to the helper that runs.
+- The line can only be a program with its arguments, such as `"/Users/me/my tools/helper" --user dev`.
+  `box run` stops when the line holds shell syntax, also inside quotes: `|`, `;`, `&`, `<`, `>`, `$`, a
+  backquote, `(`, `*`, `?`, `[`, `{`, `!` or `#`. It also stops when the line sets a variable before the
+  program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
+  of the script in the profile.
 - Box doesn't check a folder that the line names, or a file that only the helper itself knows, such as
-  a module that it loads or a program that it starts through a link. A file that the line reads with
-  `source`, or a startup file of a shell such as `bash -l` or `zsh`, can set another `PATH`, and Box
-  doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
+  a module that it loads or a program that it starts through a link. A startup file of a shell, such as
+  for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
   box again. Until then, a request keeps the last credentials that are still valid, or fails.

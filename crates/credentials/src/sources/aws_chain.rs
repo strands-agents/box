@@ -1560,7 +1560,10 @@ mod tests {
         }
         let unread = "[default]\ncredential_process = $(echo helper)\n";
         let (files, _) = scene.ask_then_resolve(unread, unread, "");
-        assert!(files.starts_with("refused ") && files.contains("full path of the script"));
+        assert!(
+            files.starts_with("refused ") && files.contains("full path of the script"),
+            "{files}"
+        );
     }
 
     /// A helper finds a program by name in the folders that the caller gives alone, and a name that
@@ -1575,7 +1578,7 @@ mod tests {
         let root = scene.root.display();
         assert_eq!(files, format!("default [\"{root}/tools/helper\"]"));
         assert!(resolved.starts_with("resolved KEPT "), "{resolved}");
-        for line in ["another --json", "exec another", "sh -c 'another | cat'"] {
+        for line in ["another --json", "exec another", "sh -c 'exec another'"] {
             scene.helper("left-out/another", "PLANTED");
             let config = format!("[default]\ncredential_process = {line}\n");
             let (files, _) = scene.ask_then_resolve(&config, &config, "");
