@@ -242,10 +242,12 @@ flowchart TD
    no route goes on with nothing added. A route with [several credentials](#several-credentials-on-one-route)
    runs each of them.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
-   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed.
+   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed. Unless the
+   request is only signed, the gateway also makes a `GET` or `HEAD` [ask for the whole response](../user/egress.md#ranged-requests-on-a-credential-route).
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
+   Unless the request is only signed, it also refuses [a response that is a range of bytes](../user/egress.md#ranged-requests-on-a-credential-route).
    For an `env://` route, it replaces each copy of the real secret in the header values and the body
    with `[REDACTED]`. A header name can't hold the marker, so a response whose header name holds a
    credential the response is scanned for, in any letter case, is refused with `403` after the

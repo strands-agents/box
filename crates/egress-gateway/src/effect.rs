@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use crate::mcp::{ambiguous_split, decodes_to_utf8};
+use crate::mcp::{ambiguous_split, compared_path, decodes_to_utf8};
 
 /// The MCP call on an `HttpRequest` whose destination is a configured remote MCP server.
 ///
@@ -242,10 +242,17 @@ impl HttpPathContext<'_> {
         if path.contains("//") {
             return Some("a repeated slash, which a server can merge");
         }
-        ambiguous_split(path).or_else(|| {
-            (!decodes_to_utf8(path))
-                .then_some("an escape that is not UTF-8, which servers decode differently")
-        })
+        ambiguous_split(path)
+            .or_else(|| {
+                (!decodes_to_utf8(path))
+                    .then_some("an escape that is not UTF-8, which servers decode differently")
+            })
+            .or_else(|| {
+                (compared_path(path) != path).then_some(
+                    "an escape of a character that a path also holds as it is, which a server can \
+                     decode",
+                )
+            })
     }
 }
 
@@ -397,7 +404,7 @@ mod tests {
             "/wiki/Z%C3%BCrich",
             "/docs/%E8%B3%87%E6%96%99.pdf",
             "/repos/o/r/contents/My%20File.md",
-            "/model/a.b-v1%3A0/converse",
+            "/model/a.b-v1:0/converse",
             "/a+b/a..b",
         ] {
             assert_eq!(HttpPathContext::ambiguous_spelling(path), None, "{path}");
@@ -407,6 +414,7 @@ mod tests {
             "/labels%3Fblue",
             "/labels%23blue",
             "/labels%C0%AFblue",
+            "/labels%3Ablue",
         ] {
             assert!(
                 HttpPathContext::ambiguous_spelling(path).is_some(),
