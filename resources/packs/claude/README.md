@@ -329,18 +329,20 @@ it. A `statusLine` command or a plugin that the agent writes there still runs in
 section doesn't change that, and it doesn't keep a profile's projects apart. Use a separate
 profile for projects that must stay apart.
 
-What it covers is seven paths in that folder. Claude Code acts on each without asking you, and no
+What it covers is four paths in that folder. Claude Code acts on each without asking you, and no
 reset at the start of a run reaches them, as one does for hooks. The box keeps these paths from
 the agent. The agent is Claude Code, so Claude Code in the box neither reads what is in them nor
 writes them. On Linux a kept file reads as empty and a kept folder as an empty folder. On macOS
-a `deny` entry refuses the read, as it does for any path; Claude Code hasn't been run on macOS
-with these paths kept.
+a `deny` entry refuses the read, as it does for any path.
 
 | In `agent/config` | What keeping it from the agent stops | What you lose in a box |
 | --- | --- | --- |
 | `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | The saved copy of server-managed settings: if Claude Code fetches them in a box, it can't save them. Whether settings that it fetches in a box apply to that run hasn't been tested. |
-| `jobs`, `daemon`, `daemon.json` | A later run restarting a background session from a record that an earlier run wrote, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
-| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
+| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | Nothing: a hook in a box runs in the box's shell, which gets no `CLAUDE_ENV_FILE`, so a hook has no variable file to write. |
+
+The records of background sessions (`jobs`, `daemon`, and `daemon.json`) are not among them:
+Claude Code reads them to resume a session, so the agent can still write them, and a later run of
+the profile acts on what it finds there.
 
 On a run that finds nothing at one of these paths, `box` puts a placeholder there: a file that
 holds `{}`, or a folder with one note. On Linux a path has to be there for the box to refuse it.
@@ -348,18 +350,6 @@ holds `{}`, or a folder with one note. On Linux a path has to be there for the b
 a folder that an earlier run of the profile left there stays on disk as it was, where Claude Code
 in the box no longer reads it, and `box` deletes nothing. A link at one of these paths stops the
 run: delete the link.
-
-Two options give records back. Set either under `[options]` in the profile:
-
-```toml
-claude.background-sessions = true   # jobs, daemon, and daemon.json
-claude.hook-env = true              # session-env
-```
-
-With an option on, the agent can write those records again, and a later run of the profile acts
-on what it finds there. Before you turn one on, delete its paths from `agent/config` in the
-storage folder that `box profile show` prints: that takes out both what `box` put there and
-anything an earlier run left. No option gives back the saved organization settings.
 
 These entries are on the agent. The box's shell and Python follow your policy instead, so under a
 policy that lets them write the profile's storage they can still write a file at one of these
@@ -417,8 +407,6 @@ back on, remove
   [Scoped](../../policies/scoped/README.md) allows. A condition that
   lists commands must also name each setup command; `box runs history <box-id> --deny --action
   shell:exec` lists the ones a run refused.
-- Background sessions don't work in a box, and a hook's `CLAUDE_ENV_FILE` sets nothing, unless
-  you turn them on. See [What Claude Code doesn't keep in a box](#what-claude-code-doesnt-keep-in-a-box).
 - A copy of this pack in `~/.strands/box/packs` stops the run, because `box` copies no file from
   the box home and the pack copies its placeholders from its own folder. Write a pack that extends
   `@box/claude` instead.

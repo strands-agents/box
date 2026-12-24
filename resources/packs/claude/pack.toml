@@ -95,19 +95,6 @@ warning = """Each subagent's file comes in whole, with its hooks and its MCP ser
 The agent can read any key in a subagent's mcpServers, such as a header or an env value.
 Turning this off later leaves copies already in the box: delete agent/config/agents in the profile's storage."""
 
-# Off by default, because the agent can write the records that Claude Code restarts a background
-# session from (see the `deny` list).
-[inputs.claude.background-sessions]
-description = "Let Claude Code keep its background session records in the box. A later run restarts a session from them without asking, with the flags the record names, and the agent can write them."
-type = "bool"
-default = false
-
-# Off by default, for the same reason: Claude Code runs a hook's variable file before each command.
-[inputs.claude.hook-env]
-description = "Let a hook set variables for later commands through CLAUDE_ENV_FILE. Claude Code runs the file before each command of that session, and the agent can write it."
-type = "bool"
-default = false
-
 # Your MCP servers. box declares each one the box can run, and lists each one it skips.
 [[mcp-servers]]
 file = "${{ home }}/.claude.json"
@@ -320,24 +307,8 @@ source = "${{ pack }}/placeholder/file.json"
 target = "config/remote-settings-helper-consent"
 
 [[storage.files]]
-source = "${{ pack }}/placeholder/file.json"
-target = "config/daemon.json"
-when = { variable = "inputs.claude.background-sessions", equals = "false" }
-
-[[storage.files]]
-source = "${{ pack }}/placeholder/folder"
-target = "config/daemon"
-when = { variable = "inputs.claude.background-sessions", equals = "false" }
-
-[[storage.files]]
-source = "${{ pack }}/placeholder/folder"
-target = "config/jobs"
-when = { variable = "inputs.claude.background-sessions", equals = "false" }
-
-[[storage.files]]
 source = "${{ pack }}/placeholder/folder"
 target = "config/session-env"
-when = { variable = "inputs.claude.hook-env", equals = "false" }
 
 [env]
 CLAUDE_CONFIG_DIR = "${{ storage.config }}"
@@ -413,8 +384,9 @@ exec = [
 # reset reaches. The agent is Claude Code, so Claude Code in the box neither reads nor writes
 # them, and a file an earlier run left stays out of its reach. These entries do not keep a
 # profile's projects apart: settings.json in the same folder still carries a statusLine command
-# or a plugin from one run to the next. The box's shell and Python follow your policy, not this
-# list.
+# or a plugin from one run to the next, and so do the records of background sessions (daemon.json,
+# daemon, jobs), which Claude Code has to read to resume a session. The box's shell and Python
+# follow your policy, not this list.
 deny = [
     # The saved copy of the settings an organization sets on Anthropic's servers, and the two
     # records of your consent to them. Claude Code applies the saved copy as policy, with its
@@ -422,12 +394,8 @@ deny = [
     "${{ storage.config }}/remote-settings.json",
     "${{ storage.config }}/remote-settings-consent.json",
     "${{ storage.config }}/remote-settings-helper-consent",
-    # The records of background sessions. Claude Code restarts a session from them with the
-    # folder, the prompt, and the flags that the record names.
-    { path = "${{ storage.config }}/daemon.json", when = { variable = "inputs.claude.background-sessions", equals = "false" } },
-    { path = "${{ storage.config }}/daemon", when = { variable = "inputs.claude.background-sessions", equals = "false" } },
-    { path = "${{ storage.config }}/jobs", when = { variable = "inputs.claude.background-sessions", equals = "false" } },
     # The variable files that hooks write. Claude Code runs a session's files before each command
-    # of that session, and a resumed session keeps its name.
-    { path = "${{ storage.config }}/session-env", when = { variable = "inputs.claude.hook-env", equals = "false" } },
+    # of that session, and a resumed session keeps its name. A hook in a box runs in the box's
+    # shell, which gets no CLAUDE_ENV_FILE, so no hook writes here.
+    "${{ storage.config }}/session-env",
 ]

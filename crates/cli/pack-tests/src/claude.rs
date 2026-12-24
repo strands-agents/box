@@ -757,43 +757,38 @@ fn refused_in_claude_storage(host: &FakeHost, launch: &strands_box_cli::Launch) 
 }
 
 /// Every path the pack keeps from the agent, in the order `refused_in_claude_storage` gives.
-const KEPT: [&str; 7] = [
-    "daemon",
-    "daemon.json",
-    "jobs",
+const KEPT: [&str; 4] = [
     "remote-settings-consent.json",
     "remote-settings-helper-consent",
     "remote-settings.json",
     "session-env",
 ];
 
-/// A Claude Code profile on Bedrock with `options` set, written over an earlier one.
-fn claude_profile(host: &FakeHost, options: &[(&str, &str)], force: bool) {
-    let mut profile = host.profile().with("claude").with("bedrock");
-    for (name, value) in options {
-        profile = profile.option(*name, *value);
-    }
-    profile
+/// A Claude Code profile on Bedrock.
+fn claude_profile(host: &FakeHost) {
+    host.profile()
+        .with("claude")
+        .with("bedrock")
         .create()
         .expect("a profile")
-        .write(force)
+        .write(false)
         .expect("a write");
 }
 
-/// **Claude Code in a box reads and keeps no saved organization settings, background session
-/// record, or hook variable file**: each is a file that a later run of the profile acts on without
+/// **Claude Code in a box reads and keeps no saved organization settings and no hook variable
+/// file**: each is a file that a later run of the profile acts on without
 /// asking, and that no reset at the start of a run reaches. A record
 /// that an earlier run left, a file or a folder, stays on disk as it was and out of the agent's
 /// reach, and `box profile show` lists each placeholder.
 #[test]
 fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
     let host = FakeHost::new();
-    claude_profile(&host, &[], false);
+    claude_profile(&host);
     let config = storage_root(&host.home().join(".strands/box"), "claude").join("agent/config");
     let left = [
         (
-            config.join("jobs/0a1b2c3d/state.json"),
-            r#"{"state":"working"}"#,
+            config.join("session-env/0a1b2c3d/hook.sh"),
+            "export LEFT=1\n",
         ),
         (
             config.join("remote-settings.json"),
@@ -820,13 +815,13 @@ fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
                 "the {run} run changes nothing an earlier run left"
             );
         }
-        let in_jobs: Vec<_> = std::fs::read_dir(config.join("jobs"))
-            .expect("the jobs folder")
+        let in_folder: Vec<_> = std::fs::read_dir(config.join("session-env"))
+            .expect("the folder")
             .flatten()
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(
-            in_jobs,
+            in_folder,
             ["0a1b2c3d"],
             "the {run} run adds no placeholder to a folder an earlier run left"
         );
@@ -856,11 +851,11 @@ fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
 fn a_claude_run_stops_at_a_link_where_the_pack_keeps_a_path_from_the_agent() {
     for linked in [
         "agent/config",
-        "agent/config/jobs",
+        "agent/config/session-env",
         "agent/config/remote-settings.json",
     ] {
         let host = FakeHost::new();
-        claude_profile(&host, &[], false);
+        claude_profile(&host);
         let storage = storage_root(&host.home().join(".strands/box"), "claude");
         let link = storage.join(linked);
         std::fs::create_dir_all(link.parent().expect("a parent")).expect("a folder");
@@ -890,68 +885,35 @@ fn a_claude_run_stops_at_a_link_where_the_pack_keeps_a_path_from_the_agent() {
     }
 }
 
-/// **`claude.background-sessions` and `claude.hook-env` each give back only their own records**,
-/// and neither gives back the saved organization settings. A new profile with one on gets no
-/// placeholder at those paths, so Claude Code writes its own files there. Turned on after a run,
-/// the placeholders that run made stay, because `box` deletes nothing in storage, and turned off
-/// again the paths are kept from the agent as before.
+/// **A new Claude Code profile gets a placeholder only where the pack keeps a path from the
+/// agent**: a folder where Claude Code keeps a folder and a file where it keeps a file. `box` puts
+/// nothing where Claude Code keeps its background session records, which it reads to resume a
+/// session.
 #[test]
-fn a_claude_option_gives_back_only_its_own_records() {
-    for (option, back) in [
-        (
-            "claude.background-sessions",
-            &["daemon", "daemon.json", "jobs"][..],
-        ),
-        ("claude.hook-env", &["session-env"][..]),
-    ] {
-        let still: Vec<&str> = KEPT
-            .into_iter()
-            .filter(|name| !back.contains(name))
-            .collect();
-        let refused = |host: &FakeHost| {
-            let launch = host
-                .launcher()
-                .prepare("claude", &host.project(), None)
-                .unwrap_or_else(|error| panic!("{option}: {error}"));
-            refused_in_claude_storage(host, &launch)
-        };
-
-        let new = FakeHost::new();
-        claude_profile(&new, &[(option, "true")], false);
-        assert_eq!(refused(&new), still, "{option}, on from the start");
-        let config = storage_root(&new.home().join(".strands/box"), "claude").join("agent/config");
-        for name in back {
-            assert!(
-                !config.join(name).exists(),
-                "{option}: box puts nothing at {name}"
-            );
-        }
-
-        let used = FakeHost::new();
-        claude_profile(&used, &[], false);
-        assert_eq!(refused(&used), KEPT, "{option}, off");
-        let config = storage_root(&used.home().join(".strands/box"), "claude").join("agent/config");
-        for name in KEPT {
-            let path = config.join(name);
-            let folder = ["daemon", "jobs", "session-env"].contains(&name);
-            assert_eq!(
-                (path.is_dir(), path.is_file()),
-                (folder, !folder),
-                "{option}: the placeholder at {name} is a folder where Claude Code keeps a folder, \
-                 and a file where it keeps a file"
-            );
-        }
-        claude_profile(&used, &[(option, "true")], true);
-        assert_eq!(refused(&used), still, "{option}, turned on after a run");
-        let config = storage_root(&used.home().join(".strands/box"), "claude").join("agent/config");
-        for name in back {
-            assert!(
-                config.join(name).exists(),
-                "{option}: box deletes nothing at {name}"
-            );
-        }
-        claude_profile(&used, &[], true);
-        assert_eq!(refused(&used), KEPT, "{option}, turned off again");
+fn a_claude_box_puts_a_placeholder_only_where_it_keeps_a_path_from_the_agent() {
+    let host = FakeHost::new();
+    claude_profile(&host);
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    assert_eq!(refused_in_claude_storage(&host, &launch), KEPT);
+    let config = storage_root(&host.home().join(".strands/box"), "claude").join("agent/config");
+    for name in KEPT {
+        let path = config.join(name);
+        let folder = name == "session-env";
+        assert_eq!(
+            (path.is_dir(), path.is_file()),
+            (folder, !folder),
+            "the placeholder at {name} is a folder where Claude Code keeps a folder, and a file \
+             where it keeps a file"
+        );
+    }
+    for name in ["daemon", "daemon.json", "jobs"] {
+        assert!(
+            !config.join(name).exists(),
+            "box puts nothing at {name}, which Claude Code reads to resume a session"
+        );
     }
 }
 
