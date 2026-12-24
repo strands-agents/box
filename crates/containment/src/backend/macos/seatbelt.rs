@@ -352,30 +352,19 @@ fn directories_above_grants<'a>(
         .collect()
 }
 
-/// The rule that a refused lookup in `directory` of a name that a tool looks for above its project
-/// answers `ENOENT`, whether the name is there or not, so that the tool goes on as on Linux.
+/// The rule that a refused lookup of a folder that marks a repository in `directory` answers `ENOENT`,
+/// whether the folder is there or not, so that a tool which looks for its repository goes on as on Linux.
 ///
 /// Every other name keeps `EPERM`: Node's recursive `mkdir` of `~/.npm` never ends while `~/.npm`
-/// answers `ENOENT` and `~` is there, so no name that a program gives a new directory belongs here.
-fn not_there_rule(directory: &std::path::Path) -> String {
-    const NAMES: &str = concat!(
-        r"\.git|\.hg|\.svn|\.jj",
-        r"|[^/]+\.(jsonc?|json5|ya?ml|toml|lock|mod|work|md)",
-        r"|[^/]+\.config\.[^/]+",
-        r"|\.[^/]+(rc|rc\.[^/]+|config|ignore|versions?)",
-    );
-    let mut pattern = String::new();
-    for character in directory.to_string_lossy().chars() {
-        match character {
-            // No escape for a quote inside a pattern, and it would end the pattern.
-            '"' => pattern.push_str("[^/]"),
-            '/' | '_' | '-' | ' ' => pattern.push(character),
-            _ if character.is_control() => pattern.push_str("[^/]"),
-            _ if character.is_ascii_punctuation() => pattern.extend(['\\', character]),
-            _ => pattern.push(character),
-        }
+/// answers `ENOENT` and `~` is there.
+fn no_repository_rule(directory: &std::path::Path) -> Result<String> {
+    let mut rule = String::from("(deny file-test-existence");
+    for marker in [".git", ".hg", ".svn", ".jj"] {
+        let path = escaped(&directory.join(marker))?;
+        rule.push_str(&format!(" (literal \"{path}\")"));
     }
-    format!("(deny file-test-existence (regex #\"^{pattern}/({NAMES})$\") (with errno 2))\n")
+    rule.push_str(" (with errno 2))\n");
+    Ok(rule)
 }
 
 /// The ancestor-metadata rule a lookup needs, or nothing for the root, which has none.
@@ -710,7 +699,7 @@ pub(crate) fn render_profile_with_streams(
             cells
                 .entry(DENY_EXISTENCE)
                 .or_default()
-                .push_str(&not_there_rule(directory));
+                .push_str(&no_repository_rule(directory)?);
         }
     }
     // Leaf discovery
@@ -1190,26 +1179,6 @@ fn apply_current_process(profile: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// **A not-there rule matches its own directory alone, and no path ends its pattern.**
-    #[test]
-    fn a_not_there_rule_holds_any_path() {
-        for (path, pattern) in [
-            ("/Users/me/a-b_c", r"^/Users/me/a-b_c/("),
-            ("/Users/j.doe/é (1)", r"^/Users/j\.doe/é \(1\)/("),
-            (
-                "/Users/me/x\")(allow default)",
-                r"^/Users/me/x[^/]\)\(allow default\)/(",
-            ),
-            ("/Users/me/{{A}}", r"^/Users/me/\{\{A\}\}/("),
-        ] {
-            let rule = not_there_rule(std::path::Path::new(path));
-            let start = format!("(deny file-test-existence (regex #\"{pattern}");
-            assert!(rule.starts_with(&start), "{rule}");
-            assert!(rule.ends_with(")$\") (with errno 2))\n"), "{rule}");
-            assert_eq!(rule.matches('"').count(), 2, "{rule}");
-        }
-    }
 
     #[test]
     fn path_escaping_rejects_injection_and_escapes_quotes() {

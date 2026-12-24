@@ -1873,8 +1873,7 @@ profile of the agent's sandbox stay byte-identical whether or not any such sandb
 
 A permitted host binary probes for optional configuration it may never read: a version control tool
 looks for its own configuration file in the home. The agent's sandbox denies existence checks under
-the home. There, a probe such as one for `~/.config/git/config` fails with a fatal permission error
-instead of reporting not-found. A
+the home. There, the probe fails with a fatal permission error instead of reporting not-found. A
 tool or MCP server receives different sandbox grants to support those probes. It can test existence
 and read metadata across the operator home, and content stays gated behind that sandbox's own read
 grants. Box renders two subtractions last so discovery rules cannot override them: the box state
