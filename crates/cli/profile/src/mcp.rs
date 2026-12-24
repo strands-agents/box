@@ -101,6 +101,30 @@ fn named_as_path(name: &str) -> bool {
         .any(|ending| upper.ends_with(ending))
 }
 
+/// The variables that tell `uv` where to get a package: a folder, a file, or a URL, or a list of them.
+const PACKAGE_SOURCES: [&str; 6] = [
+    "UV_CONFIG_FILE",
+    "UV_DEFAULT_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "UV_FIND_LINKS",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+];
+
+/// Whether `name` tells `uv` where to get a package and a part of `value` is neither a URL nor a
+/// full path. White space or `,` stands between the parts, and a part can open with a name and `=`.
+fn relative_source(name: &str, value: &str) -> bool {
+    PACKAGE_SOURCES.contains(&name)
+        && value
+            .split(|separator: char| separator.is_whitespace() || separator == ',')
+            .filter(|part| !part.is_empty())
+            .map(|part| match part.split_once('=') {
+                Some((label, source)) if !label.contains(['/', ':']) => source,
+                _ => part,
+            })
+            .any(|source| !source.contains("://") && !Path::new(source).is_absolute())
+}
+
 /// Whether `value` is a number or a word for on or off, which names no path.
 fn is_switch(value: &str) -> bool {
     value.parse::<f64>().is_ok_and(f64::is_finite)
@@ -136,13 +160,15 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
         .iter()
         .all(|part| matches!(*part, "" | "." | "..") || written_as_path(part))
         && listed.iter().any(|part| written_as_path(part));
-    if !value.is_empty()
-        && !options
-        && !url
-        && (named || written)
-        && listed.iter().any(|part| !Path::new(part).is_absolute())
+    let sourced = relative_source(name, value);
+    if sourced
+        || !value.is_empty()
+            && !options
+            && !url
+            && (named || written)
+            && listed.iter().any(|part| !Path::new(part).is_absolute())
     {
-        let read = if written {
+        let read = if written && !sourced {
             ""
         } else {
             ", which box reads as a path by its name,"
@@ -8936,6 +8962,90 @@ mod tests {
             Some(format!("/usr/lib/perl:{library}"))
         );
         assert_eq!(servers.option_lines(&host.home()), Vec::new());
+    }
+
+    /// **A variable that tells `uv` where to get a package is read as a path by its name**, in each
+    /// part of a list, so a folder that is not a full path, which `uv` looks for in the project,
+    /// skips the server.
+    #[test]
+    fn a_uv_package_source_that_is_not_a_full_path_skips_the_server() {
+        let host = Host::new();
+        let (servers, mcp) = with_envs(
+            &host,
+            &[
+                ("find-links", r#"{"UV_FIND_LINKS": "wheels"}"#),
+                ("index-url", r#"{"UV_INDEX_URL": "wheels/simple"}"#),
+                ("default-index", r#"{"UV_DEFAULT_INDEX": "wheels/simple"}"#),
+                ("config-file", r#"{"UV_CONFIG_FILE": "uv.toml"}"#),
+                (
+                    "after-a-url",
+                    r#"{"UV_EXTRA_INDEX_URL": "https://pypi.example.com/simple wheels/simple"}"#,
+                ),
+                (
+                    "after-a-comma",
+                    r#"{"UV_FIND_LINKS": "/usr/share/wheels,wheels"}"#,
+                ),
+                ("after-a-name", r#"{"UV_INDEX": "team=wheels/simple"}"#),
+            ],
+        );
+        let found: Vec<(&str, String)> = servers
+            .skipped
+            .iter()
+            .map(|skip| (skip.name.as_str(), skip.reason.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("after-a-comma", not_full_by_name("UV_FIND_LINKS")),
+                ("after-a-name", not_full_by_name("UV_INDEX")),
+                ("after-a-url", not_full_by_name("UV_EXTRA_INDEX_URL")),
+                ("config-file", not_full_by_name("UV_CONFIG_FILE")),
+                ("default-index", not_full_by_name("UV_DEFAULT_INDEX")),
+                ("find-links", not_full_by_name("UV_FIND_LINKS")),
+                ("index-url", not_full_by_name("UV_INDEX_URL")),
+            ]
+        );
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
+    /// **A URL or a full path that the box cannot write stays the operator's choice** of where `uv`
+    /// gets a package, and a variable of any other name keeps a plain word.
+    #[test]
+    fn a_uv_package_source_that_is_a_url_or_a_full_path_is_copied() {
+        let host = Host::new();
+        let (servers, mcp) = with_envs(
+            &host,
+            &[
+                (
+                    "url",
+                    r#"{"UV_INDEX_URL": "https://pypi.example.com/simple"}"#,
+                ),
+                ("folder", r#"{"UV_FIND_LINKS": "/usr/share/wheels"}"#),
+                ("equals", r#"{"UV_FIND_LINKS": "/usr/share/a=b/wheels"}"#),
+                (
+                    "named",
+                    r#"{"UV_INDEX": "team=https://pypi.example.com/simple local=/usr/share/index"}"#,
+                ),
+                ("other-name", r#"{"NOTES_INDEX": "wheels/simple"}"#),
+            ],
+        );
+        assert_eq!(reasons(&servers), Vec::<(&str, &str)>::new());
+        let env = |server: &str, name: &str| mcp[server]["env"][name].as_str();
+        assert_eq!(
+            env("url", "UV_INDEX_URL"),
+            Some("https://pypi.example.com/simple")
+        );
+        assert_eq!(env("folder", "UV_FIND_LINKS"), Some("/usr/share/wheels"));
+        assert_eq!(
+            env("equals", "UV_FIND_LINKS"),
+            Some("/usr/share/a=b/wheels"),
+            "a `=` after a `/` opens no name"
+        );
+        assert_eq!(
+            env("named", "UV_INDEX"),
+            Some("team=https://pypi.example.com/simple local=/usr/share/index")
+        );
+        assert_eq!(env("other-name", "NOTES_INDEX"), Some("wheels/simple"));
     }
 
     #[test]
