@@ -524,9 +524,12 @@ impl OnDemand {
                 Some(below) => home.join(below.trim_start_matches('/')),
                 None => Path::new("/").join(path),
             };
-            let paths = elements.flat_map(|element| match full(element).exists() {
-                true => vec![element.clone()],
-                false => paths_in(element),
+            let paths = elements.flat_map(|element| {
+                let is_file = element.contains('/') && full(element).exists();
+                match is_file {
+                    true => vec![element.clone()],
+                    false => paths_in(element),
+                }
             });
             let mut files: Vec<PathBuf> = paths.map(|path| full(&path)).collect();
             let run = program.iter().chain(&files);
@@ -555,9 +558,11 @@ impl OnDemand {
         for file in files {
             let (end, way) = end_and_way(file);
             places.extend(way);
-            // the whole home, or a folder that every user writes, says nothing about what runs
+            // every user writes in such a folder, so what is there says nothing about what runs
             let shared = end.metadata().is_ok_and(|it| it.mode() & 0o1002 == 0o1002);
-            if end.is_dir() && !shared && !lies_within(&home, &end) {
+            if end.is_dir() && shared {
+                places.push(end.join("*"));
+            } else if end.is_dir() && !lies_within(&home, &end) {
                 folders.push(end.clone());
             }
             places.push(end);
@@ -570,29 +575,52 @@ impl OnDemand {
     }
 }
 
-/// Each path that `element` can name: all of it, what follows its first `=` or an option, and each path
-/// inside it, such as a script in the text of `sh -c`.
+/// Each path that `element` can name: all of it, each word that a shell reads in it, such as a script in
+/// the text of `sh -c`, and what follows an `=`, a `:` or an option in one.
 fn paths_in(element: &str) -> Vec<String> {
     let text = element.replace("${HOME}", "~").replace("$HOME", "~");
-    // a shell reads `"$HOME"/tools` as one word
-    let bare = text.replace(['"', '\''], "");
-    let words = bare.split(|next: char| next.is_whitespace() || "`=:;,|&<>()$".contains(next));
-    let words = words.map(|word| {
-        word.trim_matches(|next| "[]@".contains(next) || next == '}' && !word.contains('{'))
+    let mut words = shell_words(&text);
+    words.push(text);
+    let parts = words.iter().flat_map(|word| {
+        let parts = word.split(['=', ':', ',']).chain([word.as_str()]);
+        parts.map(|part| {
+            let is_end = |next| next == '}' && !part.contains('{');
+            let part = part.trim_matches(|next| "[]@".contains(next) || is_end(next));
+            match part.find(['~', '/', '=']) {
+                Some(start) if part.starts_with('-') => &part[start..],
+                _ => part,
+            }
+        })
     });
-    // each quoted part, such as `"/a/R&D tools"`, or the whole element when it has no quote
-    let quoted = ['"', '\''].into_iter().flat_map(|quote| text.split(quote));
-    let after_equals = text.split_once('=').map(|(_, list)| list.split(':'));
-    // a refusal names the first match, so the shortest readings come first
-    let readings = words
-        .chain(quoted)
-        .chain(after_equals.into_iter().flatten());
-    let paths = readings.map(|reading| match reading.find(['~', '/', '=']) {
-        Some(start) if reading.starts_with('-') => &reading[start..],
-        _ => reading,
-    });
-    let paths = paths.filter(|path| path.contains('/'));
+    let paths = parts.filter(|part| part.contains('/'));
     paths.map(str::to_string).collect()
+}
+
+/// The words of `text` as a shell splits them, without their quotes, and the words of each one that a
+/// quote keeps together, because it can be a script too.
+fn shell_words(text: &str) -> Vec<String> {
+    let (mut words, mut word, mut quote) = (Vec::new(), String::new(), None);
+    let mut rest = text.chars();
+    while let Some(next) = rest.next() {
+        match next {
+            _ if quote == Some(next) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(next),
+            '\\' if quote != Some('\'') => word.extend(rest.next()),
+            _ if quote.is_none() && (next.is_whitespace() || "`;|&<>()".contains(next)) => {
+                words.push(std::mem::take(&mut word));
+            }
+            _ => word.push(next),
+        }
+    }
+    words.push(word);
+    let is_script = |word: &&String| word.contains(char::is_whitespace);
+    let inside: Vec<_> = words
+        .iter()
+        .filter(is_script)
+        .flat_map(|word| shell_words(word))
+        .collect();
+    words.extend(inside);
+    words
 }
 
 impl Starter {
@@ -1059,6 +1087,7 @@ mod tests {
         }
         source.command.push("--key=~//absent/key".into());
         source.command.push("--cache=/tmp".into());
+        source.command.push("etc".into());
         let home = operator_home_directory().expect("a home");
         let home = home.canonicalize().expect("a real path");
         let commands = ConfiguredCommands::load(&record).expect("the program loads");
@@ -1067,9 +1096,10 @@ mod tests {
             assert!(places.contains(file), "{file:?}");
         }
         assert!(!places.contains(&directory.join("my")), "a part of a path");
-        // every user of the host writes `/tmp`, so no box can keep what is in it
-        let folders = commands.on_demand_folders();
-        assert_eq!(folders, Vec::<PathBuf>::new());
+        // `etc` is no path, and a grant inside `/tmp`, which every user writes, is fine
+        assert_eq!(commands.on_demand_folders(), Vec::<PathBuf>::new());
+        let shared = Path::new("/tmp").canonicalize().expect("a real path");
+        assert!(places.contains(&shared.join("*")), "a new file in `/tmp`");
     }
 
     /// A word of a text is a path from its start, as a shell reads it, and not from a `/` inside it.
@@ -1077,14 +1107,16 @@ mod tests {
     fn an_element_names_each_path_that_a_shell_reads_in_it() {
         for (element, path, named) in [
             ("exec \"$HOME\"/run \"$1\" --log=/dev/null", "~/run", true),
+            ("exec ${HOME}/My\\ Tools/run", "~/My Tools/run", true),
+            ("~/'My Tools'/run", "~/My Tools/run", true),
+            ("exec \"/a/R&D tools/run\"", "/a/R&D tools/run", true),
+            ("bash -c \"exec /a/run '$1'\"", "/a/run", true),
             ("exec \"${RUN:-/a/run}\"", "/a/run", true),
-            ("${HOME}/run", "~/run", true),
-            ("exec '/a/R&D tools/run'", "/a/R&D tools/run", true),
-            ("exec \"/a/My Tools/run\"", "/a/My Tools/run", true),
-            ("/a/x=y/run", "/a/x=y/run", true),
+            ("exec /a/x=y/run", "/a/x=y/run", true),
             ("PATH=/a/My Tools:/bin", "/a/My Tools", true),
             ("-I/a/My Tools", "/a/My Tools", true),
             ("@/a/options", "/a/options", true),
+            ("exec \"$HOME\"/app/run", "/app/run", false),
             ("kv/app/key", "/app/key", false),
             ("--id=kv/app/key", "/app/key", false),
         ] {
