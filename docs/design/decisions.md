@@ -691,7 +691,23 @@ through the credentials backend at generation time, not through the runtime vaul
 because generation has no workload to protect and the egress gateway is not running. Generation
 makes a real network call to each remote server. Each server must be reachable and have credentials
 available at generation time. A credential placement that the discovery path does not support
-produces a named error.
+produces a named error. Generation sends a credential only where `box run` would carry it, under
+[a secret rides only TLS](#a-secret-rides-only-tls): over HTTPS, or over plain HTTP to
+[`host.box.internal`](#host-box-internal-names-the-surrounding-oss-loopback) alone, and never on to
+another scheme, host, or port that a redirect names. A request with a credential follows a 307 or
+308 that keeps all three, which `box run` also carries. A server with no credential keeps its
+scheme and its proxy, and follows redirects.
+
+**Rejected.** Following a redirect and dropping the credential on the way: the HTTP client removes
+only its own credential headers on a cross-host redirect, not a custom header such as `x-api-key`,
+and a redirect target is a host the operator did not name. Rewriting a server with a credential at
+`127.0.0.1:<port>` to `host.box.internal:<port>` quietly: the operator would not learn that
+`box run` refuses the entry as written.
+
+**Cost.** A server with a credential that serves plain HTTP on a custom port of another host, or
+that answers `/mcp` with a redirect to another scheme, host, or port, or with a 301, 302, or 303,
+stops generation. A server on this machine written `127.0.0.1:<port>` or `localhost:<port>` on a
+plain-HTTP port must be rewritten `host.box.internal:<port>`.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing
@@ -1959,8 +1975,11 @@ On macOS, `/private/etc/ssl/cert.pem` holds only Apple's shipped roots, and a cl
 administrator added to the keychain, such as a TLS-inspection root, and fails inside the box where it
 works on the host. On Linux, each distribution keeps its bundle in a different place, so one fixed
 path would be wrong on some. A tool pack that knows a client reads only a file sets that file in
-the table's `env`. A distribution whose bundle under `/etc/ssl` is a link into another tree, such as
-`/etc/pki` on Amazon Linux and Fedora, needs a `read` entry for that tree.
+the table's `env`. On Linux, under `/etc/ssl`, a tool reads only the certificate and OpenSSL
+configuration paths that [the user guide lists](../user/egress.md). Where one of the files is a link,
+the tool also reads the file it points to, and where `/etc/ssl/certs` is a link, the tool reads
+neither the link nor its target. A client that reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
+Fedora, needs a `read_file` entry for that path.
 
 On macOS, many clients verify a certificate through Apple's trust check, which asks the
 `com.apple.trustd.agent` and `com.apple.SecurityServer` services. The sandbox denied both, so Go
@@ -2772,8 +2791,9 @@ trusted process runs outside the sandbox, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
-the bare form, but it does not gate a named profile that declares `credential_process`. The one
-mitigation that covers both is keeping `~/.aws` unwritable by the workload.
+the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
+operator keeps `~/.aws` and the program that it names unwritable by the workload. Box refuses a write
+grant over a folder on the operator's `PATH`, where a bare name finds that program.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom

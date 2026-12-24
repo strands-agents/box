@@ -182,7 +182,24 @@ Policy decides `http:request` for every request except a WebSocket handshake, wh
 [WebSocket](#websocket) describes. It sees the host, the port, the method, the path,
 the body size, and whether the request came inside a `CONNECT`. The gateway puts the path in one
 canonical form first. It decodes percent-escapes only for unreserved characters, leaving `%2F`
-encoded. It removes `.` and `..` segments and omits the query from the policy path.
+encoded. It removes `.` and `..` segments and omits the query from the policy path. The server
+receives this form, and an AWS signature covers it.
+
+Rules, credential routes, history, and records read the path in a second form, because a server
+reads `/%40a` and `/@a` as one name. In that form, each character that RFC 3986 lets a path segment
+hold as itself, such as `@` or `:`, replaces its percent-escape. An escaped `;` keeps its escape,
+because some servers split a path at `;` and not at `%3B`. The server never receives the second
+form, because a server can also hold the two spellings apart, or check a signature that the workload
+made over one of them.
+
+For a canonical path that servers split in more than one way, such as one with `//`, `%2F`, `%5C`,
+or `;`, the gateway checks whether credential selection, access to this destination, or a later
+history rule that reads the recorded path depends on the path. It returns HTTP 403 before credential
+edits if any of them requires a single interpretation. The policy check does not record a request.
+At admission, Box checks the installed policy again in case it changed during preparation,
+then records the usual decision. Host-wide access can preserve these forms. In log-only mode, only
+credential selection refuses such a path: Box lets the request through where policy depends on the
+path, and records the denial that an enforced policy makes.
 
 The forwarded request retains its query, including an explicitly empty `?`. This applies to plain
 HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `/report` remains
@@ -237,11 +254,12 @@ either leg, it ends both connections.
 ### Cloud instance metadata
 
 For gateway traffic, policy provides the only check on metadata endpoints. The gateway has no
-built-in block. Strands Shell `curl` and Monty `fetch()` also refuse a literal metadata address
+built-in block. Strands Shell `curl` and Monty `fetch()` also refuse some literal metadata addresses
 before the request leaves, but a name that resolves to one reaches policy. A policy
 needs two `forbid` rules on `net:connect`: one for the metadata hostnames `metadata.google.internal`
 and `metadata.azure.internal`, and one for the metadata addresses `169.254.*`, `fd00:ec2::254`,
-Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, and the IPv6 link-local range.
+Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, Volcengine `100.96.0.96`, and the
+IPv6 link-local range.
 
 ### A service on the operator's machine
 
@@ -385,7 +403,9 @@ flowchart LR
    the process sent it, and the request goes out only if `http:request` permits it.
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, it asks the server for an uncompressed response and
-   refuses a compressed one, so that every copy of the secret can be found. A WebSocket's messages
+   refuses a compressed one, so that every copy of the secret can be found. For the same reason it
+   [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
+   except on a request that only a signer edits. A WebSocket's messages
    after its `101` pass unchanged, as [WebSocket](#websocket) describes.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a

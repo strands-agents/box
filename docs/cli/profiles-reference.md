@@ -226,7 +226,8 @@ read_file = [
 | Key | What it does |
 | --- | --- |
 | `path` | Required. A [path](#paths). |
-| `optional` | `true` drops the entry when the path does not exist, or is a link to something that does not exist. Without it, a missing path stops the run. A `deny` entry can be `optional` too, and then it refuses nothing when the run starts without the path, even if the path appears later. |
+| `optional` | `true` drops the entry when the path does not exist, or is a link to something that does not exist. Without it, a missing path stops the run. A `deny` or `deny_write` entry can be `optional` too, and then it refuses nothing when the run starts without the path, even if the path appears later. A run stops when a read, write, or exec grant of the same process holds an absent optional `deny` path, or a write grant holds an absent optional `deny_write` path, because a file made there during the run would be reachable. On Linux the run also stops when that path exists: Box Core on Linux denies only the file at the path when the box starts, and an optional path is one that can be absent, and so made again during the run. |
+| `missing` | Text that the run's refusal adds when the path does not exist, such as how to create it. The refusal names the path first. `box profile create` still saves the profile and lists the text as a step before running. In a tool table, the run stops instead of dropping the entry. Not with `optional`. |
 | `when` | A condition that keeps the entry. See [`when`](#when). |
 
 An entry table holds no other key.
@@ -529,7 +530,7 @@ destinations = ["cdn.example.com"]
   it was imported, keys included, and the `no automatic MCP declaration` line for the server says
   so. One case differs: an entry whose `env` sets a variable that a [secret source](plugins.md)
   passes to its program as a credential, or holds your value of one, loses its `env` too. It keeps
-  its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. The same name alone is not enough. So keep the entry's program name and arguments the same
+  its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. An entry, local or remote, loses each other setting that holds your value of one, such as `headers` or `cwd`, and an entry whose `url` holds it isn't imported. [Limitations](limitations.md#mcp-servers-in-the-box) lists the forms of the value that `box` finds. The same name alone is not enough. So keep the entry's program name and arguments the same
   as your table's, and after you change them, update the entry and follow the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 - `destinations` adds hosts that the agent can reach for that server, and the server keeps its own
@@ -586,7 +587,7 @@ When a run starts, `box` finds each tool's `program` on your `PATH`, the same on
 when it types the name. It skips a tool whose program is missing, or is in your project, the run's
 storage, `~/.strands/box`, or a folder the agent can write, and prints a line such as
 `box: skipped tool cargo (@box/cargo): cargo is not on PATH`. In a tool table with a `program`, a
-grant whose path is not on your machine is dropped, and a `*` in one part of a path matches each
+grant whose path is not on your machine is dropped, unless the entry has `missing`, and a `*` in one part of a path matches each
 name that is there, so `${{ root.parent }}/share/node-*` finds `share/node-20`. A `deny` entry stays
 as written and holds no `*`. `box profile show` lists each skipped tool and each path it dropped.
 [Resolution](../design/cli/profile-language.md#resolution) has the background, including scripts

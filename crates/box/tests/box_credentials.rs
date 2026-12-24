@@ -840,6 +840,74 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
     }
 }
 
+/// **No process of a box can write a `PATH` folder where a `credential_process` helper is found**:
+/// the box stops before the helper runs, for a route and for a telemetry target, unless
+/// `deny_write` keeps that folder, and then the Shell can't write there under a policy that permits
+/// every write.
+#[test]
+fn a_write_grant_over_the_search_path_of_an_aws_helper_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    const ROUTE: &str = "[egress.c]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\n\
+         secret.ref = \"aws://\"\n";
+    const TARGET: &str = "[telemetry.c]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
+         log_group = \"box\"\nlog_stream = \"e2e\"\nsecret.ref = \"aws://\"\n";
+    let request = |name: &str, config: &str| {
+        let helper = StandInProgram::new(
+            "echo '{\"Version\":1,\"AccessKeyId\":\"K\",\"SecretAccessKey\":\"s\"}'",
+        );
+        let request =
+            Request::with_config(name, &permit_egress_to("api.example.test", 443), config);
+        // the helper is on the search path, and the write grant is on the folder above
+        let folder = request.workspace().join("tools");
+        let bin = folder.join("bin");
+        std::fs::create_dir_all(&bin).expect("a folder of PATH");
+        std::fs::copy(helper.path(), bin.join("aws-helper")).expect("name the helper");
+        let aws = tempfile::tempdir().expect("a folder for the AWS configuration");
+        let file = aws.path().join("config");
+        std::fs::write(&file, "[default]\ncredential_process = aws-helper\n").unwrap();
+        let request = request
+            .agent_read(&[&folder])
+            .agent_write(&[&folder])
+            .env("PATH", &format!("{}:/usr/bin:/bin", bin.display()))
+            .env("AWS_CONFIG_FILE", &file.display().to_string())
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_REGION", "us-east-1");
+        (request, bin, helper, aws)
+    };
+    for (name, config, table) in [
+        ("aws-path-route", ROUTE, "[egress."),
+        ("aws-path-target", TARGET, "[telemetry."),
+    ] {
+        let (request, bin, helper, _aws) = request(name, config);
+        let (box_, output) = request.attempt();
+        let named = format!("{}, which is on the search path", bin.display());
+        assert_refused(
+            &box_,
+            &output,
+            &[&named, "credential_process", table, "even if", "deny_write"],
+        );
+        assert_eq!(helper.runs().len(), 0, "{name}: the helper must not start");
+    }
+    let (request, bin, helper, _aws) = request("aws-path-kept", ROUTE);
+    let box_ = request
+        .agent_list("deny_write", &[&bin.display().to_string()])
+        .expect();
+    let (inside, beside) = (bin.join("another"), bin.with_file_name("beside"));
+    let output = box_.bash(&format!(
+        "zsh -lc 'printf new > {}'; zsh -lc 'printf new > {}'",
+        inside.display(),
+        beside.display()
+    ));
+    assert!(
+        !helper.runs().is_empty(),
+        "the kept helper runs: {output:?}"
+    );
+    assert!(!inside.exists() && beside.exists(), "{output:?}");
+}
+
 /// The body of a configuration whose `op://` source runs `program` for one route and protects
 /// `~/.config/op`, and whose `aws-secretsmanager://` source protects `~/.aws` and a path that is
 /// not there, with `rest` after them.
@@ -3957,13 +4025,6 @@ fn the_policy_shorthand_configures_a_box() {
     assert_ran(&output);
     assert_eq!(stdout(&output), "done");
 }
-// **The config-plus-policy composition test was removed with the `create` verb (2026-08-18).**
-//
-// It asserted that `create --config X --policy Y` let `--policy` override the file's `policy` key
-// while every other key survived. That was a property of the two `create` flags. A box is created
-// by `run` in a workspace now, from one `.strands-box/box.toml` plus a `policy.dw` beside it, so
-// there are no two flags to compose. The properties that outlive it — the box stores the policy it
-// was given, and its `box.toml` keys round-trip — are covered by the record round-trip tests.
 
 /// Workload arguments cannot replace the configuration's policy.
 #[test]
