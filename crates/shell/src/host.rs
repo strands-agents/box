@@ -1304,8 +1304,11 @@ mod tests {
                     while rx.recv().await.is_some() {}
                 });
             } else {
-                drop(rx);
-                send_rest(source, tx, late).await;
+                // The reader closes with the chunks before the early end still waiting.
+                tokio::join!(send_rest(source, tx, late), async {
+                    tokio::task::yield_now().await;
+                    drop(rx);
+                });
             }
             readers.take_ended_early()
         })
@@ -1344,6 +1347,11 @@ mod tests {
             reported(failing(), Some(LENGTH), false),
             none,
             "the reader closed before the failure mattered"
+        );
+        assert_eq!(
+            reported(vec![Ok(HOST_READ_CHUNK)], Some(LENGTH), false),
+            none,
+            "the reader closed before the early end mattered"
         );
         assert_eq!(
             reported(
