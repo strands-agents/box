@@ -6941,16 +6941,27 @@ mod tests {
             (&["-y", "@acme/server@1.2.3"], false, None),
             (&["-y", "linked"], false, None),
             (&["-y", "../packages/own"], false, None),
+            (&["-y", "root"], false, OWN),
+            (&["-y", "root@1.2.3"], false, None),
+            (&["-p", "root", "root"], false, None),
+            (&["-y", "@acme/root"], false, OWN),
+            (&["-p", "@acme/root", "tickets"], false, OWN),
         ] {
             let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
             let own = match declared {
                 true => "[t]\ntype = \"stdio\"\ncommand = [\"npx\", \"tickets\"]",
                 false => "",
             };
-            let reason = host.unclear(&entry, own);
-            match (&reason, skipped) {
-                (Some(reason), Some(why)) => assert!(reason.contains(why), "{args:?}: {reason}"),
-                _ => assert_eq!(reason.as_deref(), skipped, "{args:?}"),
+            for bin in ["\"cli.js\"", "{\"root\": \"cli.js\"}"] {
+                let manifest = format!("{{\"name\": \"@acme/root\", \"bin\": {bin}}}");
+                std::fs::write(host.workspace().join("package.json"), manifest).expect("a file");
+                let reason = host.unclear(&entry, own);
+                match (&reason, skipped) {
+                    (Some(reason), Some(why)) => {
+                        assert!(reason.contains(why), "{args:?}: {reason}")
+                    }
+                    _ => assert_eq!(reason.as_deref(), skipped, "{args:?} {bin}"),
+                }
             }
         }
     }

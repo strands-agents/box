@@ -54,6 +54,7 @@ pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
     let (options, packages) = options_and_packages(table)?;
     let named = |option: &&str| *option == "-p" || option.starts_with("--package");
     let installed = project.join("node_modules");
+    let (name, programs) = own_package(project);
     packages.into_iter().find_map(|package| {
         let version = package.trim_start_matches('@').contains('@');
         if version || package.starts_with(['.', '/']) {
@@ -65,6 +66,9 @@ pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
             let mut below = real.strip_prefix(project).into_iter().flatten();
             real.starts_with(project) && !below.any(|part| part == "node_modules")
         });
+        let own = own
+            || name.as_deref() == Some(package)
+            || !options.iter().any(named) && programs.iter().any(|program| program == package);
         if own {
             return Some(format!(
                 "runs {package} with `npx`, and the project has its own package of that name, so npx \
@@ -84,6 +88,23 @@ pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
             )
         })
     })
+}
+
+/// The name of the project's own package, and each program that its `package.json` gives it.
+fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
+    let text = read_small(&project.join("package.json")).unwrap_or_default();
+    let manifest: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let name = manifest["name"].as_str();
+    let programs = match &manifest["bin"] {
+        serde_json::Value::Object(programs) => programs.keys().cloned().collect(),
+        // one path is a program with the package's name, without its scope
+        serde_json::Value::String(_) => {
+            let program = name.and_then(|name| name.rsplit('/').next());
+            program.map(str::to_string).into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    (name.map(str::to_string), programs)
 }
 
 /// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent

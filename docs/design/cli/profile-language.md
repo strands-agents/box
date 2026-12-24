@@ -1583,8 +1583,10 @@ process in the box can write. It is not a file in the pack, because the installe
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
 an npm script that the server runs later keeps its own folder. npm then downloads each package that
 the command names, so `box` skips a server that would get another package than the project has
-(`npx::unclear_package`). It does so for a package with no version in two cases:
+(`npx::unclear_package`). It does so for a package with no version in three cases:
 
+- The project's `package.json` has that `name`, or the command has no `-p` and the file has a program
+  of that name in `bin`, which `npx` runs from there outside the box.
 - `node_modules/<package>` leads to a folder of the project outside each `node_modules`, as a workspace
   links its own packages. pnpm links into `node_modules/.pnpm`, so its packages count as installed.
 - The command has no `-p`, `node_modules/.bin/<name>` exists, and `node_modules/<name>/package.json`
