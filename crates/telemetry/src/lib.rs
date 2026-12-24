@@ -14,6 +14,9 @@ mod error;
 mod export;
 mod receive;
 mod record;
+#[cfg(test)]
+#[path = "../../box/tests/support/refusing_port.rs"]
+mod refusing_port;
 mod tool;
 
 pub use collector::Collector;

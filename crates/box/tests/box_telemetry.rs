@@ -32,6 +32,8 @@
 
 #[path = "support/fixture.rs"]
 mod fixture;
+#[path = "support/refusing_port.rs"]
+mod refusing_port;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::sync::mpsc;
@@ -974,10 +976,7 @@ fn a_declared_file_target_is_where_the_records_go() {
 #[test]
 fn an_unreachable_target_reports_the_lost_records_once() {
     needs_a_box!("an_unreachable_target_reports_the_lost_records_once");
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        listener.local_addr().expect("its port").port()
-    };
+    let (port, _held) = refusing_port::refusing_port();
     let configured = Request::with_config(
         "telemetry-unreachable",
         READ_ONE_FILE,
