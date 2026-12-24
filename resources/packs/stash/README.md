@@ -48,6 +48,9 @@ reaches the tools of every mount, with the credentials of their sources.
   of its sources.
 - `stash search` prints its results and warns that it could not open the mount's search log,
   because that log is in the data root. The daemon still serves the search.
-- `stash daemon start`, `stash daemon stop`, `stash delete`, and `stash redrive` work on files in
-  the data root, so they fail in the box. Run them on your machine.
+- The commands that change a mount or the daemon work on files in the data root, so they fail in
+  the box: `stash daemon start`, `stash daemon stop`, `stash delete`, and `stash redrive`, for
+  example. Run them on your machine.
+- `stash hook` at a session start reads the mount's config from the data root, so in the box it
+  can't add the notes of the mount to the session.
 - This pack supports only the `stash` CLI, not the MCP server of `stash`.

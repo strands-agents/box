@@ -35,13 +35,14 @@ STASH_CONTROL_ROOT = "${{ inputs.stash.control-root }}"
 # all it reads and writes. Without it, no stash command reaches the daemon.
 read = ["${{ inputs.stash.control-root }}"]
 write = ["${{ inputs.stash.control-root }}"]
-# The one file of the data root that stash opens itself: before each command it opens daemon.lock
-# for reading and writing, to check that the daemon of this data root is the one behind the
-# socket. Without it, every command stops with "the control socket ... is already used by a Stash
-# daemon for another data root". The rest of the data root stays out of the box: the daemon's
-# state and each mount's config, notes, queues, and logs, which only the daemon writes. So
-# `stash search` warns that it could not open the mount's search log and still prints its results,
-# and the commands that work on the data root's files (`stash daemon start` and `stop`,
-# `stash delete`, and `stash redrive`) are for the operator, outside the box.
+# The one file of the data root that every stash command opens: before it runs, stash opens
+# daemon.lock for reading and writing, to check that the daemon of this data root is the one
+# behind the socket. Without it, no command runs: on Linux each stops with "the control socket
+# ... is already used by a Stash daemon for another data root". The rest of the data root stays
+# out of the box: the daemon's state, and each mount's config, notes, queues, and logs. So
+# `stash search` warns that it could not open the mount's search log and still prints its
+# results, `stash hook` at a session start cannot read the mount's config, and the commands that
+# change a mount or the daemon work on the data root's files and are for the operator, outside
+# the box.
 read_file = ["${{ inputs.stash.data-root }}/daemon.lock"]
 write_file = ["${{ inputs.stash.data-root }}/daemon.lock"]
