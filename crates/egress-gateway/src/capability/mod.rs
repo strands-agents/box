@@ -4,7 +4,7 @@
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | The scrubbers a response is scanned with are one list, and every other per-response check reads that list | `CapabilitySet::host_scrubbers` builds it, with the attachments' own scrubbers; `header_edits` reads it on both response paths |
-//! | A response is scanned by its host and port, so the request-side treatment applies to every request to that host and port, whether or not a route matched its path | `CapabilitySet::scans_host` decides; `CapabilitySet::prepare_scanned_request` applies it on both request paths |
+//! | A response is scanned by its host and port, so the request-side treatment applies to every request to that host and port, whether or not a route matched its path | `CapabilitySet::scans_host` decides; `CapabilitySet::prepare_scanned_request` applies it on both request paths, the whole-response rule below included |
 //! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, and on the streamed path before `for_status` drops a form |
 //! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
 
@@ -305,7 +305,7 @@ impl CapabilitySet {
     ) -> std::result::Result<(), String> {
         let target = req.target.clone();
         self.apply_request_edits(req, RequestMode::Unpaired)?;
-        self.prepare_scanned_request(&target, &mut req.headers);
+        self.prepare_scanned_request(&target, req);
         Ok(())
     }
 
@@ -319,12 +319,14 @@ impl CapabilitySet {
         // The route the request matched, before an edit can rewrite its path.
         let target = req.target.clone();
         let mut response = self.apply_request_edits(req, RequestMode::Paired)?;
-        self.prepare_scanned_request(&target, &mut req.headers);
+        if self.prepare_scanned_request(&target, req) {
+            response.expect_whole();
+        }
         // A paired attachment comes with the scrubber for its route's own fixed secret. Under
         // another spelling of the host it may have matched another route, so the host's list
         // then leaves nothing out.
         let scanned = if normalize_host(&target.host) == target.host {
-            self.matching(&target.as_destination())
+            self.matching(&target.compared().as_destination())
         } else {
             Vec::new()
         };
@@ -342,11 +344,40 @@ impl CapabilitySet {
     }
 
     /// The request-side treatment of every request to a host and port [`Self::scans_host`] names,
-    /// matched route or not: ask for an unencoded response, so the scrub can read it on any path.
-    fn prepare_scanned_request(&self, target: &Target, headers: &mut HeaderMap) {
-        if self.scans_host(target) {
-            headers.set("accept-encoding", credential::IDENTITY_ENCODING);
+    /// matched route or not, and whether a partial response to it is refused: ask for an unencoded
+    /// response, and for the whole of it unless a signer of `target`'s route has signed `req`.
+    fn prepare_scanned_request(&self, target: &Target, req: &mut InterceptedRequest) -> bool {
+        if !self.scans_host(target) {
+            return false;
         }
+        req.headers
+            .set("accept-encoding", credential::IDENTITY_ENCODING);
+        // A signature covers the headers as they left the signer, so a signed request keeps its
+        // range fields here, as it does under the whole-response rule in the module table.
+        if self.signed(target) {
+            return false;
+        }
+        if credential::reads(&req.method) {
+            // Read before the edits remove them. A route that matched has removed its own.
+            let removed: Vec<&str> = credential::RANGE_FIELDS
+                .into_iter()
+                .filter(|name| req.headers.contains(name))
+                .collect();
+            if let Some(line) = self.host_range_notice(&normalize_host(&target.host), &removed) {
+                print_notice(&line);
+            }
+            for mutation in credential::whole_response_edits() {
+                mutation.apply(&mut req.headers, &mut req.target);
+            }
+        }
+        true
+    }
+
+    /// Whether a signer is among the credentials whose route matches `target`.
+    fn signed(&self, target: &Target) -> bool {
+        self.matching(&target.compared().as_destination())
+            .iter()
+            .any(|credential| credential.signs_target(target))
     }
 
     /// One credential per vault that scans a response from the host and port of `host`, so a vault
@@ -448,10 +479,7 @@ impl CapabilitySet {
                 .filter(|name| range_fields_removed && req.headers.contains(name))
                 .collect();
             if let Some(line) = self.range_notice(route, &removed) {
-                let _ =
-                    std::io::Write::write_all(&mut diagnostics::stderr().lock(), line.as_bytes());
-                #[cfg(test)]
-                PRINTED_NOTICES.with(|printed| printed.borrow_mut().push(line));
+                print_notice(&line);
             }
         }
         for mutation in edits {
@@ -466,15 +494,20 @@ impl CapabilitySet {
     /// The warning line for the first request on `route`'s host that leaves without the range
     /// fields in `removed`, naming that host as written and the fields, never a value or a target.
     fn range_notice(&self, route: &DestinationPattern, removed: &[&str]) -> Option<String> {
+        self.host_range_notice(&written_host(route), removed)
+    }
+
+    /// The warning line of [`Self::range_notice`] for `host`: a route's host as written, or the
+    /// host of a request to another path of a route's host and port.
+    fn host_range_notice(&self, host: &str, removed: &[&str]) -> Option<String> {
         if removed.is_empty() {
             return None;
         }
-        let host = written_host(route);
         let first = self
             .range_notices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(host.clone());
+            .insert(host.to_string());
         first.then(|| {
             // Not `diag!`: the crate's source constant exists only with `tls-intercept`, and a coded
             // message names its code's source.
@@ -562,7 +595,8 @@ impl CapabilitySet {
         // Every path of the host and port is scanned for every fixed secret the set can send there, and
         // the credentials of the matched route still refuse an encoded response.
         let host = named_host(target);
-        let mut scanning: Vec<&CredentialCapability> = self.matching(&target.as_destination());
+        let mut scanning: Vec<&CredentialCapability> =
+            self.matching(&target.compared().as_destination());
         for credential in self.host_vaults(&host) {
             if !scanning.iter().any(|seen| std::ptr::eq(*seen, credential)) {
                 scanning.push(credential);
@@ -575,6 +609,15 @@ impl CapabilitySet {
         } else {
             Ok(Vec::new())
         };
+        // A response from a scanned host and port is scanned as one body on every path. A route
+        // that matched refuses its own partial response in `on_response`; this covers the rest,
+        // and leaves a response to a request that a signer of its route signed.
+        let whole: Outcome = match credential::partial_response(res.status, &res.headers) {
+            Some(what) if self.scans_host(target) && !self.signed(target) => {
+                Err(credential::partial_response_refusal(what))
+            }
+            _ => Ok(Vec::new()),
+        };
         let edits = header_edits(&redactors, &res.headers);
         let outcomes = std::iter::once(names)
             .chain(
@@ -582,7 +625,7 @@ impl CapabilitySet {
                     .into_iter()
                     .map(|credential| credential.on_response(res, &host).map(|()| Vec::new())),
             )
-            .chain(std::iter::once(Ok(edits)))
+            .chain([whole, Ok(edits)])
             .collect::<Vec<_>>();
         // Response edits only touch headers, so a throwaway target absorbs path and query edits.
         let mut scratch = Target::new("", 0);
@@ -611,6 +654,13 @@ impl CapabilitySet {
         }
         Ok(())
     }
+}
+
+/// Print a warning `line` for the operator.
+fn print_notice(line: &str) {
+    let _ = std::io::Write::write_all(&mut diagnostics::stderr().lock(), line.as_bytes());
+    #[cfg(test)]
+    PRINTED_NOTICES.with(|printed| printed.borrow_mut().push(line.to_string()));
 }
 
 #[cfg(test)]
@@ -1698,6 +1748,119 @@ mod tests {
                 reply.append("Content-Type", "multipart/byteranges; boundary=part");
                 assert!(response.controls(206, &mut reply).is_ok());
             }
+        }
+
+        /// A `GET` or `HEAD` to another path of a route's host and port leaves without its range
+        /// fields, a write keeps them, and a partial response to either is refused on both
+        /// response paths. On another port of the host the request and its partial response pass.
+        #[test]
+        fn a_request_to_another_path_of_a_routes_host_and_port_gets_the_whole_response_rule() {
+            let (capability, _) = header_capability("api.echo.example/v1/", "fake-value-0001");
+            let (ported, _) = header_capability("ported.echo.example:8443/v1/", "fake-value-0002");
+            let set = CapabilitySet::new(vec![capability, ported]);
+            PRINTED_NOTICES.with(|printed| printed.borrow_mut().clear());
+            for (host, port, method, whole, removed) in [
+                ("api.echo.example", 443, "GET", true, true),
+                ("api.echo.example", 80, "HEAD", true, true),
+                ("api.echo.example", 443, "get", true, true),
+                ("api.echo.example", 443, "PUT", true, false),
+                ("api.echo.example", 8443, "GET", false, false),
+                ("ported.echo.example", 8443, "GET", true, true),
+                ("ported.echo.example", 443, "GET", false, false),
+                ("ported.echo.example", 80, "HEAD", false, false),
+            ] {
+                let case = format!("{method} {host}:{port}");
+                let mut target = Target::new(host, port);
+                target.path = "/other".to_string();
+                let send = || {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Range", "bytes=0-9");
+                    headers.append("If-Range", "\"v1\"");
+                    headers.append("X-Trace", "bytes=7-9");
+                    let mut req = request(host, headers);
+                    req.target = target.clone();
+                    req.method = method.to_string();
+                    req
+                };
+                let left = |req: &InterceptedRequest| {
+                    let mut left: Vec<(String, String)> = req
+                        .headers
+                        .iter()
+                        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+                        .collect();
+                    left.sort();
+                    left
+                };
+                let mut expected = vec![("x-trace", "bytes=7-9")];
+                if whole {
+                    expected.push(("accept-encoding", "identity"));
+                }
+                if !removed {
+                    expected.extend([("if-range", "\"v1\""), ("range", "bytes=0-9")]);
+                }
+                expected.sort_unstable();
+                let expected: Vec<(String, String)> = expected
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect();
+
+                let mut unpaired = send();
+                set.apply_to_request(&mut unpaired).unwrap();
+                assert_eq!(left(&unpaired), expected, "{case}");
+                let mut paired = send();
+                let response = set.apply_exchange_request(&mut paired).unwrap();
+                assert_eq!(left(&paired), expected, "{case}");
+
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                let mut res = InterceptedResponse::http(206, reply.clone(), b"part".to_vec());
+                let streamed = response.controls(206, &mut reply);
+                let collected = set.apply_to_response(&mut res, &target);
+                if whole {
+                    assert_eq!(
+                        streamed.unwrap_err(),
+                        ResponseRefusal::Partial(partial_refusal("a Content-Range field in bytes")),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        collected,
+                        Err(format!(
+                            "credential denied: {}",
+                            partial_refusal("a Content-Range field in bytes")
+                        )),
+                        "{case}"
+                    );
+                } else {
+                    assert!(streamed.is_ok(), "{case}");
+                    assert_eq!(collected, Ok(()), "{case}");
+                }
+
+                // A whole response, and one whose range counts rows, is delivered.
+                for (status, content_range) in [(200, None), (206, Some("posts 0-24/319"))] {
+                    let mut reply = HeaderMap::new();
+                    if let Some(value) = content_range {
+                        reply.append("Content-Range", value);
+                    }
+                    let mut res = InterceptedResponse::http(status, reply.clone(), b"all".to_vec());
+                    let mut again = send();
+                    let response = set.apply_exchange_request(&mut again).unwrap();
+                    assert!(response.controls(status, &mut reply).is_ok(), "{case}");
+                    assert_eq!(set.apply_to_response(&mut res, &target), Ok(()), "{case}");
+                }
+            }
+            // One line for each host, at its first request that lost a field.
+            let notice = |host: &str| {
+                format!(
+                    "strands-box: warning[B0602]: {host}: a request on this credential route was \
+                     sent without Range, If-Range, so the server returns the whole response. A \
+                     resumed or ranged download on this route fetches the whole body. Reported \
+                     once for this host.\n"
+                )
+            };
+            assert_eq!(
+                PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut())),
+                [notice("api.echo.example"), notice("ported.echo.example")]
+            );
         }
 
         // Build the response state without the request fold, which refuses two attachments as a

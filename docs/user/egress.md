@@ -182,10 +182,12 @@ writes a range of a blob with `x-ms-range`, keeps all four headers.
 | An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
 | A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
 | A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
-| No route matches it | Changes nothing. |
+| No route matches it, and it goes to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host) | Removes the four headers from a `GET` or `HEAD` and refuses a partial response, as for a request that a route matches. |
+| No route matches it, and no such route names its host and port | Changes nothing. |
 
 The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the
-route's host. It names the headers and never a value:
+route's host. It names the headers and never a value. A request that no route matches prints the
+same line with its own host:
 
 ```text
 strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
@@ -207,7 +209,7 @@ What this costs on a credential route:
   `Range-Unit: items`, returns the whole listing, up to the server's own limit. Page with the
   API's query parameters instead, such as `limit` and `offset`.
 
-A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
+A download from a host and port that no credential route names keeps its ranges. That includes a storage or CDN host
 that an API redirects a download to.
 
 What this does not cover:
@@ -315,6 +317,9 @@ For each such request:
   asks for is refused on every path of that host and port.
 - The gateway refuses a response whose
   [header name holds the credential](#a-credential-in-a-response-header-name).
+- The gateway removes the range headers from a `GET` or `HEAD` and refuses a partial response,
+  as [on a credential route](#ranged-requests-on-a-credential-route). A request that only an
+  `aws://` route signs keeps its range headers and its partial response.
 - A response with a body reaches the workload without the server's `Content-Length`: with
   `Transfer-Encoding: chunked` for an HTTP/1.1 request, and ended by the close of the connection
   for an HTTP/1.0 request.
@@ -831,7 +836,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route, or to such a host and port, that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 | `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The

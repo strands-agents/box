@@ -21,7 +21,7 @@ pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range"
 const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
 
 /// Whether `method` is one of [`READ_METHODS`], in any letter case.
-fn reads(method: &str) -> bool {
+pub(super) fn reads(method: &str) -> bool {
     READ_METHODS
         .iter()
         .any(|read| read.eq_ignore_ascii_case(method))
@@ -125,7 +125,12 @@ impl CredentialCapability {
     /// Whether this capability signs `req` rather than swapping a placeholder, so it runs after
     /// every other credential of its destination has attached.
     pub(super) fn signs(&self, req: &InterceptedRequest) -> bool {
-        self.store.signs(&req.target.compared().as_destination())
+        self.signs_target(&req.target)
+    }
+
+    /// Whether this capability signs a request for `target`.
+    pub(super) fn signs_target(&self, target: &Target) -> bool {
+        self.store.signs(&target.compared().as_destination())
     }
 
     /// Whether `other` registers this capability's vault on this capability's pattern again.
@@ -267,7 +272,8 @@ impl CredentialCapability {
     /// request's own attachment already scans for the secret bound to `target`, so it is left out
     /// and the stream holds no second tail for it.
     pub(super) fn host_redactors(&self, target: &Target, attached: bool) -> Vec<ResponseRedactor> {
-        let destination = target.as_destination();
+        let compared = target.compared();
+        let destination = compared.as_destination();
         let mut redactors = self.store.other_route_redactors(destination);
         if !attached {
             redactors.extend(self.store.response_redactor(destination));
