@@ -90,7 +90,7 @@ impl SecretSourceEntry {
 /// What to write in place of `entry`, when it does not name one host path that each sandbox can
 /// spell: an absolute path, the operator's home, or a path under it, with no `..`, no control
 /// character, and no pattern.
-fn unprotectable(entry: &str) -> Option<&'static str> {
+pub(crate) fn unprotectable(entry: &str) -> Option<&'static str> {
     let under_home = entry.strip_prefix("~/");
     if entry != "~" && under_home.is_none() && !Path::new(entry).is_absolute() {
         return Some("write an absolute path, or one that begins with `~/`");
@@ -117,11 +117,32 @@ fn unprotectable(entry: &str) -> Option<&'static str> {
     None
 }
 
-/// One `reads` or `deny` entry of a `[secret-source.<scheme>]` table, which no grant may reach.
+/// Which kind of host program keeps a [`ProtectedPath`] from each workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtectionOwner {
+    /// A `[secret-source.<scheme>]` program.
+    SecretSource,
+    /// An `[enrichment.<name>]` helper.
+    EnrichmentHelper,
+}
+
+impl std::fmt::Display for ProtectionOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::SecretSource => "secret source",
+            Self::EnrichmentHelper => "enrichment helper",
+        })
+    }
+}
+
+/// One `reads` or `deny` entry of a `[secret-source.<scheme>]` table, or one `reads` entry of an
+/// `[enrichment.<name>]` table, which no grant may reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProtectedPath {
-    /// The scheme of the table that holds the entry.
+    /// The scheme or the entry name of the table that holds the entry.
     pub(crate) scheme: String,
+    /// The kind of program whose table holds the entry.
+    pub(crate) owner: ProtectionOwner,
     /// The key that holds the entry: `reads` or `deny`.
     pub(crate) list: &'static str,
     /// The entry as the operator wrote it.
@@ -155,9 +176,18 @@ impl ProtectedPath {
         operator_home: &Path,
         present_only: bool,
     ) -> Result<Spelled, ConfigError> {
-        let refuse = |reason: String| ConfigError::SecretSource {
-            scheme: self.scheme.clone(),
-            reason: format!("`{}` entry {:?} {reason}", self.list, self.entry),
+        let refuse = |reason: String| {
+            let reason = format!("`{}` entry {:?} {reason}", self.list, self.entry);
+            match self.owner {
+                ProtectionOwner::SecretSource => ConfigError::SecretSource {
+                    scheme: self.scheme.clone(),
+                    reason,
+                },
+                ProtectionOwner::EnrichmentHelper => ConfigError::Enrichment {
+                    name: self.scheme.clone(),
+                    reason,
+                },
+            }
         };
         let written = super::filesystem::under_home(&self.entry, operator_home)
             .ok_or_else(|| refuse("is not an absolute path or one under `~`".to_string()))?;
@@ -211,6 +241,7 @@ pub(crate) fn protected_paths(entries: &BTreeMap<String, SecretSourceEntry>) -> 
                 .flat_map(move |(list, paths)| {
                     paths.iter().map(move |path| ProtectedPath {
                         scheme: scheme.clone(),
+                        owner: ProtectionOwner::SecretSource,
                         list,
                         entry: path.clone(),
                     })
@@ -564,6 +595,7 @@ pub(crate) mod tests {
     fn each_reads_and_deny_entry_is_a_protected_path_of_its_scheme() {
         let protected = |scheme: &str, list: &'static str, entry: &str| ProtectedPath {
             scheme: scheme.to_string(),
+            owner: ProtectionOwner::SecretSource,
             list,
             entry: entry.to_string(),
         };
@@ -593,6 +625,7 @@ pub(crate) mod tests {
             .expect("a link whose target is not there");
         let protected = |entry: &str| ProtectedPath {
             scheme: "op".to_string(),
+            owner: ProtectionOwner::SecretSource,
             list: "deny",
             entry: entry.to_string(),
         };
@@ -659,6 +692,7 @@ pub(crate) mod tests {
         let home = directory.path().canonicalize().expect("the home resolves");
         let path = ProtectedPath {
             scheme: "op".to_string(),
+            owner: ProtectionOwner::SecretSource,
             list: "reads",
             entry: "~/.config/op".to_string(),
         };

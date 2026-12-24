@@ -547,6 +547,15 @@ pub(crate) fn require_judged_identities(
     Ok(())
 }
 
+/// The words that name a secret source's second list of protected paths, which an enrichment
+/// helper does not have.
+fn deny_list(owner: crate::record::config::secret_source::ProtectionOwner) -> &'static str {
+    match owner {
+        crate::record::config::secret_source::ProtectionOwner::SecretSource => " and `deny`",
+        crate::record::config::secret_source::ProtectionOwner::EnrichmentHelper => "",
+    }
+}
+
 /// One path that a secret source protects, with what it names.
 type SourcePath<'a> = (&'a ProtectedPath, Spelled);
 
@@ -587,13 +596,16 @@ fn require_outside_source_paths(
                 context,
                 &authored,
                 &format!(
-                    "this grant reaches {}, which the secret source `{}` keeps from each \
+                    "this grant reaches {}, which the {} `{}` keeps from each \
                      workload (its `{}` entry {:?}). Keep each grant outside the paths that a \
-                     secret source names in `reads` and `deny`",
+                     {} names in `reads`{}",
                     path.display(),
+                    source.owner,
                     source.scheme,
                     source.list,
-                    source.entry
+                    source.entry,
+                    source.owner,
+                    deny_list(source.owner),
                 ),
             ));
         }
@@ -612,14 +624,17 @@ fn require_outside_source_paths(
                 &authored,
                 &format!(
                     "this write grant can change {}, a symbolic link on the way to {}, which the \
-                     secret source `{}` keeps from each workload (its `{}` entry {:?}). Keep each \
+                     {} `{}` keeps from each workload (its `{}` entry {:?}). Keep each \
                      write grant outside the folders that hold a link on the way to a path that \
-                     a secret source names in `reads` and `deny`",
+                     a {} names in `reads`{}",
                     link.display(),
                     spellings.last().unwrap_or(link).display(),
+                    source.owner,
                     source.scheme,
                     source.list,
-                    source.entry
+                    source.entry,
+                    source.owner,
+                    deny_list(source.owner),
                 ),
             ));
         }
@@ -1856,6 +1871,7 @@ mod tests {
     fn protected(scheme: &str, list: &'static str, entry: &str) -> ProtectedPath {
         ProtectedPath {
             scheme: scheme.to_string(),
+            owner: crate::record::config::secret_source::ProtectionOwner::SecretSource,
             list,
             entry: entry.to_string(),
         }

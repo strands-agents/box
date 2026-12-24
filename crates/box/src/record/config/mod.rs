@@ -13,6 +13,7 @@
 //! |---|---|
 //! | [`process`] | `[agent]` and `[tool.<name>]`: one `ProcessSpec` each |
 //! | [`egress`] | `[egress.a]`: which secret attaches to which request |
+//! | [`enrichment`] | `[enrichment.<name>]`: the helper program Box asks before policy decides |
 //! | [`filesystem`] | the translation of a `ProcessSpec`'s eight lists into containment cells |
 //! | [`gateway`] | `[gateway]`: the hosts whose plain HTTP the egress gateway upgrades to HTTPS |
 //! | [`grammar`] | `[tool.<name>.grammar]`: the tool grammars a box installs |
@@ -28,6 +29,7 @@
 //! reconciliation of the inputs.
 
 pub(crate) mod egress;
+pub(crate) mod enrichment;
 pub(crate) mod env;
 pub(crate) mod filesystem;
 pub(crate) mod gateway;
@@ -46,7 +48,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use policy::{Policy, PolicyEngine, ToolGrammars};
+use policy::{EnrichmentNames, Policy, PolicyEngine, ToolGrammars};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
@@ -117,6 +119,12 @@ pub(crate) fn read_mcp_servers(path: &Path) -> Result<Vec<mcp::McpServer>, BoxEr
 pub(crate) fn read_tool_grammars(path: &Path) -> Result<ToolGrammars, BoxError> {
     let file = ConfigFile::read(path)?;
     Ok(grammar::tool_grammars(&file.tool)?)
+}
+
+/// Read the names of the `[enrichment.<name>]` tables in one workspace config.
+pub(crate) fn read_enrichment_names(path: &Path) -> Result<EnrichmentNames, BoxError> {
+    let file = ConfigFile::read(path)?;
+    Ok(enrichment::names(&file.enrichment)?)
 }
 
 /// A remote MCP server: an `[egress.<name>]` entry speaking `mcp`, resolved to a discovery URL.
@@ -224,7 +232,7 @@ impl ProcessTables {
         policy: Option<PathBuf>,
         declares_stdio_mcp: bool,
         aws_tables: Vec<String>,
-        secret_source: &BTreeMap<String, SecretSourceEntry>,
+        source_paths: Vec<ProtectedPath>,
     ) -> Self {
         let agent = agent
             .into_iter()
@@ -248,7 +256,7 @@ impl ProcessTables {
             policy,
             declares_stdio_mcp,
             aws_tables,
-            source_paths: secret_source::protected_paths(secret_source),
+            source_paths,
         }
     }
 }
@@ -268,9 +276,20 @@ pub(crate) fn read_secret_sources(
         !contained.is_empty(),
         // schema discovery refuses an `aws://` secret
         Vec::new(),
-        &file.secret_source,
+        source_paths(&file.secret_source, &file.enrichment),
     );
     Ok((file.secret_source, tables))
+}
+
+/// Each path that a secret source or an enrichment helper keeps from each workload.
+fn source_paths(
+    secret_source: &BTreeMap<String, SecretSourceEntry>,
+    enrichment: &BTreeMap<String, enrichment::EnrichmentEntry>,
+) -> Vec<ProtectedPath> {
+    secret_source::protected_paths(secret_source)
+        .into_iter()
+        .chain(enrichment::protected_paths(enrichment))
+        .collect()
 }
 
 /// Each remote MCP server as the egress entry that routes it, keyed by the server's name.
@@ -613,6 +632,7 @@ impl RunContract {
             mcp_servers.is_empty() && http_mcp.is_empty(),
             &policy_operator()?,
             &self.grammars,
+            &enrichment::names(&self.file.enrichment)?,
         )?;
         if let Some(source) = &policy_source
             && crate::record::layout::lies_within(source.path(), root.root())
@@ -686,6 +706,7 @@ impl RunContract {
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
                     holds_multi_credential_keys(&egress, &remote_mcp),
+                    !self.file.enrichment.is_empty(),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -711,6 +732,7 @@ impl RunContract {
                 mcp: mcp_servers,
                 contained_mcp,
                 telemetry,
+                enrichment: self.file.enrichment.clone(),
             },
             policy,
             grammars: self.grammars,
@@ -838,6 +860,10 @@ pub(crate) struct Record {
     /// stands for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
+
+    /// The enrichment helpers this box asks about each host, request body, or response body.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) enrichment: BTreeMap<String, enrichment::EnrichmentEntry>,
 }
 
 /// The ordinary record format; native enforcement uses version 22. Version 28 adds `backends` to an
@@ -929,6 +955,9 @@ const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
 const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
+/// The record version of a record that declares an `[enrichment.<name>]` table, so an older build
+/// refuses the box rather than deciding its actions without the answers its rules read.
+const ENRICHMENT_RECORD_VERSION: u32 = 47;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1028,9 +1057,12 @@ fn record_version<'a>(
     enforcement: Enforcement,
     secret_type: bool,
     multi_credential: bool,
+    enriched: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if multi_credential {
+    if enriched {
+        ENRICHMENT_RECORD_VERSION
+    } else if multi_credential {
         MULTI_CREDENTIAL_RECORD_VERSION
     } else if limits.has_resource_limits() {
         RESOURCE_LIMITS_RECORD_VERSION
@@ -1403,6 +1435,7 @@ impl Record {
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
+            ENRICHMENT_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1450,6 +1483,7 @@ impl Record {
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
             holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+            !record.enrichment.is_empty(),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1462,7 +1496,13 @@ impl Record {
         record.limits.validate_platform()?;
         record.validate_processes()?;
         record.declared_sources()?;
+        enrichment::validate(&record.enrichment)?;
         Ok(record)
+    }
+
+    /// The validated names of the stored `[enrichment.<name>]` tables.
+    pub(crate) fn enrichment_names(&self) -> Result<EnrichmentNames, ConfigError> {
+        enrichment::names(&self.enrichment)
     }
 
     /// Every process table, judged on its own shape.
@@ -1522,7 +1562,7 @@ impl Record {
             self.policy.clone(),
             self.declares_stdio_mcp(),
             self.aws_tables(),
-            &self.secret_source,
+            source_paths(&self.secret_source, &self.enrichment),
         )
     }
 
@@ -1671,10 +1711,10 @@ fn identity_digits(digits: &str) -> bool {
 }
 
 /// The policy that the configuration at `path` selects, read as `run` reads it, whether `run`
-/// validates it completely, and the tool grammars it validates against.
+/// validates it completely, and the tool grammars and enrichment entries it validates against.
 pub(crate) fn read_checked_policy(
     path: &Path,
-) -> Result<(Option<Policy>, bool, ToolGrammars), BoxError> {
+) -> Result<(Option<Policy>, bool, ToolGrammars, EnrichmentNames), BoxError> {
     let (source, text) = AuthoritySource::read(path, "configuration")?;
     let file = ConfigFile::parse(&text, source.path())?;
     let grammars = grammar::tool_grammars(&file.tool)?;
@@ -1693,6 +1733,7 @@ pub(crate) fn read_checked_policy(
         policy,
         mcp_servers.is_empty() && http_mcp.is_empty(),
         grammars,
+        enrichment::names(&file.enrichment)?,
     ))
 }
 
@@ -1708,6 +1749,7 @@ fn read_authored_policy(
     validate_complete_schema: bool,
     operator: &policy::Operator,
     grammars: &ToolGrammars,
+    enrichment: &EnrichmentNames,
 ) -> Result<(Option<Policy>, Option<AuthoritySource>), BoxError> {
     let Some(path) = path else {
         return Ok((None, None));
@@ -1718,9 +1760,18 @@ fn read_authored_policy(
         text,
     };
     let validation = if validate_complete_schema {
-        PolicyEngine::validate_with_grammars(operator, std::slice::from_ref(&source), grammars)
+        PolicyEngine::validate_with_grammars(
+            operator,
+            std::slice::from_ref(&source),
+            grammars,
+            enrichment,
+        )
     } else {
-        PolicyEngine::validate_staged(std::slice::from_ref(&source))
+        PolicyEngine::validate_staged_with_grammars(
+            std::slice::from_ref(&source),
+            grammars,
+            enrichment,
+        )
     };
     if let Err(source) = validation {
         return Err(ConfigError::PolicyInvalid {
@@ -1774,7 +1825,7 @@ pub(crate) fn unbindable_host_name(host: &str) -> Option<&'static str> {
 }
 
 /// Whether the last label of the lowercase `host` is decimal digits, or `0x` and hexadecimal digits.
-fn ends_in_a_number(host: &str) -> bool {
+pub(crate) fn ends_in_a_number(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or(host);
     !last.is_empty()
         && (last.bytes().all(|byte| byte.is_ascii_digit())
@@ -1972,6 +2023,10 @@ struct ConfigFile {
     /// Where this box's decision records and its agent's own spans go.
     #[serde(default)]
     telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
+
+    /// The enrichment helpers Box asks about each host, request body, or response body.
+    #[serde(default)]
+    enrichment: BTreeMap<String, enrichment::EnrichmentEntry>,
 }
 
 impl ConfigFile {
@@ -2105,6 +2160,7 @@ impl ConfigFile {
             agent_ingress(self.agent.as_ref()),
         )?;
         validate_egress(&self.egress, &self.declared_sources()?)?;
+        enrichment::validate(&self.enrichment)?;
         Ok(())
     }
 
@@ -2264,6 +2320,7 @@ mod tests {
                             Enforcement::Enforce,
                             false,
                             false,
+                            false,
                         ),
                         expected_version
                     );
@@ -2321,6 +2378,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
                 false,
             ),
@@ -2558,6 +2616,7 @@ mod tests {
             mcp: Vec::new(),
             contained_mcp: BTreeMap::new(),
             telemetry: std::collections::BTreeMap::new(),
+            enrichment: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
         }
     }
@@ -2764,6 +2823,85 @@ native-filesystem-policy = false
         }
     }
 
+    /// Configure refuses a policy that reads an entry no table declares, for a box with an MCP
+    /// server, which validates before tool schemas arrive, as for one without.
+    #[test]
+    fn configure_refuses_an_undeclared_entry_with_an_mcp_server_too() {
+        use enrichment::tests::TABLE;
+        const UNDECLARED: &str = "forbid (principal, action == Box::Action::\"net:connect\", \
+            resource)\nunless { context.input.enrichment.reputation.answered };\n";
+        for server in [
+            "",
+            "[mcp.web]\ntype = \"http\"\ndestinations = [\"api.example.com\"]\n",
+        ] {
+            let error = record_from_policy(
+                "policy = \"policy.dw\"\n",
+                UNDECLARED,
+                &format!("{TABLE}{server}"),
+            )
+            .expect_err("configure refuses the policy");
+            assert_eq!(
+                error.code(),
+                ::diagnostics::Code::B0103.into(),
+                "{server}: {error}"
+            );
+            assert!(
+                error.to_string().contains("enrichment.reputation"),
+                "{server}: {error}"
+            );
+            record_from_policy(
+                "policy = \"policy.dw\"\n",
+                &UNDECLARED.replace("reputation", "threat"),
+                &format!("{TABLE}{server}"),
+            )
+            .unwrap_or_else(|error| panic!("{server}: a declared entry configures: {error}"));
+        }
+    }
+
+    /// Opening a box validates its stored tables again, so a stored table this build cannot honor
+    /// is refused.
+    #[test]
+    fn a_stored_table_this_build_cannot_honor_is_refused_when_the_box_opens() {
+        let mut stored = pinned_record("");
+        stored.enrichment = BTreeMap::from([(
+            "threat".to_string(),
+            toml::from_str(
+                "protocol = \"box.enrichment.v2\"\ncommand = [\"/bin/cat\"]\n\
+                 subject = \"host\"\nlabels = [\"malware\"]\n",
+            )
+            .expect("the entry parses"),
+        )]);
+        stored.version = ENRICHMENT_RECORD_VERSION;
+
+        let error = Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml"))
+            .expect_err("the stored table is refused");
+        assert!(
+            matches!(error, ConfigError::Enrichment { .. })
+                && error.to_string().contains("names protocol"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_enrichment_table_requires_its_record_version() {
+        let mut stored = pinned_record(enrichment::tests::TABLE);
+        assert_eq!(stored.version, ENRICHMENT_RECORD_VERSION);
+        assert_eq!(ENRICHMENT_RECORD_VERSION, 47);
+        assert_eq!(
+            Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")).unwrap(),
+            stored
+        );
+        stored.version = MULTI_CREDENTIAL_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                found: 46,
+                expected: 47
+            })
+        ));
+        assert_eq!(pinned_record("").version, RECORD_VERSION);
+    }
+
     #[test]
     fn shell_limits_round_trip_in_the_required_record_version() {
         for (limits, timeout, explicit) in [
@@ -2863,6 +3001,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                     false,
                                     false,
                                 ),
@@ -4010,6 +4149,7 @@ env = {}
                 Enforcement::Enforce,
                 false,
                 false,
+                false,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -4019,7 +4159,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MULTI_CREDENTIAL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, ENRICHMENT_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -4820,6 +4960,19 @@ env = {}
 
     /// [`record_from_config`] with `policy` as the configuration's `policy` key.
     fn record_from_config_with(policy: &str, body: &str) -> Result<Record, crate::error::BoxError> {
+        record_from_policy(
+            policy,
+            "permit (principal, action == Box::Action::\"net:connect\", resource);\n",
+            body,
+        )
+    }
+
+    /// [`record_from_config_with`], with `text` as the policy file.
+    fn record_from_policy(
+        policy: &str,
+        text: &str,
+        body: &str,
+    ) -> Result<Record, crate::error::BoxError> {
         let directory = tempfile::tempdir().expect("configuration directory");
         crate::test_support::with_operator_home(directory.path(), || {
             let workspace = directory.path().join("workspace");
@@ -4833,11 +4986,7 @@ env = {}
                     .expect("private box directory");
             }
             let policy_path = directory.path().join("policy.dw");
-            std::fs::write(
-                &policy_path,
-                "permit (principal, action == Box::Action::\"net:connect\", resource);\n",
-            )
-            .expect("write policy");
+            std::fs::write(&policy_path, text).expect("write policy");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
                 &config_path,
@@ -5057,6 +5206,7 @@ env = {}
             [("reads", "~/.config/op"), ("deny", "/var/run/op")].map(|(list, entry)| {
                 ProtectedPath {
                     scheme: "op".to_string(),
+                    owner: crate::record::config::secret_source::ProtectionOwner::SecretSource,
                     list,
                     entry: entry.to_string(),
                 }
@@ -6523,6 +6673,7 @@ command = ["mcp-server-fetch"]
             [("reads", "~/.config/op"), ("deny", "/var/run/op")].map(|(list, entry)| {
                 ProtectedPath {
                     scheme: "op".to_string(),
+                    owner: crate::record::config::secret_source::ProtectionOwner::SecretSource,
                     list,
                     entry: entry.to_string(),
                 }

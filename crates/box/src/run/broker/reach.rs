@@ -1383,6 +1383,7 @@ mod linked_command_mutation_tests {
                 ("missing".to_string(), server(Path::new("missing"))),
             ]),
             telemetry: Default::default(),
+            enrichment: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
         };
         let commands = ConfiguredCommands::load(&record).expect("linked command is admitted");
