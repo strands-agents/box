@@ -79,8 +79,7 @@ codes! {
     P0102 => policy warning, "programs spelled as a path", "A `program` literal holds a path separator, so it matches only that spelling of the program.";
     P0103 => policy warning, "temporal permits that may be inert", "A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply.";
     P0104 => policy warning, "patterns rooted above the home", "A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out.";
-    P0105 => policy warning, "request paths that are not canonical", "A `path` literal on `http:request` or `websocket:connect` is not the canonical spelling a decision reads, so no request path equals it.";
-    P0106 => policy warning, "spawn forbids on program alone", "A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and not `program_path`, so another spelling of the same program compares differently.";
+    P0105 => policy warning, "spawn forbids on program alone", "A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and not `program_path`, so another spelling of the same program compares differently.";
     // Policy: decisions.
     P0201 => policy warning, "policy evaluation failures", "A rule errored while it decided a request, so the request was denied.";
     P0202 => policy warning, "requests policy could not check", "Policy could not check a request, so it was denied as an internal fault.";

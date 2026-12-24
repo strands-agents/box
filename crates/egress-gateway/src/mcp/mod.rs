@@ -6,7 +6,6 @@
 //! | [`mcp_denial_response`] | the JSON-RPC error a refused request receives |
 //! | [`canonicalize_mcp_frame`] | the `resources/read` frame the server receives, with its canonical URI |
 //! | [`canonicalize_resource_uri`] | the canonical URI itself, which a policy literal must spell to match |
-//! | [`canonicalize_request_path`] | the canonical path of an HTTP request, which a policy literal must spell to match |
 //! | [`refuse_duplicate_mcp_keys`] | the refusal of a frame that repeats a key inside one object |
 
 mod duplicate;
@@ -16,10 +15,12 @@ use std::io;
 
 use serde_json::Value;
 
+pub use uri::canonicalize_resource_uri;
 #[cfg(all(test, feature = "tls-intercept"))]
 pub(crate) use uri::generated_spellings;
-pub(crate) use uri::{ambiguous_split, decodes_to_utf8};
-pub use uri::{canonicalize_request_path, canonicalize_resource_uri};
+#[cfg(feature = "tls-intercept")]
+pub(crate) use uri::normalize_path;
+pub(crate) use uri::{ambiguous_split, compared_path, decodes_to_utf8};
 
 /// The methods a stdio server receives undecided, because its connection cannot start without them.
 const STDIO_UNDECIDED_METHODS: [&str; 4] = [

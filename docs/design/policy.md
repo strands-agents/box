@@ -399,11 +399,14 @@ The inert-rule check sorts each rule into one of three classes:
 - Box refuses rules it can prove are inert. These include undeclared actions or fields,
   `context.input.ip` under a network action, and path or host literals that cannot match any
   reported path or destination host. Under `mcp:call` it refuses a `uri` literal that is not the
-  [normalized resource URI](mcp.md#policy-levels) a decision reads. It also refuses address
-  literals that cannot match a pinned
-  destination or belong to the other address family, and `ip6` patterns with a dotted quad outside
-  the `::ffff:` form. Two rules cannot share an `@id`. A cap written as a `permit` beside an
-  unconditional `permit` for the same action is also refused, because it cannot narrow that permit.
+  [normalized resource URI](mcp.md#policy-levels) a decision reads. Under `http:request` and
+  `websocket:connect` it refuses a `path` literal or pattern, and a literal `input.path` in a
+  temporal predicate, that no [path in the form a decision reads](egress.md#tls-and-httprequest)
+  can match. It also refuses
+  address literals that cannot match a pinned destination or belong to the other address family,
+  and `ip6` patterns with a dotted quad outside the `::ffff:` form. Two rules cannot share an
+  `@id`. A cap written as a `permit` beside an unconditional `permit` for the same action is also
+  refused, because it cannot narrow that permit.
   Box also refuses a temporal predicate that names an action group, such as
   `Tool::git::Action::"*"`, because history records individual member actions and never the group.
   A rule waiting for an MCP server's schema goes through the same checks when Box stages the schema.
@@ -417,24 +420,20 @@ The inert-rule check sorts each rule into one of three classes:
   The check reads a literal through a record or a set around both operands, and through
   `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
   that reads a `context.input` path, program, host, or resource `uri` attribute where it cannot read
-  the comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
-  pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its leading text up
-  to the last `/` before the first wildcard, and only when Box can normalize that text, so a pattern
-  that is inert in a later segment loads. The one refusal of text Box cannot normalize is a space, a
-  control character, or a backslash in a pattern whose text before the first wildcard names the
-  scheme, which no completion removes.
+  the comparison, so such a read never loads as a rule that decides nothing. Any other literal in a
+  temporal pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its
+  leading text up to the last `/` before the first wildcard, and only when Box can normalize that
+  text, so a pattern that is inert in a later segment loads. The one refusal of text Box cannot
+  normalize is a space, a control character, or a backslash in a pattern whose text before the
+  first wildcard names the scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
   ip` is statically false; the validator then never typechecks the comparison behind that guard, and
   the rule would load and enforce nothing. The refusal names both replacements.
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
-  a conditional `permit`. A `path` literal on `http:request` or `websocket:connect` also warns when
-  the gateway's own path canonicalizer returns another spelling for it or refuses it, or when it is
-  neither `*` nor a path that starts with `/`, because the gateway presents no such path. The
-  warning names the canonical spelling unless that spelling holds a form the gateway refuses where
-  access depends on the path. A `forbid` on `shell:spawn` that compares `program` and not
-  `program_path` warns too, because `program` holds the first word after expansion.
+  a conditional `permit`. A `forbid` on `shell:spawn` that compares `program` and not
+  `program_path` also warns, because `program` holds the first word after expansion.
   A `like` pattern that starts with `/` and can match the home or a path
   under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
   the absolute spelling and a decision reports the home as `~/…`, but it still matches paths

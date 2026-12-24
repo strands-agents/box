@@ -16,6 +16,34 @@ and `rust.cargo_home` options, which `box profile show` lists. In the box, rustu
 the pack's own storage, which links to your toolchains and `settings.toml`
 ([Limitations](#limitations) says what that means).
 
+## Files the agent can't reach
+
+The pack brings `@box/cargo-denials` with it, which refuses the agent cargo's login file in your
+`CARGO_HOME`, under both names cargo uses
+([cargo's reference](https://doc.rust-lang.org/cargo/reference/config.html#credentials)):
+
+- `~/.cargo/credentials.toml`
+- `~/.cargo/credentials`
+
+It also refuses cargo's user settings file, `~/.cargo/config.toml` or `~/.cargo/config`, because a
+registry token can be set there
+([cargo's settings files](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)).
+
+A tool can write its login during a run, so the files don't have to exist. On Linux, a run stops
+when an agent grant in your profile names a folder that holds one of them. On macOS it stops while
+any listed file in that folder is absent, which is the usual case. When every one of them exists,
+the grant loads and the programs in the box still can't reach those files. Grant the subfolder
+the agent needs instead, such as `~/.cargo/registry`.
+
+The entries are on the agent, and on the local MCP servers that `box` declares from the agent's
+settings. They aren't on a tool, and `box` doesn't check your project folder against them. If
+you run `box` in a folder that holds one of these files, a file that appears during the run is
+the agent's to read. `box profile show --full <profile>` lists the entries whose files exist.
+
+The entries don't decide the box's shell or Python, which follow your policy. A rule there that
+permits reading the folder also permits reading these files, so keep such a rule to the subfolder
+too, or add a `forbid` for the file.
+
 ## Linking on Linux
 
 cargo links with `cc`, which runs `ld` and `as`. Build scripts that compile C also run `ar`. The pack
@@ -52,7 +80,9 @@ another compiler on macOS, set those names in `[tool.cargo.env]` in your profile
 ## Limitations
 
 The agent can write `.cargo/config.toml` in your project, and `cargo` on your machine runs what it
-says. Check that file before you run `cargo` outside the box.
+says. Check that file before you run `cargo` outside the box. The agent can write `target` too, and
+`cargo` on your machine can run what was built there without building it again, so delete the
+`target` folder first if you don't trust the run.
 
 A `build.rs` or a proc macro can change cargo's `CARGO_HOME` in storage, and every project of the
 profile then builds with what it changed. The agent cannot run a program that `cargo install` puts

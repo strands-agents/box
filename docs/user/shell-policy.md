@@ -176,7 +176,7 @@ when temporal {
 };
 ```
 
-The box prints a `P0106` warning for this rule, because the rule names `git` by `program`, the
+The box prints a `P0105` warning for this rule, because the rule names `git` by `program`, the
 first word after expansion. The `git_local` permit from step 4 names `program` too, so a path
 spelling such as `/usr/bin/git commit` has no permit and is refused. The warning reads the `when`
 condition and not the history clause, so a history clause must name the program the same way as the

@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 41 names, 35 unconditional and 6
+The crate root is the complete public API — 40 names, 34 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -24,7 +24,6 @@ behind the `tls-intercept` feature:
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
-| Request path spelling | `canonicalize_request_path` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `HttpPathContext`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `canonicalize_resource_uri`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
@@ -79,14 +78,15 @@ kinds, and the proxy presents each one immediately before its effect:
 
 HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
-edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
-no upfront body length.
+edit. It holds a character such as `@` or `:` as itself where the workload sent its
+percent-escape; the server receives the escape. `HttpRequest::body_bytes` is the complete
+request body length. Response release requires no upfront body length.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
 and the forwarded path and query after credential edits and any backend prefix. Backend routing and
 HTTP-to-HTTPS upgrades determine these upstream values; the logical policy routing fields stay unchanged.
 The source metadata contains an endpoint digest rather than the forwarded path and query. The effect's
-existing `path` field still carries the original path. The source also carries the request's single
+existing `path` field keeps the value described above. The source also carries the request's single
 `Mcp-Session-Id`, when present. Its `Debug` implementation redacts that value.
 
 The corresponding `McpListReply` carries the same endpoint digest and session, the request's
@@ -164,8 +164,9 @@ enter `ResponseRelease` before workload delivery.
 ## Destination Matching
 
 A capability governs the requests its `credentials::DestinationPattern` matches.
-This crate adds no matcher of its own: `Target::as_destination()` borrows a
-`Target` as a `credentials::Destination` (`host`, `port`, `path`), and a
+This crate adds no matcher of its own. `Target::as_destination()` borrows a `Target` as a
+`credentials::Destination` (`host`, `port`, `path`), with the path the server receives. The
+adapter matches the path that `EffectAttempt::HttpRequest` reports instead, and a
 capability whose pattern does not match returns no mutations on either leg. On
 the response leg the caller passes the request's target to `apply_to_response`,
 because a response has no target of its own.
@@ -187,7 +188,8 @@ because a response has no target of its own.
 A wildcard host does not widen the port: `*` alone still refuses port `8080`. Host
 matching is case-insensitive; path matching is case-sensitive. `parse` rejects an
 empty host, a bare `*.`, a second `*`, a `*` outside the leading `*.` form, and a
-port that is not a `u16`.
+port that is not a `u16`. A pattern whose path holds the percent-escape of a character that a
+path can hold as itself, such as `%40` for `@`, matches no request.
 
 ## Default Adapter
 

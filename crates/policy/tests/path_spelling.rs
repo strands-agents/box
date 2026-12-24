@@ -1,4 +1,4 @@
-//! A rule's path, host, and resource uri literals are judged at load against the spelling a decision
+//! A rule's path, host, request path, and resource uri literals are judged at load against the spelling a decision
 //! reads.
 
 use std::path::PathBuf;
@@ -344,7 +344,7 @@ fn a_spawn_forbid_on_program_alone_warns_and_the_program_path_form_forbids_every
             rule: "rule @id(\"no_curl\")".to_string()
         }]
     );
-    assert_eq!(engine.warnings()[0].code().as_str(), "P0106");
+    assert_eq!(engine.warnings()[0].code().as_str(), "P0105");
     assert!(!spawns(&engine, "curl"), "the bare name is forbidden");
     assert!(
         spawns(&engine, "/usr/bin/curl"),
@@ -474,29 +474,6 @@ fn the_comparison_the_spawn_warning_advises_loads_over_both_shell_actions() {
             engine.warnings()
         );
     }
-}
-
-/// The Dogwood lowering writes `!=` as a negated equality, so its literal is judged too.
-#[test]
-fn a_request_path_literal_under_a_not_equal_comparison_warns_too() {
-    let home = Home::new();
-    let engine = home
-        .open(
-            "request-path-not-equal",
-            r#"@id("only_admin")
-            forbid(principal, action == Box::Action::"http:request", resource)
-            when { context.input.path != "/v1/./admin" };"#,
-        )
-        .expect("the rule loads with a warning");
-    assert!(
-        matches!(
-            engine.warnings(),
-            [PolicyWarning::RequestPathNotCanonical { literal, advice, .. }]
-                if literal == "/v1/./admin" && advice.ends_with("write \"/v1/admin\"")
-        ),
-        "{:?}",
-        engine.warnings()
-    );
 }
 
 /// The load lowers an `unless` body and a `!=` to a negated `when`. A `program` comparison the rule
@@ -648,11 +625,6 @@ fn an_unanchored_operator_judges_no_literal_against_a_home() {
 }
 
 fn requests(engine: &PolicyEngine, path: &str) -> bool {
-    requests_as(engine, path, false)
-}
-
-/// Whether `path` is allowed as an HTTP request, or as a WebSocket handshake when `websocket`.
-fn requests_as(engine: &PolicyEngine, path: &str, websocket: bool) -> bool {
     engine
         .decide(
             &GovernedBox::assigned("spelling"),
@@ -664,7 +636,7 @@ fn requests_as(engine: &PolicyEngine, path: &str, websocket: bool) -> bool {
                 path,
                 body_bytes: 0,
                 intercepted: true,
-                websocket,
+                websocket: false,
             },
         )
         .0
@@ -707,58 +679,209 @@ fn a_filesystem_path_rule_stays_off_an_http_request_with_the_same_path() {
     assert!(requests(&engine, "/v1/notes"));
 }
 
-/// The gateway presents a request path in canonical form, so a literal in any other spelling
-/// forbids nothing; the load says so and names the spelling that does.
+/// A rule on a request path refuses an escape of each character that a path also holds as it is,
+/// RFC 3986 `pchar` without `;`, and loads each other escape.
 #[test]
-fn a_request_path_literal_in_another_spelling_warns_and_its_canonical_form_forbids() {
+fn a_request_path_rule_refuses_an_escape_only_of_a_character_a_path_holds_as_it_is() {
     let home = Home::new();
-    for (action, websocket) in [("http:request", false), ("websocket:connect", true)] {
-        for (index, literal) in ["/v1/users/../admin", "/v1/%61dmin"].iter().enumerate() {
-            let rules = |path: &str| {
-                format!(
-                    r#"permit(principal == Box::Agent::"self", action == Box::Action::"{action}", resource);
-                    @id("no_admin")
-                    forbid(principal, action == Box::Action::"{action}", resource)
-                    when {{ context.input.path == "{path}" }};"#
-                )
-            };
-            let engine = home
-                .open(
-                    &format!("request-path-{websocket}-{index}"),
-                    &rules(literal),
-                )
-                .unwrap_or_else(|error| panic!("{action} {literal} must load: {error}"));
-            let [warning] = engine.warnings() else {
-                panic!(
-                    "{action} {literal}: one warning, got {:?}",
-                    engine.warnings()
-                );
-            };
-            assert!(
-                matches!(warning, PolicyWarning::RequestPathNotCanonical { rule, literal: written, .. }
-                    if rule == "rule @id(\"no_admin\")" && written == literal),
-                "{action} {literal}: {warning:?}"
-            );
-            assert_eq!(warning.code().as_str(), "P0105");
-            assert!(
-                warning.to_string().ends_with("write \"/v1/admin\""),
-                "{action} {literal}: {warning}"
-            );
-            assert!(
-                requests_as(&engine, "/v1/admin", websocket),
-                "{action} {literal}: the literal equals no path the gateway presents"
-            );
+    let plain = "-._~!$&'()*+,=:@";
+    let open = |name: &str, paths: &[String]| {
+        home.open(
+            name,
+            &format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ {paths:?}.contains(context.input.path) }};"#
+            ),
+        )
+    };
+    for character in plain.chars().chain("aZ7".chars()) {
+        let octet = u32::from(character);
+        let reason = refusal(open("refused", &[format!("/a%{octet:02X}b")]));
+        let write = format!("write \"/a{character}b\"");
+        assert!(reason.contains(&write), "{reason}");
+    }
+    let others: Vec<String> = (0..=u8::MAX)
+        .filter(|octet| !octet.is_ascii_alphanumeric() && !plain.as_bytes().contains(octet))
+        .map(|octet| format!("/a%{octet:02X}b"))
+        .collect();
+    let engine = open("loads", &others).expect("each other escape loads");
+    assert!(engine.warnings().is_empty());
+}
 
-            let engine = home
-                .open(
-                    &format!("request-path-{websocket}-{index}-canonical"),
-                    &rules("/v1/admin"),
-                )
-                .expect("the canonical spelling loads");
-            assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
-            assert!(!requests_as(&engine, "/v1/admin", websocket), "{action}");
-            assert!(requests_as(&engine, "/v1/users", websocket), "{action}");
-        }
+/// Each shape that compares a request path, in a condition and in a history clause, names the
+/// spelling to write.
+#[test]
+fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_write() {
+    let home = Home::new();
+    for (index, (action, clause, write)) in [
+        (
+            "http:request",
+            r#"when { context.input.path == "/%40team/v1%3a0/a%2Fb%20c" }"#,
+            r#""/@team/v1:0/a%2Fb%20c""#,
+        ),
+        (
+            "http:request",
+            r#"when { context.input.path like "*/%40team/*/%2A\*%C3%A9" }"#,
+            r#""*/@team/*/\*\*%C3%A9""#,
+        ),
+        (
+            "websocket:connect",
+            r#"unless { ["/live", "/%40live"].contains(context.input.path) }"#,
+            r#""/@live""#,
+        ),
+        (
+            "net:connect",
+            r#"when temporal { formerly within 1h (
+                Box::Action::"websocket:connect"::response{
+                    input.host: "live.example.com", input.path: "/%40team" }) }"#,
+            r#""/@team""#,
+        ),
+        (
+            "net:connect",
+            r#"when temporal { count_within(1h,
+                Box::Action::"http:request"::request{ input.path: "/%40team" }) >= 5 }"#,
+            r#""/@team""#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = |clause: &str| {
+            format!(
+                r#"@id("team") forbid(principal, action == Box::Action::"{action}", resource)
+                {clause};"#
+            )
+        };
+        let reason = refusal(home.open(&format!("escaped-{index}"), &rule(clause)));
+        assert!(reason.contains(r#"rule @id("team")"#), "{clause}: {reason}");
+        assert!(
+            reason.contains(&format!("write {write}")),
+            "{clause}: {reason}"
+        );
+
+        let plain = clause
+            .replace("%40", "@")
+            .replace("%3a", ":")
+            .replace("%2A", r"\*");
+        home.open(&format!("plain-{index}"), &rule(&plain))
+            .unwrap_or_else(|error| panic!("{plain} must load: {error}"));
+    }
+}
+
+/// A request path literal or pattern that no canonical request path matches is refused, and the
+/// refusal says what to write.
+#[test]
+fn a_request_path_rule_that_no_request_can_match_is_refused() {
+    let home = Home::new();
+    let conditions = [
+        (
+            r#"== "/docs/Q3 forecast.xlsx""#,
+            r#"write "/docs/Q3%20forecast.xlsx""#,
+        ),
+        (r#"like "/wiki/Zürich/*""#, r#"write "/wiki/Z%C3%BCrich/*""#),
+        (r#"like "*/a|b\*""#, r#"write "*/a%7Cb\*""#),
+        (r#"like "*/caf%c3%a9/*""#, r#"write "*/caf%C3%A9/*""#),
+        (r#"== "/projects/a%2fb""#, r#"write "/projects/a%2Fb""#),
+        (r#"like "/%7Eadmin/*""#, r#"write "/~admin/*""#),
+        (r#"like "/sale/100%/*""#, r#"write "/sale/100%25/*""#),
+        (r#"== "/api/../admin""#, r#"write "/admin""#),
+        (r#"== "/api/%2E%2e/admin/.""#, r#"write "/admin/""#),
+        (r#"like "/api/./*""#, r#"no "." or ".." segment"#),
+        (r#"like "*/..""#, r#"no "." or ".." segment"#),
+        (r#"== "/export?format=csv""#, "no query or fragment"),
+        (r#"like "*#top""#, "no query or fragment"),
+        (r#"like "admin/*""#, r#"starts with "/""#),
+        (
+            r#"like "https://files.example.com/admin/*""#,
+            r#"starts with "/""#,
+        ),
+        (r#"== """#, r#"starts with "/""#),
+        (r#"like """#, r#"starts with "/""#),
+        (r#"like "/caf%c3*""#, r#"write "/caf%C3*""#),
+        (r#"== "/a//b/../c""#, "write the path they resolve to"),
+    ];
+    for (index, (comparison, advice)) in conditions.into_iter().enumerate() {
+        let reason = refusal(home.open(
+            &format!("inert-{index}"),
+            &format!(
+                r#"@id("files") forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path {comparison} }};"#
+            ),
+        ));
+        assert!(
+            reason.contains(r#"rule @id("files")"#) && reason.contains(advice),
+            "{comparison}: {reason}"
+        );
+    }
+
+    let reason = refusal(home.open(
+        "inert-history",
+        r#"@id("files") forbid(principal, action == Box::Action::"net:connect", resource)
+        when temporal { formerly within 1h (
+            Box::Action::"http:request"::response{ input.path: "/docs/Q3 forecast.xlsx" }
+        ) };"#,
+    ));
+    assert!(
+        reason.contains(r#"write "/docs/Q3%20forecast.xlsx""#),
+        "{reason}"
+    );
+}
+
+/// A request path pattern loads when some canonical request path matches it, and so does the `*`
+/// target of an `OPTIONS` request.
+#[test]
+fn a_request_path_rule_that_some_request_can_match_loads() {
+    let home = Home::new();
+    let conditions = [
+        r#"== "*""#,
+        r#"like "\**""#,
+        r#"like "*""#,
+        r#"like "*.png""#,
+        r#"like "/..*""#,
+        r#"like "*../notes""#,
+        r#"like "/%*""#,
+        r#"like "/caf%C*""#,
+        r#"like "*0a""#,
+        r#"== "/""#,
+        r#"== "/a//b/""#,
+        r#"== "/a%2Fb;c=1/%5C""#,
+        r#"== "/my%20files/Z%C3%BCrich/@team:1""#,
+    ];
+    for (index, comparison) in conditions.into_iter().enumerate() {
+        home.open(
+            &format!("live-{index}"),
+            &format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path {comparison} }};"#
+            ),
+        )
+        .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
+    }
+}
+
+/// Another action's `path` names a file or a tool argument, where `%40` is three characters.
+#[test]
+fn an_escaped_character_in_a_path_that_is_no_request_path_loads() {
+    let home = Home::new();
+    for (index, rule) in [
+        r#"forbid(principal, action == Box::Action::"fs:read", resource)
+        when { context.input.path == "/srv/%40team" };"#,
+        r#"forbid(principal, action == Box::Action::"fs:read", resource)
+        when temporal { formerly within 1h (
+            Box::Action::"fs:read"::response{ input.path: "/srv/%40team" }) };"#,
+        r#"forbid(principal, action == Box::Action::"net:connect", resource)
+        when temporal {
+            formerly within 1h (exists (p: String). (
+                Box::Action::"fs:read"::request{ input.path: p } && p == "~/notes"))
+            && formerly within 1h (exists (p: String). (
+                Box::Action::"http:request"::request{ input.path: p }))
+        };"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        home.open(&format!("file-{index}"), rule)
+            .unwrap_or_else(|error| panic!("{rule} must load: {error}"));
     }
 }
 

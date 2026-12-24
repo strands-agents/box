@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -126,7 +125,7 @@ def verify(workload, service, decisions, exit_code, duration, timed_out, model, 
     try:
         steps, calls, phases = workload.get("steps", []), workload.get("calls", []), workload.get("phases", [])
         http = [x for x in decisions if x.get("strands.box.policy.action") == "http:request"]
-        model_host, model_path = f"bedrock-runtime.{region}.amazonaws.com", "/model/" + quote(model, safe="") + "/converse"
+        model_host, model_path = f"bedrock-runtime.{region}.amazonaws.com", "/model/" + model + "/converse"
         observed_steps = [(x.get("phase"), x.get("operation"), x.get("method"), x.get("path"), x.get("status"), x.get("box_refused")) for x in steps]
         service_rows = [x for x in http if x.get("server.address") == "127.0.0.1"]
         model_rows = [x for x in http if x.get("server.address") == model_host]
@@ -217,7 +216,7 @@ def read_grants(runtime, vendor, scratch):
 
 def configuration(output, state, scratch, fixture, model, region, runtime):
     host = "bedrock-runtime." + region + ".amazonaws.com"
-    route = "/model/" + quote(model, safe="") + "/converse"
+    route = "/model/" + model + "/converse"
     policy = (ROOT / "policy.dw").read_text().replace("port == 0", "port == " + str(fixture.port)).replace("port: 0", "port: " + str(fixture.port))
     policy += '\n@id("langchain_model_connect")\npermit(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)\nwhen { context.input.host == ' + json.dumps(host) + ' && context.input.port == 443 };\n'
     policy += '\n@id("langchain_model_request")\npermit(principal == Box::Agent::"self", action == Box::Action::"http:request", resource)\nwhen { context.input.host == ' + json.dumps(host) + ' && context.input.port == 443 && context.input.method == "POST" && context.input.path == ' + json.dumps(route) + ' };\n'
