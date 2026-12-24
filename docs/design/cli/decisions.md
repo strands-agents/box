@@ -1027,9 +1027,10 @@ Per-server caches: servers that share a launcher outside the box share its cache
 that sharing.
 
 **Cost.** A server can change code that another server later runs from the shared cache, in any
-project of the profile, with that server's keys. `npx` and `bunx` can select project-local
-packages outside this cache, so agent-planted code can run with the server's keys
-([local server key exposure](#a-local-servers-key-is-in-box-toml)). Under the experimental native
+project of the profile, with that server's keys. `bunx` can select a project-local package outside
+this cache, so agent-planted code can run with the server's keys
+([local server key exposure](#a-local-servers-key-is-in-box-toml)); an `npx` server
+[starts in the cache](profile-language.md#launcher-packs) instead. Under the experimental native
 filesystem policy, the policy decides a server's own writes to its cache. The policy has one
 principal and cannot tell the server from the agent, so the box home's forbid would refuse those
 writes. `box run` therefore starts no launcher server that selects native checks, and names
@@ -1944,8 +1945,8 @@ files, and `HOME`, so the guard covers one path.
 <a id="a-write-grant-never-picks-the-program"></a>
 ### A write grant never changes which program runs
 
-When the program that `box` finds lies under a write grant, as written or real, `box` refuses
-it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
+When the program that `box` finds lies under a write grant, as written, as real, or through a link on
+the way, `box` refuses it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
 A grant says what the agent can write, so it never selects the program that runs.
 
 **Rejected.** Trying the next copy, with or without a message: a `write` entry would then decide

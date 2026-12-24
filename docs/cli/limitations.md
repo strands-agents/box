@@ -167,6 +167,16 @@ git apply --stat ~/agent.patch
 Read the whole patch, as in step 3, then run `git apply ~/agent.patch` in your project. To leave out
 a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
+## The agent writes to your terminal
+
+When the agent puts text on your clipboard (OSC 52), `box` passes it to your terminal and prints
+nothing about it. The text can hold a command, so read a copied command before you paste it into a
+shell.
+
+With the activity banner off, your terminal also decides whether the agent can read your clipboard.
+Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
+set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
@@ -421,10 +431,20 @@ opens:
   only over HTTPS: the agent holds a placeholder key, and the box adds your key on the way to the
   server. Use `https://` for every remote server, because a key written into an `http://` server's
   settings goes out unencrypted. A local server holds your key as it does on your machine.
-- **Project code can run with a local server's keys.** A server can load code from your project,
-  such as a package that `npx` or `bunx` picks from it. If the agent replaces that package, its
-  code runs with the server's keys. A server whose `HOME` is in your project keeps what it writes
-  there, such as a cached token, where the agent can read it.
+- **Project code can run with a local server's keys.** A server can load code from your project. If
+  the agent replaces that code, it runs with the server's keys. `bunx` takes a package that your
+  project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
+  finds in your agent's settings takes neither. One that your profile declares itself does, until
+  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. So
+  does an entry with an option that points into your project, such as `--prefix`.
+  `box` skips an `npx` server when its package, or an option before it, has a variable, which the
+  agent fills in, and when its package is a path into the project. It also skips one when the project
+  has a local package of that name, or when only the project's `.npmrc` names the registry. But the
+  agent can remove or change what the project holds, such as that line, and then npx downloads what the
+  entry says from the public registry, as it does outside the project. A version in the entry, or
+  `-p` with a version, makes the choice of the package yours, and `npm_config_registry` in its `env`
+  the choice of the registry. A server whose `HOME` is in your project keeps what it writes there,
+  such as a cached token, where the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
@@ -439,6 +459,9 @@ opens:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
     under a name that doesn't end like the name of a path. A program looks for it in your project.
+    With `BUNDLE_GEMFILE=Gemfile` or `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or
+    make it, and the server runs it with its own keys. `box` can't tell such a value from
+    `NODE_ENV=test` or `TZ=America/New_York`. Write a full path outside your project instead.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
@@ -489,6 +512,13 @@ in with the rest:
 - A repository you don't trust yet, such as one you cloned to try out.
 - Sensitive work, such as a project with credentials or customer data.
 - Work for someone else whose instructions or memory shouldn't reach your other projects.
+
+A separate profile doesn't protect an AWS sign-in helper. A box with an `aws://work` route runs the
+`credential_process` program of your AWS profile `work`, such as `~/tools/aws-login`, outside the box.
+If another profile has `write = ["~/tools"]`, a box of that profile can change the program, and the next
+box with the route runs the changed one. Nothing checks for this across profiles: Box looks
+only at what the box that starts can write. Keep the helper outside every folder that any of your
+profiles can write.
 
 ## Hosts with your own certificate authority
 

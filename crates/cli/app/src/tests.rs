@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::fixtures::link;
 use crate::report::NAME_COLUMN;
-use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, resolution, script};
+use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, pack, resolution, script};
 use crate::{Error, FakeHost};
 
 fn codex(host: &FakeHost) -> Trial {
@@ -2737,6 +2738,50 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
     host.launcher()
         .prepare("claude", &host.home().join("other"), None)
         .expect("a profile in this workspace's own .box is protected by it");
+}
+
+/// **The policy closes each file that `box` imports MCP servers from**, each link on the way, and each
+/// missing folder above it, because the next run starts what the file says. A file of the project is
+/// not read, so it stays open.
+#[test]
+fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
+    let host = FakeHost::new();
+    std::fs::write(host.home().join("real.json"), "{}").expect("a settings file");
+    link("../real.json", &host.home().join("dot/second.json"));
+    link("dot/second.json", &host.home().join("first.json"));
+    std::fs::write(host.project().join(".mcp.json"), "{}").expect("a project's settings");
+    let rows = ["home }}/first", "home }}/new/absent", "workspace }}/.mcp"].map(|file| {
+        format!("[[mcp-servers]]\nfile = \"${{{{ {file}.json\"\nkind = \"json\"\nkey = [\"mcpServers\"]\n")
+    });
+    pack(&host, "servers", &rows.concat());
+    let named = host.home().join(".strands/box/profiles/imports");
+    std::fs::create_dir_all(&named).expect("a profile folder");
+    let text = "packs = [\"servers\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n";
+    std::fs::write(named.join("profile.toml"), text).expect("a named profile");
+    let preview = host.launcher().preview("imports", &host.project());
+    let policy = preview.expect("a preview").policy;
+    let files = [
+        "first.json",
+        "dot/second.json",
+        "real.json",
+        "new/absent.json",
+        "new",
+    ];
+    for (ids, paths) in [
+        (&["file_write", "file_delete", "file_move"][..], &files[..]),
+        (&["folder_move", "folder_delete"], &["dot", "new"]),
+    ] {
+        for id in ids {
+            let id = format!("@id(\"settings_{id}\")");
+            let rule = policy.lines().find(|rule| rule.starts_with(&id));
+            let named: Vec<&str> = rule
+                .expect("a forbid")
+                .split('"')
+                .filter_map(|part| part.strip_prefix("~/"))
+                .collect();
+            assert_eq!(named, paths, "{id}");
+        }
+    }
 }
 
 /// **`${{ profile.file }}` names the profile's own file**: the file a path named, whatever its
