@@ -1040,6 +1040,41 @@ fn a_path_that_servers_split_differently_is_refused_where_a_key_or_a_rule_reads_
     }
 }
 
+/// A key limited to a path attaches where the path spells a character as it is or as its escape,
+/// and the server receives the workload's spelling.
+#[test]
+fn a_path_limited_key_attaches_to_a_path_whose_characters_are_spelled_as_escapes() {
+    let host = "labels.example.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let route = DestinationPattern::parse(&format!("{host}:{port}/@cards/")).unwrap();
+    let (store, phantom) = opaque_store_for(route.clone(), "sample-label");
+    let handle = start_gateway(
+        host,
+        &upstream,
+        CapabilitySet::new(vec![CredentialCapability::new(route, store)]),
+        FixedPolicy::allowing(&[host]),
+    );
+    for path in ["/@cards/v1:0", "/%40cards/v1%3A0"] {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        let placeholder = format!("Bearer {phantom}");
+        client.send_request("GET", path, &[("Authorization", &placeholder)], b"");
+        assert_eq!(client.read_status(), 200, "{path}");
+
+        let seen = upstream.last_request();
+        assert!(
+            seen.raw.starts_with(&format!("GET {path} ")),
+            "{}",
+            seen.raw
+        );
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer sample-label"),
+            "{path}"
+        );
+    }
+}
+
 /// A re-route with no path prefix forwards a double-encoded separator, because no join exists.
 #[test]
 fn a_backend_reroute_without_a_prefix_forwards_a_double_encoded_separator() {
@@ -1299,7 +1334,7 @@ fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {
 }
 
 /// A signing credential signs after the header credentials of its destination are attached, so the
-/// signature covers the real header value the upstream receives.
+/// signature covers the real header value and the path spelling the upstream receives.
 #[test]
 fn a_signing_credential_signs_after_header_credentials_are_attached() {
     let _env = harness::AwsEnvGuard::set(
@@ -1307,13 +1342,15 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
         None,
     );
-    let host = "execute-api.us-west-2.amazonaws.com";
+    // S3 signs the path as it is sent, where other services escape it again
+    let host = "s3.us-west-2.amazonaws.com";
     let upstream = TlsUpstream::start(host);
     let port = upstream.port();
+    let route = DestinationPattern::parse(&format!("{host}:{port}/@orders/")).unwrap();
 
     let opened = Vault::open(
         VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
-            pat(host, port),
+            route.clone(),
             env_locator("xk_REALKEY"),
             InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
         )),
@@ -1330,20 +1367,25 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "sign")
-                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+                .route(RouteSpec::signed_aws(route.clone(), aws_auth)),
         )
         .unwrap()
         .into_vault(),
     );
     // The signer is registered first, so the order of the set does not decide the order of edits.
     let controls = CapabilitySet::new(vec![
-        CredentialCapability::new(pat(host, port), signer),
-        CredentialCapability::new(pat(host, port), header_store),
+        CredentialCapability::new(route.clone(), signer),
+        CredentialCapability::new(route, header_store),
     ]);
     let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
 
     let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
-    client.send_request("POST", "/prod/orders", &[("x-api-key", &phantom)], b"{}");
+    client.send_request(
+        "POST",
+        "/%40orders/v1%3A0",
+        &[("x-api-key", &phantom)],
+        b"{}",
+    );
     assert_eq!(client.read_status(), 200);
 
     let seen = upstream.last_request();
@@ -3527,11 +3569,11 @@ fn a_path_scoped_secret_never_rides_plain_http() {
     let origin = PlainOrigin::start();
     let port = origin.port;
     let (store, phantom) = opaque_store_for(
-        DestinationPattern::parse(&format!("{host}:{port}/v1/chat")).unwrap(),
+        DestinationPattern::parse(&format!("{host}:{port}/v1/chat:now")).unwrap(),
         "sk_live_REALSECRET",
     );
     let controls = CapabilitySet::new(vec![CredentialCapability::new(
-        DestinationPattern::parse(&format!("{host}:{port}/v1/chat")).unwrap(),
+        DestinationPattern::parse(&format!("{host}:{port}/v1/chat:now")).unwrap(),
         store,
     )]);
     let config = MitmConfig {
@@ -3548,7 +3590,7 @@ fn a_path_scoped_secret_never_rides_plain_http() {
     )
     .unwrap();
 
-    for path in ["/v1/chat", "/%76%31/chat", "/%%3761/chat"] {
+    for path in ["/v1/chat:now", "/%76%31/chat%3Anow", "/%%3761/chat:now"] {
         let reply = plain_exchange(
             proxy_port(&handle),
             &format!(

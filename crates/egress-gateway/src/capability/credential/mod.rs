@@ -125,7 +125,7 @@ impl CredentialCapability {
     /// Whether this capability signs `req` rather than swapping a placeholder, so it runs after
     /// every other credential of its destination has attached.
     pub(super) fn signs(&self, req: &InterceptedRequest) -> bool {
-        self.store.signs(&req.target.as_destination())
+        self.store.signs(&req.target.compared().as_destination())
     }
 
     /// Whether `other` registers this capability's vault on this capability's pattern again.
@@ -141,7 +141,8 @@ impl CredentialCapability {
     ) -> Result<RequestEdits, String> {
         // Not applicable to this request → no edits. A mutation capability simply does not act
         // off-route.
-        if !self.pattern.matches(&req.target.as_destination()) {
+        let compared = req.target.compared();
+        if !self.pattern.matches(&compared.as_destination()) {
             return Ok(RequestEdits::default());
         }
 
@@ -150,7 +151,7 @@ impl CredentialCapability {
         let headers = headers_for_signing(req.headers.iter());
         let url = req.target.url();
         let outbound = Outbound {
-            destination: req.target.as_destination(),
+            destination: compared.as_destination(),
             method: &req.method,
             url: &url,
             query: &req.target.query,
@@ -252,7 +253,8 @@ impl CredentialCapability {
 
     /// The scrubber for the fixed secret this credential attaches for `target`, when it matches.
     pub(super) fn response_redactor(&self, target: &Target) -> Option<ResponseRedactor> {
-        let destination = target.as_destination();
+        let compared = target.compared();
+        let destination = compared.as_destination();
         if !self.pattern.matches(&destination) {
             return None;
         }
@@ -268,7 +270,8 @@ impl CredentialCapability {
     ) -> std::result::Result<(), String> {
         // Off-route → no scrub, so another destination's credential under a shared store cannot
         // rewrite the governing one's response.
-        if !self.pattern.matches(&target.as_destination()) {
+        let compared = target.compared();
+        if !self.pattern.matches(&compared.as_destination()) {
             return Ok(());
         }
         if !res.body.is_empty()
@@ -289,7 +292,7 @@ impl CredentialCapability {
         // The request's destination resolves the same binding whose secret to scan for. Headers are
         // the set's to mask, so none are copied here.
         let inbound = Inbound {
-            destination: target.as_destination(),
+            destination: compared.as_destination(),
             headers: &[],
             body: &res.body,
         };
