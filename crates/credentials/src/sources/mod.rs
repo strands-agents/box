@@ -9,9 +9,11 @@ use crate::{CredentialError, Locator, Result, Secret};
 mod aws;
 mod aws_chain;
 mod command;
+mod credential_process;
 mod credsd;
 mod env;
 mod file;
+mod helper_line;
 mod op;
 mod vm_generation;
 
@@ -63,6 +65,7 @@ pub(crate) use aws::{
     sign_request,
 };
 pub(crate) use command::CommandSource;
+pub use credential_process::aws_helper_files;
 pub(crate) use credsd::{
     ACCESS_TOKEN_TYPE, CREDSD_SCHEME, CredsdClient, GetFailure, LONGEST_READ,
     SESSION_CREDENTIALS_TYPE, credsd_access_token, credsd_access_token_class,

@@ -96,6 +96,8 @@ impl Internal {
                     Code::B0112.into()
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
+                SuperviseError::DirectoryStream { .. } => Code::B0125.into(),
+                SuperviseError::StreamCopy { .. } => Code::B1008.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
                 | SuperviseError::Wait { .. }
@@ -112,6 +114,7 @@ impl Internal {
             Self::McpSchema(error) => match error {
                 McpSchemaError::WorkingDirectory { .. }
                 | McpSchemaError::Discover { .. }
+                | McpSchemaError::Sandboxed { .. }
                 | McpSchemaError::Credential { .. }
                 | McpSchemaError::UnsupportedPlacement { .. }
                 | McpSchemaError::CredsdSecret { .. }
@@ -392,6 +395,18 @@ pub(crate) enum McpSchemaError {
 
     #[error("cannot discover MCP server {server:?}: {source}")]
     Discover {
+        server: String,
+        source: std::io::Error,
+    },
+
+    #[error(
+        "cannot list the tools of MCP server {server:?}: {source}. `policy generate-schema` starts \
+         a stdio server in its own sandbox, with the filesystem lists of its `[mcp.<name>]` table \
+         and no network. Add each file that the server needs to those lists, and install a server \
+         that its `command` downloads. If it can't start without the network, generate the schema \
+         from a box.toml without this server, and write its `mcp:call` rules by hand"
+    )]
+    Sandboxed {
         server: String,
         source: std::io::Error,
     },
@@ -835,6 +850,17 @@ pub(crate) enum SuperviseError {
 
     #[error("spawn contained workload: {source}")]
     Spawn { source: std::io::Error },
+
+    /// The launcher passed a directory as a standard stream.
+    #[error("the box's {stream} is a directory; redirect it from a file, a pipe, or /dev/null")]
+    DirectoryStream { stream: &'static str },
+
+    /// A copy between a redirected file and the workload's pipe stopped early.
+    #[error("copying the redirected {stream} failed, so part of it is missing: {source}")]
+    StreamCopy {
+        stream: &'static str,
+        source: std::io::Error,
+    },
 
     #[error("workload has no process id")]
     NoProcessId,

@@ -56,6 +56,7 @@ claude.host = "bedrock"        # the provider Claude Code talks to
 bedrock.region = "us-east-1"   # the Bedrock region
 claude.import-mcp = "false"    # leave Claude Code's MCP servers out of the box
 claude.import-hooks = "false"  # leave Claude Code's hooks out of the box
+claude.import-agents = "false" # leave Claude Code's subagents out of the box
 ```
 
 `packs` and `policies` come first, above every `[table]`. Each table you add, such as
@@ -252,6 +253,12 @@ In both, `~` means your home directory. Toolchains still see only your project: 
 must read the other folder, run `box` from a folder that holds both projects instead, and the agent
 can then change everything in it. `box` won't let the agent write `~/.strands/box` or any folder above it,
 such as your home directory.
+
+Name the narrowest folder that does the job. A grant on a folder reaches every file in it, and a
+program's folder in your home often holds the login it saved as well as the files you meant to
+share. The packs you use refuse the agent the files they know about, but only you know what else
+a folder holds
+([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)).
 
 ### Protect a folder the agent runs from
 

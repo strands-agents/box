@@ -9,10 +9,12 @@ use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
 use crate::record::config::process::ProcessSpec;
+use crate::record::config::telemetry::TelemetryKind;
 use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
 };
 use crate::record::layout::BoxRoot;
+use crate::run::aws_helpers::AwsHelpers;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
@@ -97,6 +99,7 @@ struct LockedRun {
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
+    aws_helpers: AwsHelpers,
     owned: Lock,
     /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
     #[cfg(target_os = "linux")]
@@ -375,6 +378,32 @@ fn write_tool_call_disclosures(
     Ok(())
 }
 
+/// Disclose each telemetry endpoint that receives the workload's own spans, log records, or metrics.
+fn write_workload_record_disclosures(
+    record: &Record,
+    mut output: impl std::io::Write,
+) -> std::io::Result<()> {
+    for (label, entry) in &record.telemetry {
+        if entry.kind == TelemetryKind::File {
+            continue;
+        }
+        let records = match entry.workload_records().as_slice() {
+            [] => continue,
+            [one] => (*one).to_string(),
+            [first, second] => format!("{first} and {second}"),
+            [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+        };
+        ::diagnostics::diag!(
+            into output,
+            B0218,
+            "[telemetry.{label}]: {} receives the workload's own {records}, as the workload \
+             exports them; they can hold prompts and tool input and output",
+            entry.shown_destination()
+        )?;
+    }
+    Ok(())
+}
+
 /// One line for each bare name a `[tool]` answers to in the hosted Shell, and the file it runs.
 fn write_bare_name_disclosures(
     names: &crate::run::commands::BareNames,
@@ -576,7 +605,9 @@ async fn hosted(
         .clone()
         .ok_or(ConfigError::EmptyWorkload)?;
     let home = agent_home(&agent)?;
-    let commands = Arc::new(ConfiguredCommands::load(&locked.record)?);
+    let mut commands = ConfiguredCommands::load(&locked.record)?;
+    commands.add_aws_helpers(&locked.aws_helpers)?;
+    let commands = Arc::new(commands);
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
         &locked.record,
@@ -613,6 +644,8 @@ async fn hosted(
     let secrets = secrets?;
 
     write_tool_call_disclosures(&locked.record, ::diagnostics::stderr().lock())
+        .map_err(|source| ConfigError::Disclosure { source })?;
+    write_workload_record_disclosures(&locked.record, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
     write_log_only_disclosure(enforcement, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
@@ -787,17 +820,17 @@ struct SettledTools {
     left_out: Result<Vec<crate::run::commands::LeftOut>, BoxError>,
 }
 
-/// The tools that one run of `stored` keeps, and the secret sources that `check` gives for the
-/// record with those tools alone.
-fn settle_tools(
+/// The tools that one run of `stored` keeps, and what `check` gives for the record with those tools
+/// alone.
+fn settle_tools<T>(
     stored: &Record,
-    check: impl FnOnce(&Record) -> Result<SecretSources, BoxError>,
-) -> Result<(SettledTools, SecretSources), BoxError> {
+    check: impl FnOnce(&Record) -> Result<T, BoxError>,
+) -> Result<(SettledTools, T), BoxError> {
     let mut record = stored.clone();
     // A refusal of this choice removes no tool, so the check then judges each table as written.
     let left_out = crate::run::commands::leave_out_absent(&mut record);
-    let secrets = check(&record)?;
-    Ok((SettledTools { record, left_out }, secrets))
+    let checked = check(&record)?;
+    Ok((SettledTools { record, left_out }, checked))
 }
 
 /// Lock the box directory of `contract`, check its secret sources, commit its record, and on its
@@ -831,10 +864,18 @@ fn prepare_contract(
     // refusal stores nothing in a new box directory, as a refusal of the configuration does. The
     // tools that this run leaves out are chosen first, once, so the check judges each table that
     // this run starts and no other. The `left out` lines and a refusal of that choice come after
-    // the record is stored.
-    let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
-        SecretSources::check(record, &request.sources, ::diagnostics::stderr())
-    })?;
+    // the record is stored. The AWS helpers come first, so none starts before its files are judged.
+    let (SettledTools { record, left_out }, (aws_helpers, secrets)) =
+        settle_tools(&request.record, |record| {
+            let aws_helpers = AwsHelpers::read(record, &request.sources)?;
+            let secrets = SecretSources::check(
+                record,
+                &aws_helpers,
+                &request.sources,
+                ::diagnostics::stderr(),
+            )?;
+            Ok((aws_helpers, secrets))
+        })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
     let operator = crate::record::config::policy_operator()?;
@@ -879,6 +920,7 @@ fn prepare_contract(
         policy_identity,
         grammar_programs,
         sources: request.sources,
+        aws_helpers,
         owned,
         #[cfg(target_os = "linux")]
         workload_cgroup: None,
@@ -1172,7 +1214,7 @@ mod tests {
     fn startup_discloses_each_telemetry_target_that_takes_tool_calls() {
         use crate::record::config::telemetry::{SignalGroup, TelemetryEntry};
         let entry =
-            |include: Option<Vec<SignalGroup>>| TelemetryEntry::file("/tmp/records.jsonl", include);
+            |include: Option<Vec<SignalGroup>>| TelemetryEntry::file("/tmp/me@host.jsonl", include);
         let mut record = record_with(None, BTreeMap::new());
         record.telemetry = BTreeMap::from([
             (
@@ -1180,6 +1222,16 @@ mod tests {
                 entry(Some(vec![SignalGroup::Deny, SignalGroup::McpToolCalls])),
             ),
             ("plain".to_string(), entry(None)),
+            (
+                "remote".to_string(),
+                TelemetryEntry {
+                    kind: TelemetryKind::Otlp,
+                    ..TelemetryEntry::file(
+                        "https://name:word@user.example/otel",
+                        Some(vec![SignalGroup::McpToolCalls]),
+                    )
+                },
+            ),
             ("verdicts".to_string(), entry(Some(vec![SignalGroup::Deny]))),
         ]);
         let mut output = Vec::new();
@@ -1188,9 +1240,167 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).expect("the disclosure is UTF-8"),
-            "strands-box: note[B0209]: [telemetry.local] names mcp_tool_calls, so /tmp/records.jsonl receives each \
+            "strands-box: note[B0209]: [telemetry.local] names mcp_tool_calls, so /tmp/me@host.jsonl receives each \
+             MCP tool call's arguments and output in clear text, including any secret a tool takes \
+             or returns\n\
+             strands-box: note[B0209]: [telemetry.remote] names mcp_tool_calls, so https://user.example/otel receives each \
              MCP tool call's arguments and output in clear text, including any secret a tool takes \
              or returns\n"
+        );
+    }
+
+    /// Each endpoint is disclosed with exactly the workload's records it receives, and a file or an
+    /// endpoint that receives none of them is not.
+    #[test]
+    fn startup_discloses_the_workload_records_each_telemetry_endpoint_receives() {
+        let authored: BTreeMap<String, crate::record::config::telemetry::TelemetryEntry> =
+            toml::from_str(
+                r#"
+file_all = { kind = "file", destination = "/tmp/all.jsonl" }
+file_deny = { kind = "file", destination = "/tmp/deny.jsonl", include = ["deny"] }
+file_trace = { kind = "file", destination = "/tmp/trace.jsonl", include = ["trace"] }
+otlp_all = { kind = "otlp", destination = "https://all.example" }
+otlp_deny = { kind = "otlp", destination = "https://deny.example", include = ["deny"] }
+otlp_logs = { kind = "otlp", destination = "https://logs.example", accepts = ["logs"] }
+otlp_logs_metrics = { kind = "otlp", destination = "https://both.example", include = ["deny", "permit", "logs"] }
+otlp_loopback = { kind = "otlp", destination = "http://127.0.0.1:4318" }
+otlp_metrics = { kind = "otlp", destination = "https://metrics.example", accepts = ["metrics"] }
+otlp_spans = { kind = "otlp", destination = "https://spans.example", accepts = ["traces"] }
+otlp_spans_deny = { kind = "otlp", destination = "https://none.example", accepts = ["traces"], include = ["deny"] }
+otlp_spans_logs = { kind = "otlp", destination = "https://two.example", accepts = ["traces", "logs"] }
+otlp_spans_metrics = { kind = "otlp", destination = "https://pair.example", accepts = ["traces", "metrics"] }
+otlp_spans_trace = { kind = "otlp", destination = "https://named.example", accepts = ["traces"], include = ["trace"] }
+otlp_trace = { kind = "otlp", destination = "https://trace.example", include = ["trace"] }
+otlp_user = { kind = "otlp", destination = "https://name:word@user.example/otel" }
+otlp_user_bare = { kind = "otlp", destination = "name:word@bare.example:4318" }
+otlp_user_broken = { kind = "otlp", destination = "https://name:word@" }
+otlp_user_no_host = { kind = "otlp", destination = "name:word@host.example/?next=https://next.example" }
+otlp_user_only = { kind = "otlp", destination = "https://name@only.example" }
+otlp_trace_logs = { kind = "otlp", destination = "https://words.example", include = ["trace", "logs", "metrics"] }
+vendor_cwlogs = { kind = "cloudwatch_logs", region = "us-west-2", log_group = "g", log_stream = "s", secret.ref = "aws://p", include = ["deny"] }
+vendor_cwtraces = { kind = "cloudwatch_traces", region = "us-west-2", secret.ref = "aws://p" }
+vendor_cwtraces_deny = { kind = "cloudwatch_traces", region = "us-west-2", secret.ref = "aws://p", include = ["deny"] }
+vendor_langfuse = { kind = "langfuse", secret.ref = "env://KEY", include = ["trace"] }
+vendor_langfuse_deny = { kind = "langfuse", secret.ref = "env://KEY", include = ["deny"] }
+vendor_langsmith = { kind = "langsmith", secret.ref = "env://KEY" }
+vendor_langsmith_deny = { kind = "langsmith", secret.ref = "env://KEY", include = ["deny"] }
+"#,
+            )
+            .expect("the targets parse");
+        let mut record = record_with(None, BTreeMap::new());
+        record.telemetry = crate::record::config::telemetry::checked(
+            &authored,
+            &record.box_dir,
+            &crate::record::config::secret_source::DeclaredSources::none(),
+        )
+        .expect("the targets are accepted");
+        let mut output = Vec::new();
+
+        write_workload_record_disclosures(&record, &mut output).expect("the disclosure writes");
+
+        let expected: String = [
+            (
+                "otlp_all",
+                "https://all.example",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_deny",
+                "https://deny.example",
+                "log records and metrics",
+            ),
+            ("otlp_logs", "https://logs.example", "log records"),
+            (
+                "otlp_logs_metrics",
+                "https://both.example",
+                "log records and metrics",
+            ),
+            (
+                "otlp_loopback",
+                "http://127.0.0.1:4318",
+                "spans, log records, and metrics",
+            ),
+            ("otlp_metrics", "https://metrics.example", "metrics"),
+            ("otlp_spans", "https://spans.example", "spans"),
+            (
+                "otlp_spans_logs",
+                "https://two.example",
+                "spans and log records",
+            ),
+            (
+                "otlp_spans_metrics",
+                "https://pair.example",
+                "spans and metrics",
+            ),
+            ("otlp_spans_trace", "https://named.example", "spans"),
+            (
+                "otlp_trace",
+                "https://trace.example",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_trace_logs",
+                "https://words.example",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_user",
+                "https://user.example/otel",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_user_bare",
+                "http://bare.example:4318/",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_user_broken",
+                "the otlp endpoint",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_user_no_host",
+                "the otlp endpoint",
+                "spans, log records, and metrics",
+            ),
+            (
+                "otlp_user_only",
+                "https://only.example/",
+                "spans, log records, and metrics",
+            ),
+            (
+                "vendor_cwlogs",
+                "https://logs.us-west-2.amazonaws.com",
+                "log records",
+            ),
+            (
+                "vendor_cwtraces",
+                "https://xray.us-west-2.amazonaws.com",
+                "spans",
+            ),
+            (
+                "vendor_langfuse",
+                "https://cloud.langfuse.com/api/public/otel",
+                "spans",
+            ),
+            (
+                "vendor_langsmith",
+                "https://api.smith.langchain.com/otel",
+                "spans",
+            ),
+        ]
+        .into_iter()
+        .map(|(label, destination, records)| {
+            format!(
+                "strands-box: note[B0218]: [telemetry.{label}]: {destination} receives the \
+                 workload's own {records}, as the workload exports them; they can hold prompts and \
+                 tool input and output\n"
+            )
+        })
+        .collect();
+        assert_eq!(
+            String::from_utf8(output).expect("the disclosure is UTF-8"),
+            expected
         );
     }
 
@@ -1432,7 +1642,9 @@ mod tests {
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
+        let check = |record: &Record| {
+            SecretSources::check(record, &AwsHelpers::default(), &[], std::io::sink())
+        };
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)

@@ -46,7 +46,8 @@ git in a box, so it fails every git test. The GitHub macOS runner has Homebrew g
 The four `*_downloads_into_profile_storage_and_lists_tools` tests run real `npx`, `uvx`, `bunx`,
 and `pnpx` servers. Install Node.js with npm, Python 3, uv, Bun, and pnpm, and put their programs
 on `PATH`. Missing launchers fail these tests. CI installs the same prerequisites before the
-engine suite. The tests download pinned MCP packages from the public npm registry and PyPI, so
+engine suite. On Linux, the two tests that start an MCP server through pnpm 10 are ignored, because that
+server stops at its start in a box. The tests download pinned MCP packages from the public npm registry and PyPI, so
 registry access is required.
 
 `an_absolute_mcp_command_imports_its_filename_and_starts_the_selected_server` selects an
@@ -68,7 +69,8 @@ its command, with no additional directory listing that Core refuses.
 CI selects Node 22.22.2 and npm 10.9.7 in the `macos` job. It keeps that Node install ahead
 of Homebrew on `PATH`, while Python comes from Homebrew. This fixes the npm baseline used by
 the tests; it does not establish compatibility with the npm version bundled on the runner.
-CI runs the Linux unit tests on the org's four-core runner upstream and on Ubuntu 24.04 in forks.
+CI runs the Linux tests, with the rest of the engine suite, on the org's four-core x86-64 runner
+upstream and on Ubuntu 24.04 in forks. A second job runs the engine suite on Ubuntu 24.04 ARM64.
 
 Bun's npm installer hard-links `bun.exe` and `bunx.exe`, and CI keeps that layout, so the bunx
 tests run Box Core's check of a command with several names.
@@ -143,12 +145,17 @@ To run only these tests:
 cargo test -p strands-box-cli --all-features --test engine downloads_into_profile_storage -- --nocapture
 ```
 
-Each test starts with an empty temporary home and cache. It checks initialization, a named tool
-in `tools/list`, the cache in profile storage, and the absence of writes to the operator's package
-caches. The agent's config has no launcher-cache grant. A run has a 180-second deadline. The
-MCP probe stops when its launcher exits and preserves the exit status; a successful exit without
-the expected replies also fails. Its offline regression uses a five-second bound. The
-launcher settings and script-helper grants must work without a wrapper or a hand-written MCP table.
+`an_npx_server_runs_its_own_package_in_the_project` downloads nothing. It serves two small packages
+from a registry on 127.0.0.1, and puts a package, programs, and an `.npmrc` that `npx` would take
+first in the project. It needs `npx` and `node` on `PATH`.
+
+Each of the four download tests starts with an empty temporary home and cache. It checks
+initialization, a named tool in `tools/list`, the cache in profile storage, and the absence of
+writes to the operator's package caches. The agent's config has no launcher-cache grant. A run has a
+180-second deadline. The MCP probe stops when its launcher exits and preserves the exit status; a
+successful exit without the expected replies also fails. Its offline regression uses a five-second
+bound. The launcher settings and script-helper grants must work without a wrapper or a hand-written
+MCP table.
 
 Each `*_launcher_tool_downloads_and_runs_a_command` test imports an ordinary tool pack.
 The JavaScript checks run `semver@7.7.4` through npx, pnpx, and bunx. The uvx check runs the

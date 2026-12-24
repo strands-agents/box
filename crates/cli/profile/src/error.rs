@@ -247,6 +247,18 @@ pub enum Error {
         workspace: PathBuf,
     },
 
+    /// A profile file, or one of its policy files, is where agents and tools keep their own files.
+    #[error(
+        "{path} is in {folder}, which agents and tools can write; keep the profile and its policy \
+         files outside that folder"
+    )]
+    ProfileInBoxStorage {
+        /// The profile file or policy file.
+        path: PathBuf,
+        /// The storage or run folder.
+        folder: PathBuf,
+    },
+
     /// `box profile create` got neither a name nor a pack.
     #[error(
         "provide a profile name or --with <PACK>\n\n  \
@@ -648,7 +660,8 @@ impl Error {
             | Self::ProfileNameOwned { .. }
             | Self::ProfileNameOwnerGone { .. }
             | Self::ProfileFileShared { .. }
-            | Self::ProfileInWorkspace { .. } => FailureReason::ProfileInvalid,
+            | Self::ProfileInWorkspace { .. }
+            | Self::ProfileInBoxStorage { .. } => FailureReason::ProfileInvalid,
             Self::Policy { .. } => FailureReason::PolicyRejected,
             _ => FailureReason::Unknown,
         }

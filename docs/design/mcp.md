@@ -376,7 +376,8 @@ a source consists of the request address and MCP session. Each call uses that so
 schema. Box selects a validated request schema and checks the call under the same policy lock.
 Selecting another unchanged catalog does not reinstall the policy or write a schema record.
 All sources share one policy history. Box writes no separate schema file, so each run learns the tools again. To read a server's action names and argument types before
-writing a rule, run `strands-box policy generate-schema`, which does the same generation offline.
+writing a rule, run `strands-box policy generate-schema`, which does the same generation offline. It
+starts each stdio server in that server's own sandbox, as a run does, but with no network.
 
 For the pages, the limits, and what happens when a server lists again, see [how Box discovers MCP
 tools](./mcp-discovery.md).
@@ -539,9 +540,18 @@ If `perPage` is 5, no `forbid` matches. The `mcp:call` permit allows the call to
 
 For a stdio server, the broker runs the same checks without the first, checks the tool list before
 `mcp:call`, and refuses with an MCP error. A legacy stdio server's own requests, such as `roots/list`, reach
-the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers. See [the client's reply to a server's own request is
+the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers, except a
+reply to `ping`, which crosses with no decision. A server request that reuses the ID of a request the harness
+has not answered gets an MCP error and does not reach the harness. So does a server request whose ID is a number
+other than an integer of at most 2^53 - 1 in magnitude, which a harness that reads numbers as doubles can take
+for another ID, as it takes `5.0` for `5`. See [the client's reply to a server's own request is
 decided](decisions.md#a-client-reply-to-a-server-request-is-decided). For each refusal message and its cause, see
 [troubleshooting](../user/mcp-policy.md#troubleshooting).
+
+The broker keys each request and reply on a stdio connection, and each cancellation on a modern one,
+by its ID. It accepts a string, or an integer of at most 2^53 - 1 in magnitude, and refuses any other
+ID. Every JSON reader holds these values exactly, so a peer that reads numbers as doubles cannot take
+two IDs that the broker keeps apart, such as `3` and `3.0`, for one.
 
 ## Modern stdio requests
 

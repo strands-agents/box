@@ -30,6 +30,18 @@ pub(crate) fn execute(cli: Cli, options: crate::RunOptions<'_>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(unix)]
+    if matches!(cli.command, Command::Run { .. }) && options.terminal.is_none() {
+        // Before the configuration is read, which creates the box directory.
+        if let Err(error) = crate::run::contain::streams::refuse_directories() {
+            ::diagnostics::diag!({ error.code() }, "{error}");
+            refuse(error.code());
+            return ExitCode::FAILURE;
+        }
+        #[cfg(target_os = "linux")]
+        crate::run::contain::streams::reserve_descriptors();
+    }
+
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
     let native_setup = match &cli.command {
         Command::Run { config, .. } => {

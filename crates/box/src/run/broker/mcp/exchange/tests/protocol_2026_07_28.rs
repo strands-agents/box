@@ -111,6 +111,9 @@ fn modern_metadata_is_checked_on_every_request() {
         let mut fractional_id = valid.clone();
         fractional_id["id"] = json!(2.5);
         cases.push((fractional_id, -32602));
+        let mut inexact_id = valid.clone();
+        inexact_id["id"] = json!(9_007_199_254_740_992_u64);
+        cases.push((inexact_id, -32602));
         let mut hybrid = valid.clone();
         hybrid["result"] = json!({});
         cases.push((hybrid, -32602));
@@ -473,6 +476,54 @@ fn modern_cancellation_counts_a_call_even_if_the_server_never_replies() {
             1
         );
       }
+    }));
+}
+
+/// A cancellation whose `requestId` respells its call's id is refused before the server sees it.
+#[test]
+fn a_respelled_modern_cancellation_is_refused_and_the_call_still_counts() {
+    let (runtime, local) = local_runtime();
+    runtime.block_on(local.run_until(async {
+        let fixture = fixture(&format!("{PERMIT_ALL_MCP}\n{COARSE_SEARCH_LIMIT}"));
+        let log = tempfile::NamedTempFile::new().expect("frame log");
+        let mut command = modern_server(log.path());
+        command[2] = command[2].replace(
+            "case \"$frame\" in",
+            r#"case "$frame" in
+  *'"method":"tools/call"'*'"value":"wait"'*) continue ;;"#,
+        );
+        let (mut program, mut output) = exchange(command, &fixture).await;
+        send(&program, modern_request(1, "tools/list", json!({}))).await;
+        assert!(next_output(&mut output).await["result"]["tools"].is_array());
+        send(
+            &program,
+            modern_request(
+                2,
+                "tools/call",
+                json!({"name": "Search", "arguments": {"value": "wait"}}),
+            ),
+        )
+        .await;
+        // `2.0` names the call's id to a reader that holds numbers as doubles
+        let cancel =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2.0}}"#;
+        let _ = program.input(format!("{cancel}\n").into_bytes()).await;
+        let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange stops")
+            .expect_err("the respelled cancellation is refused");
+        assert!(error.to_string().contains("must be an integer"), "{error}");
+        assert!(
+            read_log(log.path())
+                .iter()
+                .all(|frame| frame["method"] != "notifications/cancelled"),
+            "the respelled cancellation reached the server"
+        );
+        let response = search_on_new_connection(&fixture).await;
+        assert_eq!(
+            response["error"]["code"], -32001,
+            "the call the respelled cancellation named still counts: {response}"
+        );
     }));
 }
 

@@ -368,7 +368,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     );
     let (generated, unstarted) = generated_policy(&profile, run)?;
     let path_dropped = inherit_path(&mut profile.mcp, &profile.servers, run.search_path);
-    let around = project_rules(&tilde(run.home, run.workspace), access);
+    let around = project_rules(run, access);
     let with_parents = |entry: &String| {
         let folder = resolve(entry);
         let mut parents: Vec<String> = Vec::new();
@@ -670,7 +670,8 @@ fn generated_policy(
         }
     }
     protected_root_rules(&mut rules, run);
-    trusted_file_rules(&mut rules, run);
+    trusted_file_rules(&mut rules, home, "profile", run.trusted);
+    trusted_file_rules(&mut rules, home, "settings", &profile.servers.settings);
     Ok((rules, unstarted))
 }
 
@@ -784,36 +785,35 @@ fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &P
     true
 }
 
-/// A `forbid` on writing, deleting, and moving each trusted file, and on moving or deleting each
-/// folder above it, so the Shell and Monty cannot change a file that a later run reads.
-fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
-    if run.trusted.is_empty() {
+/// A `forbid` on writing, deleting, and moving each of `trusted`, and on moving, deleting, or making
+/// each folder above it, so the Shell and Monty cannot change a file that a later run reads.
+fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[PathBuf]) {
+    if trusted.is_empty() {
         return;
     }
-    let files: Vec<String> = run
-        .trusted
-        .iter()
-        .map(|file| tilde(run.home, file))
-        .collect();
+    let mut files: Vec<String> = trusted.iter().map(|file| tilde(home, file)).collect();
     let mut parents: Vec<String> = Vec::new();
-    for file in run.trusted {
+    for file in trusted {
         for parent in file
             .ancestors()
             .skip(1)
-            .take_while(|parent| *parent != run.home && parent.parent().is_some())
+            .take_while(|parent| *parent != home && parent.parent().is_some())
         {
-            let parent = tilde(run.home, parent);
+            let missing = !parent.exists();
+            let parent = tilde(home, parent);
             if !parents.contains(&parent) {
+                // a missing folder could be made as a link to another one
+                files.extend(missing.then(|| parent.clone()));
                 parents.push(parent);
             }
         }
     }
     let exactly = |paths: &[String]| {
-        paths
+        let terms = paths
             .iter()
             .map(|path| format!("context.input.path == {}", literal(path)))
-            .collect::<Vec<_>>()
-            .join(" || ")
+            .collect::<Vec<_>>();
+        any_of(&terms)
     };
     rules.gap();
     for (action, verb) in [
@@ -822,7 +822,7 @@ fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
         ("fs:move", "move"),
     ] {
         rules.forbid(
-            &format!("profile_file_{verb}"),
+            &format!("{prefix}_file_{verb}"),
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
                 exactly(&files)
@@ -834,7 +834,7 @@ fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
     }
     for (action, verb) in [("fs:move", "move"), ("fs:delete", "delete")] {
         rules.forbid(
-            &format!("profile_folder_{verb}"),
+            &format!("{prefix}_folder_{verb}"),
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
                 exactly(&parents)
@@ -1273,7 +1273,7 @@ const SOURCE_DIRECTORY: &str = "/";
 
 /// `path` with each `<name>/..` pair and each `.` step removed, as text. A leading `~` is the
 /// home, not a name, so `~/..` stays.
-fn without_parent_steps(path: &str) -> String {
+pub(crate) fn without_parent_steps(path: &str) -> String {
     use std::path::Component;
     let mut kept: Vec<Component<'_>> = Vec::new();
     for step in Path::new(path).components() {
@@ -1676,9 +1676,10 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
     .map(|(_, what)| what)
 }
 
-/// The permits that `access` gives on the project `workspace`, and the project configuration
-/// forbids.
-fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
+/// The permits that `access` gives on the project folder, and the forbids on changes to its
+/// configuration and on moving or deleting the project folder or a folder above it.
+fn project_rules(run: &Run<'_>, access: ProjectAccess) -> Rules {
+    let workspace = tilde(run.home, run.workspace);
     let within = |path: &str| {
         format!(
             "context.input.path == {} || context.input.path like {}",
@@ -1686,7 +1687,15 @@ fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
             pattern_below(path),
         )
     };
-    let configuration = format!("{workspace}/{PROJECT_CONFIGURATION}");
+    let configuration = within(&format!("{workspace}/{PROJECT_CONFIGURATION}"));
+    let folders = any_of(
+        &run.workspace
+            .ancestors()
+            .take_while(|folder| *folder != run.home && folder.parent().is_some())
+            .map(|folder| tilde(run.home, folder))
+            .map(|folder| format!("context.input.path == {}", literal(&folder)))
+            .collect::<Vec<_>>(),
+    );
     let mut rules = Rules::default();
     let permits: &[(&str, &str)] = match access {
         ProjectAccess::None => &[],
@@ -1703,23 +1712,24 @@ fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
             id,
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
-                within(workspace)
+                within(&workspace)
             ),
         );
     }
     if !permits.is_empty() {
         rules.gap();
     }
-    for (action, id) in [
-        ("fs:write", "project_configuration_write"),
-        ("fs:delete", "project_configuration_delete"),
-        ("fs:move", "project_configuration_move"),
+    for (action, id, paths) in [
+        ("fs:write", "project_configuration_write", &configuration),
+        ("fs:delete", "project_configuration_delete", &configuration),
+        ("fs:move", "project_configuration_move", &configuration),
+        ("fs:move", "project_configuration_folder_move", &folders),
+        ("fs:delete", "project_configuration_folder_delete", &folders),
     ] {
         rules.forbid(
             id,
             &format!(
-                "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
-                within(&configuration)
+                "(principal, action == Box::Action::{action:?}, resource) when {{ {paths} }};"
             ),
         );
     }

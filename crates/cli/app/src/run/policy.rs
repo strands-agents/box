@@ -708,6 +708,8 @@ pub(super) mod tests {
         for id in [
             "box_home_write",
             "project_configuration_write",
+            "project_configuration_folder_move",
+            "project_configuration_folder_delete",
             "policy_off",
         ] {
             assert!(off.contains(&format!("@id(\"{id}\")")), "{id}: {off}");
