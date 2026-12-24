@@ -1094,48 +1094,6 @@ each key goes to, behind a proxy that dials nothing. The routes ship with the re
 only with a reviewed diff. `box` never reads a host from the catalog that OpenCode downloads,
 because the catalog's owner could then send a key to any host.
 
-## Saved logins
-
-`login` on an optional route names a provider in the logins that the agent's program saves, and an
-agent pack's `[saved-logins]` says how to ask for them. OpenCode takes a saved key before a variable
-(`resolveConnections` in core/src/integration.ts), so `SavedLogins::use_keys` puts the routes with a
-saved key ahead of the ones with a variable, and `OptionalRoutes::keep_apart` drops a later route
-that would put a second secret in one variable or on one host. `login` counts only while the route's
-secret is `env://`: a profile that points the route at a password manager chose where the key is.
-`box run` names each login that no route uses, and each route that gives way, with the reason, once
-for each change of these lines: the storage record holds the last one, as it does for the settings that a copy leaves out. At a terminal,
-the agent's screen covers what `box` prints at the start, so `run::terminal` writes these lines before
-the first screen, and the other start lines go only to the run's log.
-
-The keys never enter the `box` process before the box starts, a file, or an argument:
-
-1. `box run` declares `[secret-source.saved-login]`, whose command is `box __saved-logins` with the
-   agent's program, and compiles the profile. So the compile holds the agent's program and its `#!`
-   interpreters to [the rules of a secret source](plugins.md#safety-rules). When the program holds no
-   key, `box` takes the source out again, so the store limits no grant.
-2. `box run` starts `box __saved-logins names ...`, which starts the agent's program and prints only
-   the providers' names. For each match, `box` writes `secret.ref = "saved-login://keys#<provider>"`
-   and `secret.env` with the variable of the route's own `env://` reference.
-3. Box Core starts `box __saved-logins keys ...` once for all of these references, because they differ
-   only in `#<provider>`, and reads a JSON object from its standard output. The source's `reads` keeps
-   the store from every sandbox.
-
-When either start fails, the run stops: the agent's own program holds the key, so the host named it.
-
-The program runs outside the box, so only `box` or the operator may choose it.
-`saved_logins::stranger` keeps the saved keys out when a profile file runs by its path, or when a pack
-that is not `box`'s own is the agent pack or declares an input that the agent's command reads. The run
-says so and goes on. An installed `box` lies in the box home, where a secret source's program is otherwise
-refused, because boxes write their storage there. `compile` accepts only `box` itself there, for the
-source that `box` declares: no run can write the folder of a release.
-
-`box` could instead read the keys itself and hand them to Box Core as environment variables. Every
-program that `box` starts for the run, such as a `credential_process`, would then inherit them, and
-changing the environment of a process with threads is unsafe. The second start of the agent's program
-is the cost of the source. A compile during the run keeps the names that the run started with, so a
-policy edit asks nothing. `box profile show` starts no agent program and says that a run takes the
-saved keys.
-
 ## Routes with only `destinations`
 
 An `[egress.<name>]` route whose one key is `destinations`, a non-empty list of strings, in a pack
@@ -1803,7 +1761,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | --- | --- |
 | A value breaks out of its quotes | Each destination encodes the value. No placeholder in `policy.dw`, in a key, or in an `[options]` value, and no shell text. |
 | A value changes what a program parses, or a route's host | The input needs `pattern` or `values` ([Bounds](#bounds)). |
-| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable or take one saved `login`. Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
+| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
 | A pack reads a secret into the box | No `from = "env:<NAME>"`, on an input or an `env` entry, for a variable that an `env://` credential reads, a `secret.env` names, or a secret source passes to its program as a credential. A downloaded pack needs more limits, listed under [Not built](#not-built). |
 | A pack widens the policy | A pack holds no `policies`, even an empty list. |
 | A pack opens a host | A route with only `destinations` permits only lowercase host names with an optional port, and only `net:connect` and `http:request` ([routes with only `destinations`](#routes-with-only-destinations)). |

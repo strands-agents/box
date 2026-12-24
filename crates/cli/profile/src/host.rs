@@ -110,11 +110,6 @@ impl Host {
     /// The output of `argv`, run in `/` with the operator's environment, with one trailing newline
     /// trimmed.
     pub fn command(&self, argv: &[String]) -> Result<String, String> {
-        self.command_within(argv, PROBE_TIMEOUT)
-    }
-
-    /// [`Host::command`], waiting up to `limit` for `argv` to finish.
-    pub fn command_within(&self, argv: &[String], limit: Duration) -> Result<String, String> {
         if let Some((_, answer)) = self.answers.iter().rev().find(|(asked, _)| asked == argv) {
             return match answer.is_empty() {
                 true => Err("printed nothing".to_string()),
@@ -125,9 +120,56 @@ impl Host {
         if !is_executable_file(Path::new(program)) {
             return Err(format!("runs {program}, which is not an executable file"));
         }
-        let mut command = Command::new(program);
-        command.args(args).current_dir("/").stderr(Stdio::null());
-        let output = output_within(&mut command, limit, COMMAND_OUTPUT_CAP)?;
+        let mut child = {
+            let _serialized = SPAWN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Command::new(program)
+                .args(args)
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| format!("cannot start: {error}"))?
+        };
+        let mut stdout = child.stdout.take().ok_or("has no output")?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = (&mut stdout)
+                .take(COMMAND_OUTPUT_CAP as u64 + 1)
+                .read_to_end(&mut output);
+            let _ = sender.send(output);
+        });
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let output = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break None,
+            }
+        };
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "did not finish within {} seconds",
+                PROBE_TIMEOUT.as_secs()
+            ));
+        };
+        let output = output.ok_or("kept its output open")?;
+        if !status.success() {
+            return Err(format!("exited with {status}"));
+        }
+        if output.len() > COMMAND_OUTPUT_CAP {
+            return Err(format!("printed more than {COMMAND_OUTPUT_CAP} bytes"));
+        }
         let text = String::from_utf8(output).map_err(|_| "printed text that is not UTF-8")?;
         let text = text.strip_suffix('\n').unwrap_or(&text);
         if text.is_empty() {
@@ -135,57 +177,6 @@ impl Host {
         }
         Ok(text.to_string())
     }
-}
-
-/// What `command` prints, up to `cap` bytes, with no input. After `limit` it is killed.
-pub fn output_within(
-    command: &mut Command,
-    limit: Duration,
-    cap: usize,
-) -> Result<Vec<u8>, String> {
-    let mut child = {
-        let _serialized = SPAWN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot start: {error}"))?
-    };
-    let mut stdout = child.stdout.take().ok_or("has no output")?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let _ = (&mut stdout).take(cap as u64 + 1).read_to_end(&mut output);
-        let _ = sender.send(output);
-    });
-    let deadline = Instant::now() + limit;
-    let output = receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => break None,
-        }
-    };
-    let Some(status) = status else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("did not finish within {} seconds", limit.as_secs()));
-    };
-    let output = output.ok_or("kept its output open")?;
-    if !status.success() {
-        return Err(format!("exited with {status}"));
-    }
-    if output.len() > cap {
-        return Err(format!("printed more than {cap} bytes"));
-    }
-    Ok(output)
 }
 
 /// The first executable regular file named `name` in an absolute directory of `search_path`. Box
@@ -345,7 +336,7 @@ pub(crate) fn drop_files_in_folders(
     });
 }
 
-pub fn utf8(path: &Path) -> Result<String, Error> {
+pub(crate) fn utf8(path: &Path) -> Result<String, Error> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| Error::NotUtf8 {

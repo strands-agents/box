@@ -534,16 +534,10 @@ fn relay(
         if phase == DisplayPhase::Startup && unsafe { libc::tcgetpgrp(master.as_raw_fd()) } > 0 {
             phase = DisplayPhase::Ready;
         }
+        let can_write = output.is_empty();
         let content_ready = native_startup
             .as_ref()
             .map_or_else(|| screen.has_content(), native::StartupOutput::ready);
-        // Before the agent's first screen, which can cover them
-        for notice in std::mem::take(&mut diagnostics.notices) {
-            let notice = super::banner::clean(&notice);
-            write!(output, "\r\x1b[2K{notice}\r\n")?;
-            loading_frame = None;
-        }
-        let can_write = output.is_empty();
         let revealing = phase == DisplayPhase::Agent && !visible && can_write && content_ready;
         if !visible && can_write && !finishing {
             if revealing {

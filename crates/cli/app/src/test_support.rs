@@ -264,7 +264,6 @@ mod trial {
         settings: Settings,
         variables: Vec<(String, String)>,
         agent_args: Option<Vec<String>>,
-        saved_logins: crate::saved_logins::Saved,
     }
 
     /// What one trial compiled.
@@ -296,24 +295,12 @@ mod trial {
                 settings,
                 variables: Vec::new(),
                 agent_args: None,
-                saved_logins: crate::saved_logins::Saved::NotAsked,
             }
         }
 
         /// Set the profile's `agent-args`.
         pub fn agent_args(mut self, args: &[&str]) -> Self {
             self.agent_args = Some(args.iter().map(|arg| arg.to_string()).collect());
-            self
-        }
-
-        /// Answer with a saved key for each of `providers` when the run asks the agent's program.
-        pub fn saved_keys(mut self, providers: &[&str]) -> Self {
-            self.saved_logins = crate::saved_logins::Saved::Known(Some(
-                strands_box_cli_profile::saved_logins::Logins {
-                    keys: providers.iter().map(|name| name.to_string()).collect(),
-                    others: Default::default(),
-                },
-            ));
             self
         }
 
@@ -420,7 +407,6 @@ mod trial {
                     observations: None,
                     resources: None,
                     install: None,
-                    saved_logins: self.saved_logins,
                 },
             )?;
             let _ = discovery;

@@ -3,8 +3,7 @@
 The `@box/model-providers` pack has a route for each of about 300 model providers, such as
 OpenRouter, Groq, Mistral, Google Gemini, DeepSeek, and xAI. Each route is
 [optional](../../../docs/cli/profiles-reference.md#routes-and-other-hosts): it comes into the box
-only when the terminal that runs `box run` holds that provider's key, or your agent has it
-[saved](../../../docs/cli/credentials.md#a-key-saved-in-the-agent). The box adds the key to each
+only when the terminal that runs `box run` holds that provider's key. The box adds the key to each
 request, and the agent gets a stand-in value, never your key. The hosts of every other provider stay
 out of the box.
 

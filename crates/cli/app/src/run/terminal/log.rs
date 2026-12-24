@@ -18,8 +18,6 @@ pub(super) struct Log {
     tail: String,
     truncated: bool,
     unshown: usize,
-    /// Each start line about what stays out of the box, until the screen shows it.
-    pub(super) notices: Vec<String>,
 }
 
 impl Log {
@@ -44,14 +42,7 @@ impl Log {
             file.set_permissions(Permissions::from_mode(0o600))?;
             Ok(file)
         })();
-        Self {
-            notices: launch
-                .left_out()
-                .iter()
-                .map(|line| format!("box: {line}"))
-                .collect(),
-            ..Self::new(input, output)
-        }
+        Self::new(input, output)
     }
 
     pub(super) fn new(input: File, output: io::Result<File>) -> Self {
@@ -62,7 +53,6 @@ impl Log {
             tail: String::new(),
             truncated: false,
             unshown: 0,
-            notices: Vec::new(),
         }
     }
 

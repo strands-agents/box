@@ -196,9 +196,8 @@ rules are in [Model providers and network access](#model-providers-and-network-a
    the check passes with both: read the routes in its output yourself. An agent that finds each
    provider by its key, such as OpenCode, has no such input: its profile keeps each provider pack
    with `<provider>.optional = true` in `[options]`, and each run routes the providers whose key
-   the shell holds or the agent's own program saved. `@box/model-providers` has such a route for
-   each of about 300 more providers. For a provider that no pack has, add a route with
-   `optional = true`, and with `login = "<provider>"` when the agent saves its key under that name.
+   the shell holds. `@box/model-providers` has such a route for each of about 300 more providers.
+   For a provider that no pack has, add a route with `optional = true`.
    `key-variables` lists the variables of which the shell must set one, for a provider that the
    agent finds by a variable that is not the route's secret.
 3. Set the provider's own inputs, such as `bedrock.region`.
@@ -384,7 +383,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | File | Accepted contents |
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
-| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`, and `[saved-logins]`. `[saved-logins]` takes `arguments`, `store`, `name-field`, and `key-field`, for an agent that prints the provider keys saved in it; `box` uses it only in its own packs. It writes no `[agent]` table. |
+| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
 | Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |

@@ -398,7 +398,6 @@ fn resolve_tools(
     resolved.storage = expanded.storage;
     resolved.inputs = expanded.inputs;
     resolved.optional_routes = expanded.optional_routes;
-    resolved.saved_logins = expanded.saved_logins;
     resolved.policy = policy;
     resolved.source_owners = owners;
     tools.dropped.extend(expanded.dropped);
@@ -492,8 +491,7 @@ pub struct Credentials {
     routed: Vec<String>,
     /// Each `pass-secret-env` entry of a secret source, with the source that passes it.
     passed: Vec<(String, String)>,
-    /// Each `reads` and `deny` entry of a secret source, and the store of the agent's saved logins,
-    /// as `(entry, key, source)`.
+    /// Each `reads` and `deny` entry of a secret source, as `(entry, key, source)`.
     paths: Vec<(String, &'static str, String)>,
 }
 
@@ -528,14 +526,6 @@ impl Credentials {
                     ));
                 }
             }
-        }
-        let store = table
-            .get(crate::saved_logins::TABLE)
-            .and_then(|saved| saved.get("store"))
-            .and_then(toml::Value::as_str);
-        if let Some(store) = store {
-            let key = "[saved-logins] store";
-            paths.push((store.to_string(), key, "the agent's pack".to_string()));
         }
         Self {
             routed,
@@ -611,7 +601,8 @@ impl Credentials {
         })
     }
 
-    /// Each absolute path of these, with `~` as `home`, once each.
+    /// Each absolute path that a secret source lists in `reads` or `deny`, with `~` as `home`,
+    /// once each.
     pub fn protected(&self, home: &Path) -> Vec<Protected> {
         let mut found: Vec<Protected> = Vec::new();
         for (entry, key, source) in &self.paths {

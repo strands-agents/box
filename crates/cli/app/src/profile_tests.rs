@@ -1530,14 +1530,6 @@ fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destin
             "optional = true\nkey-variables = [1]\nsecret.ref = \"aws://\"",
             "`[egress.a] key-variables` is a list of variable names",
         ),
-        (
-            "login = \"acme\"\nsecret.ref = \"env://SET\"",
-            "`[egress.a] login` needs `optional`",
-        ),
-        (
-            "optional = true\nlogin = \"acme#key\"\nsecret.ref = \"env://SET\"",
-            "`[egress.a] login` is the provider's name",
-        ),
     ] {
         let reason = scene.refusal(&format!("{agent}{}", route("a", "one", rest)));
         assert!(reason.contains(why), "{reason}");
@@ -3602,66 +3594,6 @@ fn an_exec_folder_that_holds_a_write_grant_is_refused() {
         }
         other => panic!("{other}"),
     }
-}
-
-/// **`[saved-logins]` asks the agent's own program with literal arguments, in an agent pack
-/// alone.**
-#[test]
-fn saved_logins_ask_the_agents_own_program_in_an_agent_pack_alone() {
-    let scene = Scene::new();
-    let reason = |text: &str| match scene.resolve(&profile(text)) {
-        Err(Error::Profile { reason, .. }) => reason,
-        other => panic!("a refusal, not {other:?}"),
-    };
-    let table = |arguments: &str, store: &str| {
-        format!(
-            "[saved-logins]\narguments = {arguments}\nstore = \"{store}\"\nname-field = \"name\"\n\
-             key-field = \"key\"\n"
-        )
-    };
-    let run = "[run]\ncommand = [\"/bin/agent\"]\n";
-    for (arguments, store, expected) in [
-        (
-            "[]",
-            "~/logins",
-            "`arguments` is a list of literal arguments",
-        ),
-        (
-            "[\"${{ home }}\"]",
-            "~/logins",
-            "`arguments` is a list of literal arguments",
-        ),
-        (
-            "[\"list\"]",
-            "/logins",
-            "`store` is a folder under the home",
-        ),
-    ] {
-        scene.share("agent", &format!("{run}{}", table(arguments, store)));
-        let refused = reason("packs = [\"@box/agent\"]");
-        assert!(refused.contains(expected), "{arguments} {store}: {refused}");
-    }
-    scene.share("extra", &table("[\"list\"]", "~/logins"));
-    let refused = reason(&format!("packs = [\"@box/extra\"]\n{AGENT}"));
-    assert!(
-        refused.contains("`[saved-logins]` belongs in an agent pack"),
-        "{refused}"
-    );
-    scene.share(
-        "agent",
-        &format!(
-            "{run}{}[storage]\ndirectories = [\"home\"]\n",
-            table("[\"list\"]", "~/logins")
-        ),
-    );
-    let refused = reason(
-        "packs = [\"@box/agent\"]\n[[storage.files]]\nsource = \"~/logins/auth.json\"\n\
-         target = \"home/auth.json\"\n",
-    );
-    assert!(
-        refused.contains("the agent's pack lists in `[saved-logins] store`"),
-        "{refused}"
-    );
 }
 
 #[test]

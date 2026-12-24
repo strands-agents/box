@@ -16,7 +16,6 @@ default = false
 # sk-ant-, so a harness that checks the key's format accepts it.
 [egress.anthropic]
 optional = "${{ inputs.anthropic.optional }}"
-login = "anthropic"
 destinations = ["api.anthropic.com"]
 secret.ref = "env://ANTHROPIC_API_KEY"
 secret.header = "x-api-key"

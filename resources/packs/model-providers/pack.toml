@@ -18,329 +18,329 @@ kind = "support"
 # Two providers can take one variable, such as MOONSHOT_API_KEY for each of Moonshot's two regions, and
 # a provider that takes a key in two headers has a route for each path.
 [egress]
-abacus = { optional = true, login = "abacus", destinations = ["routellm.abacus.ai"], secret = { ref = "env://ABACUS_API_KEY" } }
-abliteratedllm = { optional = true, login = "abliteratedllm", destinations = ["api.abliteratedllm.dev"], secret = { ref = "env://ABLITERATEDLLM_API_KEY" } }
-abliteration-ai = { optional = true, login = "abliteration-ai", destinations = ["api.abliteration.ai"], secret = { ref = "env://ABLIT_KEY" } }
-above = { optional = true, login = "above", destinations = ["api.above.dev"], secret = { ref = "env://ABOVE_API_KEY" } }
-adaption = { optional = true, login = "adaption", destinations = ["api.prod.adaptionlabs.ai"], secret = { ref = "env://ADAPTION_API_KEY" } }
-adzuki = { optional = true, login = "adzuki", destinations = ["adzukiai.com"], secret = { ref = "env://ADZUKI_API_KEY" } }
-agentrouter = { optional = true, login = "agentrouter", destinations = ["agentrouter.org/v1/chat/completions", "agentrouter.org/v1/responses"], secret = { ref = "env://AGENTROUTER_API_KEY" } }
-agentrouter-messages = { optional = true, login = "agentrouter", destinations = ["agentrouter.org/v1/messages"], secret = { ref = "env://AGENTROUTER_API_KEY", header = "x-api-key" } }
-agnes = { optional = true, login = "agnes", destinations = ["apihub.agnes-ai.com"], secret = { ref = "env://AGNES_API_KEY" } }
-ai-router = { optional = true, login = "ai-router", destinations = ["api.ai-router.dev"], secret = { ref = "env://AI_ROUTER_API_KEY" } }
-aiand = { optional = true, login = "aiand", destinations = ["api.aiand.com"], secret = { ref = "env://AIAND_API_KEY" } }
-aigrow = { optional = true, login = "aigrow", destinations = ["aigrow.gg/v1/chat/completions"], secret = { ref = "env://AIGROW_API_KEY" } }
-aigrow-messages = { optional = true, login = "aigrow", destinations = ["aigrow.gg/v1/messages"], secret = { ref = "env://AIGROW_API_KEY", header = "x-api-key" } }
-aimlapi = { optional = true, login = "aimlapi", destinations = ["api.aimlapi.com"], secret = { ref = "env://AIMLAPI_API_KEY" } }
-ainetcafe = { optional = true, login = "ainetcafe", destinations = ["microquickjs.com"], secret = { ref = "env://AINETCAFE_API_KEY" } }
-aipg = { optional = true, login = "aipg", destinations = ["api.aipowergrid.io"], secret = { ref = "env://AIPG_API_KEY" } }
-aistupidlevel = { optional = true, login = "aistupidlevel", destinations = ["aistupidlevel.info"], secret = { ref = "env://AISTUPIDLEVEL_API_KEY" } }
-aixy = { optional = true, login = "aixy", destinations = ["api.aixy-gateway.com/v1/chat/completions", "api.aixy-gateway.com/v1/responses"], secret = { ref = "env://AIXY_API_KEY" } }
-aixy-messages = { optional = true, login = "aixy", destinations = ["api.aixy-gateway.com/v1/messages"], secret = { ref = "env://AIXY_API_KEY", header = "x-api-key" } }
-aki-io = { optional = true, login = "aki-io", destinations = ["aki.io"], secret = { ref = "env://AKI_IO_API_KEY" } }
-alibaba = { optional = true, login = "alibaba", destinations = ["dashscope-intl.aliyuncs.com"], secret = { ref = "env://DASHSCOPE_API_KEY" } }
-alibaba-cn = { optional = true, login = "alibaba-cn", destinations = ["dashscope.aliyuncs.com"], secret = { ref = "env://DASHSCOPE_API_KEY" } }
-alibaba-coding-plan = { optional = true, login = "alibaba-coding-plan", destinations = ["coding-intl.dashscope.aliyuncs.com"], secret = { ref = "env://ALIBABA_CODING_PLAN_API_KEY" } }
-alibaba-coding-plan-cn = { optional = true, login = "alibaba-coding-plan-cn", destinations = ["coding.dashscope.aliyuncs.com"], secret = { ref = "env://ALIBABA_CODING_PLAN_API_KEY" } }
-alibaba-token-plan = { optional = true, login = "alibaba-token-plan", destinations = ["token-plan.maas.qwencloudapi.com"], secret = { ref = "env://ALIBABA_TOKEN_PLAN_API_KEY" } }
-alibaba-token-plan-cn = { optional = true, login = "alibaba-token-plan-cn", destinations = ["token-plan.maas.qianwenaiapi.com"], secret = { ref = "env://ALIBABA_TOKEN_PLAN_API_KEY" } }
-ambient = { optional = true, login = "ambient", destinations = ["api.ambient.xyz"], secret = { ref = "env://AMBIENT_API_KEY" } }
-amd = { optional = true, login = "amd", destinations = ["developer.amd.com.cn"], secret = { ref = "env://AMD_API_KEY" } }
-amd-tokenlab = { optional = true, login = "amd-tokenlab", destinations = ["api.tokenlab.amd.com"], secret = { ref = "env://AMD_TOKENLAB_API_KEY" } }
-anonrouter = { optional = true, login = "anonrouter", destinations = ["api.anonrouter.ai"], secret = { ref = "env://ANONROUTER_API_KEY" } }
-anyapi = { optional = true, login = "anyapi", destinations = ["api.anyapi.ai"], secret = { ref = "env://ANYAPI_API_KEY" } }
-apiko = { optional = true, login = "apiko", destinations = ["api.apiko.app"], secret = { ref = "env://APIKO_API_KEY" } }
-arcee = { optional = true, login = "arcee", destinations = ["api.arcee.ai"], secret = { ref = "env://ARCEE_API_KEY" } }
-augure = { optional = true, login = "augure", destinations = ["api.augureai.ca"], secret = { ref = "env://AUGURE_API_KEY" } }
-auriko = { optional = true, login = "auriko", destinations = ["api.auriko.ai"], secret = { ref = "env://AURIKO_API_KEY" } }
-autarcho = { optional = true, login = "autarcho", destinations = ["api.autarcho.com"], secret = { ref = "env://AUTARCHO_API_KEY" } }
-bailing = { optional = true, login = "bailing", destinations = ["api.ant-ling.com"], secret = { ref = "env://BAILING_API_TOKEN" } }
-baseten = { optional = true, login = "baseten", destinations = ["inference.baseten.co"], secret = { ref = "env://BASETEN_API_KEY" } }
-bee = { optional = true, login = "bee", destinations = ["api.bee.heossi.com"], secret = { ref = "env://BEE_API_KEY" } }
-berget = { optional = true, login = "berget", destinations = ["api.berget.ai"], secret = { ref = "env://BERGET_API_KEY" } }
-blueclaw = { optional = true, login = "blueclaw", destinations = ["openai.blueclaw.network"], secret = { ref = "env://BLUECLAW_API_KEY" } }
-bothub = { optional = true, login = "bothub", destinations = ["openai.bothub.ru"], secret = { ref = "env://BOTHUB_API_KEY" } }
-boundless = { optional = true, login = "boundless", destinations = ["api.inference.boundless.network"], secret = { ref = "env://BOUNDLESS_API_KEY" } }
-bumo = { optional = true, login = "bumo", destinations = ["router.bumo.ai"], secret = { ref = "env://BUMO_API_KEY" } }
-byteplus = { optional = true, login = "byteplus", destinations = ["ark.ap-southeast.bytepluses.com"], secret = { ref = "env://BYTEPLUS_API_KEY" } }
-cedarllm = { optional = true, login = "cedarllm", destinations = ["api.cedarllm.com"], secret = { ref = "env://CEDARLLM_API_KEY" } }
-cerebras = { optional = true, login = "cerebras", destinations = ["api.cerebras.ai"], secret = { ref = "env://CEREBRAS_API_KEY" } }
-cheapaimodel = { optional = true, login = "cheapaimodel", destinations = ["api.cheapaimodel.ai"], secret = { ref = "env://CHEAPAIMODEL_API_KEY" } }
-cheapest-token = { optional = true, login = "cheapest-token", destinations = ["api.cheapest-token.com"], secret = { ref = "env://CHEAPEST_TOKEN_API_KEY" } }
-cheapllm = { optional = true, login = "cheapllm", destinations = ["cheapllm.shop"], secret = { ref = "env://CHEAPLLM_API_KEY" } }
-chutes = { optional = true, login = "chutes", destinations = ["llm.chutes.ai"], secret = { ref = "env://CHUTES_API_KEY" } }
-claudinio = { optional = true, login = "claudinio", destinations = ["api.claudin.io"], secret = { ref = "env://CLAUDINIO_API_KEY" } }
-cline-pass = { optional = true, login = "cline-pass", destinations = ["api.cline.bot"], secret = { ref = "env://CLINE_API_KEY" } }
-cloudcode = { optional = true, login = "cloudcode", destinations = ["api.cloudcode.one"], secret = { ref = "env://CLOUDCODE_API_KEY" } }
-cloudferro-sherlock = { optional = true, login = "cloudferro-sherlock", destinations = ["api-sherlock.cloudferro.com"], secret = { ref = "env://CLOUDFERRO_SHERLOCK_API_KEY" } }
-cohere = { optional = true, login = "cohere", destinations = ["api.cohere.ai", "api.cohere.com"], secret = { ref = "env://COHERE_API_KEY" } }
-commandcode = { optional = true, login = "commandcode", destinations = ["api.commandcode.ai/provider/v1/chat/completions"], secret = { ref = "env://CMD_API_KEY" } }
-commandcode-messages = { optional = true, login = "commandcode", destinations = ["api.commandcode.ai/provider/v1/messages"], secret = { ref = "env://CMD_API_KEY", header = "x-api-key" } }
-concentrate = { optional = true, login = "concentrate", destinations = ["api.concentrate.ai/v1/responses"], secret = { ref = "env://CONCENTRATE_API_KEY" } }
-concentrate-messages = { optional = true, login = "concentrate", destinations = ["api.concentrate.ai/v1/messages"], secret = { ref = "env://CONCENTRATE_API_KEY", header = "x-api-key" } }
-confidential-ai = { optional = true, login = "confidential-ai", destinations = ["api.confidential.ai"], secret = { ref = "env://CONFIDENTIAL_API_KEY" } }
-coralbricks = { optional = true, login = "coralbricks", destinations = ["inference.coralbricks.ai"], secret = { ref = "env://CORAL_API_KEY" } }
-cortecs = { optional = true, login = "cortecs", destinations = ["api.cortecs.ai"], secret = { ref = "env://CORTECS_API_KEY" } }
-crossmodel = { optional = true, login = "crossmodel", destinations = ["api.crossmodel.ai"], secret = { ref = "env://CROSSMODEL_API_KEY" } }
-crusoe = { optional = true, login = "crusoe", destinations = ["api.inference.crusoecloud.com"], secret = { ref = "env://CRUSOE_API_KEY" } }
-daoxe = { optional = true, login = "daoxe", destinations = ["daoxe.com"], secret = { ref = "env://DAOXE_API_KEY" } }
-deepinfra = { optional = true, login = "deepinfra", destinations = ["api.deepinfra.com"], secret = { ref = "env://DEEPINFRA_API_KEY" } }
-deepseek = { optional = true, login = "deepseek", destinations = ["api.deepseek.com"], secret = { ref = "env://DEEPSEEK_API_KEY" } }
-digitalocean = { optional = true, login = "digitalocean", destinations = ["inference.do-ai.run"], secret = { ref = "env://DIGITALOCEAN_ACCESS_TOKEN" } }
-dinference = { optional = true, login = "dinference", destinations = ["api.dinference.com"], secret = { ref = "env://DINFERENCE_API_KEY" } }
-dothoosh = { optional = true, login = "dothoosh", destinations = ["gateway.dothoosh.com/v1"], secret = { ref = "env://DOTHOOSH_API_KEY" } }
-dothoosh-messages = { optional = true, login = "dothoosh", destinations = ["gateway.dothoosh.com/anthropic/v1"], secret = { ref = "env://DOTHOOSH_API_KEY", header = "x-api-key" } }
-doubleword = { optional = true, login = "doubleword", destinations = ["api.doubleword.ai"], secret = { ref = "env://DOUBLEWORD_API_KEY" } }
-drun = { optional = true, login = "drun", destinations = ["chat.d.run"], secret = { ref = "env://DRUN_API_KEY" } }
-ebcloud = { optional = true, login = "ebcloud", destinations = ["maas-api.ebcloud.com"], secret = { ref = "env://EBCLOUD_API_KEY" } }
-echo = { optional = true, login = "echo", destinations = ["echo.tracerml.ai"], secret = { ref = "env://ECHO_API_KEY" } }
-edenai = { optional = true, login = "edenai", destinations = ["api.edenai.run"], secret = { ref = "env://EDENAI_API_KEY" } }
-empiriolabs = { optional = true, login = "empiriolabs", destinations = ["api.empiriolabs.ai"], secret = { ref = "env://EMPIRIOLABS_API_KEY" } }
-engy = { optional = true, login = "engy", destinations = ["api.engy.ai"], secret = { ref = "env://ENGY_API_KEY" } }
-entrim = { optional = true, login = "entrim", destinations = ["api.entrim.ai"], secret = { ref = "env://ENTRIM_API_KEY" } }
-evroc = { optional = true, login = "evroc", destinations = ["models.think.evroc.com"], secret = { ref = "env://EVROC_API_KEY" } }
-ezkielyna = { optional = true, login = "ezkielyna", destinations = ["api.ezkielyna.store"], secret = { ref = "env://EZKIELYNA_API_KEY" } }
-fastrouter = { optional = true, login = "fastrouter", destinations = ["go.fastrouter.ai"], secret = { ref = "env://FASTROUTER_API_KEY" } }
-fiftyx = { optional = true, login = "fiftyx", destinations = ["api.ai.50x.energy"], secret = { ref = "env://FIFTYX_API_KEY" } }
-fireworks-ai = { optional = true, login = "fireworks-ai", destinations = ["api.fireworks.ai", "us.api.fireworks.ai"], secret = { ref = "env://FIREWORKS_API_KEY" } }
-fortytwo = { optional = true, login = "fortytwo", destinations = ["api.fortytwo.network"], secret = { ref = "env://FORTYTWO_API_KEY" } }
-freemodel = { optional = true, login = "freemodel", destinations = ["cc.freemodel.dev"], secret = { ref = "env://FREEMODEL_API_KEY", header = "x-api-key" } }
-frequency = { optional = true, login = "frequency", destinations = ["llm.scalefrequency.com"], secret = { ref = "env://FREQUENCY_API_KEY" } }
-friendli = { optional = true, login = "friendli", destinations = ["api.friendli.ai"], secret = { ref = "env://FRIENDLI_TOKEN" } }
-frogbot = { optional = true, login = "frogbot", destinations = ["app.frogbot.ai"], secret = { ref = "env://FROGBOT_API_KEY" } }
-gisoo = { optional = true, login = "gisoo", destinations = ["gisoo.pro"], secret = { ref = "env://GISOO_API_KEY" } }
-gmicloud = { optional = true, login = "gmicloud", destinations = ["api.gmi-serving.com"], secret = { ref = "env://GMICLOUD_API_KEY" } }
-gnani = { optional = true, login = "gnani", destinations = ["api.vachana.ai"], secret = { ref = "env://GNANI_API_KEY" } }
-google-1 = { optional = true, login = "google", destinations = ["generativelanguage.googleapis.com"], secret = { ref = "env://GOOGLE_API_KEY", header = "x-goog-api-key" } }
-google-2 = { optional = true, login = "google", destinations = ["generativelanguage.googleapis.com"], secret = { ref = "env://GOOGLE_GENERATIVE_AI_API_KEY", header = "x-goog-api-key" } }
-google-3 = { optional = true, login = "google", destinations = ["generativelanguage.googleapis.com"], secret = { ref = "env://GEMINI_API_KEY", header = "x-goog-api-key" } }
-graphn = { optional = true, login = "graphn", destinations = ["model.graphn.ai"], secret = { ref = "env://GRAPHN_API_KEY" } }
-greenpt = { optional = true, login = "greenpt", destinations = ["api.greenpt.ai"], secret = { ref = "env://GREENPT_API_KEY" } }
-groq = { optional = true, login = "groq", destinations = ["api.groq.com"], secret = { ref = "env://GROQ_API_KEY" } }
-helicone = { optional = true, login = "helicone", destinations = ["ai-gateway.helicone.ai"], secret = { ref = "env://HELICONE_API_KEY" } }
-hetzner = { optional = true, login = "hetzner", destinations = ["inference.hetzner.com"], secret = { ref = "env://HETZNER_API_KEY" } }
-hopper = { optional = true, login = "hopper", destinations = ["api.withhopper.com"], secret = { ref = "env://HOPPER_API_KEY" } }
-hostinger-router = { optional = true, login = "hostinger-router", destinations = ["router.hostinger.com"], secret = { ref = "env://HOSTINGER_ROUTER_API_KEY" } }
-hpc-ai = { optional = true, login = "hpc-ai", destinations = ["api.hpc-ai.com"], secret = { ref = "env://HPC_AI_API_KEY" } }
-huawei-maas = { optional = true, login = "huawei-maas", destinations = ["api.modelarts-maas.com"], secret = { ref = "env://MAAS_API_KEY" } }
-hubris = { optional = true, login = "hubris", destinations = ["api.hubris.pw"], secret = { ref = "env://HUBRIS_API_KEY" } }
-huggingface = { optional = true, login = "huggingface", destinations = ["router.huggingface.co"], secret = { ref = "env://HF_TOKEN" } }
-humain = { optional = true, login = "humain", destinations = ["api.node.humainaic.com"], secret = { ref = "env://HUMAIN_API_KEY" } }
-hyper = { optional = true, login = "hyper", destinations = ["hyper.charm.land"], secret = { ref = "env://HYPER_API_KEY" } }
-impossibl = { optional = true, login = "impossibl", destinations = ["api.impossibl.com"], secret = { ref = "env://IMPOSSIBL_API_KEY" } }
-inception = { optional = true, login = "inception", destinations = ["api.inceptionlabs.ai"], secret = { ref = "env://INCEPTION_API_KEY" } }
-inceptron = { optional = true, login = "inceptron", destinations = ["api.inceptron.io"], secret = { ref = "env://INCEPTRON_API_KEY" } }
-inco = { optional = true, login = "inco", destinations = ["api.inco.ai"], secret = { ref = "env://INCO_API_KEY" } }
-infer = { optional = true, login = "infer", destinations = ["infer.flow7.org"], secret = { ref = "env://INFER_API_KEY" } }
-inferall = { optional = true, login = "inferall", destinations = ["api.inferall.ai"], secret = { ref = "env://INFERALL_API_KEY" } }
-inference = { optional = true, login = "inference", destinations = ["api.inference.net"], secret = { ref = "env://INFERENCE_API_KEY" } }
-inference-coop = { optional = true, login = "inference-coop", destinations = ["gateway.inference.coop"], secret = { ref = "env://INFERENCE_COOP_API_KEY" } }
-inferenceapis = { optional = true, login = "inferenceapis", destinations = ["api.inferenceapis.com"], secret = { ref = "env://INFERENCEAPIS_API_KEY" } }
-inferris = { optional = true, login = "inferris", destinations = ["api.inferris.ai"], secret = { ref = "env://INFERRIS_API_KEY" } }
-infersia = { optional = true, login = "infersia", destinations = ["api.infersia.com"], secret = { ref = "env://INFERSIA_API_KEY" } }
-inferx = { optional = true, login = "inferx", destinations = ["model.inferx.net"], secret = { ref = "env://INFERX_API_KEY" } }
-io-net = { optional = true, login = "io-net", destinations = ["api.intelligence.io.solutions"], secret = { ref = "env://IOINTELLIGENCE_API_KEY" } }
-isoquant = { optional = true, login = "isoquant", destinations = ["api.isoquant.ai"], secret = { ref = "env://ISOQUANT_API_KEY" } }
-iteracompute = { optional = true, login = "iteracompute", destinations = ["api.iteracompute.com"], secret = { ref = "env://ITERACOMPUTE_API_KEY" } }
-jalapeno = { optional = true, login = "jalapeno", destinations = ["api.jalapeno-cloud.ai"], secret = { ref = "env://JALAPENO_API_KEY" } }
-jiekou = { optional = true, login = "jiekou", destinations = ["api.jiekou.ai"], secret = { ref = "env://JIEKOU_API_KEY" } }
-joingonka = { optional = true, login = "joingonka", destinations = ["gate.joingonka.ai"], secret = { ref = "env://JOINGONKA_API_KEY" } }
-jzstoken = { optional = true, login = "jzstoken", destinations = ["jzstoken.com"], secret = { ref = "env://JZSTOKEN_API_KEY" } }
-keln = { optional = true, login = "keln", destinations = ["api.keln.ai"], secret = { ref = "env://KELN_API_KEY" } }
-kenari = { optional = true, login = "kenari", destinations = ["kenari.id"], secret = { ref = "env://KENARI_API_KEY" } }
-kilo = { optional = true, login = "kilo", destinations = ["api.kilo.ai"], secret = { ref = "env://KILO_API_KEY" } }
-kimchi = { optional = true, login = "kimchi", destinations = ["llm.kimchi.dev"], secret = { ref = "env://KIMCHI_API_KEY" } }
-kimi-code-plan-cn = { optional = true, login = "kimi-code-plan-cn", destinations = ["api.kimi.com"], secret = { ref = "env://KIMI_API_KEY" } }
-kimi-code-plan-global = { optional = true, login = "kimi-code-plan-global", destinations = ["api.kimi.ai"], secret = { ref = "env://KIMI_API_KEY" } }
-kitani = { optional = true, login = "kitani", destinations = ["api.kitani.ai"], secret = { ref = "env://KITANI_API_KEY" } }
-klavo = { optional = true, login = "klavo", destinations = ["api.klavo.ru"], secret = { ref = "env://KLAVO_API_KEY" } }
-klokintegration = { optional = true, login = "klokintegration", destinations = ["api-gw.klok.ipaas.se"], secret = { ref = "env://KLOKINTEGRATION_API_KEY" } }
-korouter = { optional = true, login = "korouter", destinations = ["korouter.ai"], secret = { ref = "env://KOROUTER_API_KEY" } }
-kosmik = { optional = true, login = "kosmik", destinations = ["api.koscompute.com"], secret = { ref = "env://KOSMIK_API_KEY" } }
-kuae-cloud-coding-plan = { optional = true, login = "kuae-cloud-coding-plan", destinations = ["coding-plan-endpoint.kuaecloud.net"], secret = { ref = "env://KUAE_API_KEY" } }
-kunavo = { optional = true, login = "kunavo", destinations = ["api.kunavo.com"], secret = { ref = "env://KUNAVO_API_KEY" } }
-liquid = { optional = true, login = "liquid", destinations = ["router.inference.ai.exchange"], secret = { ref = "env://LIQUID_API_KEY" } }
-lithosai = { optional = true, login = "lithosai", destinations = ["api.lithosai.cloud"], secret = { ref = "env://LITHOSAI_API_KEY" } }
-llmgateway = { optional = true, login = "llmgateway", destinations = ["api.llmgateway.io/v1"], secret = { ref = "env://LLMGATEWAY_API_KEY" } }
-llmgateway-providers = { optional = true, login = "llmgateway-providers", destinations = ["api.llmgateway.io/v1"], secret = { ref = "env://LLMGATEWAY_API_KEY" } }
-llmtr = { optional = true, login = "llmtr", destinations = ["llmtr.com"], secret = { ref = "env://LLMTR_API_KEY" } }
-logits = { optional = true, login = "logits", destinations = ["api.logits.com"], secret = { ref = "env://LOGITS_API_KEY" } }
-longcat = { optional = true, login = "longcat", destinations = ["api.longcat.chat"], secret = { ref = "env://LONGCAT_API_KEY" } }
-lowrouter = { optional = true, login = "lowrouter", destinations = ["api.lowrouter.ai"], secret = { ref = "env://LOWROUTER_API_KEY" } }
-lucidquery = { optional = true, login = "lucidquery", destinations = ["api.lucidquery.com"], secret = { ref = "env://LUCIDQUERY_API_KEY" } }
-lyceum = { optional = true, login = "lyceum", destinations = ["api.lyceum.technology"], secret = { ref = "env://LYCEUM_API_KEY" } }
-mallard = { optional = true, login = "mallard", destinations = ["api.mallardai.co.uk"], secret = { ref = "env://MALLARD_API_KEY" } }
-meganova = { optional = true, login = "meganova", destinations = ["api.meganova.ai"], secret = { ref = "env://MEGANOVA_API_KEY" } }
-melious = { optional = true, login = "melious", destinations = ["api.melious.ai"], secret = { ref = "env://MELIOUS_API_KEY" } }
-meragpt = { optional = true, login = "meragpt", destinations = ["meragpt.com"], secret = { ref = "env://MERAGPT_API_KEY" } }
-meta = { optional = true, login = "meta", destinations = ["api.meta.ai"], secret = { ref = "env://META_MODEL_API_KEY" } }
-minimax = { optional = true, login = "minimax", destinations = ["api.minimax.io/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
-minimax-cn = { optional = true, login = "minimax-cn", destinations = ["api.minimax.cn/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
-minimax-cn-coding-plan = { optional = true, login = "minimax-cn-coding-plan", destinations = ["api.minimax.cn/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
-minimax-coding-plan = { optional = true, login = "minimax-coding-plan", destinations = ["api.minimax.io/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
-mistral = { optional = true, login = "mistral", destinations = ["api.mistral.ai"], secret = { ref = "env://MISTRAL_API_KEY" } }
-mixlayer = { optional = true, login = "mixlayer", destinations = ["models.mixlayer.ai"], secret = { ref = "env://MIXLAYER_API_KEY" } }
-moark = { optional = true, login = "moark", destinations = ["moark.com"], secret = { ref = "env://MOARK_API_KEY" } }
-modal = { optional = true, login = "modal", destinations = ["inference.us-west.modal.direct"], secret = { ref = "env://MODAL_PROXY_TOKEN" } }
-model-oracle-ai = { optional = true, login = "model-oracle-ai", destinations = ["api.modeloracle.com"], secret = { ref = "env://MODEL_ORACLE_API_KEY" } }
-modelis = { optional = true, login = "modelis", destinations = ["modelishub.com"], secret = { ref = "env://MODELIS_API_KEY" } }
-modelscope = { optional = true, login = "modelscope", destinations = ["api-inference.modelscope.cn"], secret = { ref = "env://MODELSCOPE_API_KEY" } }
-modular = { optional = true, login = "modular", destinations = ["api.modular.com"], secret = { ref = "env://MODULAR_API_KEY" } }
-moneo = { optional = true, login = "moneo", destinations = ["api.moneo.one"], secret = { ref = "env://MONEO_API_KEY" } }
-moonshotai = { optional = true, login = "moonshotai", destinations = ["api.moonshot.ai"], secret = { ref = "env://MOONSHOT_API_KEY" } }
-moonshotai-cn = { optional = true, login = "moonshotai-cn", destinations = ["api.moonshot.cn"], secret = { ref = "env://MOONSHOT_API_KEY" } }
-morph = { optional = true, login = "morph", destinations = ["api.morphllm.com"], secret = { ref = "env://MORPH_API_KEY" } }
-munito = { optional = true, login = "munito", destinations = ["api.munito.ai"], secret = { ref = "env://MUNITO_API_KEY" } }
-munito-eu = { optional = true, login = "munito-eu", destinations = ["api.eu.munito.ai"], secret = { ref = "env://MUNITO_API_KEY" } }
-nan = { optional = true, login = "nan", destinations = ["api.nan.builders"], secret = { ref = "env://NAN_API_KEY" } }
-nano-gpt = { optional = true, login = "nano-gpt", destinations = ["nano-gpt.com"], secret = { ref = "env://NANO_GPT_API_KEY" } }
-nearai = { optional = true, login = "nearai", destinations = ["cloud-api.near.ai"], secret = { ref = "env://NEARAI_API_KEY" } }
-nebius = { optional = true, login = "nebius", destinations = ["api.tokenfactory.nebius.com"], secret = { ref = "env://NEBIUS_API_KEY" } }
-neosmith = { optional = true, login = "neosmith", destinations = ["router.neosmith.ai"], secret = { ref = "env://NEOSMITH_API_KEY" } }
-neuralwatt = { optional = true, login = "neuralwatt", destinations = ["api.neuralwatt.com"], secret = { ref = "env://NEURALWATT_API_KEY" } }
-nodecode = { optional = true, login = "nodecode", destinations = ["api.nodecode.ai"], secret = { ref = "env://NODECODE_API_KEY" } }
-nokeep = { optional = true, login = "nokeep", destinations = ["nokeep.ai"], secret = { ref = "env://NOKEEP_API_KEY" } }
-nova = { optional = true, login = "nova", destinations = ["api.nova.amazon.com"], secret = { ref = "env://NOVA_API_KEY" } }
-novita-ai = { optional = true, login = "novita-ai", destinations = ["api.novita.ai"], secret = { ref = "env://NOVITA_API_KEY" } }
-nvidia = { optional = true, login = "nvidia", destinations = ["integrate.api.nvidia.com"], secret = { ref = "env://NVIDIA_API_KEY" } }
-oathbreaker = { optional = true, login = "oathbreaker", destinations = ["oathbreaker.ai"], secret = { ref = "env://OATHBREAKER_API_KEY" } }
-obscurify = { optional = true, login = "obscurify", destinations = ["obscurify.ai"], secret = { ref = "env://OBSCURIFY_API_KEY" } }
-oci = { optional = true, login = "oci", destinations = ["inference.generativeai.us-chicago-1.oci.oraclecloud.com"], secret = { ref = "env://OCI_GENAI_API_KEY" } }
-ofox = { optional = true, login = "ofox", destinations = ["api.ofox.ai/v1"], secret = { ref = "env://OFOX_API_KEY" } }
-ofox-messages = { optional = true, login = "ofox", destinations = ["api.ofox.ai/anthropic/v1"], secret = { ref = "env://OFOX_API_KEY", header = "x-api-key" } }
-ofox-gemini = { optional = true, login = "ofox", destinations = ["api.ofox.ai/gemini/v1beta"], secret = { ref = "env://OFOX_API_KEY", header = "x-goog-api-key" } }
-ollama-cloud = { optional = true, login = "ollama-cloud", destinations = ["ollama.com"], secret = { ref = "env://OLLAMA_API_KEY" } }
-opencode = { optional = true, login = "opencode", destinations = ["opencode.ai/inference/openai/v1"], secret = { ref = "env://OPENCODE_API_KEY" } }
-opencode-messages = { optional = true, login = "opencode", destinations = ["opencode.ai/inference/anthropic/v1"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-api-key" } }
-opencode-gemini = { optional = true, login = "opencode", destinations = ["opencode.ai/inference/google/v1beta"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-goog-api-key" } }
-opencode-go = { optional = true, login = "opencode-go", destinations = ["opencode.ai/inference/go/openai/v1"], secret = { ref = "env://OPENCODE_API_KEY" } }
-opencode-go-messages = { optional = true, login = "opencode-go", destinations = ["opencode.ai/inference/go/anthropic/v1"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-api-key" } }
-opencode-go-gemini = { optional = true, login = "opencode-go", destinations = ["opencode.ai/inference/go/google/v1beta"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-goog-api-key" } }
-openreason = { optional = true, login = "openreason", destinations = ["api.openreason.app"], secret = { ref = "env://OPENREASON_API_KEY" } }
-openrouter = { optional = true, login = "openrouter", destinations = ["openrouter.ai"], secret = { ref = "env://OPENROUTER_API_KEY" } }
-opper = { optional = true, login = "opper", destinations = ["api.opper.ai"], secret = { ref = "env://OPPER_API_KEY" } }
-orcarouter = { optional = true, login = "orcarouter", destinations = ["api.orcarouter.ai"], secret = { ref = "env://ORCAROUTER_API_KEY" } }
-outerlabs = { optional = true, login = "outerlabs", destinations = ["api.outerlabs.ai"], secret = { ref = "env://OUTERLABS_API_KEY" } }
-ovhcloud = { optional = true, login = "ovhcloud", destinations = ["oai.endpoints.kepler.ai.cloud.ovh.net"], secret = { ref = "env://OVHCLOUD_API_KEY" } }
-paraloncloud = { optional = true, login = "paraloncloud", destinations = ["paraloncloud.com"], secret = { ref = "env://PARALONCLOUD_API_KEY" } }
-pareto = { optional = true, login = "pareto", destinations = ["api.paretoinference.com"], secret = { ref = "env://PARETO_API_KEY" } }
-pendra = { optional = true, login = "pendra", destinations = ["api.pendra.ai"], secret = { ref = "env://PENDRA_API_KEY" } }
-perplexity-agent = { optional = true, login = "perplexity-agent", destinations = ["api.perplexity.ai"], secret = { ref = "env://PERPLEXITY_API_KEY" } }
-phala = { optional = true, login = "phala", destinations = ["inference.phala.com"], secret = { ref = "env://PHALA_AI_API_KEY" } }
-phase = { optional = true, login = "phase", destinations = ["router.phase.xyz"], secret = { ref = "env://PHASE_API_KEY" } }
-pioneer = { optional = true, login = "pioneer", destinations = ["api.fastino.ai"], secret = { ref = "env://PIONEER_API_KEY" } }
-poe = { optional = true, login = "poe", destinations = ["api.poe.com"], secret = { ref = "env://POE_API_KEY" } }
-poolside = { optional = true, login = "poolside", destinations = ["inference.poolside.ai"], secret = { ref = "env://POOLSIDE_API_KEY" } }
-powerspring = { optional = true, login = "powerspring", destinations = ["api.powerspring.eu"], secret = { ref = "env://POWERSPRING_API_KEY" } }
-primalabs = { optional = true, login = "primalabs", destinations = ["api.primalabs.ai"], secret = { ref = "env://PRIMALABS_API_KEY" } }
-prime = { optional = true, login = "prime", destinations = ["api.pinference.ai"], secret = { ref = "env://PRIME_API_KEY" } }
-proxystacks = { optional = true, login = "proxystacks", destinations = ["proxystacks.com"], secret = { ref = "env://RELAY_API_KEY" } }
-qihang-ai = { optional = true, login = "qihang-ai", destinations = ["api.qhaigc.net"], secret = { ref = "env://QIHANG_API_KEY" } }
-qiniu-ai = { optional = true, login = "qiniu-ai", destinations = ["api.qnaigc.com"], secret = { ref = "env://QINIU_API_KEY" } }
-rayline = { optional = true, login = "rayline", destinations = ["api.rayline.ai"], secret = { ref = "env://RAYLINE_API_KEY", header = "x-api-key" } }
-reflection = { optional = true, login = "reflection", destinations = ["api.reflection.ai"], secret = { ref = "env://REFLECTION_API_KEY" } }
-refuseless = { optional = true, login = "refuseless", destinations = ["api.refuseless.com"], secret = { ref = "env://REFUSELESS_API_KEY" } }
-regolo-ai = { optional = true, login = "regolo-ai", destinations = ["api.regolo.ai"], secret = { ref = "env://REGOLO_API_KEY" } }
-requesty = { optional = true, login = "requesty", destinations = ["router.requesty.ai"], secret = { ref = "env://REQUESTY_API_KEY" } }
-respan = { optional = true, login = "respan", destinations = ["gateway.respan.ai"], secret = { ref = "env://RESPAN_API_KEY" } }
-routing-run = { optional = true, login = "routing-run", destinations = ["api.routing.run"], secret = { ref = "env://ROUTING_RUN_API_KEY" } }
-ruapi = { optional = true, login = "ruapi", destinations = ["www.ruapi.ai/v1/chat/completions"], secret = { ref = "env://RUAPI_API_KEY" } }
-ruapi-messages = { optional = true, login = "ruapi", destinations = ["www.ruapi.ai/v1/messages"], secret = { ref = "env://RUAPI_API_KEY", header = "x-api-key" } }
-runcrate = { optional = true, login = "runcrate", destinations = ["api.runcrate.ai"], secret = { ref = "env://RUNCRATE_API_KEY" } }
-runinfra = { optional = true, login = "runinfra", destinations = ["api.runinfra.ai"], secret = { ref = "env://RUNINFRA_GATEWAY_KEY" } }
-sagg = { optional = true, login = "sagg", destinations = ["api.privatedeskai.com"], secret = { ref = "env://SAGG_API_KEY" } }
-sakana = { optional = true, login = "sakana", destinations = ["api.sakana.ai"], secret = { ref = "env://SAKANA_API_KEY" } }
-sambanova = { optional = true, login = "sambanova", destinations = ["api.sambanova.ai"], secret = { ref = "env://SAMBANOVA_API_KEY" } }
-sandbase = { optional = true, login = "sandbase", destinations = ["api.sandbase.ai"], secret = { ref = "env://SANDBASE_API_KEY" } }
-sarvam = { optional = true, login = "sarvam", destinations = ["api.sarvam.ai"], secret = { ref = "env://SARVAM_API_KEY" } }
-saygm = { optional = true, login = "saygm", destinations = ["api.saygm.com/v1/chat/completions", "api.saygm.com/v1/responses"], secret = { ref = "env://SAYGM_API_KEY" } }
-saygm-messages = { optional = true, login = "saygm", destinations = ["api.saygm.com/v1/messages"], secret = { ref = "env://SAYGM_API_KEY", header = "x-api-key" } }
-saygm-gemini = { optional = true, login = "saygm", destinations = ["api.saygm.com/v1beta"], secret = { ref = "env://SAYGM_API_KEY", header = "x-goog-api-key" } }
-scaleway = { optional = true, login = "scaleway", destinations = ["api.scaleway.ai"], secret = { ref = "env://SCALEWAY_API_KEY" } }
-scnet-token-plan = { optional = true, login = "scnet-token-plan", destinations = ["api.scnet.cn"], secret = { ref = "env://SCNET_API_KEY" } }
-scx-ai = { optional = true, login = "scx-ai", destinations = ["api.scx.ai"], secret = { ref = "env://SCX_API_KEY" } }
-sensenova = { optional = true, login = "sensenova", destinations = ["token.sensenova.cn"], secret = { ref = "env://SENSENOVA_API_KEY" } }
-siliconflow = { optional = true, login = "siliconflow", destinations = ["api.siliconflow.com"], secret = { ref = "env://SILICONFLOW_API_KEY" } }
-siliconflow-cn = { optional = true, login = "siliconflow-cn", destinations = ["api.siliconflow.cn"], secret = { ref = "env://SILICONFLOW_CN_API_KEY" } }
-sokkan = { optional = true, login = "sokkan", destinations = ["router.sokkan.ch"], secret = { ref = "env://SOKKAN_API_KEY" } }
-sparrowcodes = { optional = true, login = "sparrowcodes", destinations = ["api.sparrowcodes.com"], secret = { ref = "env://SPARROWCODES_API_KEY" } }
-stackit = { optional = true, login = "stackit", destinations = ["api.openai-compat.model-serving.eu01.onstackit.cloud"], secret = { ref = "env://STACKIT_API_KEY" } }
-standardcompute = { optional = true, login = "standardcompute", destinations = ["api.stdcmpt.com"], secret = { ref = "env://STANDARDCOMPUTE_API_KEY" } }
-steadyrouter = { optional = true, login = "steadyrouter", destinations = ["api.steadyrouter.com"], secret = { ref = "env://STEADYROUTER_API_KEY" } }
-stepfun = { optional = true, login = "stepfun", destinations = ["api.stepfun.com/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
-stepfun-ai = { optional = true, login = "stepfun-ai", destinations = ["api.stepfun.ai/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
-stepfun-ai-step-plan = { optional = true, login = "stepfun-ai-step-plan", destinations = ["api.stepfun.ai/step_plan/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
-stepfun-step-plan = { optional = true, login = "stepfun-step-plan", destinations = ["api.stepfun.com/step_plan/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
-stepping-stone = { optional = true, login = "stepping-stone", destinations = ["llm.stoney-cloud.com"], secret = { ref = "env://STONEY_API_KEY" } }
-subconscious = { optional = true, login = "subconscious", destinations = ["api.subconscious.dev"], secret = { ref = "env://SUBCONSCIOUS_API_KEY", header = "x-api-key" } }
-submodel = { optional = true, login = "submodel", destinations = ["llm.submodel.ai"], secret = { ref = "env://SUBMODEL_INSTAGEN_ACCESS_KEY" } }
-subq = { optional = true, login = "subq", destinations = ["api.subq.ai"], secret = { ref = "env://SUBQ_API_KEY" } }
-superbot-gg = { optional = true, login = "superbot-gg", destinations = ["api.superbot.gg"], secret = { ref = "env://SUPERBOT_API_KEY" } }
-synthetic = { optional = true, login = "synthetic", destinations = ["api.synthetic.new"], secret = { ref = "env://SYNTHETIC_API_KEY" } }
-synthorai = { optional = true, login = "synthorai", destinations = ["synthorai.io"], secret = { ref = "env://SYNTHORAI_API_KEY" } }
-teamorouter = { optional = true, login = "teamorouter", destinations = ["api.teamorouter.com/v1/chat/completions", "api.teamorouter.com/v1/responses"], secret = { ref = "env://TEAMOROUTER_API_KEY" } }
-teamorouter-messages = { optional = true, login = "teamorouter", destinations = ["api.teamorouter.com/v1/messages"], secret = { ref = "env://TEAMOROUTER_API_KEY", header = "x-api-key" } }
-teapot-router = { optional = true, login = "teapot-router", destinations = ["api.teapotrouter.com/v1/chat/completions"], secret = { ref = "env://TEAPOT_ROUTER_API_KEY" } }
-teapot-router-messages = { optional = true, login = "teapot-router", destinations = ["api.teapotrouter.com/v1/messages"], secret = { ref = "env://TEAPOT_ROUTER_API_KEY", header = "x-api-key" } }
-tencent-coding-plan = { optional = true, login = "tencent-coding-plan", destinations = ["api.lkeap.cloud.tencent.com"], secret = { ref = "env://TENCENT_CODING_PLAN_API_KEY" } }
-tencent-token-plan = { optional = true, login = "tencent-token-plan", destinations = ["tokenhub.tencentmaas.com/plan/v3"], secret = { ref = "env://TENCENT_TOKEN_PLAN_API_KEY" } }
-tencent-token-plan-intl = { optional = true, login = "tencent-token-plan-intl", destinations = ["tokenhub-intl.tencentcloudmaas.com"], secret = { ref = "env://TENCENT_TOKEN_PLAN_API_KEY" } }
-tencent-tokenhub = { optional = true, login = "tencent-tokenhub", destinations = ["tokenhub.tencentmaas.com/v1"], secret = { ref = "env://TENCENT_TOKENHUB_API_KEY" } }
-tensorx = { optional = true, login = "tensorx", destinations = ["api.tensorx.ai"], secret = { ref = "env://TENSORX_API_KEY" } }
-tenstorrent = { optional = true, login = "tenstorrent", destinations = ["console.tenstorrent.com"], secret = { ref = "env://TENSTORRENT_API_KEY" } }
-the-grid-ai = { optional = true, login = "the-grid-ai", destinations = ["api.thegrid.ai"], secret = { ref = "env://THEGRID_API_KEY" } }
-therouter = { optional = true, login = "therouter", destinations = ["api.therouter.ai"], secret = { ref = "env://THEROUTER_API_KEY" } }
-thinkingmachines = { optional = true, login = "thinkingmachines", destinations = ["serving.thinkingmachines.dev", "tinker.thinkingmachines.dev"], secret = { ref = "env://TINKER_API_KEY", header = "x-api-key" } }
-tinfoil = { optional = true, login = "tinfoil", destinations = ["inference.tinfoil.sh"], secret = { ref = "env://TINFOIL_API_KEY" } }
-toapis = { optional = true, login = "toapis", destinations = ["toapis.com"], secret = { ref = "env://TOAPIS_API_KEY" } }
-togetherai = { optional = true, login = "togetherai", destinations = ["api.together.xyz"], secret = { ref = "env://TOGETHER_API_KEY" } }
-tokengo = { optional = true, login = "tokengo", destinations = ["api.tokengo.com"], secret = { ref = "env://TOKENGO_API_KEY" } }
-tokenharbor = { optional = true, login = "tokenharbor", destinations = ["tokenharbor.ai"], secret = { ref = "env://TOKENHARBOR_API_KEY" } }
-tokenify = { optional = true, login = "tokenify", destinations = ["api.tokenify.dev"], secret = { ref = "env://TOKENIFY_API_KEY" } }
-tokenlab = { optional = true, login = "tokenlab", destinations = ["api.tokenlab.sh"], secret = { ref = "env://TOKENLAB_API_KEY" } }
-tokenrouter = { optional = true, login = "tokenrouter", destinations = ["api.tokenrouter.com"], secret = { ref = "env://TOKENROUTER_API_KEY" } }
-tokenwatt = { optional = true, login = "tokenwatt", destinations = ["api.tokenwatt.io"], secret = { ref = "env://TOKENWATT_API_KEY" } }
-trustedrouter = { optional = true, login = "trustedrouter", destinations = ["api.trustedrouter.com"], secret = { ref = "env://TRUSTEDROUTER_API_KEY" } }
-trustedtokens = { optional = true, login = "trustedtokens", destinations = ["api.trustedtokens.eu"], secret = { ref = "env://TRUSTEDTOKENS_API_KEY" } }
-umans-ai = { optional = true, login = "umans-ai", destinations = ["api.code.umans.ai/v1"], secret = { ref = "env://UMANS_AI_API_KEY" } }
-umans-ai-coding-plan = { optional = true, login = "umans-ai-coding-plan", destinations = ["api.code.umans.ai/v1"], secret = { ref = "env://UMANS_AI_CODING_PLAN_API_KEY" } }
-unbiased = { optional = true, login = "unbiased", destinations = ["api.unbiased.ai"], secret = { ref = "env://UNBIASED_API_KEY" } }
-uncensuredai = { optional = true, login = "uncensuredai", destinations = ["uncensuredai.com"], secret = { ref = "env://UNCENSURED_API_KEY" } }
-unorouter = { optional = true, login = "unorouter", destinations = ["api.unorouter.com"], secret = { ref = "env://UNOROUTER_API_KEY" } }
-unrestricted = { optional = true, login = "unrestricted", destinations = ["api.unrestricted.sh"], secret = { ref = "env://UNRESTRICTED_API_KEY" } }
-uplinkswitch = { optional = true, login = "uplinkswitch", destinations = ["api.uplinkswitch.com"], secret = { ref = "env://UPLINKSWITCH_API_KEY" } }
-upstage = { optional = true, login = "upstage", destinations = ["api.upstage.ai"], secret = { ref = "env://UPSTAGE_API_KEY" } }
-vancine = { optional = true, login = "vancine", destinations = ["vancine.com"], secret = { ref = "env://VANCINE_API_KEY" } }
-venice = { optional = true, login = "venice", destinations = ["api.venice.ai"], secret = { ref = "env://VENICE_API_KEY" } }
-vercel = { optional = true, login = "vercel", destinations = ["ai-gateway.vercel.sh"], secret = { ref = "env://AI_GATEWAY_API_KEY" } }
-verda = { optional = true, login = "verda", destinations = ["inference.verda.com"], secret = { ref = "env://VERDA_INFERENCE_API_KEY" } }
-vispark = { optional = true, login = "vispark", destinations = ["api.lab.vispark.in"], secret = { ref = "env://VISPARK_LAB_API_KEY" } }
-vivgrid = { optional = true, login = "vivgrid", destinations = ["api.vivgrid.com/v1/chat/completions", "api.vivgrid.com/v1/responses"], secret = { ref = "env://VIVGRID_API_KEY" } }
-vivgrid-messages = { optional = true, login = "vivgrid", destinations = ["api.vivgrid.com/v1/messages"], secret = { ref = "env://VIVGRID_API_KEY", header = "x-api-key" } }
-volcengine = { optional = true, login = "volcengine", destinations = ["ark.cn-beijing.volces.com/api/v3"], secret = { ref = "env://ARK_API_KEY" } }
-volcengine-coding-plan = { optional = true, login = "volcengine-coding-plan", destinations = ["ark.cn-beijing.volces.com/api/coding/v3"], secret = { ref = "env://ARK_CODING_PLAN_API_KEY" } }
-vultr = { optional = true, login = "vultr", destinations = ["api.vultrinference.com"], secret = { ref = "env://VULTR_API_KEY" } }
-"wafer.ai" = { optional = true, login = "wafer.ai", destinations = ["pass.wafer.ai"], secret = { ref = "env://WAFER_API_KEY" } }
-wallaby = { optional = true, login = "wallaby", destinations = ["api.wallabytoken.com"], secret = { ref = "env://WALLABY_API_KEY" } }
-wally = { optional = true, login = "wally", destinations = ["inference.runanywhere.ai"], secret = { ref = "env://WALLY_API_KEY" } }
-wandb = { optional = true, login = "wandb", destinations = ["api.inference.wandb.ai"], secret = { ref = "env://WANDB_API_KEY" } }
-watt = { optional = true, login = "watt", destinations = ["api.watt-cloud.com"], secret = { ref = "env://WATT_API_KEY" } }
-xai = { optional = true, login = "xai", destinations = ["api.x.ai"], secret = { ref = "env://XAI_API_KEY" } }
-xiaomi = { optional = true, login = "xiaomi", destinations = ["api.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
-xiaomi-token-plan-ams = { optional = true, login = "xiaomi-token-plan-ams", destinations = ["token-plan-ams.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
-xiaomi-token-plan-cn = { optional = true, login = "xiaomi-token-plan-cn", destinations = ["token-plan-cn.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
-xiaomi-token-plan-sgp = { optional = true, login = "xiaomi-token-plan-sgp", destinations = ["token-plan-sgp.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
-xpersona = { optional = true, login = "xpersona", destinations = ["www.xpersona.co"], secret = { ref = "env://XPERSONA_API_KEY" } }
-xxapi = { optional = true, login = "xxapi", destinations = ["xxapi.ai/v1/responses"], secret = { ref = "env://XXAPI_API_KEY" } }
-xxapi-messages = { optional = true, login = "xxapi", destinations = ["xxapi.ai/v1/messages"], secret = { ref = "env://XXAPI_API_KEY", header = "x-api-key" } }
-zai = { optional = true, login = "zai", destinations = ["api.z.ai/api/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
-zai-coding-plan = { optional = true, login = "zai-coding-plan", destinations = ["api.z.ai/api/coding/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
-zeldoc = { optional = true, login = "zeldoc", destinations = ["api.zeldoc.ai"], secret = { ref = "env://ZELDOC_API_KEY" } }
-zenifra-1 = { optional = true, login = "zenifra", destinations = ["ai.zenifra.com"], secret = { ref = "env://ZENIFRA_AI_API_KEY" } }
-zenifra-2 = { optional = true, login = "zenifra", destinations = ["ai.zenifra.com"], secret = { ref = "env://ZENIFRA_AI_KEY" } }
-zenmux = { optional = true, login = "zenmux", destinations = ["zenmux.ai/api/v1"], secret = { ref = "env://ZENMUX_API_KEY" } }
-zenmux-messages = { optional = true, login = "zenmux", destinations = ["zenmux.ai/api/anthropic/v1"], secret = { ref = "env://ZENMUX_API_KEY", header = "x-api-key" } }
-zerogpu = { optional = true, login = "zerogpu", destinations = ["api.zerogpu.ai"], secret = { ref = "env://ZEROGPU_API_KEY" } }
-zhipuai = { optional = true, login = "zhipuai", destinations = ["open.bigmodel.cn/api/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
-zhipuai-coding-plan = { optional = true, login = "zhipuai-coding-plan", destinations = ["open.bigmodel.cn/api/coding/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
-zro = { optional = true, login = "zro", destinations = ["zro.moonmath.ai"], secret = { ref = "env://ZRO_API_KEY" } }
+abacus = { optional = true, destinations = ["routellm.abacus.ai"], secret = { ref = "env://ABACUS_API_KEY" } }
+abliteratedllm = { optional = true, destinations = ["api.abliteratedllm.dev"], secret = { ref = "env://ABLITERATEDLLM_API_KEY" } }
+abliteration-ai = { optional = true, destinations = ["api.abliteration.ai"], secret = { ref = "env://ABLIT_KEY" } }
+above = { optional = true, destinations = ["api.above.dev"], secret = { ref = "env://ABOVE_API_KEY" } }
+adaption = { optional = true, destinations = ["api.prod.adaptionlabs.ai"], secret = { ref = "env://ADAPTION_API_KEY" } }
+adzuki = { optional = true, destinations = ["adzukiai.com"], secret = { ref = "env://ADZUKI_API_KEY" } }
+agentrouter = { optional = true, destinations = ["agentrouter.org/v1/chat/completions", "agentrouter.org/v1/responses"], secret = { ref = "env://AGENTROUTER_API_KEY" } }
+agentrouter-messages = { optional = true, destinations = ["agentrouter.org/v1/messages"], secret = { ref = "env://AGENTROUTER_API_KEY", header = "x-api-key" } }
+agnes = { optional = true, destinations = ["apihub.agnes-ai.com"], secret = { ref = "env://AGNES_API_KEY" } }
+ai-router = { optional = true, destinations = ["api.ai-router.dev"], secret = { ref = "env://AI_ROUTER_API_KEY" } }
+aiand = { optional = true, destinations = ["api.aiand.com"], secret = { ref = "env://AIAND_API_KEY" } }
+aigrow = { optional = true, destinations = ["aigrow.gg/v1/chat/completions"], secret = { ref = "env://AIGROW_API_KEY" } }
+aigrow-messages = { optional = true, destinations = ["aigrow.gg/v1/messages"], secret = { ref = "env://AIGROW_API_KEY", header = "x-api-key" } }
+aimlapi = { optional = true, destinations = ["api.aimlapi.com"], secret = { ref = "env://AIMLAPI_API_KEY" } }
+ainetcafe = { optional = true, destinations = ["microquickjs.com"], secret = { ref = "env://AINETCAFE_API_KEY" } }
+aipg = { optional = true, destinations = ["api.aipowergrid.io"], secret = { ref = "env://AIPG_API_KEY" } }
+aistupidlevel = { optional = true, destinations = ["aistupidlevel.info"], secret = { ref = "env://AISTUPIDLEVEL_API_KEY" } }
+aixy = { optional = true, destinations = ["api.aixy-gateway.com/v1/chat/completions", "api.aixy-gateway.com/v1/responses"], secret = { ref = "env://AIXY_API_KEY" } }
+aixy-messages = { optional = true, destinations = ["api.aixy-gateway.com/v1/messages"], secret = { ref = "env://AIXY_API_KEY", header = "x-api-key" } }
+aki-io = { optional = true, destinations = ["aki.io"], secret = { ref = "env://AKI_IO_API_KEY" } }
+alibaba = { optional = true, destinations = ["dashscope-intl.aliyuncs.com"], secret = { ref = "env://DASHSCOPE_API_KEY" } }
+alibaba-cn = { optional = true, destinations = ["dashscope.aliyuncs.com"], secret = { ref = "env://DASHSCOPE_API_KEY" } }
+alibaba-coding-plan = { optional = true, destinations = ["coding-intl.dashscope.aliyuncs.com"], secret = { ref = "env://ALIBABA_CODING_PLAN_API_KEY" } }
+alibaba-coding-plan-cn = { optional = true, destinations = ["coding.dashscope.aliyuncs.com"], secret = { ref = "env://ALIBABA_CODING_PLAN_API_KEY" } }
+alibaba-token-plan = { optional = true, destinations = ["token-plan.maas.qwencloudapi.com"], secret = { ref = "env://ALIBABA_TOKEN_PLAN_API_KEY" } }
+alibaba-token-plan-cn = { optional = true, destinations = ["token-plan.maas.qianwenaiapi.com"], secret = { ref = "env://ALIBABA_TOKEN_PLAN_API_KEY" } }
+ambient = { optional = true, destinations = ["api.ambient.xyz"], secret = { ref = "env://AMBIENT_API_KEY" } }
+amd = { optional = true, destinations = ["developer.amd.com.cn"], secret = { ref = "env://AMD_API_KEY" } }
+amd-tokenlab = { optional = true, destinations = ["api.tokenlab.amd.com"], secret = { ref = "env://AMD_TOKENLAB_API_KEY" } }
+anonrouter = { optional = true, destinations = ["api.anonrouter.ai"], secret = { ref = "env://ANONROUTER_API_KEY" } }
+anyapi = { optional = true, destinations = ["api.anyapi.ai"], secret = { ref = "env://ANYAPI_API_KEY" } }
+apiko = { optional = true, destinations = ["api.apiko.app"], secret = { ref = "env://APIKO_API_KEY" } }
+arcee = { optional = true, destinations = ["api.arcee.ai"], secret = { ref = "env://ARCEE_API_KEY" } }
+augure = { optional = true, destinations = ["api.augureai.ca"], secret = { ref = "env://AUGURE_API_KEY" } }
+auriko = { optional = true, destinations = ["api.auriko.ai"], secret = { ref = "env://AURIKO_API_KEY" } }
+autarcho = { optional = true, destinations = ["api.autarcho.com"], secret = { ref = "env://AUTARCHO_API_KEY" } }
+bailing = { optional = true, destinations = ["api.ant-ling.com"], secret = { ref = "env://BAILING_API_TOKEN" } }
+baseten = { optional = true, destinations = ["inference.baseten.co"], secret = { ref = "env://BASETEN_API_KEY" } }
+bee = { optional = true, destinations = ["api.bee.heossi.com"], secret = { ref = "env://BEE_API_KEY" } }
+berget = { optional = true, destinations = ["api.berget.ai"], secret = { ref = "env://BERGET_API_KEY" } }
+blueclaw = { optional = true, destinations = ["openai.blueclaw.network"], secret = { ref = "env://BLUECLAW_API_KEY" } }
+bothub = { optional = true, destinations = ["openai.bothub.ru"], secret = { ref = "env://BOTHUB_API_KEY" } }
+boundless = { optional = true, destinations = ["api.inference.boundless.network"], secret = { ref = "env://BOUNDLESS_API_KEY" } }
+bumo = { optional = true, destinations = ["router.bumo.ai"], secret = { ref = "env://BUMO_API_KEY" } }
+byteplus = { optional = true, destinations = ["ark.ap-southeast.bytepluses.com"], secret = { ref = "env://BYTEPLUS_API_KEY" } }
+cedarllm = { optional = true, destinations = ["api.cedarllm.com"], secret = { ref = "env://CEDARLLM_API_KEY" } }
+cerebras = { optional = true, destinations = ["api.cerebras.ai"], secret = { ref = "env://CEREBRAS_API_KEY" } }
+cheapaimodel = { optional = true, destinations = ["api.cheapaimodel.ai"], secret = { ref = "env://CHEAPAIMODEL_API_KEY" } }
+cheapest-token = { optional = true, destinations = ["api.cheapest-token.com"], secret = { ref = "env://CHEAPEST_TOKEN_API_KEY" } }
+cheapllm = { optional = true, destinations = ["cheapllm.shop"], secret = { ref = "env://CHEAPLLM_API_KEY" } }
+chutes = { optional = true, destinations = ["llm.chutes.ai"], secret = { ref = "env://CHUTES_API_KEY" } }
+claudinio = { optional = true, destinations = ["api.claudin.io"], secret = { ref = "env://CLAUDINIO_API_KEY" } }
+cline-pass = { optional = true, destinations = ["api.cline.bot"], secret = { ref = "env://CLINE_API_KEY" } }
+cloudcode = { optional = true, destinations = ["api.cloudcode.one"], secret = { ref = "env://CLOUDCODE_API_KEY" } }
+cloudferro-sherlock = { optional = true, destinations = ["api-sherlock.cloudferro.com"], secret = { ref = "env://CLOUDFERRO_SHERLOCK_API_KEY" } }
+cohere = { optional = true, destinations = ["api.cohere.ai", "api.cohere.com"], secret = { ref = "env://COHERE_API_KEY" } }
+commandcode = { optional = true, destinations = ["api.commandcode.ai/provider/v1/chat/completions"], secret = { ref = "env://CMD_API_KEY" } }
+commandcode-messages = { optional = true, destinations = ["api.commandcode.ai/provider/v1/messages"], secret = { ref = "env://CMD_API_KEY", header = "x-api-key" } }
+concentrate = { optional = true, destinations = ["api.concentrate.ai/v1/responses"], secret = { ref = "env://CONCENTRATE_API_KEY" } }
+concentrate-messages = { optional = true, destinations = ["api.concentrate.ai/v1/messages"], secret = { ref = "env://CONCENTRATE_API_KEY", header = "x-api-key" } }
+confidential-ai = { optional = true, destinations = ["api.confidential.ai"], secret = { ref = "env://CONFIDENTIAL_API_KEY" } }
+coralbricks = { optional = true, destinations = ["inference.coralbricks.ai"], secret = { ref = "env://CORAL_API_KEY" } }
+cortecs = { optional = true, destinations = ["api.cortecs.ai"], secret = { ref = "env://CORTECS_API_KEY" } }
+crossmodel = { optional = true, destinations = ["api.crossmodel.ai"], secret = { ref = "env://CROSSMODEL_API_KEY" } }
+crusoe = { optional = true, destinations = ["api.inference.crusoecloud.com"], secret = { ref = "env://CRUSOE_API_KEY" } }
+daoxe = { optional = true, destinations = ["daoxe.com"], secret = { ref = "env://DAOXE_API_KEY" } }
+deepinfra = { optional = true, destinations = ["api.deepinfra.com"], secret = { ref = "env://DEEPINFRA_API_KEY" } }
+deepseek = { optional = true, destinations = ["api.deepseek.com"], secret = { ref = "env://DEEPSEEK_API_KEY" } }
+digitalocean = { optional = true, destinations = ["inference.do-ai.run"], secret = { ref = "env://DIGITALOCEAN_ACCESS_TOKEN" } }
+dinference = { optional = true, destinations = ["api.dinference.com"], secret = { ref = "env://DINFERENCE_API_KEY" } }
+dothoosh = { optional = true, destinations = ["gateway.dothoosh.com/v1"], secret = { ref = "env://DOTHOOSH_API_KEY" } }
+dothoosh-messages = { optional = true, destinations = ["gateway.dothoosh.com/anthropic/v1"], secret = { ref = "env://DOTHOOSH_API_KEY", header = "x-api-key" } }
+doubleword = { optional = true, destinations = ["api.doubleword.ai"], secret = { ref = "env://DOUBLEWORD_API_KEY" } }
+drun = { optional = true, destinations = ["chat.d.run"], secret = { ref = "env://DRUN_API_KEY" } }
+ebcloud = { optional = true, destinations = ["maas-api.ebcloud.com"], secret = { ref = "env://EBCLOUD_API_KEY" } }
+echo = { optional = true, destinations = ["echo.tracerml.ai"], secret = { ref = "env://ECHO_API_KEY" } }
+edenai = { optional = true, destinations = ["api.edenai.run"], secret = { ref = "env://EDENAI_API_KEY" } }
+empiriolabs = { optional = true, destinations = ["api.empiriolabs.ai"], secret = { ref = "env://EMPIRIOLABS_API_KEY" } }
+engy = { optional = true, destinations = ["api.engy.ai"], secret = { ref = "env://ENGY_API_KEY" } }
+entrim = { optional = true, destinations = ["api.entrim.ai"], secret = { ref = "env://ENTRIM_API_KEY" } }
+evroc = { optional = true, destinations = ["models.think.evroc.com"], secret = { ref = "env://EVROC_API_KEY" } }
+ezkielyna = { optional = true, destinations = ["api.ezkielyna.store"], secret = { ref = "env://EZKIELYNA_API_KEY" } }
+fastrouter = { optional = true, destinations = ["go.fastrouter.ai"], secret = { ref = "env://FASTROUTER_API_KEY" } }
+fiftyx = { optional = true, destinations = ["api.ai.50x.energy"], secret = { ref = "env://FIFTYX_API_KEY" } }
+fireworks-ai = { optional = true, destinations = ["api.fireworks.ai", "us.api.fireworks.ai"], secret = { ref = "env://FIREWORKS_API_KEY" } }
+fortytwo = { optional = true, destinations = ["api.fortytwo.network"], secret = { ref = "env://FORTYTWO_API_KEY" } }
+freemodel = { optional = true, destinations = ["cc.freemodel.dev"], secret = { ref = "env://FREEMODEL_API_KEY", header = "x-api-key" } }
+frequency = { optional = true, destinations = ["llm.scalefrequency.com"], secret = { ref = "env://FREQUENCY_API_KEY" } }
+friendli = { optional = true, destinations = ["api.friendli.ai"], secret = { ref = "env://FRIENDLI_TOKEN" } }
+frogbot = { optional = true, destinations = ["app.frogbot.ai"], secret = { ref = "env://FROGBOT_API_KEY" } }
+gisoo = { optional = true, destinations = ["gisoo.pro"], secret = { ref = "env://GISOO_API_KEY" } }
+gmicloud = { optional = true, destinations = ["api.gmi-serving.com"], secret = { ref = "env://GMICLOUD_API_KEY" } }
+gnani = { optional = true, destinations = ["api.vachana.ai"], secret = { ref = "env://GNANI_API_KEY" } }
+google-1 = { optional = true, destinations = ["generativelanguage.googleapis.com"], secret = { ref = "env://GOOGLE_API_KEY", header = "x-goog-api-key" } }
+google-2 = { optional = true, destinations = ["generativelanguage.googleapis.com"], secret = { ref = "env://GOOGLE_GENERATIVE_AI_API_KEY", header = "x-goog-api-key" } }
+google-3 = { optional = true, destinations = ["generativelanguage.googleapis.com"], secret = { ref = "env://GEMINI_API_KEY", header = "x-goog-api-key" } }
+graphn = { optional = true, destinations = ["model.graphn.ai"], secret = { ref = "env://GRAPHN_API_KEY" } }
+greenpt = { optional = true, destinations = ["api.greenpt.ai"], secret = { ref = "env://GREENPT_API_KEY" } }
+groq = { optional = true, destinations = ["api.groq.com"], secret = { ref = "env://GROQ_API_KEY" } }
+helicone = { optional = true, destinations = ["ai-gateway.helicone.ai"], secret = { ref = "env://HELICONE_API_KEY" } }
+hetzner = { optional = true, destinations = ["inference.hetzner.com"], secret = { ref = "env://HETZNER_API_KEY" } }
+hopper = { optional = true, destinations = ["api.withhopper.com"], secret = { ref = "env://HOPPER_API_KEY" } }
+hostinger-router = { optional = true, destinations = ["router.hostinger.com"], secret = { ref = "env://HOSTINGER_ROUTER_API_KEY" } }
+hpc-ai = { optional = true, destinations = ["api.hpc-ai.com"], secret = { ref = "env://HPC_AI_API_KEY" } }
+huawei-maas = { optional = true, destinations = ["api.modelarts-maas.com"], secret = { ref = "env://MAAS_API_KEY" } }
+hubris = { optional = true, destinations = ["api.hubris.pw"], secret = { ref = "env://HUBRIS_API_KEY" } }
+huggingface = { optional = true, destinations = ["router.huggingface.co"], secret = { ref = "env://HF_TOKEN" } }
+humain = { optional = true, destinations = ["api.node.humainaic.com"], secret = { ref = "env://HUMAIN_API_KEY" } }
+hyper = { optional = true, destinations = ["hyper.charm.land"], secret = { ref = "env://HYPER_API_KEY" } }
+impossibl = { optional = true, destinations = ["api.impossibl.com"], secret = { ref = "env://IMPOSSIBL_API_KEY" } }
+inception = { optional = true, destinations = ["api.inceptionlabs.ai"], secret = { ref = "env://INCEPTION_API_KEY" } }
+inceptron = { optional = true, destinations = ["api.inceptron.io"], secret = { ref = "env://INCEPTRON_API_KEY" } }
+inco = { optional = true, destinations = ["api.inco.ai"], secret = { ref = "env://INCO_API_KEY" } }
+infer = { optional = true, destinations = ["infer.flow7.org"], secret = { ref = "env://INFER_API_KEY" } }
+inferall = { optional = true, destinations = ["api.inferall.ai"], secret = { ref = "env://INFERALL_API_KEY" } }
+inference = { optional = true, destinations = ["api.inference.net"], secret = { ref = "env://INFERENCE_API_KEY" } }
+inference-coop = { optional = true, destinations = ["gateway.inference.coop"], secret = { ref = "env://INFERENCE_COOP_API_KEY" } }
+inferenceapis = { optional = true, destinations = ["api.inferenceapis.com"], secret = { ref = "env://INFERENCEAPIS_API_KEY" } }
+inferris = { optional = true, destinations = ["api.inferris.ai"], secret = { ref = "env://INFERRIS_API_KEY" } }
+infersia = { optional = true, destinations = ["api.infersia.com"], secret = { ref = "env://INFERSIA_API_KEY" } }
+inferx = { optional = true, destinations = ["model.inferx.net"], secret = { ref = "env://INFERX_API_KEY" } }
+io-net = { optional = true, destinations = ["api.intelligence.io.solutions"], secret = { ref = "env://IOINTELLIGENCE_API_KEY" } }
+isoquant = { optional = true, destinations = ["api.isoquant.ai"], secret = { ref = "env://ISOQUANT_API_KEY" } }
+iteracompute = { optional = true, destinations = ["api.iteracompute.com"], secret = { ref = "env://ITERACOMPUTE_API_KEY" } }
+jalapeno = { optional = true, destinations = ["api.jalapeno-cloud.ai"], secret = { ref = "env://JALAPENO_API_KEY" } }
+jiekou = { optional = true, destinations = ["api.jiekou.ai"], secret = { ref = "env://JIEKOU_API_KEY" } }
+joingonka = { optional = true, destinations = ["gate.joingonka.ai"], secret = { ref = "env://JOINGONKA_API_KEY" } }
+jzstoken = { optional = true, destinations = ["jzstoken.com"], secret = { ref = "env://JZSTOKEN_API_KEY" } }
+keln = { optional = true, destinations = ["api.keln.ai"], secret = { ref = "env://KELN_API_KEY" } }
+kenari = { optional = true, destinations = ["kenari.id"], secret = { ref = "env://KENARI_API_KEY" } }
+kilo = { optional = true, destinations = ["api.kilo.ai"], secret = { ref = "env://KILO_API_KEY" } }
+kimchi = { optional = true, destinations = ["llm.kimchi.dev"], secret = { ref = "env://KIMCHI_API_KEY" } }
+kimi-code-plan-cn = { optional = true, destinations = ["api.kimi.com"], secret = { ref = "env://KIMI_API_KEY" } }
+kimi-code-plan-global = { optional = true, destinations = ["api.kimi.ai"], secret = { ref = "env://KIMI_API_KEY" } }
+kitani = { optional = true, destinations = ["api.kitani.ai"], secret = { ref = "env://KITANI_API_KEY" } }
+klavo = { optional = true, destinations = ["api.klavo.ru"], secret = { ref = "env://KLAVO_API_KEY" } }
+klokintegration = { optional = true, destinations = ["api-gw.klok.ipaas.se"], secret = { ref = "env://KLOKINTEGRATION_API_KEY" } }
+korouter = { optional = true, destinations = ["korouter.ai"], secret = { ref = "env://KOROUTER_API_KEY" } }
+kosmik = { optional = true, destinations = ["api.koscompute.com"], secret = { ref = "env://KOSMIK_API_KEY" } }
+kuae-cloud-coding-plan = { optional = true, destinations = ["coding-plan-endpoint.kuaecloud.net"], secret = { ref = "env://KUAE_API_KEY" } }
+kunavo = { optional = true, destinations = ["api.kunavo.com"], secret = { ref = "env://KUNAVO_API_KEY" } }
+liquid = { optional = true, destinations = ["router.inference.ai.exchange"], secret = { ref = "env://LIQUID_API_KEY" } }
+lithosai = { optional = true, destinations = ["api.lithosai.cloud"], secret = { ref = "env://LITHOSAI_API_KEY" } }
+llmgateway = { optional = true, destinations = ["api.llmgateway.io/v1"], secret = { ref = "env://LLMGATEWAY_API_KEY" } }
+llmgateway-providers = { optional = true, destinations = ["api.llmgateway.io/v1"], secret = { ref = "env://LLMGATEWAY_API_KEY" } }
+llmtr = { optional = true, destinations = ["llmtr.com"], secret = { ref = "env://LLMTR_API_KEY" } }
+logits = { optional = true, destinations = ["api.logits.com"], secret = { ref = "env://LOGITS_API_KEY" } }
+longcat = { optional = true, destinations = ["api.longcat.chat"], secret = { ref = "env://LONGCAT_API_KEY" } }
+lowrouter = { optional = true, destinations = ["api.lowrouter.ai"], secret = { ref = "env://LOWROUTER_API_KEY" } }
+lucidquery = { optional = true, destinations = ["api.lucidquery.com"], secret = { ref = "env://LUCIDQUERY_API_KEY" } }
+lyceum = { optional = true, destinations = ["api.lyceum.technology"], secret = { ref = "env://LYCEUM_API_KEY" } }
+mallard = { optional = true, destinations = ["api.mallardai.co.uk"], secret = { ref = "env://MALLARD_API_KEY" } }
+meganova = { optional = true, destinations = ["api.meganova.ai"], secret = { ref = "env://MEGANOVA_API_KEY" } }
+melious = { optional = true, destinations = ["api.melious.ai"], secret = { ref = "env://MELIOUS_API_KEY" } }
+meragpt = { optional = true, destinations = ["meragpt.com"], secret = { ref = "env://MERAGPT_API_KEY" } }
+meta = { optional = true, destinations = ["api.meta.ai"], secret = { ref = "env://META_MODEL_API_KEY" } }
+minimax = { optional = true, destinations = ["api.minimax.io/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
+minimax-cn = { optional = true, destinations = ["api.minimax.cn/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
+minimax-cn-coding-plan = { optional = true, destinations = ["api.minimax.cn/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
+minimax-coding-plan = { optional = true, destinations = ["api.minimax.io/anthropic/v1"], secret = { ref = "env://MINIMAX_API_KEY" } }
+mistral = { optional = true, destinations = ["api.mistral.ai"], secret = { ref = "env://MISTRAL_API_KEY" } }
+mixlayer = { optional = true, destinations = ["models.mixlayer.ai"], secret = { ref = "env://MIXLAYER_API_KEY" } }
+moark = { optional = true, destinations = ["moark.com"], secret = { ref = "env://MOARK_API_KEY" } }
+modal = { optional = true, destinations = ["inference.us-west.modal.direct"], secret = { ref = "env://MODAL_PROXY_TOKEN" } }
+model-oracle-ai = { optional = true, destinations = ["api.modeloracle.com"], secret = { ref = "env://MODEL_ORACLE_API_KEY" } }
+modelis = { optional = true, destinations = ["modelishub.com"], secret = { ref = "env://MODELIS_API_KEY" } }
+modelscope = { optional = true, destinations = ["api-inference.modelscope.cn"], secret = { ref = "env://MODELSCOPE_API_KEY" } }
+modular = { optional = true, destinations = ["api.modular.com"], secret = { ref = "env://MODULAR_API_KEY" } }
+moneo = { optional = true, destinations = ["api.moneo.one"], secret = { ref = "env://MONEO_API_KEY" } }
+moonshotai = { optional = true, destinations = ["api.moonshot.ai"], secret = { ref = "env://MOONSHOT_API_KEY" } }
+moonshotai-cn = { optional = true, destinations = ["api.moonshot.cn"], secret = { ref = "env://MOONSHOT_API_KEY" } }
+morph = { optional = true, destinations = ["api.morphllm.com"], secret = { ref = "env://MORPH_API_KEY" } }
+munito = { optional = true, destinations = ["api.munito.ai"], secret = { ref = "env://MUNITO_API_KEY" } }
+munito-eu = { optional = true, destinations = ["api.eu.munito.ai"], secret = { ref = "env://MUNITO_API_KEY" } }
+nan = { optional = true, destinations = ["api.nan.builders"], secret = { ref = "env://NAN_API_KEY" } }
+nano-gpt = { optional = true, destinations = ["nano-gpt.com"], secret = { ref = "env://NANO_GPT_API_KEY" } }
+nearai = { optional = true, destinations = ["cloud-api.near.ai"], secret = { ref = "env://NEARAI_API_KEY" } }
+nebius = { optional = true, destinations = ["api.tokenfactory.nebius.com"], secret = { ref = "env://NEBIUS_API_KEY" } }
+neosmith = { optional = true, destinations = ["router.neosmith.ai"], secret = { ref = "env://NEOSMITH_API_KEY" } }
+neuralwatt = { optional = true, destinations = ["api.neuralwatt.com"], secret = { ref = "env://NEURALWATT_API_KEY" } }
+nodecode = { optional = true, destinations = ["api.nodecode.ai"], secret = { ref = "env://NODECODE_API_KEY" } }
+nokeep = { optional = true, destinations = ["nokeep.ai"], secret = { ref = "env://NOKEEP_API_KEY" } }
+nova = { optional = true, destinations = ["api.nova.amazon.com"], secret = { ref = "env://NOVA_API_KEY" } }
+novita-ai = { optional = true, destinations = ["api.novita.ai"], secret = { ref = "env://NOVITA_API_KEY" } }
+nvidia = { optional = true, destinations = ["integrate.api.nvidia.com"], secret = { ref = "env://NVIDIA_API_KEY" } }
+oathbreaker = { optional = true, destinations = ["oathbreaker.ai"], secret = { ref = "env://OATHBREAKER_API_KEY" } }
+obscurify = { optional = true, destinations = ["obscurify.ai"], secret = { ref = "env://OBSCURIFY_API_KEY" } }
+oci = { optional = true, destinations = ["inference.generativeai.us-chicago-1.oci.oraclecloud.com"], secret = { ref = "env://OCI_GENAI_API_KEY" } }
+ofox = { optional = true, destinations = ["api.ofox.ai/v1"], secret = { ref = "env://OFOX_API_KEY" } }
+ofox-messages = { optional = true, destinations = ["api.ofox.ai/anthropic/v1"], secret = { ref = "env://OFOX_API_KEY", header = "x-api-key" } }
+ofox-gemini = { optional = true, destinations = ["api.ofox.ai/gemini/v1beta"], secret = { ref = "env://OFOX_API_KEY", header = "x-goog-api-key" } }
+ollama-cloud = { optional = true, destinations = ["ollama.com"], secret = { ref = "env://OLLAMA_API_KEY" } }
+opencode = { optional = true, destinations = ["opencode.ai/inference/openai/v1"], secret = { ref = "env://OPENCODE_API_KEY" } }
+opencode-messages = { optional = true, destinations = ["opencode.ai/inference/anthropic/v1"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-api-key" } }
+opencode-gemini = { optional = true, destinations = ["opencode.ai/inference/google/v1beta"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-goog-api-key" } }
+opencode-go = { optional = true, destinations = ["opencode.ai/inference/go/openai/v1"], secret = { ref = "env://OPENCODE_API_KEY" } }
+opencode-go-messages = { optional = true, destinations = ["opencode.ai/inference/go/anthropic/v1"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-api-key" } }
+opencode-go-gemini = { optional = true, destinations = ["opencode.ai/inference/go/google/v1beta"], secret = { ref = "env://OPENCODE_API_KEY", header = "x-goog-api-key" } }
+openreason = { optional = true, destinations = ["api.openreason.app"], secret = { ref = "env://OPENREASON_API_KEY" } }
+openrouter = { optional = true, destinations = ["openrouter.ai"], secret = { ref = "env://OPENROUTER_API_KEY" } }
+opper = { optional = true, destinations = ["api.opper.ai"], secret = { ref = "env://OPPER_API_KEY" } }
+orcarouter = { optional = true, destinations = ["api.orcarouter.ai"], secret = { ref = "env://ORCAROUTER_API_KEY" } }
+outerlabs = { optional = true, destinations = ["api.outerlabs.ai"], secret = { ref = "env://OUTERLABS_API_KEY" } }
+ovhcloud = { optional = true, destinations = ["oai.endpoints.kepler.ai.cloud.ovh.net"], secret = { ref = "env://OVHCLOUD_API_KEY" } }
+paraloncloud = { optional = true, destinations = ["paraloncloud.com"], secret = { ref = "env://PARALONCLOUD_API_KEY" } }
+pareto = { optional = true, destinations = ["api.paretoinference.com"], secret = { ref = "env://PARETO_API_KEY" } }
+pendra = { optional = true, destinations = ["api.pendra.ai"], secret = { ref = "env://PENDRA_API_KEY" } }
+perplexity-agent = { optional = true, destinations = ["api.perplexity.ai"], secret = { ref = "env://PERPLEXITY_API_KEY" } }
+phala = { optional = true, destinations = ["inference.phala.com"], secret = { ref = "env://PHALA_AI_API_KEY" } }
+phase = { optional = true, destinations = ["router.phase.xyz"], secret = { ref = "env://PHASE_API_KEY" } }
+pioneer = { optional = true, destinations = ["api.fastino.ai"], secret = { ref = "env://PIONEER_API_KEY" } }
+poe = { optional = true, destinations = ["api.poe.com"], secret = { ref = "env://POE_API_KEY" } }
+poolside = { optional = true, destinations = ["inference.poolside.ai"], secret = { ref = "env://POOLSIDE_API_KEY" } }
+powerspring = { optional = true, destinations = ["api.powerspring.eu"], secret = { ref = "env://POWERSPRING_API_KEY" } }
+primalabs = { optional = true, destinations = ["api.primalabs.ai"], secret = { ref = "env://PRIMALABS_API_KEY" } }
+prime = { optional = true, destinations = ["api.pinference.ai"], secret = { ref = "env://PRIME_API_KEY" } }
+proxystacks = { optional = true, destinations = ["proxystacks.com"], secret = { ref = "env://RELAY_API_KEY" } }
+qihang-ai = { optional = true, destinations = ["api.qhaigc.net"], secret = { ref = "env://QIHANG_API_KEY" } }
+qiniu-ai = { optional = true, destinations = ["api.qnaigc.com"], secret = { ref = "env://QINIU_API_KEY" } }
+rayline = { optional = true, destinations = ["api.rayline.ai"], secret = { ref = "env://RAYLINE_API_KEY", header = "x-api-key" } }
+reflection = { optional = true, destinations = ["api.reflection.ai"], secret = { ref = "env://REFLECTION_API_KEY" } }
+refuseless = { optional = true, destinations = ["api.refuseless.com"], secret = { ref = "env://REFUSELESS_API_KEY" } }
+regolo-ai = { optional = true, destinations = ["api.regolo.ai"], secret = { ref = "env://REGOLO_API_KEY" } }
+requesty = { optional = true, destinations = ["router.requesty.ai"], secret = { ref = "env://REQUESTY_API_KEY" } }
+respan = { optional = true, destinations = ["gateway.respan.ai"], secret = { ref = "env://RESPAN_API_KEY" } }
+routing-run = { optional = true, destinations = ["api.routing.run"], secret = { ref = "env://ROUTING_RUN_API_KEY" } }
+ruapi = { optional = true, destinations = ["www.ruapi.ai/v1/chat/completions"], secret = { ref = "env://RUAPI_API_KEY" } }
+ruapi-messages = { optional = true, destinations = ["www.ruapi.ai/v1/messages"], secret = { ref = "env://RUAPI_API_KEY", header = "x-api-key" } }
+runcrate = { optional = true, destinations = ["api.runcrate.ai"], secret = { ref = "env://RUNCRATE_API_KEY" } }
+runinfra = { optional = true, destinations = ["api.runinfra.ai"], secret = { ref = "env://RUNINFRA_GATEWAY_KEY" } }
+sagg = { optional = true, destinations = ["api.privatedeskai.com"], secret = { ref = "env://SAGG_API_KEY" } }
+sakana = { optional = true, destinations = ["api.sakana.ai"], secret = { ref = "env://SAKANA_API_KEY" } }
+sambanova = { optional = true, destinations = ["api.sambanova.ai"], secret = { ref = "env://SAMBANOVA_API_KEY" } }
+sandbase = { optional = true, destinations = ["api.sandbase.ai"], secret = { ref = "env://SANDBASE_API_KEY" } }
+sarvam = { optional = true, destinations = ["api.sarvam.ai"], secret = { ref = "env://SARVAM_API_KEY" } }
+saygm = { optional = true, destinations = ["api.saygm.com/v1/chat/completions", "api.saygm.com/v1/responses"], secret = { ref = "env://SAYGM_API_KEY" } }
+saygm-messages = { optional = true, destinations = ["api.saygm.com/v1/messages"], secret = { ref = "env://SAYGM_API_KEY", header = "x-api-key" } }
+saygm-gemini = { optional = true, destinations = ["api.saygm.com/v1beta"], secret = { ref = "env://SAYGM_API_KEY", header = "x-goog-api-key" } }
+scaleway = { optional = true, destinations = ["api.scaleway.ai"], secret = { ref = "env://SCALEWAY_API_KEY" } }
+scnet-token-plan = { optional = true, destinations = ["api.scnet.cn"], secret = { ref = "env://SCNET_API_KEY" } }
+scx-ai = { optional = true, destinations = ["api.scx.ai"], secret = { ref = "env://SCX_API_KEY" } }
+sensenova = { optional = true, destinations = ["token.sensenova.cn"], secret = { ref = "env://SENSENOVA_API_KEY" } }
+siliconflow = { optional = true, destinations = ["api.siliconflow.com"], secret = { ref = "env://SILICONFLOW_API_KEY" } }
+siliconflow-cn = { optional = true, destinations = ["api.siliconflow.cn"], secret = { ref = "env://SILICONFLOW_CN_API_KEY" } }
+sokkan = { optional = true, destinations = ["router.sokkan.ch"], secret = { ref = "env://SOKKAN_API_KEY" } }
+sparrowcodes = { optional = true, destinations = ["api.sparrowcodes.com"], secret = { ref = "env://SPARROWCODES_API_KEY" } }
+stackit = { optional = true, destinations = ["api.openai-compat.model-serving.eu01.onstackit.cloud"], secret = { ref = "env://STACKIT_API_KEY" } }
+standardcompute = { optional = true, destinations = ["api.stdcmpt.com"], secret = { ref = "env://STANDARDCOMPUTE_API_KEY" } }
+steadyrouter = { optional = true, destinations = ["api.steadyrouter.com"], secret = { ref = "env://STEADYROUTER_API_KEY" } }
+stepfun = { optional = true, destinations = ["api.stepfun.com/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
+stepfun-ai = { optional = true, destinations = ["api.stepfun.ai/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
+stepfun-ai-step-plan = { optional = true, destinations = ["api.stepfun.ai/step_plan/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
+stepfun-step-plan = { optional = true, destinations = ["api.stepfun.com/step_plan/v1"], secret = { ref = "env://STEPFUN_API_KEY" } }
+stepping-stone = { optional = true, destinations = ["llm.stoney-cloud.com"], secret = { ref = "env://STONEY_API_KEY" } }
+subconscious = { optional = true, destinations = ["api.subconscious.dev"], secret = { ref = "env://SUBCONSCIOUS_API_KEY", header = "x-api-key" } }
+submodel = { optional = true, destinations = ["llm.submodel.ai"], secret = { ref = "env://SUBMODEL_INSTAGEN_ACCESS_KEY" } }
+subq = { optional = true, destinations = ["api.subq.ai"], secret = { ref = "env://SUBQ_API_KEY" } }
+superbot-gg = { optional = true, destinations = ["api.superbot.gg"], secret = { ref = "env://SUPERBOT_API_KEY" } }
+synthetic = { optional = true, destinations = ["api.synthetic.new"], secret = { ref = "env://SYNTHETIC_API_KEY" } }
+synthorai = { optional = true, destinations = ["synthorai.io"], secret = { ref = "env://SYNTHORAI_API_KEY" } }
+teamorouter = { optional = true, destinations = ["api.teamorouter.com/v1/chat/completions", "api.teamorouter.com/v1/responses"], secret = { ref = "env://TEAMOROUTER_API_KEY" } }
+teamorouter-messages = { optional = true, destinations = ["api.teamorouter.com/v1/messages"], secret = { ref = "env://TEAMOROUTER_API_KEY", header = "x-api-key" } }
+teapot-router = { optional = true, destinations = ["api.teapotrouter.com/v1/chat/completions"], secret = { ref = "env://TEAPOT_ROUTER_API_KEY" } }
+teapot-router-messages = { optional = true, destinations = ["api.teapotrouter.com/v1/messages"], secret = { ref = "env://TEAPOT_ROUTER_API_KEY", header = "x-api-key" } }
+tencent-coding-plan = { optional = true, destinations = ["api.lkeap.cloud.tencent.com"], secret = { ref = "env://TENCENT_CODING_PLAN_API_KEY" } }
+tencent-token-plan = { optional = true, destinations = ["tokenhub.tencentmaas.com/plan/v3"], secret = { ref = "env://TENCENT_TOKEN_PLAN_API_KEY" } }
+tencent-token-plan-intl = { optional = true, destinations = ["tokenhub-intl.tencentcloudmaas.com"], secret = { ref = "env://TENCENT_TOKEN_PLAN_API_KEY" } }
+tencent-tokenhub = { optional = true, destinations = ["tokenhub.tencentmaas.com/v1"], secret = { ref = "env://TENCENT_TOKENHUB_API_KEY" } }
+tensorx = { optional = true, destinations = ["api.tensorx.ai"], secret = { ref = "env://TENSORX_API_KEY" } }
+tenstorrent = { optional = true, destinations = ["console.tenstorrent.com"], secret = { ref = "env://TENSTORRENT_API_KEY" } }
+the-grid-ai = { optional = true, destinations = ["api.thegrid.ai"], secret = { ref = "env://THEGRID_API_KEY" } }
+therouter = { optional = true, destinations = ["api.therouter.ai"], secret = { ref = "env://THEROUTER_API_KEY" } }
+thinkingmachines = { optional = true, destinations = ["serving.thinkingmachines.dev", "tinker.thinkingmachines.dev"], secret = { ref = "env://TINKER_API_KEY", header = "x-api-key" } }
+tinfoil = { optional = true, destinations = ["inference.tinfoil.sh"], secret = { ref = "env://TINFOIL_API_KEY" } }
+toapis = { optional = true, destinations = ["toapis.com"], secret = { ref = "env://TOAPIS_API_KEY" } }
+togetherai = { optional = true, destinations = ["api.together.xyz"], secret = { ref = "env://TOGETHER_API_KEY" } }
+tokengo = { optional = true, destinations = ["api.tokengo.com"], secret = { ref = "env://TOKENGO_API_KEY" } }
+tokenharbor = { optional = true, destinations = ["tokenharbor.ai"], secret = { ref = "env://TOKENHARBOR_API_KEY" } }
+tokenify = { optional = true, destinations = ["api.tokenify.dev"], secret = { ref = "env://TOKENIFY_API_KEY" } }
+tokenlab = { optional = true, destinations = ["api.tokenlab.sh"], secret = { ref = "env://TOKENLAB_API_KEY" } }
+tokenrouter = { optional = true, destinations = ["api.tokenrouter.com"], secret = { ref = "env://TOKENROUTER_API_KEY" } }
+tokenwatt = { optional = true, destinations = ["api.tokenwatt.io"], secret = { ref = "env://TOKENWATT_API_KEY" } }
+trustedrouter = { optional = true, destinations = ["api.trustedrouter.com"], secret = { ref = "env://TRUSTEDROUTER_API_KEY" } }
+trustedtokens = { optional = true, destinations = ["api.trustedtokens.eu"], secret = { ref = "env://TRUSTEDTOKENS_API_KEY" } }
+umans-ai = { optional = true, destinations = ["api.code.umans.ai/v1"], secret = { ref = "env://UMANS_AI_API_KEY" } }
+umans-ai-coding-plan = { optional = true, destinations = ["api.code.umans.ai/v1"], secret = { ref = "env://UMANS_AI_CODING_PLAN_API_KEY" } }
+unbiased = { optional = true, destinations = ["api.unbiased.ai"], secret = { ref = "env://UNBIASED_API_KEY" } }
+uncensuredai = { optional = true, destinations = ["uncensuredai.com"], secret = { ref = "env://UNCENSURED_API_KEY" } }
+unorouter = { optional = true, destinations = ["api.unorouter.com"], secret = { ref = "env://UNOROUTER_API_KEY" } }
+unrestricted = { optional = true, destinations = ["api.unrestricted.sh"], secret = { ref = "env://UNRESTRICTED_API_KEY" } }
+uplinkswitch = { optional = true, destinations = ["api.uplinkswitch.com"], secret = { ref = "env://UPLINKSWITCH_API_KEY" } }
+upstage = { optional = true, destinations = ["api.upstage.ai"], secret = { ref = "env://UPSTAGE_API_KEY" } }
+vancine = { optional = true, destinations = ["vancine.com"], secret = { ref = "env://VANCINE_API_KEY" } }
+venice = { optional = true, destinations = ["api.venice.ai"], secret = { ref = "env://VENICE_API_KEY" } }
+vercel = { optional = true, destinations = ["ai-gateway.vercel.sh"], secret = { ref = "env://AI_GATEWAY_API_KEY" } }
+verda = { optional = true, destinations = ["inference.verda.com"], secret = { ref = "env://VERDA_INFERENCE_API_KEY" } }
+vispark = { optional = true, destinations = ["api.lab.vispark.in"], secret = { ref = "env://VISPARK_LAB_API_KEY" } }
+vivgrid = { optional = true, destinations = ["api.vivgrid.com/v1/chat/completions", "api.vivgrid.com/v1/responses"], secret = { ref = "env://VIVGRID_API_KEY" } }
+vivgrid-messages = { optional = true, destinations = ["api.vivgrid.com/v1/messages"], secret = { ref = "env://VIVGRID_API_KEY", header = "x-api-key" } }
+volcengine = { optional = true, destinations = ["ark.cn-beijing.volces.com/api/v3"], secret = { ref = "env://ARK_API_KEY" } }
+volcengine-coding-plan = { optional = true, destinations = ["ark.cn-beijing.volces.com/api/coding/v3"], secret = { ref = "env://ARK_CODING_PLAN_API_KEY" } }
+vultr = { optional = true, destinations = ["api.vultrinference.com"], secret = { ref = "env://VULTR_API_KEY" } }
+"wafer.ai" = { optional = true, destinations = ["pass.wafer.ai"], secret = { ref = "env://WAFER_API_KEY" } }
+wallaby = { optional = true, destinations = ["api.wallabytoken.com"], secret = { ref = "env://WALLABY_API_KEY" } }
+wally = { optional = true, destinations = ["inference.runanywhere.ai"], secret = { ref = "env://WALLY_API_KEY" } }
+wandb = { optional = true, destinations = ["api.inference.wandb.ai"], secret = { ref = "env://WANDB_API_KEY" } }
+watt = { optional = true, destinations = ["api.watt-cloud.com"], secret = { ref = "env://WATT_API_KEY" } }
+xai = { optional = true, destinations = ["api.x.ai"], secret = { ref = "env://XAI_API_KEY" } }
+xiaomi = { optional = true, destinations = ["api.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
+xiaomi-token-plan-ams = { optional = true, destinations = ["token-plan-ams.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
+xiaomi-token-plan-cn = { optional = true, destinations = ["token-plan-cn.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
+xiaomi-token-plan-sgp = { optional = true, destinations = ["token-plan-sgp.xiaomimimo.com"], secret = { ref = "env://XIAOMI_API_KEY" } }
+xpersona = { optional = true, destinations = ["www.xpersona.co"], secret = { ref = "env://XPERSONA_API_KEY" } }
+xxapi = { optional = true, destinations = ["xxapi.ai/v1/responses"], secret = { ref = "env://XXAPI_API_KEY" } }
+xxapi-messages = { optional = true, destinations = ["xxapi.ai/v1/messages"], secret = { ref = "env://XXAPI_API_KEY", header = "x-api-key" } }
+zai = { optional = true, destinations = ["api.z.ai/api/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
+zai-coding-plan = { optional = true, destinations = ["api.z.ai/api/coding/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
+zeldoc = { optional = true, destinations = ["api.zeldoc.ai"], secret = { ref = "env://ZELDOC_API_KEY" } }
+zenifra-1 = { optional = true, destinations = ["ai.zenifra.com"], secret = { ref = "env://ZENIFRA_AI_API_KEY" } }
+zenifra-2 = { optional = true, destinations = ["ai.zenifra.com"], secret = { ref = "env://ZENIFRA_AI_KEY" } }
+zenmux = { optional = true, destinations = ["zenmux.ai/api/v1"], secret = { ref = "env://ZENMUX_API_KEY" } }
+zenmux-messages = { optional = true, destinations = ["zenmux.ai/api/anthropic/v1"], secret = { ref = "env://ZENMUX_API_KEY", header = "x-api-key" } }
+zerogpu = { optional = true, destinations = ["api.zerogpu.ai"], secret = { ref = "env://ZEROGPU_API_KEY" } }
+zhipuai = { optional = true, destinations = ["open.bigmodel.cn/api/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
+zhipuai-coding-plan = { optional = true, destinations = ["open.bigmodel.cn/api/coding/paas/v4"], secret = { ref = "env://ZHIPU_API_KEY" } }
+zro = { optional = true, destinations = ["zro.moonmath.ai"], secret = { ref = "env://ZRO_API_KEY" } }

@@ -183,7 +183,7 @@ def write(options):
                 secret["header"] = header
             inline = ", ".join(f"{key} = {json.dumps(value)}" for key, value in secret.items())
             label = name if len(variables) == 1 else f"{name}-{index + 1}"
-            lines.append(f"{json.dumps(label) if '.' in label else label} = {{ optional = true, login = {json.dumps(provider)}, "
+            lines.append(f"{json.dumps(label) if '.' in label else label} = {{ optional = true, "
                          f"destinations = {json.dumps(destinations)}, secret = {{ {inline} }} }}")
             assert prefix == ("Bearer " if header == "authorization" else ""), (provider, prefix)
     text = PACK.read_text()

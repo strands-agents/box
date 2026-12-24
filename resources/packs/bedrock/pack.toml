@@ -50,7 +50,6 @@ when = { variable = "inputs.bedrock.sign-in", equals = "aws" }
 # The box adds your Bedrock API key to each request. The agent gets a stand-in value.
 [egress.bedrock-api-key]
 optional = "${{ inputs.bedrock.optional }}"
-login = "amazon-bedrock"
 destinations = ["bedrock-runtime.${{ inputs.bedrock.region }}.amazonaws.com"]
 secret.ref = "env://AWS_BEARER_TOKEN_BEDROCK"
 when = { variable = "inputs.bedrock.sign-in", equals = "api-key" }

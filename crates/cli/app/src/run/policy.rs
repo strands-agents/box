@@ -9,7 +9,6 @@ use notify::{Event, RecursiveMode, Watcher};
 use super::banner::PolicyStatus;
 use super::{CompiledRun, Launcher, Loaded, RunSettings, compile_run, process_env};
 use crate::compile::Instance;
-use crate::saved_logins::Saved;
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 pub(super) const OFF: &str =
@@ -31,7 +30,6 @@ pub(super) struct ProfilePolicy {
     instance: Instance,
     protected: Vec<PathBuf>,
     config: String,
-    saved_logins: Saved,
     text: String,
     /// The forbids in `text` that `box` writes for every box, which stay while policy is off.
     generated: String,
@@ -71,7 +69,6 @@ impl ProfilePolicy {
             instance,
             protected,
             config: run.compiled.box_toml.clone(),
-            saved_logins: Saved::Known(run.saved_logins.logins.clone()),
             text: run.compiled.policy.clone(),
             generated: run.compiled.box_forbids.clone(),
         }
@@ -117,7 +114,6 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
-                saved_logins: self.saved_logins.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
@@ -457,77 +453,6 @@ pub(super) mod tests {
             }
         }
 
-        /// A run of a profile whose agent pack has a saved login, as OpenCode saves them.
-        fn saved_login() -> Self {
-            let root = tempfile::Builder::new()
-                .prefix("bx")
-                .tempdir_in("/tmp")
-                .unwrap();
-            let home = root.path().canonicalize().unwrap().join("home");
-            let workspace = home.join("project");
-            let folder = home.join(".strands/box/profiles/saved");
-            let resources = home.join("resources");
-            std::fs::create_dir_all(&home).unwrap();
-            let copied = std::process::Command::new("/bin/cp")
-                .arg("-R")
-                .args([&crate::resources::source_tree(), &resources])
-                .status()
-                .unwrap();
-            assert!(copied.success());
-            let pack = resources.join("packs/saved/pack.toml");
-            let bin = home.join("bin");
-            for dir in [
-                &workspace,
-                &folder,
-                &bin,
-                &home.join("logins"),
-                &pack.parent().unwrap().to_path_buf(),
-            ] {
-                std::fs::create_dir_all(dir).unwrap();
-            }
-            std::fs::copy("/usr/bin/true", bin.join("agent")).unwrap();
-            std::fs::write(
-                &pack,
-                "[pack]\nname = \"@box/saved\"\nversion = 1\nkind = \"agent\"\n\
-                 [inputs.agent.path]\ntype = \"program\"\nprogram = \"agent\"\n\
-                 search = [\"${{ home }}/bin\"]\n[run]\ncommand = [\"${{ inputs.agent.path }}\"]\n\
-                 [saved-logins]\narguments = [\"logins\"]\nstore = \"~/logins\"\n\
-                 name-field = \"name\"\nkey-field = \"key\"\n\
-                 [egress.acme]\ndestinations = [\"api.acme.example\"]\noptional = true\n\
-                 login = \"acme\"\nsecret.ref = \"env://ACME_KEY\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                folder.join("profile.toml"),
-                "packs = [\"@box/saved\"]\npolicies = [\"policy.dw\"]\n",
-            )
-            .unwrap();
-            std::fs::write(folder.join("policy.dw"), "").unwrap();
-            let executable = std::env::current_exe().unwrap().display().to_string();
-            let agent = bin.join("agent").display().to_string();
-            let ask = [
-                &executable,
-                "__saved-logins",
-                "names",
-                "name",
-                "key",
-                &agent,
-                "logins",
-            ];
-            let launcher = Launcher::from_host()
-                .home(home)
-                .environment(&[("BOX_RESOURCES", &resources.display().to_string())])
-                .search_path("/usr/bin:/bin")
-                .command_output(&ask, r#"{"keys": ["acme"], "others": []}"#);
-            let launch = launcher.prepare("saved", &workspace, None).unwrap();
-            assert_eq!(launch.left_out(), Vec::<String>::new());
-            Self {
-                _root: root,
-                folder,
-                profile: launch.policy,
-            }
-        }
-
         fn save(&self, name: &str, text: &str) {
             let path = self.folder.join(name);
             let temporary = path.with_extension("saving");
@@ -572,28 +497,6 @@ pub(super) mod tests {
             received(&reloads).contains("latest"),
             "the reload reads the file"
         );
-    }
-
-    /// **A policy edit in a run with a saved login loads with no restart**: the watcher's
-    /// compile keeps the run's logins, so the configuration stays the run's and only the policy is new.
-    #[test]
-    fn a_policy_edit_in_a_run_with_a_saved_login_needs_no_restart() {
-        let scene = Scene::saved_login();
-        assert_eq!(
-            scene.profile.compile(),
-            Ok(None),
-            "an unchanged profile compiles to the run's own configuration"
-        );
-        scene.save(
-            "policy.dw",
-            "@id(\"latest\") forbid (principal, action, resource);",
-        );
-        let pending = scene
-            .profile
-            .compile()
-            .expect("the edit compiles with no restart")
-            .expect("the edit is new");
-        assert!(pending.text.contains("latest"), "{}", pending.text);
     }
 
     /// **A profile file's folder that is removed and made again still reloads**, as a `git checkout`

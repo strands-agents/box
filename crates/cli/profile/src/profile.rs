@@ -95,9 +95,6 @@ pub struct Resolved {
     pub tools: crate::tool::Tools,
     #[serde(skip)]
     pub optional_routes: crate::optional_routes::OptionalRoutes,
-    /// How the agent's program prints the keys saved in it, from a pack's `[saved-logins]`.
-    #[serde(skip)]
-    pub saved_logins: Option<crate::saved_logins::SavedLogins>,
 }
 
 /// The experimental features a profile can select.

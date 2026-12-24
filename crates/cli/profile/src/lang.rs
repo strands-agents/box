@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
-use crate::optional_routes::{OPTIONAL, OptionalRoutes, OwnKeys, reads_a_variable};
+use crate::optional_routes::{OPTIONAL, OptionalRoutes, OwnKeys};
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
@@ -36,7 +36,6 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
-    crate::saved_logins::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -69,14 +68,7 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &[
-    "agent",
-    "egress",
-    "mcp",
-    "tool",
-    "telemetry",
-    crate::saved_logins::TABLE,
-];
+const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1410,15 +1402,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &[
-                "pack",
-                EXTEND,
-                INCLUDE,
-                "inputs",
-                "storage",
-                MCP_SERVERS,
-                crate::saved_logins::TABLE,
-            ],
+            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
         )
     } else {
         (
@@ -1454,18 +1438,6 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_project(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
-    }
-    if layer.shared
-        && crate::saved_logins::SavedLogins::of(&layer.table)?.is_some()
-        && !is_agent_pack(&layer.table)
-    {
-        return Err(Refusal::at(
-            format!(
-                "`[{}]` belongs in an agent pack: it asks the agent's own program",
-                crate::saved_logins::TABLE
-            ),
-            &[crate::saved_logins::TABLE],
-        ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
     if let Some(key) = layer
@@ -2999,7 +2971,7 @@ pub(crate) fn is_tool_pack(table: &toml::Table) -> bool {
 }
 
 /// Whether a pack is an agent pack: its `[pack] kind` is `"agent"`.
-pub(crate) fn is_agent_pack(table: &toml::Table) -> bool {
+fn is_agent_pack(table: &toml::Table) -> bool {
     pack_kind(table) == Some(AGENT_KIND)
 }
 
@@ -3490,13 +3462,11 @@ fn is_agent(table: &toml::Table) -> bool {
 #[derive(Default)]
 struct RouteOwners {
     routes: BTreeMap<String, String>,
-    /// Each key that a route reads, as a refusal names it, with its pack and route.
-    keys: BTreeMap<String, (String, String)>,
+    variables: BTreeMap<String, (String, String)>,
 }
 
 /// Refuse a pack that declares an `[egress.<name>]` route that an earlier pack declared, or a route
-/// whose `env://` variable or saved login a route of an earlier pack reads, and record what each pack
-/// declares.
+/// whose `env://` variable a route of an earlier pack reads, and record what each pack declares.
 fn refuse_route_merge(
     owners: &mut RouteOwners,
     pack: &str,
@@ -3527,25 +3497,21 @@ fn refuse_route_merge(
                 .get("ref")
                 .map(unwrapped)
                 .and_then(toml::Value::as_str)
-                .filter(|reference| reference.starts_with("env://"))
-                .map(str::to_string)
+                .and_then(|reference| reference.strip_prefix("env://"))
         });
-        let login = route_table
-            .get(crate::optional_routes::LOGIN)
-            .map(unwrapped)
-            .and_then(toml::Value::as_str)
-            .map(|login| format!("the saved login {login:?}"));
-        for key in variables.chain(login) {
-            match owners.keys.get(&key) {
+        for variable in variables {
+            match owners.variables.get(variable) {
                 Some((first, route)) if first != pack => {
                     return Err(format!(
-                        "`[egress.{name}]` in {pack} reads {key}, which `[egress.{route}]` in {first} \
-                         reads, and two packs cannot read one key"
+                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
+                     in {first} reads, and two packs cannot read one key"
                     ));
                 }
                 Some(_) => {}
                 None => {
-                    owners.keys.insert(key, (pack.to_string(), name.clone()));
+                    owners
+                        .variables
+                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
                 }
             }
         }
@@ -4280,8 +4246,6 @@ pub(crate) struct Expanded {
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
     pub(crate) optional_routes: OptionalRoutes,
-    /// How the agent's program prints the keys saved in it, from `[saved-logins]`.
-    pub(crate) saved_logins: Option<crate::saved_logins::SavedLogins>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4430,8 +4394,6 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
-    let saved_logins =
-        crate::saved_logins::SavedLogins::of(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4560,7 +4522,7 @@ pub(crate) fn expand(
     let servers = table.get("mcp").and_then(toml::Value::as_table);
     let servers = servers.cloned().unwrap_or_default();
     if let Some(routes) = table.get_mut("egress").and_then(toml::Value::as_table_mut) {
-        resolver.optional_routes.keep_apart(routes, &servers, &[]);
+        resolver.optional_routes.keep_apart(routes, &servers);
     }
     Ok(Expanded {
         table,
@@ -4569,7 +4531,6 @@ pub(crate) fn expand(
         mcp_sources,
         dropped: resolver.dropped,
         optional_routes: resolver.optional_routes,
-        saved_logins,
     })
 }
 
@@ -6278,7 +6239,6 @@ impl<S: Sources> Resolver<'_, S> {
                     }
                 }
                 let mut optional = Vec::new();
-                let mut logins = Vec::new();
                 if at.as_slice() == ["egress"] {
                     for (key, item) in table.iter_mut() {
                         let Some(route) = item.as_table_mut().filter(|_| !off.contains(key)) else {
@@ -6289,11 +6249,8 @@ impl<S: Sources> Resolver<'_, S> {
                             continue;
                         }
                         optional.push(key.clone());
-                        let held = own.names_key(route, |name| self.sources.env(name));
-                        match own.login.filter(|_| reads_a_variable(route)) {
-                            Some(login) => logins.push((key.clone(), login, held)),
-                            None if !held => off.push(key.clone()),
-                            None => {}
+                        if !own.names_key(route, |name| self.sources.env(name)) {
+                            off.push(key.clone());
                         }
                     }
                 }
@@ -6328,7 +6285,7 @@ impl<S: Sources> Resolver<'_, S> {
                     at.pop();
                 }
                 if at.as_slice() == ["egress"] {
-                    self.optional_routes = OptionalRoutes::settle(table, optional, logins);
+                    self.optional_routes = OptionalRoutes::of(optional);
                 }
             }
             _ => {}
@@ -8865,27 +8822,6 @@ mod tests {
                 "{pack}: {refused}"
             );
         }
-        for pack in ["saved", "saved-too"] {
-            shelf.share(
-                pack,
-                &format!(
-                    "[egress.{pack}]\noptional = true\nlogin = \"acme\"\n\
-                     destinations = [\"{pack}.example.com\"]\nsecret.ref = \"env://{pack}\"\n\
-                     [egress.{pack}-again]\noptional = true\nlogin = \"acme\"\n\
-                     destinations = [\"again.example.com\"]\nsecret.ref = \"env://{pack}\""
-                ),
-            );
-        }
-        let layers = shelf
-            .chain("packs = [\"@box/saved\", \"@box/saved-too\"]")
-            .expect("a chain");
-        let refused = reason(merge(&layers).err().expect("one saved key from two packs"));
-        assert!(
-            refused.contains("in @box/saved-too reads the saved login \"acme\", which"),
-            "{refused}"
-        );
-        let layers = shelf.chain("packs = [\"@box/saved\"]").expect("a chain");
-        merge(&layers).expect("one pack takes one saved login on two routes");
         let layers = shelf.chain("packs = [\"@box/model\"]").expect("a chain");
         merge(&layers).expect("one pack reads one key from two routes");
         let layers = shelf

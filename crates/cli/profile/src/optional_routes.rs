@@ -1,6 +1,6 @@
 //! The `optional` routes of a profile: which ones have a key, and which one gets a shared host.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// A route's key that leaves the route out of the box when nobody names its secret.
 pub const OPTIONAL: &str = "optional";
@@ -10,18 +10,9 @@ pub const OPTIONAL: &str = "optional";
 /// that names its key itself, such as `aws://work`.
 pub(crate) const KEY_VARIABLES: &str = "key-variables";
 
-/// An optional route's key that names its provider in the logins saved in the agent's program. It
-/// counts only while the route's secret is `env://`: a profile that names another place for the key
-/// chose that place.
-pub(crate) const LOGIN: &str = "login";
-
-/// What a run prints as the place of a saved key.
-const SAVED: &str = "saved login";
-
 /// The keys of an optional route that `box` reads and Box Core does not.
 pub(crate) struct OwnKeys {
     variables: Vec<String>,
-    pub(crate) login: Option<String>,
 }
 
 impl OwnKeys {
@@ -53,19 +44,7 @@ impl OwnKeys {
                     )
                 })?,
         };
-        let login = match take(LOGIN)? {
-            None => None,
-            Some(toml::Value::String(login)) if !login.is_empty() && !login.contains('#') => {
-                Some(login)
-            }
-            Some(_) => {
-                return Err(format!(
-                    "`[egress.{name}] {LOGIN}` is the provider's name in the agent's saved logins, \
-                     such as \"openrouter\""
-                ));
-            }
-        };
-        Ok(Self { variables, login })
+        Ok(Self { variables })
     }
 
     /// Whether the host or the profile names the key of `route`. The host names it when it sets the
@@ -103,11 +82,6 @@ pub fn names_key(
     OwnKeys::take(name, &mut route).is_ok_and(|own| own.names_key(&route, variable))
 }
 
-/// Whether the route's secret is a variable of the host.
-pub(crate) fn reads_a_variable(route: &toml::Table) -> bool {
-    secret(route).is_some_and(|secret| secret.starts_with("env://"))
-}
-
 /// The `secret.ref` of a route's table.
 fn secret(route: &toml::Table) -> Option<&str> {
     route.get("secret")?.get("ref")?.as_str()
@@ -124,12 +98,10 @@ fn shown((name, place): &(String, String)) -> String {
 /// The place of a route's key as a run prints it, such as `GROQ_API_KEY`.
 fn place(route: &toml::Value) -> String {
     let reference = route.as_table().and_then(secret).unwrap_or_default();
-    match reference.strip_prefix("env://") {
-        Some(variable) => variable,
-        None if reference.starts_with(crate::saved_logins::SCHEME) => SAVED,
-        None => reference,
-    }
-    .to_string()
+    reference
+        .strip_prefix("env://")
+        .unwrap_or(reference)
+        .to_string()
 }
 
 /// The optional routes of one run.
@@ -137,8 +109,6 @@ fn place(route: &toml::Value) -> String {
 pub struct OptionalRoutes {
     /// Each one, in the box or not.
     names: Vec<String>,
-    /// Each one with a key here, though it can give way to another route.
-    held: BTreeSet<String>,
     /// Each one in the box, as its name and the place of its key, such as `GROQ_API_KEY`.
     pub kept: Vec<(String, String)>,
     /// How many have no key here.
@@ -146,53 +116,22 @@ pub struct OptionalRoutes {
     /// Each one whose key the host names and that another route or an MCP server keeps out, as its
     /// name and the place of its key.
     pub gave_way: Vec<(String, String)>,
-    /// Each one that a saved login can bring in, as its provider and the route.
-    pub(crate) logins: BTreeMap<String, (String, toml::Value)>,
-    /// The agent's program, when only a run asks it for the keys saved in it.
-    pub not_asked: Option<String>,
 }
 
 impl OptionalRoutes {
-    /// Take each route of `names` whose key the host lacks out of `routes`.
-    ///
-    /// Each of `logins` is a route's name, its provider, and whether the host holds its key.
-    pub(crate) fn settle(
-        routes: &mut toml::Table,
-        names: Vec<String>,
-        logins: Vec<(String, String, bool)>,
-    ) -> Self {
-        let mut settled = Self {
+    /// The optional routes `names`, of which a table holds each one whose key the host has.
+    pub(crate) fn of(names: Vec<String>) -> Self {
+        Self {
             names,
             ..Self::default()
-        };
-        for (name, login, held) in logins {
-            if let Some(route) = routes.get(&name).cloned() {
-                settled.logins.insert(name.clone(), (login, route));
-            }
-            if !held {
-                routes.remove(&name);
-            }
         }
-        let held = settled
-            .names
-            .iter()
-            .filter(|name| routes.contains_key(*name));
-        settled.held = held.cloned().collect();
-        settled
     }
 
     /// Keep each optional route of `routes` that shares nothing with what comes before it, and
-    /// record which ones stay: the routes that are not optional, the MCP `servers`, then `first`.
-    pub(crate) fn keep_apart(
-        &mut self,
-        routes: &mut toml::Table,
-        servers: &toml::Table,
-        first: &[String],
-    ) {
-        self.held.extend(first.iter().cloned());
-        self.left_out = self.names.len() - self.held.len();
-        // each of these comes with another key now
-        self.gave_way.retain(|(name, _)| !first.contains(name));
+    /// record which ones stay: the routes that are not optional, then the MCP `servers`.
+    pub(crate) fn keep_apart(&mut self, routes: &mut toml::Table, servers: &toml::Table) {
+        let held = |name: &&String| routes.contains_key(*name);
+        self.left_out = self.names.len() - self.names.iter().filter(held).count();
         let mut taken = Taken::default();
         for (_, server) in servers {
             taken.add(server);
@@ -202,8 +141,7 @@ impl OptionalRoutes {
                 taken.add(route);
             }
         }
-        let rest = self.names.iter().filter(|name| !first.contains(name));
-        for name in first.iter().chain(rest) {
+        for name in &self.names {
             let Some(route) = routes.get(name) else {
                 continue;
             };
@@ -223,11 +161,6 @@ impl OptionalRoutes {
             .collect();
     }
 
-    /// Whether the profile has one, in the box or not.
-    pub fn any(&self) -> bool {
-        !self.names.is_empty()
-    }
-
     /// What a run says of the ones that gave way, or `None` when each key has its route.
     pub fn gave_way_line(&self) -> Option<String> {
         if self.gave_way.is_empty() {
@@ -241,29 +174,15 @@ impl OptionalRoutes {
         ))
     }
 
-    /// Whether a saved login can bring in one of them.
-    pub fn take_logins(&self) -> bool {
-        !self.logins.is_empty()
-    }
-
-    /// Whether one of them takes the saved key of `provider`.
-    pub fn takes_login(&self, provider: &str) -> bool {
-        self.logins.values().any(|(login, _)| login == provider)
-    }
-
     /// What a run says of them, or `None` for a profile with no optional route.
     pub fn line(&self) -> Option<String> {
         let kept = self.kept.iter().map(shown).collect::<Vec<_>>().join(", ");
-        let mut line = match (self.kept.is_empty(), self.left_out) {
+        Some(match (self.kept.is_empty(), self.left_out) {
             (true, 0) => return None,
             (true, out) => format!("none in the box; {out} without a key here"),
             (false, 0) => kept,
             (false, out) => format!("{kept}; {out} more without a key here"),
-        };
-        if let Some(program) = &self.not_asked {
-            line.push_str(&format!("; a run also takes the keys saved in {program}"));
-        }
-        Some(line)
+        })
     }
 }
 

@@ -94,7 +94,7 @@ variable in the provider's route. Some agents, such as Kiro CLI, sign in on thei
 provider pack. An agent that finds each provider by its key, such as OpenCode, can take several
 provider packs, each with its route
 [`optional`](profiles-reference.md#routes-and-other-hosts), and each `box run` brings in each one
-whose key the shell holds or whose key you [saved in the agent](credentials.md#a-key-saved-in-the-agent).
+whose key the shell holds.
 
 ### Turn off the agent's permission prompts
 

@@ -16,7 +16,6 @@ default = false
 # value that starts with sk-, so a harness that checks the key's format accepts it.
 [egress.openai]
 optional = "${{ inputs.openai.optional }}"
-login = "openai"
 destinations = ["api.openai.com"]
 secret.ref = "env://OPENAI_API_KEY"
 secret.phantom_prefix = "sk-"
