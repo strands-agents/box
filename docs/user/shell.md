@@ -70,11 +70,17 @@ Shell accesses host files only within the [hosted filesystem roots](config.md#ho
 That section defines the selected storage paths and the spelling to use in commands and policy.
 
 A command reads a host file as it goes, up to the length the file had when the command opened it.
-The Shell reads the first 1 MiB at the open. If the file gets shorter after that, or a read past
-the first 1 MiB fails, the command sees the end of the file and can exit `0` with part of the data.
-So `tr a b < f > f` rewrites a file of up to 1 MiB whole and keeps only the first part of a larger
-one.
-In the same way, `cp` of a larger file whose read fails late leaves a shorter copy, and
+The Shell reads the first 1 MiB at the open and the rest as the command reads.
+
+While a command still has more of a file to read, the Shell refuses to open that file in a way that
+would empty or overwrite it. So `tr a b < f > f` and `cp f f` on a file larger than 1 MiB fail with
+`this file is still being read`, exit `1`, and leave the file as it was. A file of up to 1 MiB is
+rewritten whole, `cat f >> f` appends one copy, and `head -c 3 f; echo x > f` works, because the
+first command has closed the file. The refusal covers one invocation of the alias. It doesn't cover
+a second invocation that runs at the same time, or another program that changes the file.
+
+If another program makes the file shorter, or a read past the first 1 MiB fails, the command sees
+the end of the file and can exit `0` with part of the data. `cp` then leaves a shorter copy, and
 `sha256sum` prints the hash of the first part. With `shell.max_output` above 1 MiB, `source` runs
 only the first part of such a script. The Shell can't yet pass a late read failure to the
 command; [strands-agents/shell#499](https://github.com/strands-agents/shell/issues/499) tracks that.
