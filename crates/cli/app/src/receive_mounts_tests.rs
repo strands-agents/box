@@ -322,6 +322,25 @@ fn an_exec_ancestor_of_a_selection_has_an_actionable_refusal() {
     );
 }
 
+/// A selection in a runnable storage folder is refused, as in each other `exec` folder.
+#[test]
+fn a_runnable_folder_that_holds_a_selection_is_refused() {
+    let scene = Scene::new();
+    runnable_pack(&scene, "");
+    let packs = "packs = [\"@box/agent\"]\n";
+    let (_, compiled) = linux(&scene, packs);
+    let folder = compiled.storage.root.join("agent/cache");
+    let selected = folder.join("incoming");
+    let error = linux_refusal(
+        &scene,
+        &format!("{packs}[agent.filesystem]\nreceive_mounts = [{selected:?}]\n"),
+    );
+    assert!(
+        matches!(&error, Error::IncomingMountExecAncestor { exec, selected: root, .. } if exec == &folder && root == &selected),
+        "{error}"
+    );
+}
+
 #[test]
 fn incoming_selection_does_not_exempt_box_state_from_write_protection() {
     let scene = Scene::new();

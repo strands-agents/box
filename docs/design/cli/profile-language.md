@@ -86,7 +86,7 @@ pins their identities when it prepares each process.
 from omission. After evaluating `when`, the resolver rejects a present selection on macOS,
 including an empty list. Compilation carries the selection to the same process in `box.toml`
 and adds no experimental feature switch or policy rule. The CLI accepts native read, write, and execute access only for an `exec` entry that exactly
-matches the same process's selected directory. A covering ancestor `exec` entry is refused with
+matches the same process's selected directory, or the agent's [runnable storage](#runnable-storage). A covering ancestor `exec` entry is refused with
 an instruction to name the selected directory and other executable directories separately.
 The exception applies only to generic executable-directory checks. Configured commands,
 command files, search-path directories, secret sources, and protected state keep their existing
@@ -545,7 +545,7 @@ extend = ["@box/base"]
 | Tables | Merge key by key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces the whole inherited table when that table has `program`. The inherited grammar and tool-pack source are removed with it. |
 | Operator commands | A command without `program` in an operator pack (a name without `@box/`) replaces a shipped program-form tool in either order. Each shipped table and grammar for that tool is omitted, including separate additions to it. Other tool tables and other pack settings keep the normal merge rules. |
-| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
+| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, `[storage] directories`, `[storage] runnable`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
 | Strings, numbers, booleans | The later file wins. |
 | Inputs | See [One input in two packs](#one-input-in-two-packs). |
 | Copies | Two `[[storage.files]]` rows without a `when`, with one `target` or with one target inside the other, stop the load, and the error names both files. Two rows that both apply, where one has a `when`, stop the run, and the error names both targets and the input that turns the row off. So a profile cannot replace or remove a pack's copy while it applies. A pack that lets an operator turn a copy off gives it a `when` on a `bool` input, and a profile that turns it off can copy to that target itself. |
@@ -681,6 +681,18 @@ at the top of a profile stops the load, and so does `program` in `[pack]`, which
 header keys.
 
 `box profile create` adds each tool pack that `box` ships, unless `--tools` names some.
+
+### Runnable storage
+
+`[storage] runnable` names some of the agent's `[storage] directories`. `lang::storage_runnable` turns
+each name into its folder, and `compile` adds the folder to the agent's `exec` list, beside its read
+and write grants. Box Core then lets the agent run and map files there, and warns about the pair.
+`refuse_reach` refuses every other `exec` folder that holds a write grant, and every program that lies
+under one. It passes a runnable folder for the agent alone, and only when no tool and no MCP server
+has a write grant that is the folder or lies in it, and no incoming mount selection of the agent lies in it. A grant that holds the folder is refused before, as
+one over the box home. Lists from several packs join. The key belongs in an agent pack: a profile, a
+support pack, and a tool pack that hold it stop the load
+([decision](decisions.md#an-agent-runs-what-it-writes-only-where-its-pack-says)).
 
 ### Tool storage
 
@@ -1675,7 +1687,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The one host program `box` runs for a pack is the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
 | A box plants a tool for a later run | A tool's program or helper in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written or real, is skipped. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
 | A script runs an interpreter with no grants | A `#!` line must name a tool table of the run, or the script is skipped. |
-| A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |
+| A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`), except the agent's own [runnable storage](#runnable-storage), which no other process may write (`Error::WriteUnderRunnable`). |
 | A path escapes its root | The rules under [Values](#values). |
 | A storage path escapes storage | Each storage directory name is one plain path component, and a copy's `target` starts with a declared storage directory, then plain names. |
 | A copy carries a credential into the box | Each pack names only the files its agent needs, and `box` copies only what a row names and does not judge what a file holds ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). The one exception is a `reads` or `deny` path of a declared secret source. A copy row or a tool's link row whose source meets one, as written or real, stops the load. A link that a copy follows to one is left out ([What stays on the host](plugins.md#what-stays-on-the-host)). |

@@ -701,7 +701,9 @@ program search. It also refuses a workspace that holds the run directory or lies
   `command`, an existing argument file (absolute for an authored process; also relative or in a
   flag value for an extended detected MCP server), an `exec` entry, or a directory on a process's
   `env.PATH`, or on the operator's `PATH` for a process with no `env.PATH` and for each stdio MCP
-  server. An unextended detected server's arguments are exempt. The message names the table.
+  server. An unextended detected server's arguments are exempt. The message names the table. The
+  agent's own [runnable storage](profile-language.md#runnable-storage) passes as an `exec` entry.
+- A tool or an MCP server writes a folder of the agent's runnable storage.
 
 **Program inputs.** A `program` value lies in the workspace, the run's storage, or `~/.strands/box`.
 `box` compares the path as written and its real path with each root as given and its real path.

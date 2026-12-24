@@ -269,6 +269,14 @@ can write.
 box: error: the `exec` folder /Users/you holds the write grant /Users/you/src/my-app, so the workload can run a file it writes
 ```
 
+One kind of folder is allowed on purpose: a storage folder that the agent's pack names in
+[`[storage] runnable`](packs-reference.md#let-the-agent-run-what-it-writes). Only the agent may write
+it, so a tool or an MCP server with a write grant there stops the run:
+
+```text
+box: error: the agent runs code from its storage folder /Users/you/.strands/box/storage/agent/default/agent/cache, and `[tool.builder]` holds the write grant /Users/you/.strands/box/storage/agent/default/agent/cache, so it could change what the agent runs; remove that write entry
+```
+
 The same check covers a setting in `[options]` that names a program, for a pack of your own that
 has one. Then the message names the setting and ends `box runs no program from there`, and `box`
 stops before it runs the program at all. Set it to a program outside your project and outside every
