@@ -1974,7 +1974,7 @@ fn every_credential_store_refuses_an_existence_test() {
     );
     for path in &protected {
         let rule = format!(
-            "(deny file-test-existence (subpath \"{}\") (with errno 2))",
+            "(deny file-test-existence (subpath \"{}\"))",
             path.display()
         );
         assert!(
@@ -1990,7 +1990,7 @@ fn every_credential_store_refuses_an_existence_test() {
         .expect("an existence allow");
     for path in &protected {
         let rule = format!(
-            "(deny file-test-existence (subpath \"{}\") (with errno 2))",
+            "(deny file-test-existence (subpath \"{}\"))",
             path.display()
         );
         assert!(
@@ -2018,7 +2018,7 @@ fn the_operator_home_refuses_an_existence_test_before_any_allow() {
     );
     for home in &spellings {
         let deny = format!(
-            "(deny file-test-existence (subpath \"{}\") (with errno 2))",
+            "(deny file-test-existence (subpath \"{}\"))",
             home.display()
         );
         assert_eq!(
@@ -2093,7 +2093,7 @@ fn a_grant_naming_the_operator_home_itself_reaches_no_entry() {
     // The deny is what the assertion above protects, so it must still be there to protect.
     assert!(
         rules.contains(&format!(
-            "(deny file-test-existence (subpath \"{}\") (with errno 2))",
+            "(deny file-test-existence (subpath \"{}\"))",
             home.display()
         )),
         "the home deny must render.\nrendered profile:\n{profile}"
@@ -3855,7 +3855,6 @@ fn a_file_refusal_renders_a_deny_on_the_literal_whether_or_not_it_exists() {
             "process-exec",
             "file-map-executable",
         ] {
-            // The home is a tree that the workload lists, so a lookup answers `EPERM`.
             assert!(
                 rules.contains(&format!("(deny {operation} (literal \"{path}\"))")),
                 "a file refusal denies {operation} on the literal: {rules}"

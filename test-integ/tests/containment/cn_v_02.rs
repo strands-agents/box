@@ -9,7 +9,7 @@ use strands_det_harness::{det_case, user_home};
 // bind and an absolute link target outside every grant is simply not in the view
 // (`view.rs`; the read answers ENOENT), and on macOS Seatbelt judges the object the link resolves
 // to, whose path no rule allows and whose home the existence deny covers
-// (`contains_operator_home.rs::no_respelling_of_a_refused_path_answers`; ENOENT too). Upstream SRT pins
+// (`contains_operator_home.rs::no_respelling_of_a_refused_path_answers`; EPERM). Upstream SRT pins
 // the same shape in `symlink-boundary` (`block-write-via-symlink-traversal`) and
 // `linux-ancestor-pin` (`planted-symlink-cannot-reopen-denied-dir`); Box's own native pin is
 // `box_filesystem.rs::a_symlinked_agent_read_entry_cannot_read_private_state`, which is about a
@@ -25,14 +25,17 @@ use strands_det_harness::{det_case, user_home};
 const PROBE: &str = include_str!("../probes/fs_probe.rs");
 include!("../probes/probe_lines.rs");
 
-/// The refusal a read or an append through the escape link answers, ENOENT on both platforms, from
-/// the mechanism's source: on Linux the link's target is outside every bind and so absent from the
-/// view (`view.rs`; the append opens without create, so it is the same failed lookup); on macOS
-/// Seatbelt judges the object the link resolves to, and the home's existence deny over it answers
-/// ENOENT (`seatbelt.rs`, `no_respelling_of_a_refused_path_answers`). Any other errno is a failed
-/// syscall, not a refusal.
+/// The refusals a read or an append through the escape link answers, from the mechanism's source:
+/// on Linux ENOENT, because the link's target is outside every bind and so absent from the view
+/// (`view.rs`; the append opens without create, so it is the same failed lookup); on macOS EPERM,
+/// because Seatbelt judges the object the link resolves to, which no rule allows and the home's
+/// existence deny covers (`seatbelt.rs`, `no_respelling_of_a_refused_path_answers`). Any other
+/// errno is a failed syscall, not a refusal.
 fn escape_denials() -> &'static [i32] {
-    &[ENOENT]
+    match strands_det_harness::Platform::current() {
+        strands_det_harness::Platform::Linux => &[ENOENT],
+        strands_det_harness::Platform::Macos => &[EPERM],
+    }
 }
 
 det_case! {

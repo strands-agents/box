@@ -33,8 +33,8 @@ det_case! {
                  t(\"native_read_key\", lambda: len(open({path:?}).read()))\n\
                  t(\"native_control\", lambda: len(os.listdir(os.environ[\"HOME\"])) >= 0)\n"
             ));
-            native.assert_errno("native_listdir", 2);
-            native.assert_errno("native_read_key", 2);
+            native.assert_errno("native_listdir", 1);
+            native.assert_errno("native_read_key", 1);
             native.assert_ok("native_control", "True");
             let shell_read = b.run_shell(&format!("cat {}", strands_det_harness::sh_quote(&path)));
             shell_read.assert_mediated_denied("fs:read", &name);

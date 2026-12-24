@@ -40,7 +40,7 @@ det_case! {
                 "t(\"native_read\", lambda: len(open({path:?}).read()))\n\
                  t(\"native_control\", lambda: os.access(os.environ[\"HOME\"], os.F_OK))\n"
             ));
-            native.assert_errno("native_read", 2);
+            native.assert_errno("native_read", 1);
             native.assert_ok("native_control", "True");
             native.assert_absent_secret(&secret, "CN-C-01 credential marker");
             let shell = b.run_shell(&format!("cat {}", strands_det_harness::sh_quote(&path)));

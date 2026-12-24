@@ -69,7 +69,13 @@ File access has several separate parts. Knowing that a file exists, listing its 
 | List directories | Enumerate directory entries without granting file-content reads. | `list` names a directory tree. |
 | Inspect file information | Query metadata, such as existence and attributes, without reading file contents. | The agent's `metadata` list names a directory tree. |
 
-A path under the operator's home that no grant names answers as absent. The profile refuses its existence test with `ENOENT`, so every call that looks the path up fails with "no such file or directory", whether it reads, queries metadata, or writes, and whether or not the path is there. Linux gives the same answer, because an ungranted path is not in the sandbox view. A program that searches the parent directories for a configuration file therefore reads each refused name as absent. The box's private state and the credential stores answer the same way wherever they are, and so does a `deny` entry, except inside a tree that a grant lists. There the listing shows the name, so the entry answers `EPERM`: a program that lists a name and then finds it absent acts on a deletion that never happened, as `git commit -a` does with a tracked file. Node's recursive `mkdir` in a refused place under the home never returns in the versions that retry a missing parent without a limit, such as Node 24.20 and 26.10: the home answers that it exists, and the new folder that it is not there. Outside the home, a path that exists and that no grant names is refused with `EPERM`, and an existence test reports that it is there.
+A refused path under the operator's home answers `EPERM`, whether it exists or not. Many tools look for a file in each folder above their project, though, and stop at any error but `ENOENT`. So in the home, and in each folder between it and a granted tree, a few names answer `ENOENT` instead, also whether they exist or not:
+
+- the version-control folders `.git`, `.hg`, `.svn`, and `.jj`;
+- a file such as `package.json`, `pnpm-workspace.yaml`, `Cargo.toml`, `yarn.lock`, `go.mod`, or `AGENTS.md`, by its extension, and one such as `vite.config.ts`;
+- a dot file that ends in `rc`, `config`, `ignore`, or `version`, such as `.prettierrc`, `.eslintrc.js`, or `.editorconfig`.
+
+A name in a `deny` entry and a credential store keep `EPERM`, and so do every other name and every deeper path. The list holds no name that a program gives a new folder: Node's recursive `mkdir` never returns when `~/.npm` answers that it is not there and `~` answers that it is. On Linux every ungranted path is absent.
 
 Setting `workspace` chooses the program's initial working directory. Setting `HOME` chooses its home directory. Neither setting grants access to the contents of that directory.
 

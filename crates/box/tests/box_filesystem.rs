@@ -516,16 +516,15 @@ fn the_boxs_own_private_tree_is_unwritable_from_inside() {
             path.display()
         );
     }
-    // The refused tree answers as absent, so each attempt fails the lookup.
     #[cfg(target_os = "macos")]
     assert_eq!(
         raw_stderr(&output)
             .lines()
             .filter(|line| line.contains(&private.display().to_string())
-                && line.ends_with("No such file or directory"))
+                && line.ends_with("Operation not permitted"))
             .count(),
         2 * existing.len() + planted.len(),
-        "the kernel answers each attempt as absent: {output:?}"
+        "the kernel refuses each attempt: {output:?}"
     );
 }
 

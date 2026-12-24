@@ -469,8 +469,8 @@ command fails with a message that starts with `strands-shell:`, says `policy den
 operation`, and names the path. A blocked web request fails, or gets a 403 from the box itself. To
 check the saved decisions, run `box runs history <box-id> --deny` with the run's box ID and look
 for the path or host. An error such as `operation not permitted`, or on macOS `No such file or
-directory` for a path that exists, from the agent's own file tools, or from a program its shell
-starts, is a sandbox refusal, so the history has no row for it
+directory` for a path under your home that exists, is a sandbox refusal when it comes from the
+agent's own file tools or from a program its shell starts, so the history has no row for it
 ([The box](how-box-works.md#the-box)). For a program such as `git` or `cargo`, give its toolchain
 the folder ([Change a toolchain's settings](profiles.md#change-a-toolchains-settings)).
 

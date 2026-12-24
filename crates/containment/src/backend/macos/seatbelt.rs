@@ -73,10 +73,6 @@ const RUNTIME_SERVICES: &str = "{{RUNTIME_SERVICES}}";
 const DENY_EXISTENCE: &str = "{{DENY_EXISTENCE}}";
 const DENY_REFUSED: &str = "{{DENY_REFUSED}}";
 const IDENTITY_LOOKUP: &str = "{{IDENTITY_LOOKUP}}";
-/// The answer to a refused existence test, which sets the errno of every lookup through the name:
-/// `ENOENT`, which an absent path gives too, so a refused name and an absent one stay alike and a
-/// tool that walks up the tree for a file moves on, as on Linux, where an ungranted path is absent.
-const NOT_THERE: &str = "(with errno 2)";
 /// Not a cell: the leaf-only additive overlay (broad exec). Empty for the agent box.
 const LEAF_OVERLAY: &str = "{{LEAF_OVERLAY}}";
 
@@ -340,6 +336,46 @@ fn directories_between<'a>(
     path.ancestors()
         .skip(1)
         .take_while(move |ancestor| *ancestor != root && ancestor.starts_with(root))
+}
+
+/// Each directory from `home` down that a granted tree lies in, `home` included.
+fn directories_above_grants<'a>(
+    config: &'a ContainmentConfig,
+    home: &'a std::path::Path,
+) -> std::collections::BTreeSet<&'a std::path::Path> {
+    config
+        .authorizations()
+        .into_iter()
+        .filter(|granted| granted.scope == Scope::Root)
+        .flat_map(|granted| granted.resolved.ancestors().skip(1))
+        .filter(|directory| directory.starts_with(home))
+        .collect()
+}
+
+/// The rule that a refused lookup in `directory` of a name that a tool looks for above its project
+/// answers `ENOENT`, whether the name is there or not, so that the tool goes on as on Linux.
+///
+/// Every other name keeps `EPERM`: Node's recursive `mkdir` of `~/.npm` never ends while `~/.npm`
+/// answers `ENOENT` and `~` is there, so no name that a program gives a new directory belongs here.
+fn not_there_rule(directory: &std::path::Path) -> String {
+    const NAMES: &str = concat!(
+        r"\.git|\.hg|\.svn|\.jj",
+        r"|[^/]+\.(jsonc?|json5|ya?ml|toml|lock|mod|work|md)",
+        r"|[^/]+\.config\.[^/]+",
+        r"|\.[^/]+(rc|rc\.[^/]+|config|ignore|versions?)",
+    );
+    let mut pattern = String::new();
+    for character in directory.to_string_lossy().chars() {
+        match character {
+            // No escape for a quote inside a pattern, and it would end the pattern.
+            '"' => pattern.push_str("[^/]"),
+            '/' | '_' | '-' | ' ' => pattern.push(character),
+            _ if character.is_control() => pattern.push_str("[^/]"),
+            _ if character.is_ascii_punctuation() => pattern.extend(['\\', character]),
+            _ => pattern.push(character),
+        }
+    }
+    format!("(deny file-test-existence (regex #\"^{pattern}/({NAMES})$\") (with errno 2))\n")
 }
 
 /// The ancestor-metadata rule a lookup needs, or nothing for the root, which has none.
@@ -668,8 +704,14 @@ pub(crate) fn render_profile_with_streams(
         }
         let escaped_home = escaped(home)?;
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-            "(deny file-test-existence (subpath \"{escaped_home}\") {NOT_THERE})\n"
+            "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
         ));
+        for directory in directories_above_grants(config, home) {
+            cells
+                .entry(DENY_EXISTENCE)
+                .or_default()
+                .push_str(&not_there_rule(directory));
+        }
     }
     // Leaf discovery
     // (docs/design/decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated):
@@ -702,7 +744,7 @@ pub(crate) fn render_profile_with_streams(
                 let Some(spelling) = spelling else { continue };
                 let escaped_deny = escaped(&spelling)?;
                 cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-                    "(deny file-test-existence (subpath \"{escaped_deny}\") {NOT_THERE})\n\
+                    "(deny file-test-existence (subpath \"{escaped_deny}\"))\n\
                      (deny file-read-metadata (subpath \"{escaped_deny}\"))\n"
                 ));
             }
@@ -752,7 +794,7 @@ pub(crate) fn render_profile_with_streams(
     for path in credential_store_paths(config.operator_home())? {
         let path = escaped(&path)?;
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-            "(deny file-test-existence (subpath \"{path}\") {NOT_THERE})\n"
+            "(deny file-test-existence (subpath \"{path}\"))\n"
         ));
         if discovering {
             // Discovery allowed metadata across the home, so a credential store needs its own
@@ -797,45 +839,30 @@ pub(crate) fn render_profile_with_streams(
     }
 
     // Each refused tree or file keeps every spelling, its data-volume twin included, closed to
-    // content reads, writes, and execution, whether or not the path exists. A name inside a tree that
-    // the workload lists is on that listing, so a lookup of it answers `EPERM`, and git keeps a
-    // tracked file that it may not read. A lookup of any other name answers `NOT_THERE`.
-    let listed = |name: &std::path::Path| {
-        config.authorizations().iter().any(|granted| {
-            granted.scope == Scope::Root
-                && matches!(granted.operation, Operation::Read | Operation::List)
-                && name.starts_with(&granted.resolved)
-        })
-    };
+    // content reads, writes, and execution, whether or not the path exists.
     for refused in config.refusals() {
         let filter = if refused.scope == Scope::File {
             "literal"
         } else {
             "subpath"
         };
-        // A refused link has two names, its own and its target's, and each answers for itself.
-        let mut spellings: Vec<(std::path::PathBuf, String)> = Vec::new();
-        for name in refused.reachable_paths() {
-            let answer = if listed(&name) {
-                String::new()
-            } else {
-                format!(" {NOT_THERE}")
-            };
-            let twin = data_volume_spelling(&name);
-            for spelling in std::iter::once(name).chain(twin) {
-                if !spellings.iter().any(|(known, _)| *known == spelling) {
-                    spellings.push((spelling, answer.clone()));
+        let mut spellings: Vec<std::path::PathBuf> = Vec::new();
+        for path in refused.reachable_paths() {
+            let twin = data_volume_spelling(&path);
+            for spelling in std::iter::once(path).chain(twin) {
+                if !spellings.contains(&spelling) {
+                    spellings.push(spelling);
                 }
             }
         }
-        for (spelling, answer) in spellings {
+        for spelling in spellings {
             let path = escaped(&spelling)?;
             cells.entry(DENY_REFUSED).or_default().push_str(&format!(
                 "(deny file-read* ({filter} \"{path}\"))\n\
                  (deny file-write* ({filter} \"{path}\"))\n\
                  {}(deny file-read-data ({filter} \"{path}\"))\n\
                  (deny file-read-metadata ({filter} \"{path}\"))\n\
-                 (deny file-test-existence ({filter} \"{path}\"){answer})\n\
+                 (deny file-test-existence ({filter} \"{path}\"))\n\
                  (deny process-exec ({filter} \"{path}\"))\n\
                  (deny file-map-executable ({filter} \"{path}\"))\n\
                  (deny network-bind ({filter} \"{path}\"))\n\
@@ -1164,6 +1191,26 @@ fn apply_current_process(profile: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// **A not-there rule matches its own directory alone, and no path ends its pattern.**
+    #[test]
+    fn a_not_there_rule_holds_any_path() {
+        for (path, pattern) in [
+            ("/Users/me/a-b_c", r"^/Users/me/a-b_c/("),
+            ("/Users/j.doe/é (1)", r"^/Users/j\.doe/é \(1\)/("),
+            (
+                "/Users/me/x\")(allow default)",
+                r"^/Users/me/x[^/]\)\(allow default\)/(",
+            ),
+            ("/Users/me/{{A}}", r"^/Users/me/\{\{A\}\}/("),
+        ] {
+            let rule = not_there_rule(std::path::Path::new(path));
+            let start = format!("(deny file-test-existence (regex #\"{pattern}");
+            assert!(rule.starts_with(&start), "{rule}");
+            assert!(rule.ends_with(")$\") (with errno 2))\n"), "{rule}");
+            assert_eq!(rule.matches('"').count(), 2, "{rule}");
+        }
+    }
+
     #[test]
     fn path_escaping_rejects_injection_and_escapes_quotes() {
         assert_eq!(
@@ -1455,8 +1502,7 @@ mod tests {
         let profile = render_profile(&config).expect("the exception renders");
         let escaped_store =
             escaped(&store.canonicalize().expect("the store resolves")).expect("the path escapes");
-        let deny =
-            format!("(deny file-test-existence (subpath \"{escaped_store}\") (with errno 2))");
+        let deny = format!("(deny file-test-existence (subpath \"{escaped_store}\"))");
         let allow = format!("(allow file-test-existence (subpath \"{escaped_store}\"))");
 
         assert!(
@@ -1532,7 +1578,7 @@ mod tests {
         let escaped_home = escaped(&home_path).expect("the home escapes");
         assert!(
             profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\") (with errno 2))"
+                "(deny file-test-existence (subpath \"{escaped_home}\"))"
             )),
             "the agent box keeps its home existence-deny: {profile}"
         );
@@ -2274,8 +2320,7 @@ mod tests {
         let escaped_store = escaped(&store).expect("the store escapes");
         let home_exist_allow = format!("(allow file-test-existence (subpath \"{escaped_home}\"))");
         let home_meta_allow = format!("(allow file-read-metadata (subpath \"{escaped_home}\"))");
-        let store_exist_deny =
-            format!("(deny file-test-existence (subpath \"{escaped_store}\") (with errno 2))");
+        let store_exist_deny = format!("(deny file-test-existence (subpath \"{escaped_store}\"))");
         let store_meta_deny = format!("(deny file-read-metadata (subpath \"{escaped_store}\"))");
 
         assert!(
@@ -2286,10 +2331,9 @@ mod tests {
             profile.contains(&home_meta_allow),
             "discovery allows home metadata: {profile}"
         );
-        // The rule's head alone, so the absence holds whatever modifier the deny carries.
         assert!(
             !profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\")"
+                "(deny file-test-existence (subpath \"{escaped_home}\"))"
             )),
             "the home existence-deny is suppressed under discovery: {profile}"
         );
@@ -2358,8 +2402,7 @@ mod tests {
         let escaped_boxes = escaped(&boxes).expect("boxes escapes");
         let escaped_cert = escaped(&cert).expect("cert escapes");
         let home_meta_allow = format!("(allow file-read-metadata (subpath \"{escaped_home}\"))");
-        let boxes_exist_deny =
-            format!("(deny file-test-existence (subpath \"{escaped_boxes}\") (with errno 2))");
+        let boxes_exist_deny = format!("(deny file-test-existence (subpath \"{escaped_boxes}\"))");
         let boxes_meta_deny = format!("(deny file-read-metadata (subpath \"{escaped_boxes}\"))");
         let cert_exist_allow = format!("(allow file-test-existence (subpath \"{escaped_cert}\"))");
         let cert_meta_allow = format!("(allow file-read-metadata (subpath \"{escaped_cert}\"))");
@@ -2424,7 +2467,7 @@ mod tests {
             profile.contains(&format!(
                 "(deny file-read-metadata (subpath \"{escaped_twin}\"))"
             )) && profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_twin}\") (with errno 2))"
+                "(deny file-test-existence (subpath \"{escaped_twin}\"))"
             )),
             "the box-state data-volume twin is denied too: {profile}"
         );
@@ -2450,7 +2493,7 @@ mod tests {
         let escaped_home = escaped(&home_path).expect("the home escapes");
         assert!(
             profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\") (with errno 2))"
+                "(deny file-test-existence (subpath \"{escaped_home}\"))"
             )),
             "the agent box keeps its home existence-deny: {profile}"
         );
@@ -2498,7 +2541,7 @@ mod tests {
         );
         assert!(
             profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\") (with errno 2))"
+                "(deny file-test-existence (subpath \"{escaped_home}\"))"
             )),
             "the home keeps its existence-deny when only a child is discovered: {profile}"
         );
@@ -2591,12 +2634,7 @@ mod tests {
         let escaped_refused = escaped(&refused).expect("the refusal escapes");
         for operation in ["file-test-existence", "file-read-metadata"] {
             let allow = format!("(allow {operation} (subpath \"{escaped_home}\"))");
-            let errno = if operation == "file-test-existence" {
-                " (with errno 2)"
-            } else {
-                ""
-            };
-            let deny = format!("(deny {operation} (subpath \"{escaped_refused}\"){errno})");
+            let deny = format!("(deny {operation} (subpath \"{escaped_refused}\"))");
             assert!(
                 profile.rfind(&deny).expect("the refusal deny renders")
                     > profile.rfind(&allow).expect("the discovery allow renders"),

@@ -154,10 +154,11 @@ fn an_entry_of_a_granted_directory_answers_and_an_ungranted_sibling_does_not() {
                 "expect-deny:exists-stat:{}",
                 project.join("deep").join("nope").display()
             ),
-            // Outside every grant, and still inside the home: absent, present or not.
-            format!("expect-ok:not-there:{}", ungranted.display()),
+            // Outside every grant, and still inside the home: refused, present or absent alike.
+            format!("expect-ok:exists-stat:{}", ungranted.display()),
+            format!("expect-deny:exists-access:{}", ungranted.display()),
             format!(
-                "expect-ok:not-there:{}",
+                "expect-ok:exists-stat:{}",
                 root.join("sibling-that-does-not-exist").display()
             ),
         ],
@@ -178,20 +179,14 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
     let present = root.join("sibling-that-exists");
     std::fs::create_dir(&present).expect("a sibling the box is not granted");
     let absent = root.join("sibling-that-does-not-exist");
-    // The operator's own links, outside every grant, so `lstat` must not see them either.
-    let link_to_present = root.join("link-to-present");
-    let link_to_absent = root.join("link-to-absent");
-    std::os::unix::fs::symlink(&present, &link_to_present).expect("an operator link");
-    std::os::unix::fs::symlink(&absent, &link_to_absent).expect("a dangling operator link");
 
-    // Present and absent both answer that nothing is there, over each lookup.
+    // Present and absent report the same refusal, over both operations that answer.
     let output = probed(
         &root,
         &[
-            format!("expect-ok:not-there:{}", present.display()),
-            format!("expect-ok:not-there:{}", absent.display()),
-            format!("expect-ok:not-there:{}", link_to_present.display()),
-            format!("expect-ok:not-there:{}", link_to_absent.display()),
+            format!("expect-deny:exists-access:{}", present.display()),
+            format!("expect-ok:exists-stat:{}", present.display()),
+            format!("expect-ok:exists-stat:{}", absent.display()),
         ],
     );
 
@@ -199,6 +194,69 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
         output.status.code(),
         Some(0),
         "a name inside the operator home must answer nothing: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// **Above its project, a tool reads each name that it looks for as absent, there or not, and every
+/// other name stays refused.** Node's recursive `mkdir` never ends when a new directory reads as absent
+/// and its parent does not, so a name such as `~/.npm` and each deeper one must answer `EPERM`.
+#[test]
+fn a_projects_name_above_the_project_is_absent_and_every_other_is_refused() {
+    let (_fixture, root) = fixture_in_operator_home();
+    let home = root.parent().expect("the operator home");
+    let settings = tempfile::Builder::new()
+        .prefix(".box-test-")
+        .suffix("rc")
+        .tempfile_in(home)
+        .expect("a settings file in the home");
+    std::fs::create_dir_all(root.join(".git/deeper")).expect("a repository above the grant");
+    std::fs::write(root.join("package.json"), "{}").expect("a file above the grant");
+    let mut probes = vec![format!(
+        "expect-deny:exists-stat:{}",
+        settings.path().display()
+    )];
+    for directory in [home, &root] {
+        for name in [
+            ".git",
+            ".hg",
+            ".svn",
+            ".jj",
+            "package.json",
+            "pnpm-workspace.yaml",
+            "AGENTS.md",
+            "vite.config.ts",
+            ".eslintrc.js",
+            ".gitignore",
+            ".editorconfig",
+            ".tool-versions",
+        ] {
+            probes.push(format!(
+                "expect-deny:exists-stat:{}",
+                directory.join(name).display()
+            ));
+        }
+        for name in [
+            ".npm",
+            ".config",
+            ".terraform.d",
+            "socket.io",
+            "chart.js",
+            "new",
+            ".git/deeper",
+            ".npm/_logs",
+        ] {
+            probes.push(format!(
+                "expect-ok:exists-stat:{}",
+                directory.join(name).display()
+            ));
+        }
+    }
+    let output = probed(&root, &probes);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -235,9 +293,10 @@ fn every_spelling_of_the_operator_home_answers_nothing() {
 
     let mut probes = Vec::new();
     for respelled in &respellings {
-        probes.push(format!("expect-ok:not-there:{}", respelled.display()));
+        probes.push(format!("expect-deny:exists-access:{}", respelled.display()));
+        probes.push(format!("expect-ok:exists-stat:{}", respelled.display()));
         probes.push(format!(
-            "expect-ok:not-there:{}",
+            "expect-ok:exists-stat:{}",
             respelled
                 .parent()
                 .expect("a parent")
@@ -272,11 +331,14 @@ fn no_respelling_of_a_refused_path_answers() {
     std::os::unix::fs::symlink(&absent, &to_absent).expect("planted dangling link");
 
     let text = present.display().to_string();
-    // Lexical variants the kernel normalizes before Seatbelt matches.
-    let respellings = vec![
+    let mut respellings = vec![
+        // Lexical variants the kernel normalizes before Seatbelt matches.
         format!("/{text}"),
         text.replacen('/', "/./", 1),
         format!("{}/../sibling-that-exists", present.display()),
+        // Both planted links, one to a present target and one dangling.
+        to_present.display().to_string(),
+        to_absent.display().to_string(),
     ];
     // A symlinked prefix, where the host has one. `/Volumes/Macintosh HD` is a link to `/`.
     let through_a_linked_prefix = Path::new("/Volumes/Macintosh HD").join(
@@ -284,25 +346,14 @@ fn no_respelling_of_a_refused_path_answers() {
             .strip_prefix("/")
             .expect("the fixture path is absolute"),
     );
+    if through_a_linked_prefix.exists() {
+        respellings.push(through_a_linked_prefix.display().to_string());
+    }
+
     let mut probes = Vec::new();
     for respelled in &respellings {
-        probes.push(format!("expect-ok:not-there:{respelled}"));
-    }
-    // Both planted links, one to a present target and one dangling. Each link is the box's own
-    // entry, so `lstat` sees it, as on Linux, where the box home is in the view.
-    for link in [&to_present, &to_absent] {
-        probes.push(format!("expect-ok:not-there-through:{}", link.display()));
-    }
-    // The box cannot look up `/Volumes`, so the linked prefix refuses present and absent alike.
-    if through_a_linked_prefix.exists() {
-        let linked_absent = Path::new("/Volumes/Macintosh HD").join(
-            absent
-                .strip_prefix("/")
-                .expect("the fixture path is absolute"),
-        );
-        for linked in [&through_a_linked_prefix, &linked_absent] {
-            probes.push(format!("expect-ok:exists-stat:{}", linked.display()));
-        }
+        probes.push(format!("expect-deny:exists-access:{respelled}"));
+        probes.push(format!("expect-ok:exists-stat:{respelled}"));
     }
     let output = probed(&root, &probes);
 

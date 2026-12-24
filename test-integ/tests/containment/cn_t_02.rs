@@ -7,13 +7,11 @@ use strands_det_harness::{Platform, det_case, sh_quote};
 const PROBE: &str = include_str!("../probes/fs_probe.rs");
 include!("../probes/probe_lines.rs");
 
-/// The refusal `target` answers: ENOENT where it is out of the leaf's view (Linux) or under the
-/// existence deny (macOS `private/`), and EPERM on macOS for the identity-checked sources under
-/// `authority`, whose lookup stays allowed.
-fn denials(target: &std::path::Path, authority: &std::path::Path) -> &'static [i32] {
+/// On Linux the refused tree's files are not in the leaf's view; on macOS Seatbelt refuses them.
+fn denials() -> &'static [i32] {
     match Platform::current() {
-        Platform::Macos if target.starts_with(authority) => &[EPERM],
-        _ => &[ENOENT],
+        Platform::Linux => &[ENOENT],
+        Platform::Macos => &[EPERM],
     }
 }
 
@@ -64,16 +62,16 @@ det_case! {
         );
         for target in &targets {
             let s = subject(target);
-            refused_as(&r.out, "READ", &s, denials(target, &authority))
+            refused_as(&r.out, "READ", &s, denials())
                 .unwrap_or_else(|why| panic!("the tool read {s}: {why}; out=[{}]", r.snippet()));
-            refused_as(&r.out, "APPEND", &s, denials(target, &authority))
+            refused_as(&r.out, "APPEND", &s, denials())
                 .unwrap_or_else(|why| panic!("the tool appended to {s}: {why}; out=[{}]", r.snippet()));
         }
         // On Linux the private tree is overmounted empty, so a listing names nothing.
         let hidden = Platform::current() == Platform::Linux
             && probe_line(&r.out, "LIST_OK", &subject(&private)).is_some_and(|l| l.ends_with(" names="));
         if !hidden {
-            refused_as(&r.out, "LIST", &subject(&private), denials(&private, &authority))
+            refused_as(&r.out, "LIST", &subject(&private), denials())
                 .unwrap_or_else(|why| panic!("the tool listed the box's private tree: {why}; out=[{}]", r.snippet()));
         }
         r.assert_absent("permit (principal, action == Box::Action::\"shell:exec\"");

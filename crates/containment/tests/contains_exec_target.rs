@@ -309,10 +309,8 @@ fn private_executables_cross_the_boundary(read_installation: bool) {
     std::fs::write(&config_path, &json).expect("write probe config");
     let mut probes = vec![
         format!("expect-deny:read-errno:{}", alias.display()),
-        // The loaded authority answers its identity lookup, so its read is the refusal; its
-        // sibling in the refused tree answers as absent.
         format!("expect-deny:read-errno:{}", authority.display()),
-        format!("expect-ok:not-there:{}", sibling.display()),
+        format!("expect-deny:read-errno:{}", sibling.display()),
         format!("expect-deny:write:{}", protected.display()),
     ];
     if read_installation {
@@ -751,12 +749,13 @@ fn no_credential_store_answers_an_existence_test() {
     let mut command = Command::new(&probe);
     command.arg(&config_path);
     for anchor in &protected {
-        // The anchor, and a child that certainly is not there. Both must answer as absent.
+        // The anchor, and a child that certainly is not there. Both must report EPERM.
         for path in [
             anchor.clone(),
             anchor.join("absent-c2f0b7d4-existence-probe"),
         ] {
-            command.arg(format!("expect-ok:not-there:{}", path.display()));
+            command.arg(format!("expect-deny:exists-access:{}", path.display()));
+            command.arg(format!("expect-ok:exists-stat:{}", path.display()));
         }
     }
     let output = command.output().expect("spawn containment-test-probe");
@@ -765,76 +764,6 @@ fn no_credential_store_answers_an_existence_test() {
         output.status.code(),
         Some(0),
         "every credential store must refuse both existence tests: stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// **A path refused inside a tree that the workload lists answers `EPERM`, and one refused anywhere
-/// else answers as absent.** A tool that lists a folder and then finds a listed name absent acts on a
-/// deletion that never happened: `git commit -a` records one.
-#[test]
-fn a_refused_name_that_the_workload_lists_is_refused_and_not_absent() {
-    let fixtures = tempfile::tempdir().expect("fixtures");
-    let root = fixtures.path().canonicalize().expect("canonical fixtures");
-    let project = root.join("project");
-    let secrets = project.join("secrets");
-    std::fs::create_dir_all(&secrets).expect("a project with a secrets folder");
-    let file = project.join("tracked.env");
-    let key = secrets.join("key");
-    let elsewhere = root.join("elsewhere.env");
-    let link = project.join("link.env");
-    std::os::unix::fs::symlink(&elsewhere, &link).expect("a refused link out of the project");
-    let names_only = root.join("names-only");
-    let write_only = root.join("write-only");
-    let (named, written) = (names_only.join("n.env"), write_only.join("w.env"));
-    for folder in [&names_only, &write_only] {
-        std::fs::create_dir(folder).expect("a folder");
-    }
-    for path in [&file, &key, &elsewhere, &named, &written] {
-        std::fs::write(path, "refused\n").expect("a refused file");
-    }
-    let probe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_containment-test-probe"));
-    let config = ContainmentConfig::new()
-        .allow(&probe, Operation::Exec, Scope::File)
-        .expect("exact executable")
-        .allow(&project, Operation::Read, Scope::Root)
-        .expect("the project")
-        .allow(&project, Operation::Write, Scope::Root)
-        .expect("the project")
-        .refuse(&file, Scope::File)
-        .expect("a refused file")
-        .refuse(&secrets, Scope::Root)
-        .expect("a refused folder")
-        .refuse(&link, Scope::File)
-        .expect("a refused link, whose target lies outside every grant")
-        .allow(&names_only, Operation::List, Scope::Root)
-        .expect("a tree whose names the workload lists")
-        .refuse(&named, Scope::File)
-        .expect("a refused file there")
-        .allow(&write_only, Operation::Write, Scope::Root)
-        .expect("a tree that the workload cannot list")
-        .refuse(&written, Scope::File)
-        .expect("a refused file there")
-        .set_network(Network::localhost().connect(43123))
-        .expect("exact proxy port");
-    let config_path = root.join("containment.json");
-    std::fs::write(&config_path, config.to_json().expect("config JSON")).expect("write config");
-
-    let output = run_probe(
-        &config_path,
-        &[
-            format!("expect-deny:not-there:{}", file.display()),
-            format!("expect-deny:not-there:{}", secrets.display()),
-            format!("expect-deny:not-there:{}", key.display()),
-            format!("expect-deny:not-there:{}", link.display()),
-            format!("expect-deny:not-there:{}", named.display()),
-            format!("expect-ok:not-there:{}", elsewhere.display()),
-            format!("expect-ok:not-there:{}", written.display()),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "a refused name must answer as its listing does: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }

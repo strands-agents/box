@@ -301,7 +301,7 @@ The alias prints these on the agent's stderr when the box refuses a call.
 
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
-| `H0301` | error | No ordinary program by that name is on the agent's `PATH`. | The alias exits with status `127`. On Linux and macOS, a missing grant can hide a program. See [MCP errors and exit codes](mcp.md#errors-and-exit-codes) and [`PATH`](shell.md#path). |
+| `H0301` | error | No ordinary program by that name is on the agent's `PATH`. | The alias exits with status `127`. On Linux, a missing grant can hide a program. See [MCP errors and exit codes](mcp.md#errors-and-exit-codes) and [`PATH`](shell.md#path). |
 | `H0302` | error | The ordinary program could not be run. | The alias exits with status `126`. A script needs a `#!` line and a visible interpreter. See [MCP errors and exit codes](mcp.md#errors-and-exit-codes). |
 
 <a id="h04"></a>

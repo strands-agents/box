@@ -35,7 +35,7 @@ grants. So a file rule in your policy decides the shell's own commands, and not 
 programs or the agent's file tools open
 ([Where file rules apply](file-rules.md)).
 A sandbox refusal fails with an error such as `operation not permitted`, or on macOS
-`No such file or directory` for a refused path that exists.
+`No such file or directory` for some refused paths under your home, whether they exist or not.
 It isn't a policy decision, so the activity banner and the run history don't show it.
 
 The policy check runs outside the model, so nothing the agent reads or decides can change the
