@@ -2434,9 +2434,11 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
     fn a_read_larger_than_one_allocation_raises_memory_error() {
         let (root, reach) = fixture();
         let sparse = std::fs::File::create(home(&root).join("big.bin")).expect("a file");
+        // Far enough past the limit that the size in the message is the file's, not the read's.
+        let size = 4 * super::super::SCRIPT_MAX_ALLOCATION as u64;
         sparse
-            .set_len(super::super::SCRIPT_MAX_ALLOCATION as u64 + 1)
-            .expect("a sparse file one byte past the limit");
+            .set_len(size)
+            .expect("a sparse file four times the limit");
         let policy = permissive();
 
         for call in [
@@ -2448,6 +2450,11 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             match result {
                 ExtFunctionResult::Error(exception) => {
                     assert_eq!(exception.exc_type(), ExcType::MemoryError);
+                    let message = exception.message().unwrap_or_default();
+                    assert!(
+                        message.contains(&format!("{size} bytes")),
+                        "the size is checked before the read: {message}"
+                    );
                 }
                 other => panic!("an oversized read must raise MemoryError: {other:?}"),
             }

@@ -32,7 +32,7 @@ const HOST_READ_CHUNK: usize = 16 * 1024;
 
 /// The bytes of a host file its open reads before the command reads any.
 // A command that reads a file and writes it back, such as `tr a b < f > f`, keeps the bytes read
-// here, and a read that fails within them fails the open, as when the open read the whole file.
+// here, and a read that fails within them fails the open.
 const HOST_READ_AT_OPEN: usize = 1024 * 1024;
 
 /// One host folder the Shell names at `visible`.
@@ -433,9 +433,8 @@ pub(super) async fn open(
 ) -> io::Result<(Fd, Option<Writer>)> {
     let mut file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
-        // A regular file is read to the length it had at the open, as when the open read it
-        // whole, so `cat f >> f` still ends. A length of 0 bounds nothing, because procfs
-        // reports 0 for files that hold content.
+        // A regular file is read to the length it had at the open, so `cat f >> f` ends. A
+        // length of 0 bounds nothing, because procfs reports 0 for files that hold content.
         let metadata = file.metadata()?;
         let length = match metadata.len() {
             length if metadata.is_file() && length > 0 => length,
@@ -1024,42 +1023,61 @@ mod tests {
             }
             let read = read_offset_of(&path).expect("the reader holds the file open");
             let bound = (HOST_READ_AT_OPEN + (HOST_READER_DEPTH + 2) * HOST_READ_CHUNK) as u64;
+            assert!(
+                read > HOST_READ_AT_OPEN as u64,
+                "read {read} bytes, so nothing past the open"
+            );
             assert!(read <= bound, "read {read} bytes ahead, more than {bound}");
         });
     }
 
-    /// A source that gives `left` bytes and then fails every read.
-    struct FailsAfter {
-        left: usize,
-    }
+    /// A source that answers each read with its next step, and reads as ended after the last.
+    struct Steps(std::collections::VecDeque<io::Result<usize>>);
 
-    impl io::Read for FailsAfter {
+    impl io::Read for Steps {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.left == 0 {
-                return Err(io::Error::other("the device stopped answering"));
-            }
-            let read = buffer.len().min(self.left);
+            let read = self.0.pop_front().unwrap_or(Ok(0))?;
             buffer[..read].fill(b'x');
-            self.left -= read;
             Ok(read)
         }
     }
 
-    #[test]
-    fn a_read_that_fails_past_the_open_ends_the_stream_after_the_bytes_before_it() {
-        const BEFORE: usize = HOST_READ_CHUNK + HOST_READ_CHUNK / 2;
+    /// The bytes a reader receives from `fill` over `steps`.
+    fn filled(steps: Vec<io::Result<usize>>) -> usize {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
         runtime.block_on(async {
             let (tx, mut rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
-            fill(FailsAfter { left: BEFORE }, vec![0; HOST_READ_CHUNK], tx).await;
+            fill(Steps(steps.into()), vec![0; HOST_READ_CHUNK], tx).await;
             let mut received = 0;
             while let Some(bytes) = rx.recv().await {
                 received += bytes.len();
             }
-            assert_eq!(received, BEFORE, "the reader sees the end of the file");
-        });
+            received
+        })
+    }
+
+    #[test]
+    fn a_read_that_fails_past_the_open_ends_the_stream_after_the_bytes_before_it() {
+        const BEFORE: usize = HOST_READ_CHUNK + HOST_READ_CHUNK / 2;
+        let received = filled(vec![
+            Ok(HOST_READ_CHUNK),
+            Ok(HOST_READ_CHUNK / 2),
+            Err(io::Error::other("the device stopped answering")),
+            Ok(HOST_READ_CHUNK),
+        ]);
+        assert_eq!(received, BEFORE, "the reader sees the end of the file");
+    }
+
+    #[test]
+    fn an_interrupted_read_past_the_open_is_tried_again() {
+        let received = filled(vec![
+            Ok(HOST_READ_CHUNK),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(HOST_READ_CHUNK),
+        ]);
+        assert_eq!(received, 2 * HOST_READ_CHUNK);
     }
 
     #[test]

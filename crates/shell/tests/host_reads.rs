@@ -12,7 +12,8 @@ const STUCK: Duration = Duration::from_secs(120);
 
 #[test]
 fn wc_counts_a_host_file_larger_than_one_chunk() {
-    const SIZE: u64 = 1024 * 1024 * 1024;
+    // Many chunks past what the open reads, and few enough to count well inside the timeout.
+    const SIZE: u64 = 64 * 1024 * 1024;
     // The Shell runs on its own thread, so a read that never yields fails this case instead of
     // hanging the suite.
     let (done, finished) = mpsc::channel();
@@ -37,8 +38,9 @@ fn wc_counts_a_host_file_larger_than_one_chunk() {
 
 #[test]
 fn a_read_stops_at_the_length_the_host_file_had_when_opened() {
-    // Larger than the reader's read-ahead, so the read is still running when `>>` writes.
-    const SIZE: usize = 1024 * 1024;
+    // Larger than what the open reads and the reader's read-ahead, so the read is still running
+    // when `>>` writes.
+    const SIZE: usize = 4 * 1024 * 1024;
     let folder = support::Folder::standard();
     let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
     std::fs::write(folder.ws.join("big"), &data).expect("a file");
@@ -133,6 +135,23 @@ fn the_timeout_stops_a_read_of_a_host_file_that_is_still_arriving() {
         "the count stopped short: {:?}",
         out.stdout
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_file_that_reports_a_length_of_0_is_read_to_its_end() {
+    // procfs reports a length of 0 for a file that holds content.
+    let source = format!("/proc/{}", std::process::id());
+    let out = support::run(async {
+        let mut shell = support::builder()
+            .bind_direct(source, "/workspace")
+            .build()
+            .expect("shell builds");
+        shell.proc.cwd = std::path::PathBuf::from("/workspace");
+        shell.run("cat status").await
+    });
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("Pid:"), "{:?}", out.stdout);
 }
 
 host_case!(
