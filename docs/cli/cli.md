@@ -140,7 +140,21 @@ run in, or in the project's `.box` folder, and outside every write grant.
 After the first run, a box of your other profiles can't change those files either, even with a write
 grant above them, such as `~/projects`. Files in a `.box` folder stay readable there. Files anywhere
 else are hidden from that box, and its tools stop starting if you replace one while it runs, so
-prefer `.box`. A box that was already running needs a restart to get this.
+prefer `.box`. If a `policies` path goes through a link, that box can't replace the link either. To
+keep it, `box` hides what the link leads to, or makes the folder that holds the link read-only.
+
+The box doesn't protect these:
+
+- A profile that first ran after the box started. Restart the box.
+- A profile file that didn't exist when the box started.
+- A profile that ran only with another `BOX_HOME`. A box with `BOX_HOME` set does protect the profiles
+  that ran without it.
+- A missing file that `policies` lists, in two cases: on Linux, from any program but the box's shell
+  and Python, and on a Mac, from that shell and Python under a name in another case, such as
+  `Team.dw` for `team.dw`.
+- A link, when closing it would also close the box's project or a whole write grant.
+- The `policies` files of a profile file that isn't valid TOML, and a path there that leaves the
+  profile's folder.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 

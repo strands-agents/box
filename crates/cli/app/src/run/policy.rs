@@ -28,7 +28,8 @@ pub(super) struct ProfilePolicy {
     root: PathBuf,
     workspace: PathBuf,
     instance: Instance,
-    protected: Vec<PathBuf>,
+    /// The trusted paths of the start, so a profile file that runs later changes no reload.
+    trusted: Vec<PathBuf>,
     config: String,
     text: String,
     /// The forbids in `text` that `box` writes for every box, which stay while policy is off.
@@ -50,7 +51,7 @@ impl ProfilePolicy {
         file: Option<&std::path::Path>,
         workspace: PathBuf,
         instance: Instance,
-        protected: Vec<PathBuf>,
+        trusted: Vec<PathBuf>,
         run: &CompiledRun,
     ) -> Self {
         let (folder, root) = match file.and_then(std::path::Path::parent) {
@@ -67,7 +68,7 @@ impl ProfilePolicy {
             root,
             workspace,
             instance,
-            protected,
+            trusted,
             config: run.compiled.box_toml.clone(),
             text: run.compiled.policy.clone(),
             generated: run.compiled.box_forbids.clone(),
@@ -92,8 +93,14 @@ impl ProfilePolicy {
             .launcher
             .locate(&self.argument, &self.workspace, |_| {})
             .map_err(|error| format!("{error}; policy kept"))?;
-        let trusted = super::profile_file_protections(file.as_deref(), &profile, &self.workspace)
+        let protected = super::profile_file_protections(file.as_deref(), &profile, &self.workspace)
             .map_err(|error| error.to_string())?;
+        let mut trusted = super::trusted_paths(file.as_deref(), &[], &self.workspace);
+        for path in &self.trusted {
+            if !trusted.contains(path) {
+                trusted.push(path.clone());
+            }
+        }
         let CompiledRun {
             compiled, resolved, ..
         } = compile_run(
@@ -107,7 +114,7 @@ impl ProfilePolicy {
             &self.launcher.host,
             &self.workspace,
             &self.instance,
-            &self.protected,
+            &protected,
             &process_env,
             RunSettings {
                 display: self.launcher.display,
@@ -477,6 +484,8 @@ pub(super) mod tests {
     #[test]
     fn a_profile_files_policy_edit_reloads() {
         let scene = Scene::file();
+        let unchanged = scene.profile.compile();
+        assert_eq!(unchanged, Ok(None), "no edit, so no update");
         let (sent, reloads) = mpsc::channel();
         let policy = scene.start(move |policy| {
             sent.send(policy.text.clone()).unwrap();
@@ -799,6 +808,42 @@ pub(super) mod tests {
             .compile()
             .expect("a policy update, not a restart");
         assert!(updated.is_some_and(|policy| policy.text.contains("edited")));
+    }
+
+    /// **A profile file that first runs after the start changes no reload**, though a write grant of
+    /// this box holds it.
+    #[test]
+    fn a_profile_file_recorded_after_the_start_keeps_a_policy_edit_a_reload() {
+        let scene = Scene::new();
+        let home = scene.profile.workspace.parent().unwrap();
+        let record = |name: &str| {
+            let file = home.join("work").join(name).join("profile.toml");
+            let storage = home.join(".strands/box/storage").join(name);
+            let source = storage.join(super::super::PROFILE_SOURCE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&storage).unwrap();
+            std::fs::write(&file, "").unwrap();
+            std::fs::write(source, file.display().to_string()).unwrap();
+        };
+        record("before");
+        scene.save(
+            "profile.toml",
+            "policies = [\"policy.dw\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+             filesystem.write = [\"~/work\"]\n",
+        );
+        let launcher = &scene.profile.launcher;
+        let launch = launcher.prepare("test", &scene.profile.workspace, None);
+        let started = launch.unwrap().policy;
+        record("after");
+        scene.save(
+            "policy.dw",
+            "@id(\"edited\") forbid (principal, action, resource);",
+        );
+        let updated = started
+            .compile()
+            .expect("a policy update, not a restart")
+            .expect("an edited policy");
+        assert!(updated.text.contains("edited"));
     }
 
     #[test]

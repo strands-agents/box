@@ -2616,7 +2616,7 @@ fn a_deny_write_folder_is_forbidden_to_the_shell_and_monty() {
             )) && rule.contains("/.venv\"")
                 && rule.contains("/.venv/*\"")
                 && rule.contains(
-                    "@description(\"This folder is read-only: it holds a profile file, or a \
+                    "@description(\"This folder is read-only: it holds a part of a profile, or a \
                      deny_write entry in the profile or a pack names it.\")"
                 ),
             "{rule}"

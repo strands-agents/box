@@ -26,6 +26,7 @@ use crate::mcp_config::Import;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
+    policy_paths,
 };
 use crate::render::tool_rules;
 use crate::resources;
@@ -124,8 +125,8 @@ pub(crate) struct Loaded<'a> {
     pub(crate) profile: &'a Profile,
     pub(crate) name: &'a str,
     pub(crate) policy: Option<&'a str>,
-    /// The profile file and its policy files when they lie outside the workspace's `.box`, which
-    /// later runs read again.
+    /// The paths outside the workspace's `.box` that decide what a later run reads: the profile file
+    /// and its policies, and those of each other profile file that ran.
     pub(crate) trusted: &'a [PathBuf],
     /// Whether the profile is a profile file that runs by its path.
     pub(crate) by_path: bool,
@@ -204,31 +205,28 @@ fn profile_file_protections(
     Ok(protected)
 }
 
-/// Each profile file that an earlier run loaded by its path and that still exists, in name order.
-fn recorded_profiles(box_home: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(box_home.join("storage"))
-        .into_iter()
+/// The real path of each profile file that an earlier run loaded by its path, in order.
+fn recorded_profiles(box_homes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = box_homes
+        .iter()
+        .filter_map(|box_home| std::fs::read_dir(box_home.join("storage")).ok())
         .flatten()
         .flatten()
         .filter_map(|entry| std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)).ok())
-        .map(|owner| PathBuf::from(owner.trim_end()))
-        .filter(|file| file.exists())
+        .filter_map(|owner| canonical(Path::new(owner.trim_end())))
         .collect();
     files.sort();
     files
 }
 
-/// `own`, then each recorded profile file with its policy files, outside the `.box` of `workspace`.
-fn trusted_files(own: &[PathBuf], box_home: &Path, workspace: &Path) -> Vec<PathBuf> {
-    let mut trusted = own.to_vec();
-    for file in recorded_profiles(box_home) {
-        let policies = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| Profile::parse(&text, &file, crate::VERSION).ok())
-            .and_then(|profile| profile.policy_files().ok());
-        for path in std::iter::once(file).chain(policies.unwrap_or_default()) {
-            if !trusted.contains(&path) && !path.starts_with(workspace.join(PROJECT_CONFIGURATION))
-            {
+/// The profile files `own` and `recorded`, each with the paths that decide what its `policies` loads,
+/// outside the `.box` of `workspace`, which every process is denied.
+fn trusted_paths(own: Option<&Path>, recorded: &[PathBuf], workspace: &Path) -> Vec<PathBuf> {
+    let denied = workspace.join(PROJECT_CONFIGURATION);
+    let mut trusted = Vec::new();
+    for file in own.into_iter().chain(recorded.iter().map(PathBuf::as_path)) {
+        for path in std::iter::once(file.to_path_buf()).chain(policy_paths(file)) {
+            if !trusted.contains(&path) && !path.starts_with(&denied) {
                 trusted.push(path);
             }
         }
@@ -238,15 +236,15 @@ fn trusted_files(own: &[PathBuf], box_home: &Path, workspace: &Path) -> Vec<Path
 
 /// Refuse `workspace` when it holds a profile file that an earlier run loaded, outside its `.box`,
 /// because the agent of a box here could change it before that profile's next run.
-fn refuse_workspace_holding_profiles(box_home: &Path, workspace: &Path) -> Result<(), Error> {
+fn refuse_workspace_holding_profiles(recorded: &[PathBuf], workspace: &Path) -> Result<(), Error> {
     let protected = workspace.join(PROJECT_CONFIGURATION);
-    let held = recorded_profiles(box_home)
-        .into_iter()
+    let held = recorded
+        .iter()
         .find(|profile| profile.starts_with(workspace) && !profile.starts_with(&protected));
     match held {
         Some(profile) => Err(Error::WorkspaceHoldsProfile {
             workspace: workspace.to_path_buf(),
-            profile,
+            profile: profile.clone(),
         }),
         None => Ok(()),
     }
@@ -451,7 +449,6 @@ pub(crate) fn compile_run(
     let mut protected = protected(host, settings.install, extra_protected);
     protected.extend(resources.clone());
     let box_homes = host.box_homes();
-    let trusted = trusted_files(source.trusted, &host.box_home, workspace);
     let compiled = compile(&Run {
         profile: &resolved,
         policy: Some(&resolved.policy),
@@ -460,7 +457,7 @@ pub(crate) fn compile_run(
         instance,
         home: &host.home,
         box_homes: &box_homes,
-        trusted: &trusted,
+        trusted: source.trusted,
         protected: &protected,
         resources: resources.as_deref(),
         search_path: &host.search_path,
@@ -1182,9 +1179,10 @@ impl Launcher {
             }
         };
         refuse_linked_project_configuration(&workspace)?;
-        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
-        let extra: Vec<PathBuf> = trusted.clone();
+        let recorded = recorded_profiles(&self.host.box_homes());
+        refuse_workspace_holding_profiles(&recorded, &workspace)?;
+        let trusted = trusted_paths(file.as_deref(), &recorded, &workspace);
+        let extra = profile_file_protections(file.as_deref(), &profile, &workspace)?;
         let runs = runs_root(&self.host.box_home);
         let base = box_home_base(&self.host.home, &self.host.box_home);
         let (instance, reused, mut minted) = match box_id {
@@ -1223,7 +1221,7 @@ impl Launcher {
                 file.as_deref(),
                 workspace.clone(),
                 instance.clone(),
-                extra.clone(),
+                trusted.clone(),
                 &run,
             );
             let CompiledRun {
@@ -1877,9 +1875,10 @@ impl Launcher {
         } = self.locate(argument, &workspace, |_| {})?;
         let name = name.as_str();
         let instance = preview_instance(&self.host.box_home);
-        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
-        let extra: Vec<PathBuf> = trusted.clone();
+        let recorded = recorded_profiles(&self.host.box_homes());
+        refuse_workspace_holding_profiles(&recorded, &workspace)?;
+        let trusted = trusted_paths(file.as_deref(), &recorded, &workspace);
+        let extra = profile_file_protections(file.as_deref(), &profile, &workspace)?;
         let CompiledRun {
             compiled,
             resolved,
