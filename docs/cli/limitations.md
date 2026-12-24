@@ -434,12 +434,14 @@ opens:
   your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box write.
   Under a name that ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of
   the value must be a full path. Under a name that tells `uv` where to get a package, such as
-  `UV_FIND_LINKS` or `UV_INDEX_URL`, every part must be a URL or a full path.
+  `UV_FIND_LINKS` or `UV_INDEX_URL`, every part must be a full path or an `http://` or `https://`
+  URL ([the names](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)).
 
   `box` can't find every path. These pass, so check them yourself:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
-    under a name that doesn't end like the name of a path. A program looks for it in your project.
+    under a name that doesn't end like the name of a path and isn't one of those `uv` names. A
+    program looks for it in your project.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
