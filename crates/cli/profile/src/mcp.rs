@@ -8866,7 +8866,7 @@ mod tests {
                 (
                     "file-url-with-second",
                     &format!(
-                        r#"{{"NOTES": "file:///usr/lib file://{}/lib"}}"#,
+                        r#"{{"NOTES": "file:///usr/lib file://localhost{}/lib"}}"#,
                         workspace.display()
                     ),
                 ),
