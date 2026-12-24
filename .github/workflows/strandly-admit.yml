@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/strandly_writer.py
           sparse-checkout-cone-mode: false
-      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.role }}
           aws-region: us-west-2
