@@ -16,7 +16,8 @@ use crate::record::config::grammar::called_name;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::secret_source::SecretSourceEntry;
 use crate::record::layout::{
-    disk_identity, end_and_way, lies_within, open_without_following, resolved_through_links,
+    disk_identity, end_and_way, lies_within, open_without_following, operator_home_directory,
+    resolved_through_links,
 };
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
@@ -504,14 +505,19 @@ impl OnDemand {
     /// The files that the program of each secret source runs: each path that a later element of
     /// `command` names, there or not, and each interpreter in a `#!` line.
     fn secret_sources(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<Self> {
+        let home = operator_home_directory().unwrap_or_default();
         let started = entries.iter().map(|(scheme, entry)| {
             let mut elements = entry.command.iter();
             let program = elements.next().map(PathBuf::from);
             let paths = elements
                 .flat_map(|element| element.splitn(2, '='))
                 .filter(|it| it.contains('/'));
-            // the program starts in `/`, with a fixed `PATH`
-            let mut files: Vec<PathBuf> = paths.map(|path| Path::new("/").join(path)).collect();
+            // the program starts in `/`, with a fixed `PATH`, and can read `~/` itself
+            let full = |path: &str| match path.strip_prefix("~/") {
+                Some(below) => home.join(below),
+                None => Path::new("/").join(path),
+            };
+            let mut files: Vec<PathBuf> = paths.map(full).collect();
             let run = program.iter().chain(&files);
             let run =
                 run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
@@ -1006,8 +1012,13 @@ mod tests {
         for file in [&script, &missing] {
             source.command.push(file.display().to_string());
         }
+        source.command.push("--key=~/absent/key".into());
+        let home = operator_home_directory().expect("a home");
+        let home = home.canonicalize().expect("a real path");
         let commands = ConfiguredCommands::load(&record).expect("the program loads");
-        assert_eq!(commands.on_demand_places(), [script, missing]);
+        for file in [script, missing, home.join("absent/key")] {
+            assert!(commands.on_demand_places().contains(&file), "{file:?}");
+        }
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.
