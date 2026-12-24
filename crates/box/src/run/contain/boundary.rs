@@ -117,6 +117,8 @@ impl ApprovedReach {
                 Ok((table.name.clone(), reach))
             })
             .collect::<Result<BTreeMap<_, _>, BoxError>>()?;
+        // Across the tables, because one process can write the folder of a link that another reads.
+        filesystem::require_read_links_out_of_write_reach(&tables)?;
         Ok(Self {
             tables,
             hosted_mount_roots,

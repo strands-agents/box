@@ -256,7 +256,9 @@ A library caller can check a path with `check_read_grant`. It uses the same func
 linked folder, a noncanonical spelling, or
 a path rejected by a deny-only check. It reports that a credential-store path needs an explicit
 grant. The caller receives the decision without the underlying list, whose rows contain a class and
-an `exact` or `overlap` rule.
+an `exact` or `overlap` rule. The function sees one path and no configuration, so it can accept a
+link that a box then refuses because a `write` entry covers the folder of the link. See
+[a read entry may name a link to a file](decisions.md#a-read-entry-may-name-a-link-to-a-file).
 
 The refusal's `kind()` returns a `GrantRefusal`: `NotAbsolute`, `Absent`, `Link`, `NotCanonical`,
 `Forbidden`, or `Other`. `Forbidden` includes the class of the row that refused the path, such as
