@@ -325,7 +325,8 @@ Your `release` profile runs a script, and you ran `claude` earlier in a folder t
 agent in that box could have changed what `release` is about to run with its own keys. Read the file
 first, such as with `git diff`, then run the command at a terminal without `--no-ask` and pick **Run**.
 For this profile, `box` remembers each version of the file that you said yes to, and asks again when
-the file has other contents, whoever changed it.
+the file has other contents, whoever changed it. It doesn't read a file over 256 MiB, so it asks about
+such a file at each run.
 
 If that `claude` box is still running, the question also names it, because its agent can change the
 file again after you read it:
@@ -345,8 +346,8 @@ A file that an argument or a variable names doesn't ask when only boxes of the s
 it and the new box can too.
 Your profile already lets its own box change that file.
 
-If the file changes often, such as a database, or each run gets a new one, keep it in a folder of its
-own and close that folder to the other profile:
+If the file changes often, such as a database, is over 256 MiB, or each run gets a new one, keep it in a
+folder of its own and close that folder to the other profile:
 
 ```toml
 [filesystem]

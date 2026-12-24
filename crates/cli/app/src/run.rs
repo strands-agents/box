@@ -559,6 +559,8 @@ pub struct Launcher {
     no_ask: bool,
     /// What follows `--` on `box run`, which the agent gets after its own arguments.
     agent_arguments: Vec<OsString>,
+    /// The operator's answers for this run alone.
+    once: shared::Answers,
 }
 
 /// One compiled run, ready to hand to the engine.
@@ -691,6 +693,7 @@ impl Launcher {
             terminal: false,
             no_ask: false,
             agent_arguments: Vec::new(),
+            once: shared::Answers::new(),
         }
     }
 

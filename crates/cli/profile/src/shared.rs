@@ -135,6 +135,8 @@ pub struct SharedFiles {
     pub text: String,
     /// Whether `--no-ask` runs the files with no answer.
     pub no_ask_runs: bool,
-    /// What to keep on a yes: the real path of each file, with each version.
+    /// What to keep on a yes: the real path of each file, with the SHA-256 of each version.
     pub answers: BTreeMap<String, BTreeSet<String>>,
+    /// The same for each file that is too large to read, for this run alone.
+    pub once: BTreeMap<String, BTreeSet<String>>,
 }

@@ -251,19 +251,34 @@ fn a_yes_in_another_terminal_during_the_question_is_kept() {
     run(&host, "release");
 }
 
-/// A file of one TiB, whose contents would take most of an hour to read.
+/// A file of one TiB, whose contents would take an hour to read.
 #[test]
-fn a_large_file_asks_after_each_write_and_is_not_read() {
+fn a_large_file_asks_at_each_run() {
     let host = FakeHost::new();
     let file = shared_script(&host);
     let open = std::fs::OpenOptions::new().write(true).open(&file);
     let mut open = open.expect("a script");
     open.set_len(1 << 40).expect("a file with a hole");
-    assert_eq!(asked(&host, "release").len(), 1);
-    run(&host, "release");
-    open.write_all(b"#").expect("a write that keeps the length");
-    let again = asked(&host, "release");
-    assert!(again[0].ends_with(CHANGED), "{again:?}");
+    let stopped = host.launcher().prepare("release", &host.project(), None);
+    let stopped = stopped.expect_err("a question").to_string();
+    assert!(stopped.ends_with("`--no-ask`, where box asks"), "{stopped}");
+    for _ in 0..2 {
+        let questions = asked(&host, "release");
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].ends_with("so `box` asks at each run"));
+    }
+    let mut questions = 0;
+    let run = host
+        .launcher()
+        .prepare_asking("release", &host.project(), None, |_| {
+            questions += 1;
+            if questions == 1 {
+                open.write_all(b"#").expect("a write that keeps the length");
+            }
+            Ok(())
+        });
+    run.result.expect("a run");
+    assert_eq!(questions, 2, "a write during the question asks again");
 }
 
 /// What the record of the earlier box says about a script decides, whatever its profile says now.

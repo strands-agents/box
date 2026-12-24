@@ -1689,8 +1689,10 @@ settings file in the folder of `cloned_folder` (`Used::settings`), because each 
 programs that the run then allows, and the profile file shows only the name of the settings file.
 
 The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
-profile's box can write: the real path of each file, and the SHA-256 of each version with a yes. For a file over 64 MiB that `box`
-has not parsed, it is the length, the inode and the change time, so a large file does not hold up the start.
+profile's box can write: the real path of each file, and the SHA-256 of each version with a yes. `box` does
+not read a file over 256 MiB, which would hold up the start, so it keeps no answer for one, and each run
+asks. The file's times and length could not stand for its contents: on XFS a program can exchange the
+contents of two files and keep both.
 For the profile file and a hooks file it is the text that `box` parsed, and for each rule file the
 joined policy, so a box that runs meanwhile cannot change what the yes covers. After a yes, `box` prepares the run again and reads each file again, so a file that changed during the question asks again. A policy that `box` reloads during
 the run is not compared. When another box that could write the file still holds the lock on its run

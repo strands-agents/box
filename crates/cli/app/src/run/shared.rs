@@ -19,13 +19,13 @@ use crate::shared::{Grants, SharedFiles, Used, places};
 /// where no box can write.
 const ANSWERS: &str = ".shared-files.json";
 
-/// The largest file whose contents `box` reads to tell its versions apart, in bytes.
-const HASHED: u64 = 64 << 20;
+/// The largest file whose contents `box` reads at a start, which takes about a second.
+const READ_AT_MOST: u64 = 256 << 20;
 
 pub(super) const STILL_RUNNING: &str = "Still running:";
 
 /// The [`version`] of each file that the operator said yes to, by real path.
-type Answers = BTreeMap<String, BTreeSet<String>>;
+pub(super) type Answers = BTreeMap<String, BTreeSet<String>>;
 
 /// What the earlier boxes could write, and what the operator answered.
 #[derive(Debug)]
@@ -42,13 +42,15 @@ pub(crate) struct Shared {
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
     answers: Answers,
+    /// The answers for the large files, which hold for this run alone.
+    once: Answers,
 }
 
 impl Shared {
     /// Refuse the files of `used` that need an answer. The first use of a file decides its contents.
     pub(crate) fn check<'t>(&self, used: impl IntoIterator<Item = Used<'t>>) -> Result<(), Error> {
         let mut seen = BTreeSet::new();
-        let mut answers = self.answers.clone();
+        let (mut answers, mut once) = (self.answers.clone(), self.once.clone());
         let mut text = Vec::new();
         let mut running = BTreeSet::new();
         let mut no_ask_runs = true;
@@ -71,14 +73,16 @@ impl Shared {
             if !asks || !seen.insert(places[0].clone()) {
                 continue;
             }
-            let read = match used.text {
-                Some(text) => format!("{:x}", Sha256::digest(text)),
+            let (read, large) = match used.text {
+                Some(text) => (format!("{:x}", Sha256::digest(text)), false),
                 None => version(&places[0])?,
             };
-            let approved = answers.entry(places[0].display().to_string()).or_default();
-            let changed = match approved.is_empty() {
-                true => "",
-                false => ". It changed since your last yes",
+            let kept = if large { &mut once } else { &mut answers };
+            let approved = kept.entry(places[0].display().to_string()).or_default();
+            let changed = match (large, approved.is_empty()) {
+                (true, _) => ". It is over 256 MiB, so `box` asks at each run",
+                (false, true) => "",
+                (false, false) => ". It changed since your last yes",
             };
             if !approved.insert(read) {
                 continue;
@@ -122,23 +126,24 @@ impl Shared {
             text: text.join("\n"),
             no_ask_runs,
             answers,
+            once,
         }))
     }
 }
 
-/// What changes with each write to the file `path`: its SHA-256, or the metadata of a large file.
-fn version(path: &Path) -> Result<String, Error> {
+/// What tells the contents of the file `path` from others, and whether it is a large file: its
+/// SHA-256, or metadata, which XFS can keep while the contents change.
+fn version(path: &Path) -> Result<(String, bool), Error> {
     let read = || {
         let file = open_regular(path)?;
         let data = file.metadata()?;
-        if data.len() > HASHED {
-            // the kernel sets the change time, so no box can set it back
+        if data.len() > READ_AT_MOST {
             let changed = (data.ctime(), data.ctime_nsec());
-            return Ok(format!("{} {} {changed:?}", data.ino(), data.len()));
+            return Ok((format!("{} {} {changed:?}", data.ino(), data.len()), true));
         }
         let mut hash = Sha256::new();
-        std::io::copy(&mut file.take(HASHED), &mut hash)?;
-        Ok(format!("{:x}", hash.finalize()))
+        std::io::copy(&mut file.take(READ_AT_MOST), &mut hash)?;
+        Ok((format!("{:x}", hash.finalize()), false))
     };
     read().map_err(|source| io_error("read", path, source))
 }
@@ -182,6 +187,7 @@ impl Launcher {
             current: instance.name.clone(),
             boxes,
             answers: answers(&self.storage_folder(name).join(ANSWERS)),
+            once: self.once.clone(),
         })
     }
 
@@ -194,8 +200,9 @@ impl Launcher {
         box_id: Option<&str>,
         mut ask: impl FnMut(&SharedFiles) -> Result<(), Error>,
     ) -> Preparation {
+        let mut launcher = self.clone();
         loop {
-            let prepared = self.prepare_with_context(name, workspace, box_id);
+            let prepared = launcher.prepare_with_context(name, workspace, box_id);
             let shared = match &prepared.result {
                 Err(Error::SharedFiles(shared)) if !self.no_ask => shared,
                 _ => return prepared,
@@ -207,6 +214,7 @@ impl Launcher {
                     ..prepared
                 };
             }
+            launcher.once = shared.once.clone();
         }
     }
 
