@@ -303,9 +303,9 @@ impl Reach {
         commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     ) -> Self {
         self.unchangeable.push(Unchangeable::new(
-            &[],
-            &commands.server_places(),
-            SERVER_PROGRAM,
+            &commands.on_demand_folders(),
+            &commands.on_demand_places(),
+            ON_DEMAND_PROGRAM,
         ));
         self.commands = commands;
         self
@@ -467,9 +467,18 @@ impl Reach {
             .approve_host(&identity)
             .map(|approved| approved.as_path().to_path_buf())
             .map_err(|refusal| {
+                if !matches!(refusal, PathRefusal::Unresolvable { .. }) {
+                    return Refused::new(reported_as, reason(&refusal));
+                }
+                // The refusal an existing path would get, so it doesn't depend on what is missing.
+                if crosses_a_link(&identity) {
+                    return Refused::new(reported_as, NOT_THE_IDENTITY_JUDGED);
+                }
+                if let Err(refused) = self.refuse_forbidden(&identity, reported_as, mutates) {
+                    return refused;
+                }
                 let mut refused = Refused::new(reported_as, reason(&refusal));
-                refused.unresolved = matches!(refusal, PathRefusal::Unresolvable { .. })
-                    && self.is_an_unresolved_answer(&identity);
+                refused.unresolved = is_plain(&identity);
                 refused
             })?;
         // **The deny floor, applied last and on the canonical identity.**
@@ -535,26 +544,6 @@ impl Reach {
         Ok(())
     }
 
-    /// Whether a path the resolver could not resolve crosses no symbolic link and lies beneath no deny floor.
-    fn is_an_unresolved_answer(&self, identity: &Path) -> bool {
-        if identity
-            .components()
-            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
-        {
-            return false;
-        }
-        let mut prefix = PathBuf::new();
-        for component in identity.components() {
-            prefix.push(component);
-            match std::fs::symlink_metadata(&prefix) {
-                Ok(metadata) if metadata.file_type().is_symlink() => return false,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-        self.refuse_forbidden(identity, "", false).is_ok()
-    }
-
     /// Whether `named` lies under a root of this box's reachable set.
     fn is_inside_the_set(&self, named: &Path) -> bool {
         [
@@ -569,8 +558,32 @@ impl Reach {
     }
 }
 
+/// Whether every component of `path` is a name, with no `.` or `..`.
+fn is_plain(path: &Path) -> bool {
+    path.components()
+        .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+}
+
+/// Whether a component of `path` that exists is a symbolic link.
+fn crosses_a_link(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
 /// The one refusal every path outside the set gets, spelled once.
 const OUTSIDE_THE_SET: &str = "outside this box's home and every declared bind";
+
+/// The one refusal a path that is a symbolic link, or has one in it, gets.
+const NOT_THE_IDENTITY_JUDGED: &str =
+    "resolves to a different path, so it is not the identity policy judged";
 
 /// The one refusal a path beneath the deny floor gets.
 const BENEATH_THE_FLOOR: &str = "resolves into trusted Box state, which no policy may open";
@@ -606,8 +619,9 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
 const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path where this box finds the \
      program of an MCP server or of an AWS `credential_process`, which no policy may change";
 
-const SERVER_PROGRAM: &str = "is or holds the program of a stdio MCP server, or a link on the way to \
-     it, which no policy may change";
+const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server, a file that an AWS \
+     `credential_process` or the `command` of a secret source runs, or a link on the way to one, or is \
+     in a folder that one of them names, which no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
@@ -658,9 +672,7 @@ impl fmt::Display for Refused {
 fn reason(refusal: &PathRefusal) -> &'static str {
     match refusal {
         PathRefusal::NotAbsolute(_) => "is not an absolute path",
-        PathRefusal::NotCanonical { .. } => {
-            "resolves to a different path, so it is not the identity policy judged"
-        }
+        PathRefusal::NotCanonical { .. } => NOT_THE_IDENTITY_JUDGED,
         PathRefusal::Unreachable(_) => OUTSIDE_THE_SET,
         PathRefusal::Unresolvable { .. } => "cannot be resolved to a path this box acts on",
         // Neither can arise once `Reach::over` has built the resolver, and both are
@@ -915,6 +927,31 @@ mod tests {
             refusal.contains(BENEATH_THE_FLOOR),
             "the refusal must say the floor refused it, not that policy did: {refusal}"
         );
+    }
+
+    /// A path inside the box directory gets one refusal, whether or not it exists.
+    #[test]
+    fn a_missing_path_inside_the_box_directory_is_refused_as_an_existing_one() {
+        let (operator, reach) = operator_home_fixture();
+        let resolved = operator.path().canonicalize().expect("resolves");
+        let private = resolved.join("boxes/codex/private");
+
+        crate::test_support::with_operator_home(&resolved, || {
+            for path in ["policy.dw", "absent", "absent/deeper/x"] {
+                let target = private.join(path);
+                for refused in [
+                    reach.approve(&target, "named"),
+                    reach.approve_mutation(&target, "named"),
+                ] {
+                    let refused = refused.expect_err("the box directory is unreachable");
+                    assert_eq!(
+                        refused.to_string(),
+                        format!("named: {BENEATH_THE_FLOOR}"),
+                        "{path}"
+                    );
+                }
+            }
+        });
     }
 
     /// The box directory itself is refused, not merely its contents, whether the caller reads it
@@ -1420,7 +1457,7 @@ mod linked_command_mutation_tests {
         .into_iter()
         .chain(other_case)
         {
-            mutation_refused_for(&reach, &home.join(relative), relative, SERVER_PROGRAM);
+            mutation_refused_for(&reach, &home.join(relative), relative, ON_DEMAND_PROGRAM);
         }
         for relative in ["servers/beside", "search/beside"] {
             reach
@@ -1474,7 +1511,6 @@ mod linked_command_mutation_tests {
         let reach = reach.with_search_path(&SearchPath {
             names: vec![home.join("left/inner"), home.join("entry")],
             directories: vec![home.join("project/bin"), home.join("absent/bin")],
-            programs: String::new(),
         });
         // a Mac's disk finds a missing directory under each letter case
         let other_case: &[&str] = if cfg!(target_os = "macos") {

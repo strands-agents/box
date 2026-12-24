@@ -145,12 +145,17 @@ To run only these tests:
 cargo test -p strands-box-cli --all-features --test engine downloads_into_profile_storage -- --nocapture
 ```
 
-Each test starts with an empty temporary home and cache. It checks initialization, a named tool
-in `tools/list`, the cache in profile storage, and the absence of writes to the operator's package
-caches. The agent's config has no launcher-cache grant. A run has a 180-second deadline. The
-MCP probe stops when its launcher exits and preserves the exit status; a successful exit without
-the expected replies also fails. Its offline regression uses a five-second bound. The
-launcher settings and script-helper grants must work without a wrapper or a hand-written MCP table.
+`an_npx_server_runs_its_own_package_in_the_project` downloads nothing. It serves two small packages
+from a registry on 127.0.0.1, and puts a package, programs, and an `.npmrc` that `npx` would take
+first in the project. It needs `npx` and `node` on `PATH`.
+
+Each of the four download tests starts with an empty temporary home and cache. It checks
+initialization, a named tool in `tools/list`, the cache in profile storage, and the absence of
+writes to the operator's package caches. The agent's config has no launcher-cache grant. A run has a
+180-second deadline. The MCP probe stops when its launcher exits and preserves the exit status; a
+successful exit without the expected replies also fails. Its offline regression uses a five-second
+bound. The launcher settings and script-helper grants must work without a wrapper or a hand-written
+MCP table.
 
 Each `*_launcher_tool_downloads_and_runs_a_command` test imports an ordinary tool pack.
 The JavaScript checks run `semver@7.7.4` through npx, pnpx, and bunx. The uvx check runs the

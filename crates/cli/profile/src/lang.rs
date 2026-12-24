@@ -4628,9 +4628,9 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Each link that the resolution of `path` goes through, as the real folder that holds it and the
-/// path it leads to. A part of `path` that does not exist ends the list.
-fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+/// Each link that the resolution of `path` goes through, as its name in the real folder that holds it
+/// and the path it leads to. A part of `path` that does not exist ends the list.
+pub(crate) fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
     let mut remaining = path.to_path_buf();
     let mut current = PathBuf::new();
@@ -4650,9 +4650,9 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
                 let next = current.join(name);
                 match std::fs::read_link(&next) {
                     Ok(target) => {
-                        remaining = target.join(rest);
                         let holder = canonical(&current).unwrap_or_else(|| current.clone());
-                        found.push((holder, current.join(target)));
+                        found.push((holder.join(name), current.join(&target)));
+                        remaining = target.join(rest);
                         continue;
                     }
                     Err(_) if std::fs::symlink_metadata(&next).is_err() => break,
@@ -4665,13 +4665,15 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-/// Whether `path`, as written or through its links, lies in `root` or in the real `root`.
+/// Whether `path`, as written or real, or a link on the way to it, lies in `root` or in the real
+/// `root`.
 pub(crate) fn lies_under(path: &Path, root: &Path) -> bool {
-    let real = resolved(path);
     let real_root = resolved(root);
-    [root, real_root.as_path()]
+    let links = links(path).into_iter().map(|(link, _)| link);
+    [path.to_path_buf(), resolved(path)]
         .into_iter()
-        .any(|root| within(path, root) || within(&real, root))
+        .chain(links)
+        .any(|path| within(&path, root) || within(&path, &real_root))
 }
 
 fn is_one_name(name: &str) -> bool {
@@ -4860,8 +4862,8 @@ impl<S: Sources> Resolver<'_, S> {
             .map(|(root, _)| resolved(root))
             .collect();
         for (at, written, path) in &self.entries {
-            for (holder, target) in links(path) {
-                if let Some(root) = roots.iter().find(|root| holder.starts_with(root)) {
+            for (link, target) in links(path) {
+                if let Some(root) = roots.iter().find(|root| link.starts_with(root)) {
                     return Err(format!(
                         "`{at}` = {written:?} resolves through a link to {}, inside {}, which \
                          the box can write; name a path with no link in it",

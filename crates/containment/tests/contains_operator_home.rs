@@ -332,6 +332,43 @@ fn a_granted_path_and_its_ancestors_survive_the_home_deny() {
     );
 }
 
+/// A granted link whose target goes up a folder opens, and its folder's other names stay hidden.
+#[test]
+fn a_granted_link_that_goes_up_a_folder_is_followed() {
+    let (_fixture, root) = fixture_in_operator_home();
+    for folder in ["lib", "bin", "tools/current"] {
+        std::fs::create_dir_all(root.join(folder)).expect("a folder outside the box home");
+    }
+    std::fs::write(root.join("lib/cli"), "program").expect("the real file");
+    std::fs::write(root.join("bin/other"), "other").expect("a file with no grant");
+    std::os::unix::fs::symlink("../lib/cli", root.join("bin/cli")).expect("a link");
+    std::os::unix::fs::symlink("../../bin/cli", root.join("tools/current/cli"))
+        .expect("a link to it");
+
+    let output = probed_granting(
+        &root,
+        &[(root.join("tools/current/cli"), Operation::Read, Scope::File)],
+        &[
+            format!(
+                "expect-ok:read:{}",
+                root.join("tools/current/cli").display()
+            ),
+            format!("expect-ok:read:{}", root.join("bin/cli").display()),
+            format!(
+                "expect-deny:exists-access:{}",
+                root.join("bin/other").display()
+            ),
+        ],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a granted link opens through its folder: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A real interpreter that lives under the operator's home still runs.
 #[test]
 fn an_interpreter_under_the_operator_home_still_runs() {
