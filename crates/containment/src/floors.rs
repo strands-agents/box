@@ -475,6 +475,46 @@ pub fn validate_grant(
     Ok(credential_store)
 }
 
+/// The name of each credential store that the absolute `path` names, `~/.aws` or `~/.aws/<rest>`, and
+/// none for a path that is in no store.
+///
+/// A store that is a link is named by the folder it leads to as well, because a grant names that
+/// folder. Two stores that lead to one folder are both named.
+pub fn credential_store_names(path: &Path, operator_home: &Path) -> Vec<String> {
+    stores_named_by(&credential_store_anchors(operator_home), path)
+}
+
+/// Each credential store beside every path that names it: as spelled, as resolved, and each of
+/// those through the data volume.
+fn credential_store_anchors(operator_home: &Path) -> Vec<(&'static Forbidden, PathBuf)> {
+    let mut anchors = Vec::new();
+    for entry in forbidden_paths()
+        .iter()
+        .filter(|entry| entry.class == ForbiddenClass::CredentialStore)
+    {
+        for anchor in [entry.lexical(operator_home), entry.resolve(operator_home)] {
+            anchors.extend(data_volume_spelling(&anchor).map(|other| (entry, other)));
+            anchors.push((entry, anchor));
+        }
+    }
+    anchors
+}
+
+fn stores_named_by(anchors: &[(&'static Forbidden, PathBuf)], path: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for (entry, anchor) in anchors {
+        if let Ok(rest) = path.strip_prefix(anchor) {
+            // Collecting the components drops a `.` segment and a trailing slash.
+            let name: PathBuf = Path::new(&entry.anchor).join(rest).components().collect();
+            let name = name.display().to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 fn credential_store_path(path: &Path, operator_home: &Path) -> Result<bool> {
     if !path.is_absolute() || !operator_home.is_absolute() {
         return Err(ContainmentError::ConfigValidation(format!(
@@ -484,28 +524,12 @@ fn credential_store_path(path: &Path, operator_home: &Path) -> Result<bool> {
         )));
     }
 
-    let mut anchors = Vec::new();
-    for entry in forbidden_paths()
-        .iter()
-        .filter(|entry| entry.class == ForbiddenClass::CredentialStore)
-    {
-        for anchor in [entry.lexical(operator_home), entry.resolve(operator_home)] {
-            if !anchors.contains(&anchor) {
-                anchors.push(anchor.clone());
-            }
-            if let Some(other) = data_volume_spelling(&anchor)
-                && !anchors.contains(&other)
-            {
-                anchors.push(other);
-            }
-        }
-    }
-
+    let anchors = credential_store_anchors(operator_home);
     let classify = |candidate: &Path| {
-        let inside = anchors.iter().any(|anchor| candidate.starts_with(anchor));
+        let inside = !stores_named_by(&anchors, candidate).is_empty();
         let contains = anchors
             .iter()
-            .any(|anchor| anchor != candidate && anchor.starts_with(candidate));
+            .any(|(_, anchor)| anchor != candidate && anchor.starts_with(candidate));
         (inside, contains)
     };
     let (inside, contains) = classify(path);
@@ -568,19 +592,9 @@ fn credential_store_identities(
 ) -> Result<BTreeSet<(PathBuf, &'static str)>> {
     let mut identities = BTreeSet::new();
     for home in anchor_homes(declared_home)? {
-        for entry in forbidden_paths()
-            .iter()
-            .filter(|entry| entry.class == ForbiddenClass::CredentialStore)
-        {
-            for anchor in [entry.lexical(&home), entry.resolve(&home)] {
-                if path.starts_with(&anchor) {
-                    identities.insert((home.clone(), entry.anchor.as_str()));
-                }
-                if let Some(other) = data_volume_spelling(&anchor)
-                    && path.starts_with(other)
-                {
-                    identities.insert((home.clone(), entry.anchor.as_str()));
-                }
+        for (entry, anchor) in credential_store_anchors(&home) {
+            if path.starts_with(anchor) {
+                identities.insert((home.clone(), entry.anchor.as_str()));
             }
         }
     }
@@ -1111,6 +1125,58 @@ mod tests {
         assert!(
             refusal.to_string().contains("never carries Deny"),
             "the refusal says a grant carries no denial: {refusal}"
+        );
+    }
+
+    /// **A linked store is named by its own name**, with the rest of the path kept, wherever the link
+    /// leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_in_a_linked_store_has_the_name_of_the_store() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base = directory.path().canonicalize().expect("canonical");
+        let home = base.join("home");
+        for (store, folder) in [(".aws", "home/dotfiles/aws"), (".ssh", "keys/ssh")] {
+            std::fs::create_dir_all(base.join(folder)).expect("the folder of the store");
+            std::os::unix::fs::symlink(base.join(folder), home.join(store)).expect("a link");
+        }
+        for (path, names) in [
+            ("home/.aws", vec!["~/.aws"]),
+            ("home/dotfiles/aws", vec!["~/.aws"]),
+            ("home/dotfiles/aws/./sso/", vec!["~/.aws/sso"]),
+            ("keys/ssh/config", vec!["~/.ssh/config"]),
+            ("home/dotfiles/aws-old", vec![]),
+            ("home/dotfiles", vec![]),
+        ] {
+            assert_eq!(
+                super::credential_store_names(&base.join(path), &home),
+                names,
+                "{path}"
+            );
+        }
+    }
+
+    /// **Two stores that lead to one folder are both named**, and no grant reaches that folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_two_stores_lead_to_has_both_names_and_no_grant() {
+        let home = tempfile::tempdir().expect("an operator home");
+        let home_path = home.path().canonicalize().expect("the home resolves");
+        let shared = home_path.join("keys");
+        std::fs::create_dir(&shared).expect("a shared folder");
+        for store in [".aws", ".ssh"] {
+            std::os::unix::fs::symlink(&shared, home_path.join(store)).expect("a link");
+        }
+
+        assert_eq!(
+            super::credential_store_names(&shared, &home_path),
+            ["~/.aws", "~/.ssh"]
+        );
+        let refusal = super::validate_grant(&shared, &home_path, Operation::Read, Scope::Root)
+            .expect_err("one grant names one store");
+        assert!(
+            refusal.to_string().contains("a different credential store"),
+            "{refusal}"
         );
     }
 

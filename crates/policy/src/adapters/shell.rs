@@ -77,7 +77,8 @@ impl ShellPolicyInterceptor {
         })
     }
 
-    /// Construct the handle with credential paths for selected host binaries.
+    /// Construct the handle with credential paths for selected host binaries, each spelled as
+    /// [`Request::ShellSpawn`] reads it.
     pub fn into_handle_with_spawn_credentials(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -94,7 +95,12 @@ impl ShellPolicyInterceptor {
         })
     }
 
-    /// Construct the reporting handle with credential paths for selected host binaries.
+    /// Construct the reporting handle with credential paths for selected host binaries, each
+    /// `~/…`, or absolute below `home`.
+    ///
+    /// Pass a store that is a link, or that is in a folder that is a link, by its own name, as
+    /// `containment::credential_store_names` gives it. The handle follows a link in `home`, and
+    /// none below it.
     pub fn into_handle_reporting_under_with_spawn_credentials(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -102,18 +108,22 @@ impl ShellPolicyInterceptor {
         home: impl Into<std::path::PathBuf>,
         spawn_credentials: BTreeMap<String, Vec<String>>,
     ) -> Arc<dyn EffectInterceptor> {
+        let home = home.into();
         Arc::new(Self {
             policy,
             principal,
             governed,
-            home: Some(home.into()),
-            spawn_credentials: Arc::new(spawn_credentials),
+            spawn_credentials: Arc::new(reported_stores(spawn_credentials, Some(&home))),
+            home: Some(home),
             starter: Starter::Agent,
         })
     }
 
     /// Construct the handle that decides the start of a declared stdio MCP server, reporting every
     /// path under `home` as `~/<relative>` when there is one.
+    ///
+    /// Pass a store that is a link, or that is in a folder that is a link, by its own name, as
+    /// `containment::credential_store_names` gives it.
     pub fn into_server_start_handle(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -125,8 +135,8 @@ impl ShellPolicyInterceptor {
             policy,
             principal,
             governed,
+            spawn_credentials: Arc::new(reported_stores(spawn_credentials, home.as_deref())),
             home,
-            spawn_credentials: Arc::new(spawn_credentials),
             starter: Starter::Server,
         })
     }
@@ -165,6 +175,30 @@ fn refused_spawn(program_path: &str, refusal: &CoverageRefusal) -> io::Error {
 /// The policy spelling of a resolved shell path.
 fn reported_path(path: &str, home: Option<&Path>) -> String {
     ApprovedPath::under_home(path, home).reported().into_owned()
+}
+
+/// `spawn_credentials` with each store below `home` spelled `~/…`, as a decision reads it.
+///
+/// Another path is the name of no store. It stays absolute, so the field is still present, and the
+/// load refuses a rule that names it.
+fn reported_stores(
+    mut spawn_credentials: BTreeMap<String, Vec<String>>,
+    home: Option<&Path>,
+) -> BTreeMap<String, Vec<String>> {
+    // The load judges a rule under both names, so a store under the home a link leads to reads `~/…`.
+    let canonical = home.and_then(|home| home.canonicalize().ok());
+    for store in spawn_credentials.values_mut().flatten() {
+        // Collecting the components drops each `.`, each empty segment, and the trailing slash.
+        let named: std::path::PathBuf = Path::new(store.as_str()).components().collect();
+        let named = named.to_string_lossy().into_owned();
+        *store = [home, canonical.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|home| reported_path(&named, Some(home)))
+            .find(|reported| reported.starts_with('~'))
+            .unwrap_or(named);
+    }
+    spawn_credentials
 }
 
 /// The credential spellings recorded for the program a decision names, by that exact identity.
@@ -1301,6 +1335,93 @@ mod tests {
         );
     }
 
+    /// A caller can pass a store absolute, as it passes `program_path`: each handle that has a home
+    /// spells it `~/…` for the rule.
+    #[tokio::test]
+    async fn a_store_passed_absolute_matches_a_home_relative_rule() {
+        for (rule, permitted) in [("~/.aws", true), ("~/.ssh", false)] {
+            let source = format!(
+                r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+                   when {{ context.input has credential_reads
+                           && context.input.credential_reads.contains("{rule}") }};"#
+            );
+            let history = tempfile::tempdir().expect("history directory");
+            let policy = PolicyEngine::open(
+                vec![Policy {
+                    origin: PathBuf::from("shell-adapter-test.dw"),
+                    text: source,
+                }],
+                &history.path().join("dogwood.redb"),
+            )
+            .map(Arc::new)
+            .expect("policy opens");
+            let stores = BTreeMap::from([(
+                "/usr/bin/aws".to_string(),
+                vec!["/home/dev/./.aws/".to_string()],
+            )]);
+            let (principal, governed) = (Principal::agent(), GovernedBox::assigned("example"));
+            let agent = ShellPolicyInterceptor::into_handle_reporting_under_with_spawn_credentials(
+                Arc::clone(&policy),
+                principal.clone(),
+                governed.clone(),
+                "/home/dev",
+                stores.clone(),
+            );
+            let server = ShellPolicyInterceptor::into_server_start_handle(
+                policy,
+                principal,
+                governed,
+                Some("/home/dev".into()),
+                stores,
+            );
+            for handle in [agent, server] {
+                let started = handle
+                    .intercept(&EffectAttempt::ShellSpawn {
+                        command: "aws",
+                        program: "aws",
+                        program_path: "/usr/bin/aws",
+                        args: &[],
+                        literal: &[],
+                        cwd: "/",
+                    })
+                    .await;
+                assert_eq!(started.is_ok(), permitted, "{rule}");
+            }
+        }
+    }
+
+    /// The load refuses a rule on either name of a linked home, so a store under the real one has to
+    /// read `~/…` for any rule to match it.
+    #[test]
+    fn a_store_under_the_target_of_a_linked_home_is_spelled_under_the_home() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let base = directory.path().canonicalize().expect("canonical");
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir(&real).expect("a home");
+        std::os::unix::fs::symlink(&real, &link).expect("a link to the home");
+        let stores = [
+            real.join(".aws"),
+            link.join(".ssh"),
+            base.join("real2/.aws"),
+        ];
+        let map = BTreeMap::from([(
+            "/usr/bin/aws".to_string(),
+            stores
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+        )]);
+
+        assert_eq!(
+            reported_stores(map, Some(&link))["/usr/bin/aws"],
+            [
+                "~/.aws".to_string(),
+                "~/.ssh".to_string(),
+                stores[2].display().to_string()
+            ]
+        );
+    }
+
     /// **Credential reads are keyed by the decision's exact identity**, so a same-named binary at
     /// another path carries none.
     #[test]
@@ -1464,6 +1585,32 @@ mod tests {
         )
         .expect("policy opens");
         (policy, history)
+    }
+
+    /// A rule on a grammar action reads `program_path` as `~/…`, so the absolute spelling of the same
+    /// file, which the load refuses for an operator with this home, never matches.
+    #[tokio::test]
+    async fn a_grammar_action_matches_the_home_relative_program_path_alone() {
+        let programs = Programs::new();
+        let git = programs.path("git");
+        let home = Path::new(&git).parent().expect("a home").to_path_buf();
+        for (literal, permitted) in [("~/git", true), (git.as_str(), false)] {
+            let (policy, _history) = engine_with_inline_git(&format!(
+                r#"permit (principal, action == Tool::git::Action::"push", resource)
+                   when {{ context.input.program_path == "{literal}" }};"#
+            ));
+            let mut bindings = policy.grammar_bindings();
+            bindings.declare(&programs.file("git"), "git");
+            let started = ShellPolicyInterceptor::into_handle_reporting_under(
+                Arc::new(policy.bound_by(bindings).expect("the engine issued them")),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+                &home,
+            )
+            .intercept(&spawn("git", &git, &words(&["push", "origin"])))
+            .await;
+            assert_eq!(started.is_ok(), permitted, "{literal}");
+        }
     }
 
     /// Every action that an engine reports a verdict for, as a rule spells it.

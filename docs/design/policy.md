@@ -199,6 +199,12 @@ and `metadata` trees. Box uses the agent's workspace for other caller directorie
 
 Both actions use `~` for the operator's home and `~/…` for a directory below it. A directory outside
 that home stays absolute. The decision, request event, and outcome event use the same spelling.
+`input.credential_reads`, on `shell:spawn` and on the actions of a tool grammar, names each store
+by its `~/…` name, so a rule on `~/.aws` holds whether `box.toml` spells the entry `~/.aws` or absolute.
+When `~/.aws` is a link, `box.toml` names the folder that it leads to, and the field still says
+`~/.aws`. The function that names the store, `containment::credential_store_names`, reads the list that
+the grant check reads.
+The [startup notice](../user/message-codes.md) keeps the spelling of `box.toml`.
 For `shell:spawn`, Box uses the selected absolute directory to start the program. A tool grammar maps
 a command line to a policy action for that tool. For programs launched through Strands Shell, that
 action uses the same selected launch directory, with an absolute `cwd` in decisions and history.
@@ -280,8 +286,9 @@ The history follows these rules:
   bounds the file size by the window rather than the box's lifetime.
 
 Recovery preserves each event's path spelling. Older shell events can carry an absolute `cwd` below
-the operator's home. A temporal predicate on `~/project` does not match those events. Box does not
-translate those stored values.
+the operator's home. A temporal predicate on `~/project` does not match those events. Older events
+carry each `credential_reads` path as `box.toml` spelled it, so a predicate that compares it with the
+current request's value can miss them. Box does not translate those stored values.
 
 History is not an audit record and has no tamper evidence. It cannot be rewound or shared by boxes.
 The operation and its recorded outcome do not commit together. If the process stops between them,
@@ -412,20 +419,22 @@ The inert-rule check sorts each rule into one of three classes:
   A rule waiting for an MCP server's schema goes through the same checks when Box stages the schema.
   If the rule is provably inert, Box refuses the schema. Holding the rule for a later schema cannot
   make it match.
-  The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
-  operator's home must use `~/…` instead.
+  The path checks include `cwd` on `shell:exec` and `shell:spawn`, and, on `shell:spawn` and on a
+  grammar action, `program_path` and each literal that a rule compares `credential_reads` with: an
+  absolute literal below the operator's home must use `~/…` instead. Every credential store has a
+  `~/…` name, so for `credential_reads` Box also refuses a literal outside that home.
   The home is judged under each name it has: as stated and as canonical. The macOS
   `/System/Volumes/Data` firmlink adds a name on macOS only; see
   [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
   The check reads a literal through a record or a set around both operands, and through
   `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
-  that reads a `context.input` path, program, host, or resource `uri` attribute where it cannot read
-  the comparison, so such a read never loads as a rule that decides nothing. Any other literal in a
-  temporal pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its
-  leading text up to the last `/` before the first wildcard, and only when Box can normalize that
-  text, so a pattern that is inert in a later segment loads. The one refusal of text Box cannot
-  normalize is a space, a control character, or a backslash in a pattern whose text before the
-  first wildcard names the scheme, which no completion removes.
+  that reads a `context.input` path, credential store, program, host, or resource `uri` attribute
+  where it cannot read the comparison, so such a read never loads as a rule that decides nothing. Any
+  other literal in a temporal pattern is not judged, and loads unchanged. A `uri` pattern is judged
+  only by its leading text up to the last `/` before the first wildcard, and only when Box can
+  normalize that text, so a pattern that is inert in a later segment loads. The one refusal of text
+  Box cannot normalize is a space, a control character, or a backslash in a pattern whose text before
+  the first wildcard names the scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
