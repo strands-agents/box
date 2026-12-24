@@ -11,7 +11,8 @@ use nix::libc;
 
 use crate::error::Error;
 use crate::files::{
-    io_error, make_directory_at, metadata_at, open_at, open_directory, rename_at, unlink_at,
+    if_real, io_error, make_directory_at, metadata_at, names_at, open_at, open_directory,
+    open_directory_below, read_link_at, rename_at, unlink_at,
 };
 use crate::host::tilde;
 use crate::lang::Storage;
@@ -857,24 +858,27 @@ fn clear_tool_link(file: &StorageFile, root: &Path) -> Result<(), Error> {
         .target
         .strip_prefix(&directory)
         .unwrap_or(Path::new(""));
-    let mut path = directory.clone();
+    let opened = if_real(open_directory_below(&directory, root));
+    let Some(mut folder) = opened.map_err(|source| io_error("open", &directory, source))? else {
+        return Ok(());
+    };
+    let mut path = directory;
     for part in below.components() {
         path.push(part);
-        if is_link(&path) {
-            return remove_link(&path);
+        if let Ok(Some(_)) = read_link_at(&folder, part) {
+            return remove_link(&folder, &path);
         }
-        if std::fs::symlink_metadata(&path).is_err() {
-            return Ok(());
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        let opened = if_real(open_at(&folder, part, flags, 0));
+        match opened.map_err(|source| io_error("open", &path, source))? {
+            Some(next) => folder = next,
+            None => return Ok(()),
         }
     }
-    if !is_real_path(&file.target, root) {
-        return Ok(());
-    }
-    let entries =
-        std::fs::read_dir(&file.target).map_err(|source| io_error("list", &file.target, source))?;
-    for entry in entries {
-        let entry = entry.map_err(|source| io_error("list", &file.target, source))?;
-        if std::fs::read_link(entry.path()).is_ok_and(|to| to.starts_with(&file.source)) {
+    for name in names_at(&folder).map_err(|source| io_error("list", &file.target, source))? {
+        if let Some(to) = old_link(&folder, &file.target.join(&name))?
+            && to.starts_with(&file.source)
+        {
             return Err(Error::Copy {
                 path: file.target.clone(),
                 reason: format!(
@@ -896,19 +900,17 @@ pub fn copy_state(file: &storage_files::StorageFile, storage: &Storage) -> Resul
     })
 }
 
-pub fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+/// What the link `path` in the open folder `directory` names, or `None` when no link is there.
+pub fn old_link(directory: &OwnedFd, path: &Path) -> Result<Option<PathBuf>, Error> {
+    match read_link_at(directory, path.file_name().unwrap_or_default()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map_err(|source| io_error("inspect", path, source)),
+    }
 }
 
-/// Whether `path` and each folder between it and `base` is a real folder, not a link.
-pub fn is_real_path(path: &Path, base: &Path) -> bool {
-    path.ancestors()
-        .take_while(|ancestor| ancestor.starts_with(base))
-        .all(|ancestor| std::fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_dir()))
-}
-
-pub fn remove_link(path: &Path) -> Result<(), Error> {
-    match std::fs::remove_file(path) {
+/// Remove the link `path`, whose folder is open as `directory`.
+pub fn remove_link(directory: &OwnedFd, path: &Path) -> Result<(), Error> {
+    match unlink_at(directory, path.file_name().unwrap_or_default()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error("remove", path, error)),
@@ -1030,6 +1032,60 @@ mod tests {
         );
         assert_eq!(fixture.read("config/CLAUDE.md"), "host 3");
         assert!(fixture.run(&file).synced.is_empty());
+    }
+
+    #[test]
+    fn an_old_link_is_cleared_in_the_opened_folder_when_the_folder_is_replaced() {
+        use crate::fixtures::{links_in, while_swapped};
+
+        let fixture = Fixture::new();
+        fixture.write(".tool/settings.toml", "");
+        let file = fixture.row(
+            ".tool/settings.toml",
+            "tool/fetch/home/conf/settings.toml",
+            false,
+        );
+        let elsewhere = fixture.home.join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("a folder");
+        symlink(&file.source, elsewhere.join("settings.toml")).expect("a link");
+        let before = links_in(&elsewhere);
+        let folder = file.target.parent().expect("a folder");
+        std::fs::create_dir_all(folder).expect("a folder");
+        while_swapped(folder, &elsewhere, 20000, || {
+            clear_tool_link(&file, &fixture.root).is_ok()
+        });
+        assert_eq!(links_in(&elsewhere), before);
+    }
+
+    #[test]
+    fn a_folder_that_box_cannot_open_or_search_stops_the_search_for_old_links() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: root opens every folder");
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.write(".tool/skills/a.md", "");
+        let file = fixture.row(".tool/skills", "tool/fetch/home/skills", false);
+        clear_tool_link(&file, &fixture.root).expect("a folder that is not there");
+        std::fs::create_dir_all(&file.target).expect("a folder");
+        let mode = |mode| {
+            std::fs::set_permissions(&file.target, std::fs::Permissions::from_mode(mode))
+                .expect("a mode");
+        };
+        let link = file.target.join("a.md");
+        symlink(file.source.join("a.md"), &link).expect("a link");
+        for (bits, named) in [(0o000, &file.target), (0o400, &link)] {
+            mode(bits);
+            let cleared = clear_tool_link(&file, &fixture.root);
+            mode(0o700);
+            let error = cleared.expect_err("a folder that box cannot use");
+            assert!(
+                matches!(&error, Error::Io { path, .. } if path == named),
+                "{error}"
+            );
+        }
     }
 
     fn planned(fixture: &Fixture, file: &StorageFile) -> storage_files::Plan {

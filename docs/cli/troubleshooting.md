@@ -181,6 +181,21 @@ Box Core reports this when the full socket path is too long. With the default
 Set `BOX_HOME` to a shorter absolute folder, then create the profile there. Shortening the
 profile name does not help.
 
+### `box` can't use a folder in a tool's storage
+
+```text
+box: error: cannot create /Users/you/.strands/box/storage/claude/default/tool/cargo/rustup/toolchains: Permission denied (os error 13)
+```
+
+`box` updates the links and copies in a tool's storage before each run, so your user needs to read,
+write, and search each folder there. The start of the message tells you which folder to fix:
+
+- `cannot create`, `cannot open`, or `cannot list`: the folder in the message. If `chmod` fails on it,
+  or the message stays the same, fix the folder above it.
+- `cannot inspect`, `cannot link`, or `cannot remove`: the folder that holds the path in the message.
+
+Run `chmod u+rwx <folder>`, then run the box again.
+
 ### A run in an earlier box stops on a clock error
 
 ```text

@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -18,7 +19,10 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, remove_if_present};
+use crate::files::{
+    create_real_directory, if_real, io_error, link_at, names_at, open_directory_below,
+    open_real_directory, read_link_at, remove_if_present,
+};
 use crate::host::{
     Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
 };
@@ -35,7 +39,7 @@ use crate::starter::{Menu, Starter, columns, short_name};
 use crate::storage_edit;
 use crate::storage_files::State;
 use crate::storage_sync::{
-    self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, is_link, is_real_path, remove_link,
+    self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, old_link, remove_link,
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
 
@@ -1390,20 +1394,24 @@ pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Erro
 /// Bring each link row of a tool's `[[storage.files]]` up to date with its source: make a missing
 /// link, point a link at a new source, and remove a link whose source is gone. In a
 /// `link-children` folder, a link to anything but an entry of the source is removed. What the tool
-/// put there that is not a link stays, and no folder on the way is a link, so a box that changed
-/// the tool's storage cannot point a new link elsewhere.
+/// put there that is not a link stays. Each folder below the storage root is opened once, never
+/// through a link, and its links are read, made, and removed in that open folder, so the update
+/// stays there when the tool moves or replaces the folder during it.
 pub(crate) fn link_storage(storage: &Storage) -> Result<(), Error> {
     for link in &storage.links {
-        let parent = link.target.parent().unwrap_or(&link.root);
+        let parent = link.target.parent().unwrap_or(&storage.root);
         if !link.children {
             if std::fs::symlink_metadata(&link.source).is_err() {
-                if is_link(&link.target) && is_real_path(parent, &link.root) {
-                    remove_link(&link.target)?;
+                let opened = if_real(open_directory_below(parent, &storage.root));
+                if let Some(folder) = opened.map_err(|source| io_error("open", parent, source))?
+                    && old_link(&folder, &link.target)?.is_some()
+                {
+                    remove_link(&folder, &link.target)?;
                 }
                 continue;
             }
-            create_real_directory(parent, &link.root)?;
-            set_link(&link.source, &link.target)?;
+            let folder = open_real_directory(parent, &storage.root)?;
+            set_link(&link.source, &folder, &link.target)?;
             continue;
         }
         let mut names = std::collections::BTreeSet::new();
@@ -1417,45 +1425,53 @@ pub(crate) fn link_storage(storage: &Storage) -> Result<(), Error> {
                 ),
             });
         }
-        match std::fs::read_dir(&link.source) {
+        let folder = match std::fs::read_dir(&link.source) {
             Ok(entries) => {
-                create_real_directory(&link.target, &link.root)?;
+                let folder = open_real_directory(&link.target, &storage.root)?;
                 for entry in entries {
                     let entry = entry.map_err(|source| io_error("list", &link.source, source))?;
-                    set_link(&entry.path(), &link.target.join(entry.file_name()))?;
-                    names.insert(entry.file_name());
+                    let name = entry.file_name();
+                    set_link(&entry.path(), &folder, &link.target.join(&name))?;
+                    names.insert(name);
                 }
+                folder
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if !is_real_path(&link.target, &link.root) {
-                    continue;
+                let opened = if_real(open_directory_below(&link.target, &storage.root));
+                match opened.map_err(|source| io_error("open", &link.target, source))? {
+                    Some(folder) => folder,
+                    None => continue,
                 }
             }
             Err(source) => return Err(io_error("list", &link.source, source)),
-        }
-        let made = std::fs::read_dir(&link.target)
-            .map_err(|source| io_error("list", &link.target, source))?;
-        for entry in made {
-            let entry = entry.map_err(|source| io_error("list", &link.target, source))?;
-            if !names.contains(&entry.file_name()) && is_link(&entry.path()) {
-                remove_link(&entry.path())?;
+        };
+        let made = names_at(&folder).map_err(|source| io_error("list", &link.target, source))?;
+        for name in made {
+            let path = link.target.join(&name);
+            if !names.contains(&name) && old_link(&folder, &path)?.is_some() {
+                remove_link(&folder, &path)?;
             }
         }
     }
     Ok(())
 }
 
-/// Make `target` a link to `source`. A link elsewhere is replaced, and anything else at `target`
-/// stays.
-fn set_link(source: &Path, target: &Path) -> Result<(), Error> {
-    match std::fs::symlink_metadata(target) {
-        Ok(metadata) if !metadata.file_type().is_symlink() => return Ok(()),
-        Ok(_) if std::fs::read_link(target).is_ok_and(|to| to == source) => return Ok(()),
-        Ok(_) => remove_link(target)?,
+/// The last name of `path`, a link target, which always has one.
+fn name_of(path: &Path) -> &std::ffi::OsStr {
+    path.file_name().unwrap_or_default()
+}
+
+/// Make `target`, whose folder is open as `folder`, a link to `source`. A link elsewhere is
+/// replaced, and anything else at `target` stays.
+fn set_link(source: &Path, folder: &OwnedFd, target: &Path) -> Result<(), Error> {
+    match read_link_at(folder, name_of(target)) {
+        Ok(None) => return Ok(()),
+        Ok(Some(to)) if to == source => return Ok(()),
+        Ok(Some(_)) => remove_link(folder, target)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("inspect", target, error)),
     }
-    match std::os::unix::fs::symlink(source, target) {
+    match link_at(source, folder, name_of(target)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(io_error("link", target, error)),

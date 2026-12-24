@@ -729,9 +729,10 @@ entries beside them. Delete the folder, and the next run copies it.
 Each run, after it creates the storage, `box` brings each link up to date with its source: it makes
 a missing link, points a link at a new source, such as a moved `RUSTUP_HOME`, and removes a link
 whose source the host lacks. Something at the target that is not a link stays, so what the tool
-installed there wins. `box` creates no folder through a link, so storage that a box changed cannot
-point a new link elsewhere. A link grants nothing: the tool still needs a read grant on the source,
-and Box Core checks the real path.
+installed there wins. `box` opens each folder below the run's storage, never through a link, and
+reads, makes, and removes the links in the folder that it opened. The update stays in that folder
+when the folder is moved or replaced during it. A link grants nothing: the tool still needs a read
+grant on the source, and Box Core checks the real path.
 
 Every project of the profile shares a tool's storage. A pack keeps what belongs to one project in
 a folder named for it, such as `${{ storage.<dir> }}/${{ workspace.dashed }}`. Two boxes of one

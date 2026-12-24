@@ -15138,6 +15138,164 @@ fn only_an_agents_synced_row_that_its_when_turns_off_reaches_the_copy_step() {
 }
 
 #[test]
+fn links_are_updated_in_the_opened_folder_when_the_folder_is_replaced() {
+    use crate::fixtures::{links_in, while_swapped};
+
+    let scene = Scene::new();
+    let host = scene.home().join(".rustup");
+    for toolchain in ["beta", "nightly", "stable"] {
+        std::fs::create_dir_all(host.join("toolchains").join(toolchain)).expect("a toolchain");
+    }
+    std::fs::write(host.join("settings.toml"), "").expect("settings");
+    let resolved = scene
+        .resolve(&profile(
+            "[agent]\ncommand = ['/usr/bin/true']\n[tool.fetch]\ncommand = ['/usr/bin/true']\n\
+             storage.directories = ['rustup']\nstorage.files = [\
+             { source = '~/.rustup/toolchains', target = 'rustup/toolchains', \
+               mode = 'link-children' }, \
+             { source = '~/.rustup/settings.toml', target = 'rustup/conf/settings.toml', \
+               mode = 'link' }, \
+             { source = '~/.rustup/absent', target = 'rustup/conf/absent', mode = 'link' }]",
+        ))
+        .expect("link rows");
+    let state = resolved.storage.root.join("tool/fetch/rustup");
+    let elsewhere = scene.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("a folder");
+    for name in ["absent", "mine", "settings.toml", "stable"] {
+        std::os::unix::fs::symlink(&host, elsewhere.join(name)).expect("a link");
+    }
+    let before = links_in(&elsewhere);
+    crate::run::prepare_storage(&resolved.storage, &scene.home()).expect("storage");
+    crate::run::link_storage(&resolved.storage).expect("links");
+    for (row, folder) in [
+        (0..1, state.join("toolchains")),
+        (1..3, state.join("conf")),
+        (0..3, state.clone()),
+    ] {
+        let mut storage = resolved.storage.clone();
+        storage.links = storage.links[row].to_vec();
+        while_swapped(
+            &folder,
+            &elsewhere,
+            2000,
+            || match crate::run::link_storage(&storage) {
+                Ok(()) => true,
+                Err(Error::Symlink { .. }) => false,
+                // The folder was a link when box opened it, and a folder again when box asked why.
+                Err(Error::Io {
+                    action: "create", ..
+                }) => false,
+                Err(error) => panic!("{error}"),
+            },
+        );
+        assert_eq!(links_in(&elsewhere), before, "{}", folder.display());
+    }
+}
+
+#[test]
+fn no_link_changes_when_the_tools_storage_folder_is_a_link() {
+    use crate::fixtures::links_in;
+
+    let scene = Scene::new();
+    let host = scene.home().join(".rustup");
+    std::fs::create_dir_all(host.join("toolchains/stable")).expect("a toolchain");
+    std::fs::write(host.join("settings.toml"), "").expect("settings");
+    let elsewhere = scene.root.join("elsewhere");
+    for folder in ["conf", "toolchains"] {
+        std::fs::create_dir_all(elsewhere.join(folder)).expect("a folder");
+        std::os::unix::fs::symlink(&host, elsewhere.join(folder).join("absent")).expect("a link");
+    }
+    let before = ["conf", "toolchains"].map(|folder| links_in(&elsewhere.join(folder)));
+    for (row, stops) in [
+        (
+            "toolchains', target = 'rustup/toolchains', mode = 'link-children'",
+            true,
+        ),
+        (
+            "settings.toml', target = 'rustup/conf/settings.toml', mode = 'link'",
+            true,
+        ),
+        (
+            "absent', target = 'rustup/toolchains', mode = 'link-children'",
+            false,
+        ),
+        (
+            "absent', target = 'rustup/conf/absent', mode = 'link'",
+            false,
+        ),
+    ] {
+        let resolved = scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = ['/usr/bin/true']\n[tool.fetch]\n\
+                 command = ['/usr/bin/true']\nstorage.directories = ['rustup']\n\
+                 storage.files = [{{ source = '~/.rustup/{row} }}]"
+            )))
+            .expect("a link row");
+        crate::run::prepare_storage(&resolved.storage, &scene.home()).expect("storage");
+        let state = resolved.storage.root.join("tool/fetch/rustup");
+        std::fs::remove_dir(&state).expect("an empty folder");
+        std::os::unix::fs::symlink(&elsewhere, &state).expect("a link in its place");
+        match crate::run::link_storage(&resolved.storage) {
+            Err(Error::Symlink { path }) if stops => assert_eq!(path, state),
+            Ok(()) if !stops => {}
+            other => panic!("{row}: {other:?}"),
+        }
+        assert_eq!(
+            ["conf", "toolchains"].map(|folder| links_in(&elsewhere.join(folder))),
+            before,
+            "{row}"
+        );
+        std::fs::remove_file(&state).expect("the link");
+    }
+}
+
+#[test]
+fn a_folder_that_box_cannot_open_or_search_stops_the_update_of_links_whose_source_is_gone() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipping: root opens every folder");
+        return;
+    }
+    let scene = Scene::new();
+    for (row, folder) in [
+        (
+            "target = 'rustup/toolchains', mode = 'link-children'",
+            "toolchains",
+        ),
+        ("target = 'rustup/conf/absent', mode = 'link'", "conf"),
+    ] {
+        let resolved = scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = ['/usr/bin/true']\n[tool.fetch]\n\
+                 command = ['/usr/bin/true']\nstorage.directories = ['rustup']\n\
+                 storage.files = [{{ source = '~/.rustup/absent', {row} }}]"
+            )))
+            .expect("a link row");
+        crate::run::prepare_storage(&resolved.storage, &scene.home()).expect("storage");
+        crate::run::link_storage(&resolved.storage).expect("a folder that is not there");
+        let folder = resolved.storage.root.join("tool/fetch/rustup").join(folder);
+        std::fs::create_dir(&folder).expect("a folder");
+        let mode = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode))
+                .expect("a mode");
+        };
+        let link = folder.join("absent");
+        std::os::unix::fs::symlink("/gone", &link).expect("a link");
+        for (bits, named) in [(0o000, &folder), (0o400, &link)] {
+            mode(bits);
+            let updated = crate::run::link_storage(&resolved.storage);
+            mode(0o700);
+            let error = updated.expect_err("a folder that box cannot use");
+            assert!(
+                matches!(&error, Error::Io { path, .. } if path == named),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn copy_rows_copy_host_files_into_a_tools_storage_and_the_agent_gets_no_grant() {
     let scene = Scene::new();
     let host = scene.home().join(".rustup");
