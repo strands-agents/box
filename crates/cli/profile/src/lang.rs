@@ -4268,9 +4268,7 @@ struct Resolver<'a, S> {
     header_reach: Option<&'static str>,
     commanding: bool,
     command_head: bool,
-    roots: BTreeMap<String, PathBuf>,
-    /// Each tool table that `tool::prepare` skipped, by name: its label, and why.
-    lacking: BTreeMap<String, (String, String)>,
+    roots: crate::tool::Roots,
     dropped: Vec<(String, String)>,
     globbing: bool,
     tool: Option<String>,
@@ -4397,8 +4395,7 @@ pub(crate) fn expand(
         header_reach: None,
         commanding: false,
         command_head: false,
-        roots: roots.found,
-        lacking: roots.lacking,
+        roots,
         dropped: Vec::new(),
         globbing: false,
         tool: None,
@@ -6053,7 +6050,7 @@ impl<S: Sources> Resolver<'_, S> {
                 *text = result?;
             }
             toml::Value::Array(items) if is_filesystem_list(at) => {
-                let resolved = at[0] == "tool" && self.roots.contains_key(&at[1]);
+                let resolved = at[0] == "tool" && matches!(self.roots.get(&at[1]), Some(Ok(_)));
                 let deny = at.last().is_some_and(|list| list == "deny");
                 if resolved && deny {
                     refuse_star_in_deny(items, &here)?;
@@ -6522,17 +6519,22 @@ impl<S: Sources> Resolver<'_, S> {
             ("inputs", input) if !input.is_empty() => self.input(input),
             ("tool", rest) if tool_root(rest).is_some() => {
                 let (tool, steps) = tool_root(rest).expect("a tool root");
-                if let Some((label, why)) = self.lacking.get(tool) {
-                    // As a program that is not installed: `box profile create` keeps the profile
-                    // and lists the step, and a run stops.
-                    self.absent = true;
-                    return Err(format!(
-                        "`tool.{tool}.root` names the folder of {label}{SKIPPED}{why}"
-                    ));
-                }
-                let root = self.roots.get(tool).ok_or_else(|| {
-                    format!("`tool.{tool}.root` names no `[tool.{tool}]` with a `program` that this host has")
-                })?;
+                let root = match self.roots.get(tool) {
+                    Some(Ok(root)) => root,
+                    Some(Err((label, why))) => {
+                        // As a program that is not installed: `box profile create` keeps the profile
+                        // and lists the step, and a run stops.
+                        self.absent = true;
+                        return Err(format!(
+                            "`tool.{tool}.root` names the folder of {label}{SKIPPED}{why}"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "`tool.{tool}.root` names no `[tool.{tool}]` with a `program` that this host has"
+                        ));
+                    }
+                };
                 path_text(&climb(root, steps, "root")?)
             }
             ("macos", "sdk_root") => self.under_developer_dir(name, SDK_ROOTS, ""),

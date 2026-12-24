@@ -68,14 +68,8 @@ pub struct Tools {
     pub(crate) hidden: Vec<String>,
 }
 
-/// The folders that `tool.<name>.root` names, by tool.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Roots {
-    /// The folder of each tool that the host has.
-    pub(crate) found: BTreeMap<String, PathBuf>,
-    /// The label of each tool that `prepare` skips, and why, for a value that names its folder.
-    pub(crate) lacking: BTreeMap<String, (String, String)>,
-}
+/// The folder that `tool.<name>.root` names, by tool, or the label of a tool that box skips, and why.
+pub(crate) type Roots = BTreeMap<String, Result<PathBuf, (String, String)>>;
 
 /// A tool table's `program`, as written.
 struct Declared {
@@ -250,7 +244,7 @@ pub(crate) fn prepare(
         )]);
         lang::escape_all(&mut command);
         entry.insert("command".into(), command);
-        roots.found.insert(tool.name.clone(), root(&found.identity));
+        roots.insert(tool.name.clone(), Ok(root(&found.identity)));
         tools.found.push(found);
     }
     let missing: Vec<String> = gone.iter().map(|name| format!("tool.{name}")).collect();
@@ -274,9 +268,7 @@ pub(crate) fn skip(
     why: String,
     rest: &str,
 ) {
-    roots
-        .lacking
-        .insert(name.to_string(), (label.clone(), format!("{why}{rest}")));
+    roots.insert(name.into(), Err((label.clone(), format!("{why}{rest}"))));
     tools.skipped.push((label, why));
 }
 

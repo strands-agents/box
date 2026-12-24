@@ -364,7 +364,6 @@ fn resolve_tools(
                     None => name.clone(),
                 };
                 tools.found.retain(|found| found.name != name);
-                roots.found.remove(&name);
                 tool::skip(&mut tools, &mut roots, &name, label, why, ".");
             }
             Err(unresolved) if unresolved.absent => {
