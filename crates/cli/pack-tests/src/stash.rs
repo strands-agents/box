@@ -1,8 +1,9 @@
 use crate::support::*;
 
 /// Assert that no grant of the stash tool in `generated` holds the data root `data`, a folder above
-/// it, or a path in it other than `daemon.lock`, and that no grant of the agent holds the data
-/// root, a folder above it, or a path in it.
+/// it, or a path in it other than `daemon.lock`, that the tool reads each file of the data root
+/// that it writes, and that no grant of the agent holds the data root, a folder above it, or a
+/// path in it.
 fn assert_keeps_the_data_root_out(generated: &Trialed, data: &Path) {
     let stash = tool(generated, "stash");
     let filesystem = stash["filesystem"]
@@ -26,6 +27,21 @@ fn assert_keeps_the_data_root_out(generated: &Trialed, data: &Path) {
             );
         }
     }
+    // stash opens the lock for reading and writing at once, so half a grant stops every command.
+    let in_data = |list: &str| -> Vec<String> {
+        filesystem
+            .get(list)
+            .map(strings)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|path| Path::new(path).starts_with(&data))
+            .collect()
+    };
+    assert_eq!(
+        in_data("read_file"),
+        in_data("write_file"),
+        "the tool reads and writes the same files of the data root: {stash}"
+    );
     let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
     let agent = file["agent"]["filesystem"]
         .as_table()
@@ -109,6 +125,10 @@ fn a_stash_run_without_the_lock_of_the_data_root_is_refused_as_a_file_that_is_no
     assert!(
         refusal.contains(".stash/daemon.lock, which is not there"),
         "{refusal}"
+    );
+    assert!(
+        refusal.contains("`stash daemon start`"),
+        "the refusal says how to make the file: {refusal}"
     );
 }
 
