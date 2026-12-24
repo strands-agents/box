@@ -62,6 +62,42 @@ fn a_read_stops_at_the_length_the_host_file_had_when_opened() {
     );
 }
 
+/// The bytes an open reads before the command reads any.
+const AT_OPEN: usize = 1024 * 1024;
+
+/// The most a reader holds beyond them: its channel, and one chunk on each side of it.
+const AHEAD: usize = 18 * 16 * 1024;
+
+#[test]
+fn a_command_that_rewrites_the_file_it_reads_keeps_every_byte() {
+    // Larger than one chunk and smaller than what the open reads.
+    const SIZE: usize = 100_000;
+    let folder = support::Folder::standard();
+    std::fs::write(folder.ws.join("f"), vec![b'a'; SIZE]).expect("a file");
+    let ran = folder.run("tr a b < f > f");
+    assert_eq!(ran.out.status, 0, "{}", ran.out.stderr);
+    let after = std::fs::read(folder.ws.join("f")).expect("read back");
+    assert_eq!(after.len(), SIZE, "the whole file is rewritten");
+    assert!(after.iter().all(|byte| *byte == b'b'), "every byte is new");
+}
+
+#[test]
+fn a_file_cut_short_past_what_its_open_read_ends_the_read_with_status_0() {
+    const SIZE: usize = 4 * AT_OPEN;
+    let folder = support::Folder::standard();
+    std::fs::write(folder.ws.join("f"), vec![b'a'; SIZE]).expect("a file");
+    // `> f` empties the file after `< f` opened it, so the reader finds the end early.
+    let ran = folder.run("tr a b < f > f");
+    assert_eq!(ran.out.status, 0, "{}", ran.out.stderr);
+    let after = std::fs::read(folder.ws.join("f")).expect("read back");
+    assert!(
+        (AT_OPEN..=AT_OPEN + AHEAD).contains(&after.len()),
+        "{} bytes were kept",
+        after.len()
+    );
+    assert!(after.iter().all(|byte| *byte == b'b'), "every byte is new");
+}
+
 host_case!(
     a_read_of_a_host_directory_still_fails_at_its_open,
     "cat dir",

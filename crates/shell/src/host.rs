@@ -30,6 +30,11 @@ const HOST_READER_DEPTH: usize = 16;
 // the rest, so a larger chunk costs memory and not time.
 const HOST_READ_CHUNK: usize = 16 * 1024;
 
+/// The bytes of a host file its open reads before the command reads any.
+// A command that reads a file and writes it back, such as `tr a b < f > f`, keeps the bytes read
+// here, and a read that fails within them fails the open, as when the open read the whole file.
+const HOST_READ_AT_OPEN: usize = 1024 * 1024;
+
 /// One host folder the Shell names at `visible`.
 #[derive(Debug, Clone)]
 pub(crate) struct Mount {
@@ -415,10 +420,11 @@ fn open_file(
 
 /// Open the pinned file as a descriptor of `proc`.
 ///
-/// A read holds at most [`HOST_READER_DEPTH`] chunks in memory, whatever the file's size, and
-/// reads the first chunk here, so a read that fails at once, such as of a directory, fails the
-/// open. A write reaches the host before the writer's `write` returns, so a command's status
-/// follows its bytes.
+/// A read takes the first [`HOST_READ_AT_OPEN`] bytes here, so a read that fails within them,
+/// such as of a directory, fails the open, and holds at most [`HOST_READER_DEPTH`] chunks beyond
+/// them in memory, whatever the file's size. Past those bytes, a read that fails, or a file that
+/// ends before the length it had at the open, reaches the command as the end of the file. A write
+/// reaches the host before the writer's `write` returns, so a command's status follows its bytes.
 pub(super) async fn open(
     proc: &mut Process,
     host_path: &Path,
@@ -436,19 +442,18 @@ pub(super) async fn open(
             _ => u64::MAX,
         };
         let mut reader = file.take(length);
-        let mut chunk = vec![0; HOST_READ_CHUNK];
-        let first = read_chunk(&mut reader, &mut chunk)?;
+        let mut start = Vec::new();
+        reader
+            .by_ref()
+            .take(HOST_READ_AT_OPEN as u64)
+            .read_to_end(&mut start)?;
         let (tx, rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
-        if !first.is_empty() {
-            let more = reader.limit() > 0;
-            let _ = tx.send(first).await;
-            if more {
-                tokio::task::spawn_local(fill(reader, chunk, tx));
-            }
+        if start.len() == HOST_READ_AT_OPEN && reader.limit() > 0 {
+            tokio::task::spawn_local(fill(reader, vec![0; HOST_READ_CHUNK], tx));
         }
         let fd = proc.alloc_fd(FdKind::ChannelReader {
             rx,
-            buf: bytes::Bytes::new(),
+            buf: bytes::Bytes::from(start),
         })?;
         return Ok((fd, None));
     }
@@ -1018,7 +1023,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let read = read_offset_of(&path).expect("the reader holds the file open");
-            let bound = ((HOST_READER_DEPTH + 2) * HOST_READ_CHUNK) as u64;
+            let bound = (HOST_READ_AT_OPEN + (HOST_READER_DEPTH + 2) * HOST_READ_CHUNK) as u64;
             assert!(read <= bound, "read {read} bytes ahead, more than {bound}");
         });
     }

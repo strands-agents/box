@@ -69,6 +69,12 @@ place.
 Shell accesses host files only within the [hosted filesystem roots](config.md#hosted-filesystem-roots).
 That section defines the selected storage paths and the spelling to use in commands and policy.
 
+A command reads a host file as it goes, up to the length the file had when the command opened it.
+The Shell reads the first 1 MiB at the open. If the file gets shorter after that, or a read past
+the first 1 MiB fails, the command sees the end of the file and can exit `0` with part of the data.
+So `tr a b < f > f` rewrites a file of up to 1 MiB whole and keeps only the first part of a larger
+one.
+
 The alias takes the directory it was run from from `PWD` when `PWD` names it, and otherwise asks
 the operating system. A directory other than the workspace takes the same `fs:read` decision, with
 operation `change_dir`, that `cd` takes. The command doesn't run, and the alias exits `126`, if
