@@ -156,10 +156,10 @@ rule, a path in your home directory starts with `~/`, such as `~/src/shared-lib`
 `box` keeps the agent away from the files a later run or your own programs trust, but it does that
 by checking filesystem grants, not your rules. It refuses a profile or pack whose `write` entry
 reaches `~/.strands/box`, `~/.local/bin`, the folders `box` and its packs are installed in, or a
-program the box runs. The rules it writes forbid the shell to change `~/.strands/box`,
-`~/.local/bin`, the profile's files, and each `deny_write` folder, but nothing else in your home.
-`box` doesn't read the rules you write, so a broad write rule opens the rest, and the run starts
-with no warning:
+program the box runs. For the shell, it protects only what
+[the rules it writes](policies-reference.md#generated-policy) forbid, such as changes to
+`~/.strands/box`, and nothing else in your home. `box` doesn't read the rules you write, so a broad
+write rule opens the rest, and the run starts with no warning:
 
 ```text
 // policy-home.dw

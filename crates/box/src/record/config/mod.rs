@@ -2461,6 +2461,7 @@ mod tests {
         for (destination, reason) in [
             ("bücher.example", "punycode (xn--)"),
             ("*.example.com", "may not be a wildcard"),
+            ("mcp.example.com/%40team", "write \"mcp.example.com/@team\""),
         ] {
             let error = remote_mcp_refusal(&format!(
                 "[mcp.tools]\ntype = \"http\"\ndestinations = [{destination:?}]\n"

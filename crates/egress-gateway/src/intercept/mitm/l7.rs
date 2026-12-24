@@ -19,8 +19,8 @@ use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Ups
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
-    McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, mcp_denial_response,
-    normalize_path,
+    McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, compared_path,
+    mcp_denial_response, normalize_path,
 };
 use crate::proxy::websocket::{self, Handshake};
 
@@ -141,12 +141,14 @@ async fn run_l7_legs(
         correlation
     };
     // Canonicalize the request path ONCE, before it is judged (`workload_path`), matched for
-    // credentials (`target`), or forwarded (`reconstruct_target`) — so the box judges, matches, and
-    // forwards the same canonical path bytes. Percent-decodes only unreserved octets (never
-    // `%2F`, which would change segment structure) and removes dot-segments, closing the "judge one
-    // spelling, forward another" gap where `/%61dmin` or `/x/../admin` dodges a path `forbid` yet the
-    // origin routes to `/admin`. The query is left untouched — a `UrlPath` credential can live there,
-    // and it is deliberately kept out of the judged path.
+    // credentials (`Target::compared`), or forwarded (`reconstruct_target`) — so the box judges,
+    // matches, and forwards one path. Percent-decodes only unreserved octets (never `%2F`, which
+    // would change segment structure) and removes dot-segments, closing the "judge one spelling,
+    // forward another" gap where `/%61dmin` or `/x/../admin` dodges a path `forbid` yet the origin
+    // routes to `/admin`. The server receives these bytes. The judge and the credential match read
+    // them through `compared_path`, so `/%40a` and `/@a` are one name there. The query is left
+    // untouched — a `UrlPath` credential can live there, and it is deliberately kept out of the
+    // judged path.
     req.target.path = match canonicalize_request_path(&req.target.path) {
         Ok(path) => path,
         Err(reason) => {
@@ -156,14 +158,14 @@ async fn run_l7_legs(
         }
     };
 
-    // The method, and the path as the workload sent it, captured BEFORE any credential mutation is
-    // applied.
+    // The method, and the path that rules and records read, captured BEFORE any credential mutation
+    // is applied.
     //
     // A `UrlPath` credential splices the secret into the path, so after the request edits
     // `req.target.path` *is* the secret. Every authorization and decision input below reads this
     // value instead, so an attempt or a durable record never carries credential material.
     let method = req.method.clone();
-    let workload_path = req.target.path.clone();
+    let workload_path = compared_path(&req.target.path);
     let refuse = |reason: &str, refusal: WorkloadResponse| {
         let request = (method.as_str(), workload_path.as_str());
         deny(
@@ -199,12 +201,14 @@ async fn run_l7_legs(
     // The one exception is the reserved loopback name, when it is mapped to loopback, not
     // re-routed, and every matching route names it exactly: that plaintext leg never leaves the
     // surrounding OS (docs/design/decisions.md#a-secret-rides-only-tls).
-    let destination = req.target.as_destination();
+    let compared = req.target.compared();
+    let destination = compared.as_destination();
+    let credentialed = state.controls.matches_any(&destination);
     let stays_on_host_loopback = state.is_mapped_host_loopback(&connect.host, backend)
         && state
             .controls
             .every_match_names_host(&destination, super::HOST_LOOPBACK_NAME);
-    if !intercepted && state.controls.matches_any(&destination) && !stays_on_host_loopback {
+    if !intercepted && credentialed && !stays_on_host_loopback {
         return Ok(refuse(
             "credential would attach on a plaintext request; refused — a secret must ride TLS",
             WorkloadResponse::refusal(403, b"credential not permitted on a plaintext request"),
@@ -216,11 +220,7 @@ async fn run_l7_legs(
     // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
     // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
     if let Some(streamed) = &streamed
-        && let Some(reason) = unstreamable(
-            mcp,
-            backend.is_some(),
-            state.controls.matches_any(&req.target.as_destination()),
-        )
+        && let Some(reason) = unstreamable(mcp, backend.is_some(), credentialed)
     {
         return Ok(WorkloadResponse::refusal(
             400,
@@ -485,12 +485,8 @@ async fn run_l7_legs(
 
     let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
-        Err(_) => {
-            return Ok(WorkloadResponse::refusal(
-                403,
-                b"response blocked by egress control",
-            ));
-        }
+        // The request has been sent; the workload gets the rule that refused the response.
+        Err(refusal) => return Ok(WorkloadResponse::refusal(403, refusal.body())),
     };
     if controls.requires_empty_body {
         while let Some(frame) = body.frame().await {
@@ -942,7 +938,7 @@ fn escapes_backend_prefix(path: &str) -> Option<String> {
 
 pub(crate) fn judged_path(target: &str) -> String {
     let (path, _) = split_target(target);
-    canonicalize_request_path(&path).unwrap_or(path)
+    canonicalize_request_path(&path).map_or(path, |canonical| compared_path(&canonical))
 }
 
 /// Split an origin-form request target into `(path, query)`.
@@ -1391,6 +1387,24 @@ mod tests {
                         "{path:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The compared path is its own compared and canonical form, and servers split it where they
+    /// split the path that is sent.
+    #[test]
+    fn a_compared_path_is_stable_and_splits_as_the_forwarded_path_does() {
+        for spelling in crate::mcp::generated_spellings() {
+            if let Ok(forwarded) = super::canonicalize_request_path(&format!("/{spelling}")) {
+                let compared = compared_path(&forwarded);
+                assert_eq!(compared_path(&compared), compared, "{forwarded:?}");
+                assert_eq!(canonicalize_request_path(&compared), compared);
+                assert_eq!(
+                    escapes_backend_prefix(&compared),
+                    escapes_backend_prefix(&forwarded),
+                    "{forwarded:?}"
+                );
             }
         }
     }

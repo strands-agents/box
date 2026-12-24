@@ -5460,7 +5460,7 @@ write = ["/Users/example/box-demo/aws-tmp"]
         #[cfg(target_os = "macos")]
         let leaf_only = ["/usr/lib", "/etc/ssl", "/usr/share/terminfo"];
         #[cfg(not(target_os = "macos"))]
-        let leaf_only = ["/usr/lib", "/etc/ssl", "/lib"];
+        let leaf_only = ["/usr/lib", "/etc/ssl/openssl.cnf", "/lib"];
         for leaf_only in leaf_only {
             if !Path::new(leaf_only).exists() {
                 println!("skipping: this host has no {leaf_only}");
