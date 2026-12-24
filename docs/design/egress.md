@@ -137,7 +137,10 @@ flowchart TD
    refuses the dial.
 3. Before it dials each pinned address, in order, the gateway decides `net:connect` again, with the
    address. A deny stops the request. The first permitted address that answers is the one the
-   gateway uses, and it decides no later address.
+   gateway uses, and it decides no later address. Each dial waits at most three seconds, and a
+   request's dials share ten, so an address that drops the connection attempt cannot hold the
+   request for the kernel's connect timeout. When the ten seconds run out, the gateway decides and
+   dials no further address, and the request fails.
 
 The gateway represents addresses in two fields. `ip4` holds an IPv4 address in dotted-quad form.
 `ip6` holds an IPv6 address in compressed lowercase form. Some IPv6 addresses also carry an IPv4
