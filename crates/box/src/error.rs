@@ -96,6 +96,8 @@ impl Internal {
                     Code::B0112.into()
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
+                SuperviseError::DirectoryStream { .. } => Code::B0125.into(),
+                SuperviseError::StreamCopy { .. } => Code::B1008.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
                 | SuperviseError::Wait { .. }
@@ -835,6 +837,17 @@ pub(crate) enum SuperviseError {
 
     #[error("spawn contained workload: {source}")]
     Spawn { source: std::io::Error },
+
+    /// The launcher passed a directory as a standard stream.
+    #[error("the box's {stream} is a directory; redirect it from a file, a pipe, or /dev/null")]
+    DirectoryStream { stream: &'static str },
+
+    /// A copy between a redirected file and the workload's pipe stopped early.
+    #[error("copying the redirected {stream} failed, so part of it is missing: {source}")]
+    StreamCopy {
+        stream: &'static str,
+        source: std::io::Error,
+    },
 
     #[error("workload has no process id")]
     NoProcessId,

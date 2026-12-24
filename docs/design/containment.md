@@ -713,9 +713,16 @@ This protection covers the program in element 0 of
 their own access checks. The file handle does not freeze bytes against changes by other processes
 in the surrounding OS.
 
-The interactive agent retains its standard input, output, and error
-descriptors. Explicitly supplying a file or directory through those descriptors can carry access
-outside the sandbox view.
+The agent holds no descriptor of a file that its launcher redirected a standard stream to. A
+descriptor brings the mount and the access it was opened with, which no grant of the agent's
+describes. So when a standard stream is a regular file, the box's trusted process keeps the file,
+gives the agent a pipe, and copies between the two
+(`the_agent_holds_pipes_that_change_nothing_about_the_files`). The copy moves the bytes unchanged,
+by whole lines where it can, and makes no policy decision. Box refuses to start when a standard
+stream is a directory, because a directory's descriptor reaches the paths below and above it. The
+agent keeps the launcher's own descriptor for a terminal, a pipe, a socket, or a device such as
+`/dev/null`, so supplying one of those still carries that object into the sandbox. See [redirected
+input and output](../user/config.md#redirected-input-and-output) for what a program notices.
 
 After Box authorizes a tool launch, the tool makes its own system calls, which its sandbox
 restricts. Opening a file produces no `fs:*` decision, and its children raise no decisions of

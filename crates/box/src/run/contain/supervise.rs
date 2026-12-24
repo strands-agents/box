@@ -461,6 +461,10 @@ pub(crate) struct Contained {
     terminal: Option<ForegroundTerminal>,
     trampoline: Trampoline,
 
+    /// The copies between the launcher's redirected files and the workload's pipes.
+    #[cfg(unix)]
+    copies: crate::run::contain::streams::Copies,
+
     /// The assembled boundary, which keeps the containment config descriptor open through spawn.
     _boundary: Boundary,
 
@@ -495,17 +499,7 @@ impl Contained {
         signals: Option<Signals>,
         launched: impl FnOnce() + Send + 'static,
     ) -> Result<Self, BoxError> {
-        Self::spawn_with(
-            boundary,
-            layout,
-            hosted,
-            Stdio::inherit,
-            true,
-            terminal,
-            signals,
-            launched,
-        )
-        .await
+        Self::spawn_with(boundary, layout, hosted, true, terminal, signals, launched).await
     }
 
     /// Spawn an isolated workload without applying containment.
@@ -533,6 +527,8 @@ impl Contained {
             signals,
             terminal: None,
             trampoline,
+            #[cfg(unix)]
+            copies: crate::run::contain::streams::Copies::default(),
             _boundary: boundary,
             #[cfg(target_os = "linux")]
             _relays: Vec::new(),
@@ -542,13 +538,12 @@ impl Contained {
         })
     }
 
-    /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
+    /// The one spawn body.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
         boundary: Boundary,
         layout: &BoxRoot,
         hosted: crate::run::hosted::HostedBox,
-        stdio: fn() -> Stdio,
         claim_terminal: bool,
         terminal: Option<std::fs::File>,
         signals: Option<Signals>,
@@ -605,16 +600,8 @@ impl Contained {
         } else {
             None
         };
-        let stderr = Stdio::inherit();
         #[cfg(unix)]
-        let stderr = match &diagnostics {
-            Some(diagnostics) => Stdio::from(
-                diagnostics
-                    .stderr()
-                    .map_err(|source| SuperviseError::Diagnostics { source })?,
-            ),
-            None => stderr,
-        };
+        let mut copies = crate::run::contain::streams::Copies::default();
         let (stdin, stdout, stderr) = match terminal {
             Some(file) => {
                 let input = file
@@ -625,7 +612,29 @@ impl Contained {
                     .map_err(|source| SuperviseError::Spawn { source })?;
                 (Stdio::from(input), Stdio::from(output), Stdio::from(file))
             }
-            None => (stdio(), stdio(), stderr),
+            None => {
+                #[cfg(unix)]
+                let (stdin, stdout, stderr) = {
+                    let streams = crate::run::contain::streams::Streams::inherited()?;
+                    copies = streams.copies;
+                    (streams.stdin, streams.stdout, streams.stderr)
+                };
+                #[cfg(not(unix))]
+                let (stdin, stdout, stderr) =
+                    (Stdio::inherit(), Stdio::inherit(), Stdio::inherit());
+                // Core holds its own messages while stderr is a terminal, so the workload takes the
+                // terminal itself.
+                #[cfg(unix)]
+                let stderr = match &diagnostics {
+                    Some(diagnostics) => Stdio::from(
+                        diagnostics
+                            .stderr()
+                            .map_err(|source| SuperviseError::Diagnostics { source })?,
+                    ),
+                    None => stderr,
+                };
+                (stdin, stdout, stderr)
+            }
         };
         let (mut group, mut trampoline) = spawn_registered(
             &boundary,
@@ -745,6 +754,8 @@ impl Contained {
             signals,
             terminal,
             trampoline,
+            #[cfg(unix)]
+            copies,
             _boundary: boundary,
             #[cfg(target_os = "linux")]
             _relays: relays,
@@ -784,6 +795,9 @@ impl Contained {
             None => Ok(()),
         };
         let _shutdown_signals = self.signals.arm_shutdown();
+        // Every process of the workload is gone, and Core's shutdown messages come after its output.
+        #[cfg(unix)]
+        let mut lost = self.copies.finish();
         let shutdown_result = self.hosted.shutdown();
         let setup_result = self.trampoline.setup_failure();
         #[cfg(unix)]
@@ -810,8 +824,21 @@ impl Contained {
             terminal_result?;
             #[cfg(unix)]
             diagnostics_result?;
-            contained_exit_code(status, setup_result)
+            let code = contained_exit_code(status, setup_result)?;
+            // A workload that failed keeps its own status; one that succeeded did not deliver its
+            // output, so the run fails as the write itself would have.
+            #[cfg(unix)]
+            if status.success()
+                && let Some(error) = lost.pop()
+            {
+                return Err(error);
+            }
+            Ok(code)
         })();
+        #[cfg(unix)]
+        for error in lost {
+            ::diagnostics::diag!({ error.code() }, "{error}");
+        }
         crate::run::hosted::with_shutdown(outcome, shutdown_result)
     }
 }

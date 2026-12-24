@@ -786,6 +786,48 @@ Fedora and Amazon Linux, each sandbox has the same link at its top level. With
 A link reaches only what the sandbox already shows, so it grants nothing. A grant or deny written
 with the link's name, such as `/bin/bash`, applies to the same file, at `/usr/bin/bash`.
 
+### Redirected input and output
+
+You can redirect the agent's standard input, output, and error to files:
+
+```sh
+strands-box run --config box.toml < task.md >> run.log 2>&1
+```
+
+The agent needs no grant for these files, and it can't open them. Box reads and writes them itself
+and gives the agent a pipe for each one, so the agent can read what `task.md` holds and add to
+`run.log`, and can't change `task.md` or read earlier lines of `run.log`. A terminal, a pipe, or
+`/dev/null` goes to the agent as it is.
+
+A program that expects a file on these streams sees a pipe instead:
+
+- It can't seek in the stream, map it into memory, or read its size. A program that needs one of
+  those needs the file's path and a grant for it.
+- Its input ends where the file ended when Box reached it. It doesn't see lines added later.
+- When its output can't be written, such as on a full disk, it gets a broken pipe rather than the
+  disk's error. Box prints `error[B1008]` with that error. It prints the same code when it can't read
+  the input file. If the agent still exits with status 0, the run exits with status 1.
+- On macOS, a Node.js program that calls `process.exit()` right after it writes more than 64 KiB can
+  lose the rest, and still exit with status 0. The same happens with `| cat`. A program that sets
+  `process.exitCode` and lets Node.js finish writes everything.
+
+`2>&1` keeps the order of the two streams. Box writes a line to the file once it is complete, so runs
+that append to one file at the same time don't split each other's lines. It writes out an unfinished
+line after half a second, or at 1 MiB. The rest of that line comes later, and another run's text can
+land in between.
+
+Box reads ahead of the agent, and when the run ends it leaves the input where the agent stopped
+reading. So `while read -r task; do strands-box run ...; done < tasks.txt` runs once for each line.
+A command that reads the same input while the box still runs can miss some of it. When a loop starts
+its boxes in the background with `&`, give each one its own input, such as `< /dev/null`.
+
+Everything the agent wrote before it ended is in the file when `run` exits. On macOS, a process that
+left the agent's process group can outlive the run, and what it writes later isn't copied. If Box
+itself is killed with `SIGKILL`, the last output can be lost.
+
+A directory can't be a standard stream. `run` refuses it with `error[B0125]` before it creates
+`box_dir`.
+
 ## `[[agent.ingress]]`
 
 Each entry is one listener: the box listens on `listen` and relays each caller's TCP connection to
