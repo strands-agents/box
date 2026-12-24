@@ -505,14 +505,16 @@ pub(super) async fn open(
     name: &str,
 ) -> io::Result<(Fd, Option<Writer>)> {
     // A write that is not an append empties the file at the open, or cuts it to what was written
-    // at the close, so it waits until no reader of this filesystem still has bytes of it to come.
+    // at the close, so it is refused while a reader of this filesystem still has bytes of the
+    // file to come. `truncate` is asked on its own because `open_file` empties the file for it
+    // whatever the other flags are.
     if (flags.truncate || (flags.write && !flags.append))
         && let Some(HostIdentity::Present { device, inode, .. }) = expected
         && readers.hold(*device, *inode)
     {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
-            "this file is still being read",
+            "this file is still being read; write to another file, then rename it over this one",
         ));
     }
     let mut file = open_file(host_path, flags, expected)?;
@@ -1259,6 +1261,44 @@ mod tests {
             let metadata = std::fs::metadata(&path).expect("metadata");
             assert!(!readers.hold(metadata.dev(), metadata.ino()));
         });
+    }
+
+    #[test]
+    fn an_open_that_truncates_a_file_still_being_read_is_refused_whatever_its_other_flags() {
+        let fixture = fixture();
+        std::fs::write(fixture.workspace.join("held"), b"kept").expect("a file");
+        let path = host(&fixture, "/mnt/deep/ws/held").expect("a host path");
+        let identity = fixture
+            .mounts
+            .identity("/mnt/deep/ws/held", Follow::Yes)
+            .expect("a pinned identity");
+        let HostIdentity::Present { device, inode, .. } = &identity else {
+            panic!("the file exists");
+        };
+        let readers = Arc::new(Readers::default());
+        let (tx, _rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+        readers.track(*device, *inode, tx.downgrade());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut proc = Process::new(PathBuf::from("/"), Default::default());
+            for (write, append) in [(true, true), (false, false)] {
+                let flags = OpenFlags {
+                    read: !write,
+                    write,
+                    create: false,
+                    append,
+                    truncate: true,
+                };
+                let refused = open(&mut proc, &path, &flags, Some(&identity), &readers, "held")
+                    .await
+                    .err()
+                    .map(|error| error.kind());
+                assert_eq!(refused, Some(io::ErrorKind::ResourceBusy), "{flags:?}");
+            }
+        });
+        assert_eq!(std::fs::read(&path).expect("read back"), b"kept");
     }
 
     #[test]

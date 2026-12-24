@@ -76,7 +76,8 @@ fn a_command_that_rewrites_the_file_it_reads_keeps_every_byte() {
 }
 
 /// The message for an open that would empty a file a reader still has bytes to come from.
-const STILL_READ: &str = "this file is still being read";
+const STILL_READ: &str =
+    "this file is still being read; write to another file, then rename it over this one";
 
 /// Run `script` on a file `f` of `a` bytes too large for its open to read whole, with a second
 /// name `g` for it, and answer with the run and the file's bytes after it.
@@ -90,11 +91,15 @@ fn on_a_larger_file(script: &str) -> (strands_shell::Output, Vec<u8>, usize) {
     (out, after, SIZE)
 }
 
-/// The run was refused with [`STILL_READ`] and the file is as it was.
-fn assert_refused_and_whole(script: &str) {
+/// The run was refused with [`STILL_READ`], naming `name`, and the file is as it was.
+fn assert_refused_and_whole(script: &str, name: &str) {
     let (out, after, size) = on_a_larger_file(script);
     assert_eq!(out.status, 1, "{script}: {:?} {}", out.stdout, out.stderr);
-    assert!(out.stderr.contains(STILL_READ), "{script}: {}", out.stderr);
+    assert_eq!(
+        out.stderr,
+        format!("strands-shell: {name}: {STILL_READ}\n"),
+        "{script}"
+    );
     assert_eq!(after.len(), size, "{script}: the file keeps its length");
     assert!(
         after.iter().all(|byte| *byte == b'a'),
@@ -104,23 +109,77 @@ fn assert_refused_and_whole(script: &str) {
 
 #[test]
 fn a_redirect_that_would_empty_a_larger_file_its_command_still_reads_is_refused() {
-    assert_refused_and_whole("tr a b < f > f");
+    assert_refused_and_whole("tr a b < f > f", "f");
 }
 
 #[test]
 fn a_copy_of_a_larger_file_onto_itself_is_refused() {
-    assert_refused_and_whole("cp f f");
+    assert_refused_and_whole("cp f f", "cp");
 }
 
 #[test]
 fn a_larger_file_still_read_under_another_name_is_not_emptied() {
-    assert_refused_and_whole("tr a b < f > g");
+    assert_refused_and_whole("tr a b < f > g", "g");
 }
 
 #[test]
 fn a_write_without_truncation_to_a_larger_file_still_read_is_refused() {
     // `1<> f` opens for reading and writing, which cuts the file to what was written at the close.
-    assert_refused_and_whole("tr a b < f 1<> f");
+    assert_refused_and_whole("tr a b < f 1<> f", "f");
+}
+
+#[test]
+fn a_new_file_is_written_while_another_is_still_read() {
+    let folder = support::Folder::standard();
+    std::fs::write(folder.ws.join("f"), vec![b'a'; 4 * AT_OPEN]).expect("a file");
+    let out = folder.run("cat < f > new").out;
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    let new = std::fs::read(folder.ws.join("new")).expect("the new file");
+    assert_eq!(new.len(), 4 * AT_OPEN);
+    assert!(new.iter().all(|byte| *byte == b'a'));
+}
+
+#[test]
+fn a_file_emptied_before_its_command_reads_it_is_not_refused() {
+    // The redirect opens `f` for writing before `cat` opens it for reading, as in other shells.
+    for script in ["cat f > f", "tr a b > f < f"] {
+        let (out, after, _) = on_a_larger_file(script);
+        assert_eq!(out.status, 0, "{script}: {}", out.stderr);
+        assert_eq!(after, b"", "{script}");
+    }
+}
+
+#[test]
+fn a_file_read_in_one_call_is_not_emptied_by_another_call_on_the_same_filesystem() {
+    let folder = support::Folder::standard();
+    std::fs::write(folder.ws.join("f"), vec![b'a'; 4 * AT_OPEN]).expect("a file");
+    let source = folder.ws.to_str().expect("UTF-8").to_string();
+    let out = support::run(async {
+        let vfs = strands_shell::vfs_config::build_vfs(&Default::default()).expect("vfs");
+        let filesystem = std::sync::Arc::new(
+            box_shell::Filesystem::serving(vfs, &[(&source, "/workspace")]).expect("a filesystem"),
+        );
+        let shell = || {
+            let kernel = box_shell::ShellKernel::over(
+                std::sync::Arc::clone(&filesystem),
+                std::sync::Arc::new(support::PermitAll),
+            );
+            let mut shell = strands_shell::Shell::with_kernel(std::sync::Arc::new(kernel));
+            shell.proc.cwd = std::path::PathBuf::from("/workspace");
+            shell
+        };
+        let (mut reads, mut writes) = (shell(), shell());
+        // The background reader takes no bytes, so it still has most of the file to come.
+        let held = reads.run("cat f | sleep 1 & sleep 0.2").await;
+        assert_eq!(held.status, 0, "{}", held.stderr);
+        writes.run("echo x > f").await
+    });
+    assert_eq!(
+        (out.status, out.stderr),
+        (1, format!("strands-shell: f: {STILL_READ}\n"))
+    );
+    let after = std::fs::read(folder.ws.join("f")).expect("read back");
+    assert_eq!(after.len(), 4 * AT_OPEN, "the file keeps its length");
 }
 
 #[test]
