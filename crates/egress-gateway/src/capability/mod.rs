@@ -1680,6 +1680,50 @@ mod tests {
             );
         }
 
+        /// A credsd token route asks for the whole response like any credential route, with and
+        /// without the placeholder in the request: the range field is removed, a partial reply
+        /// is refused, and a partial reply whose header name holds the token reports the name.
+        #[test]
+        fn a_partial_response_on_a_credsd_token_route_is_refused() {
+            let first = "fake-first-token-0123456789";
+            let (set, _store, placeholder) = token_route_set(first, "fake-second-token-0123456789");
+            for with_placeholder in [true, false] {
+                let exchange = || {
+                    let mut headers = HeaderMap::new();
+                    if with_placeholder {
+                        headers.append("Authorization", format!("Bearer {placeholder}"));
+                    }
+                    headers.append("Range", "bytes=0-9");
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None, "{with_placeholder}");
+                    response
+                };
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                assert_eq!(
+                    exchange().controls(206, &mut reply).unwrap_err(),
+                    ResponseRefusal::Partial(partial_refusal("a Content-Range field in bytes")),
+                    "with the placeholder: {with_placeholder}"
+                );
+                reply.append(format!("x-{first}"), "1");
+                assert_eq!(
+                    exchange().controls(206, &mut reply).unwrap_err(),
+                    ResponseRefusal::HeaderName,
+                    "with the placeholder: {with_placeholder}"
+                );
+                // A whole reply that holds the token in a value is delivered with it replaced.
+                let mut whole = HeaderMap::new();
+                whole.append("x-echo", first);
+                assert!(exchange().controls(200, &mut whole).is_ok());
+                assert_eq!(
+                    whole.get("x-echo"),
+                    Some("[REDACTED]"),
+                    "{with_placeholder}"
+                );
+            }
+        }
+
         /// A `basic_auth` route to `api.example.com` whose stored `user:password` text is `pair`.
         fn basic_auth_set(pair: &str) -> CapabilitySet {
             opaque_set(pair, InjectMode::basic_auth())
