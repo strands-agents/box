@@ -436,7 +436,11 @@ fn admit_discovery_response_bytes(
 async fn send_json(running: &mut RunningMcpServer, value: &Value) -> io::Result<()> {
     let frame = serde_json::to_string(value)
         .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
-    running.forward(&frame).await
+    let sent = running.forward(&frame).await;
+    sent.map_err(|error| match error.kind() {
+        io::ErrorKind::BrokenPipe => stopped_early(),
+        _ => error,
+    })
 }
 
 async fn read_response(
@@ -598,6 +602,14 @@ pub(super) async fn read_server_frame(
     Ok(frame)
 }
 
+/// The error for a server that stopped, whether Box sees that at its stdin or at its stdout.
+fn stopped_early() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "MCP server closed stdout before it sent a complete response",
+    )
+}
+
 async fn read_server_frame_into(
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     frame: &mut Vec<u8>,
@@ -605,10 +617,7 @@ async fn read_server_frame_into(
     loop {
         let available = stdout.fill_buf().await?;
         if available.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "MCP server closed stdout before it sent a complete response",
-            ));
+            return Err(stopped_early());
         }
         let length = available
             .iter()
