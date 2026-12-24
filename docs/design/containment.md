@@ -225,7 +225,10 @@ floors](decisions.md#the-deny-only-floors-run-beneath-every-backend). The floors
 - Box refuses a grant that encloses a credential store such as `~/.aws`, `~/.ssh`, a keychain, or a
   browser profile, and the box does not start. An operator can grant read or write access by naming
   the store itself or a path inside it. Box reports that grant at startup. See [one forbidden-path
-  list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule).
+  list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule). The stores are the
+  fixed list named below. Box does not know every sensitive file that a program keeps, so a grant
+  on a folder that holds one is accepted, and the operator is responsible for it
+  ([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)).
 - Box refuses grants over the whole filesystem, every home, or system trees such as `/System` and
   `/etc`. It also refuses grants that reach the password database, `sudo` configuration, or machine
   keychains.
