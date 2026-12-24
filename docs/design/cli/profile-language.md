@@ -1638,8 +1638,8 @@ The output contains these parts, in order:
 
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the
-profile's copy in part 1. No generated rule forbids a cloud metadata service. `@box/open` forbids
-link-local addresses, an address class rather than a provider list
+profile's copy in part 1. No generated rule forbids a cloud metadata service. Each shipped policy
+starter forbids link-local addresses, an address class rather than a provider list
 ([decisions.md](decisions.md#a-pack-adds-no-policy)).
 
 `box` removes leading and trailing blank lines from each file and joins nonempty files with one
