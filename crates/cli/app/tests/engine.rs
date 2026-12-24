@@ -578,7 +578,8 @@ done"#,
     assert!(!text.contains("planted"), "{text}");
 }
 
-fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
+fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File) {
+    use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
 
     let size = nix::pty::Winsize {
@@ -603,7 +604,9 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
             Ok(())
         });
     }
-    (command.spawn().unwrap(), std::fs::File::from(pair.master))
+    let mut master = std::fs::File::from(pair.master);
+    master.write_all(typed.as_bytes()).unwrap();
+    (command.spawn().unwrap(), master)
 }
 
 /// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
@@ -614,7 +617,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     use std::sync::mpsc;
 
     let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
-    let (child, mut input) = spawn_at_terminal(command);
+    let (child, mut input) = spawn_at_terminal(command, "");
     let mut output = input.try_clone().unwrap();
     let (send, received) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1279,6 +1282,10 @@ fn stopped_to_ask(output: &Output, question: &str) {
     assert_eq!(stdout(output), "");
 }
 
+/// How a question at a terminal ends.
+const ONLY_THESE: &str = "\n  Check each file first, and what it loads: a yes covers only the files above. \
+                          Run `release` anyway?";
+
 /// A `profile.toml` whose agent prints `ran`.
 const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
                       [project]\naccess = \"read\"\n";
@@ -1288,7 +1295,8 @@ const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\"
 fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
     use std::io::{Read as _, Write as _};
 
-    let (child, mut terminal) = spawn_at_terminal(command);
+    // `box` drops a yes that is typed before its question
+    let (child, mut terminal) = spawn_at_terminal(command, "2\r");
     let mut screen = Vec::new();
     let mut bytes = [0; 4096];
     while !String::from_utf8_lossy(&screen).contains(&format!("Run `{profile}` anyway?")) {
@@ -1352,7 +1360,7 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
         assert_eq!(scene.runs(), before);
         let screen = answered(command(), "release", keys, code);
-        for text in ["\n  Check each file first. Run `release` anyway?", last] {
+        for text in [ONLY_THESE, last] {
             assert!(screen.contains(text), "{screen}");
         }
     }
@@ -3958,7 +3966,7 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
         &["--no-banner"],
         &["-c", "true"],
     );
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -4234,7 +4242,7 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
         &["-c", "true"],
     );
     command.env("BOX_HOME", &long);
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();

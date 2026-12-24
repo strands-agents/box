@@ -278,7 +278,7 @@ stops before it runs the program at all. Set it to a program outside your projec
 
 ```text
 box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
-Check each file first. Run `my-app` anyway?
+Check each file first, and what it loads: a yes covers only the files above. Run `my-app` anyway?
 ```
 
 You ran a profile file by its path, such as one that came with a project you cloned. The file decides
@@ -311,7 +311,7 @@ people you don't trust.
 
 ```text
 box: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
-Check each file first. Run `release` anyway?
+Check each file first, and what it loads: a yes covers only the files above. Run `release` anyway?
 ```
 
 Without a terminal, such as in CI, `box` can't ask, so the run stops:
@@ -350,11 +350,13 @@ own and close that folder to the other profile:
 
 ```toml
 [filesystem]
-deny_write = ["${{ workspace }}/scripts"]
+deny_write = ["~/src/my-app/scripts"]
 ```
 
-That goes in the `profile.toml` of `claude`. The boxes you ran before still count, so read the files
-one last time, then remove those boxes with `box profile clean claude`.
+That goes in the `profile.toml` of `claude`. Name the folder by its full path, because with
+`${{ workspace }}/scripts` the profile doesn't start in a project that has no such folder. The boxes you
+ran before still count, so read the files one last time, then remove those boxes with
+`box profile clean claude`.
 
 [Limitations](limitations.md#box-run-asks-only-about-the-files-it-can-name) lists the files `box`
 doesn't ask about.

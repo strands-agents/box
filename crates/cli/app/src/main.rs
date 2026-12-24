@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use nix::sys::termios::{FlushArg, tcflush};
 use strands_box_cli::{
     CreatedProfile, Error, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Preparation,
     RecordsOptions, Report, SharedFiles, Terminal, is_profile_path, json_line, validate_name,
@@ -1016,9 +1017,11 @@ fn ask_shared(shared: &SharedFiles) -> Result<(), Error> {
         return Err(Error::SharedFiles(shared.clone()));
     }
     let question = format!(
-        "{}\nCheck each file first. Run `{}` anyway?",
+        "{}\nCheck each file first, and what it loads: a yes covers only the files above. Run `{}` anyway?",
         shared.text, shared.profile
     );
+    // a key typed before the question is no answer to it
+    let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stderr());
     let mut terminal = Terminal::stdio(&mut input, &mut output);
     match terminal.pick(&question, &["Stop", "Run"])? {
