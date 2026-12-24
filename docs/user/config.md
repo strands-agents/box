@@ -1570,7 +1570,8 @@ prints.
 With `PYTHONNOUSERSITE=1`, a program in Python doesn't load the packages that `pip install --user` put
 under your home, because a workload can have a write grant there. If the program needs such a package, it
 stops with `ModuleNotFoundError`. Install the program in a virtual environment outside every write
-grant, and name the script in that environment.
+grant, and name the script in that environment. A script whose `#!` line starts Python with `-E` ignores
+the variable and still loads those packages.
 
 A program that keeps a file under your temporary folder needs `TMPDIR` in `pass-env`, because it
 gets no other variable. The example passes it for `op`, which keeps the session of
