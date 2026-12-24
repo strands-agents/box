@@ -224,7 +224,8 @@ impl CapabilitySet {
         websocket: bool,
         check_policy: impl FnOnce(crate::HttpPathContext<'_>) -> std::io::Result<()>,
     ) -> std::result::Result<ExchangeResponse, String> {
-        let dest = request.target.as_destination();
+        let compared = request.target.compared();
+        let dest = compared.as_destination();
         if let Some(spelling) = crate::HttpPathContext::ambiguous_spelling(dest.path) {
             if self
                 .credentials
@@ -328,7 +329,7 @@ impl CapabilitySet {
         // A signer signs the headers that leave, so it runs after every other credential of the
         // destination has attached, over the request those credentials produced.
         let (signers, attachers): (Vec<_>, Vec<_>) = self
-            .matching(&req.target.as_destination())
+            .matching(&req.target.compared().as_destination())
             .into_iter()
             .partition(|credential| credential.signs(req));
         let mut outcomes: Vec<(&DestinationPattern, Outcome)> = attachers
@@ -479,7 +480,7 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        let matching = self.matching(&target.as_destination());
+        let matching = self.matching(&target.compared().as_destination());
         let redactors: Vec<ResponseRedactor> = matching
             .iter()
             .filter_map(|credential| credential.response_redactor(target))
@@ -882,17 +883,21 @@ mod tests {
 
     /// A response is scrubbed only by the credential its request's target matches. Over a shared
     /// vault, another credential would emit a second scrub that collides and refuses the response.
-    /// The scrub lands on both the headers and the body.
+    /// The scrub lands on both the headers and the body, and an escaped spelling of the path matches.
     #[test]
     fn only_the_matching_credential_scrubs_a_response() {
-        let (credentials, _) = shared_vault(&["api.github.com", "api.stripe.com"], "real-secret");
+        let (credentials, _) =
+            shared_vault(&["api.github.com/@octo/", "api.stripe.com"], "real-secret");
         let set = CapabilitySet::new(credentials);
         let mut headers = HeaderMap::new();
         headers.append("X-Echo", "real-secret");
         let mut res = InterceptedResponse::http(200, headers, b"real-secret".to_vec());
 
-        set.apply_to_response(&mut res, &Target::new("api.github.com", 443))
-            .unwrap();
+        let target = Target {
+            path: "/%40octo/notes".to_string(),
+            ..Target::new("api.github.com", 443)
+        };
+        set.apply_to_response(&mut res, &target).unwrap();
 
         assert_eq!(res.headers.get("x-echo"), Some("[REDACTED]"));
         assert_eq!(res.body, b"[REDACTED]");
