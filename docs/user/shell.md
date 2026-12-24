@@ -100,7 +100,7 @@ If a read past the first 1 MiB fails, the command doesn't see an end of the file
 the call ends at [`shell.timeout`](config.md#limits) with `execution timeout exceeded`, exit `1`,
 and `error[B1204]` naming the file. A later command in the same call doesn't run, so
 `cp f g && rm f` leaves `f`. With `shell.timeout = false` the command waits until the caller
-stops the call.
+stops the call. While it waits, the file counts as still being read.
 
 A command that stopped reading with data still waiting, such as `head -c 10 f`, keeps its status
 in both cases. A command that stopped within the last 16 KiB before the early end can get either
