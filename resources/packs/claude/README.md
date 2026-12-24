@@ -329,12 +329,13 @@ profile for projects that must stay apart.
 What it covers is seven paths in that folder. Claude Code acts on each without asking you, and no
 reset at the start of a run reaches them, as one does for hooks. The box keeps these paths from
 the agent. The agent is Claude Code, so Claude Code in the box neither reads what is in them nor
-writes them. On Linux a kept file reads as empty and a kept folder as an empty folder; on macOS
-the read is refused.
+writes them. On Linux a kept file reads as empty and a kept folder as an empty folder. On macOS
+a `deny` entry refuses the read, as it does for any path; Claude Code hasn't been run on macOS
+with these paths kept.
 
 | In `agent/config` | What keeping it from the agent stops | What you lose in a box |
 | --- | --- | --- |
-| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | The saved copy of server-managed settings. Those settings [don't reach the box](#your-organizations-claude-code-policy-applies-in-the-box) in any case; if Claude Code fetches them in a box, it can't save them. |
+| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | The saved copy of server-managed settings: if Claude Code fetches them in a box, it can't save them. Whether settings that it fetches in a box apply to that run hasn't been tested. |
 | `jobs`, `daemon`, `daemon.json` | A later run restarting a background session from a record that an earlier run wrote, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
 | `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
 
