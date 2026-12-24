@@ -524,15 +524,8 @@ impl OnDemand {
                 Some(below) => home.join(below),
                 None => Path::new("/").join(path),
             };
-            let mut files = Vec::new();
-            for element in elements {
-                let whole = element.splitn(2, '=').filter(|it| it.contains('/'));
-                let whole: Vec<_> = whole.map(full).collect();
-                if !whole.iter().any(|path| path.exists()) {
-                    files.extend(paths_inside(element).iter().map(|path| full(path)));
-                }
-                files.extend(whole);
-            }
+            let paths = elements.flat_map(|element| paths_in(element));
+            let mut files: Vec<PathBuf> = paths.map(|path| full(&path)).collect();
             let run = program.iter().chain(&files);
             let run =
                 run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
@@ -553,13 +546,15 @@ impl OnDemand {
     }
 
     fn of(starter: Starter, files: &[PathBuf]) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
         let home = operator_home_directory().unwrap_or_default();
         let (mut places, mut folders) = (Vec::new(), Vec::new());
         for file in files {
             let (end, way) = end_and_way(file);
             places.extend(way);
-            // a folder that holds the whole home says nothing about what runs
-            if end.is_dir() && !lies_within(&home, &end) {
+            // the whole home, or a folder that every user writes, says nothing about what runs
+            let shared = end.metadata().is_ok_and(|it| it.mode() & 0o1002 == 0o1002);
+            if end.is_dir() && !shared && !lies_within(&home, &end) {
                 folders.push(end.clone());
             }
             places.push(end);
@@ -572,11 +567,24 @@ impl OnDemand {
     }
 }
 
-/// Each path inside `text`, such as a script in the text of `sh -c` or a folder right after an option.
-fn paths_inside(text: &str) -> Vec<String> {
-    let text = text.replace("${HOME}/", "~/").replace("$HOME/", "~/");
-    let words = text.split(|next: char| next.is_whitespace() || "\"'`=:;,|&<>()$".contains(next));
-    let paths = words.filter_map(|word| Some(&word[word.find("~/").or_else(|| word.find('/'))?..]));
+/// Each path that `element` can name: all of it, what follows its first `=` or an option, and each path
+/// inside it, such as a script in the text of `sh -c`.
+fn paths_in(element: &str) -> Vec<String> {
+    let text = element.replace("${HOME}", "~").replace("$HOME", "~");
+    // a shell reads `"$HOME"/tools` as one word
+    let bare = text.replace(['"', '\''], "");
+    let words = bare.split(|next: char| next.is_whitespace() || "`=:;,|&<>()$".contains(next));
+    let words = words.map(|word| word.trim_matches(['[', ']', '{', '}']));
+    // each quoted part, such as `"/a/R&D tools"`, or the whole element when it has no quote
+    let quoted = ['"', '\''].into_iter().flat_map(|quote| text.split(quote));
+    let after_equals = text.split_once('=').map(|(_, value)| value);
+    // a refusal names the first match, so the shortest readings come first
+    let readings = words.chain(quoted).chain(after_equals);
+    let paths = readings.map(|reading| match reading.find(['~', '/']) {
+        Some(start) if reading.starts_with('-') => &reading[start..],
+        _ => reading,
+    });
+    let paths = paths.filter(|path| path.contains('/'));
     paths.map(str::to_string).collect()
 }
 
@@ -1043,11 +1051,32 @@ mod tests {
             source.command.push(file.display().to_string());
         }
         source.command.push("--key=~/absent/key".into());
+        source.command.push("--cache=/tmp".into());
         let home = operator_home_directory().expect("a home");
         let home = home.canonicalize().expect("a real path");
         let commands = ConfiguredCommands::load(&record).expect("the program loads");
         for file in [script, missing, home.join("absent/key")] {
             assert!(commands.on_demand_places().contains(&file), "{file:?}");
+        }
+        // every user of the host writes `/tmp`, so no box can keep what is in it
+        let folders = commands.on_demand_folders();
+        assert_eq!(folders, Vec::<PathBuf>::new());
+    }
+
+    /// A word of a text is a path from its start, as a shell reads it, and not from a `/` inside it.
+    #[test]
+    fn an_element_names_each_path_that_a_shell_reads_in_it() {
+        for (element, path, named) in [
+            ("exec \"$HOME\"/run \"$1\" --log=/dev/null", "~/run", true),
+            ("exec \"${RUN:-/a/run}\"", "/a/run", true),
+            ("exec '/a/R&D tools/run'", "/a/R&D tools/run", true),
+            ("/a/x=y/run", "/a/x=y/run", true),
+            ("RUN=/a/My Tools/run", "/a/My Tools/run", true),
+            ("-I/a/My Tools", "/a/My Tools", true),
+            ("kv/app/key", "/app/key", false),
+        ] {
+            let paths = paths_in(element);
+            assert_eq!(paths.contains(&path.into()), named, "{element}: {paths:?}");
         }
     }
 
