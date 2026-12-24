@@ -638,7 +638,11 @@ const APPEND_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_APPEND | libc::O_CREA
 /// The supervisor allocates these bytes outside the interpreter's tracker, so the size is checked
 /// before the read and the read stops one byte past the limit.
 fn read(held: &HeldPath) -> Result<Vec<u8>, MontyException> {
-    let limit = super::SCRIPT_MAX_ALLOCATION;
+    read_within(held, super::SCRIPT_MAX_ALLOCATION)
+}
+
+/// The held file's bytes, or `MemoryError` for a file larger than `limit` bytes.
+fn read_within(held: &HeldPath, limit: usize) -> Result<Vec<u8>, MontyException> {
     let too_large = |used: u64| {
         let used = usize::try_from(used).unwrap_or(usize::MAX);
         MontyException::new(
@@ -2468,9 +2472,12 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         use std::io::Write as _;
         use std::os::unix::ffi::OsStrExt as _;
 
-        const LIMIT: usize = super::super::SCRIPT_MAX_ALLOCATION;
-        const OFFERED: usize = LIMIT + 64 * 1024 * 1024;
-        let (root, reach) = fixture();
+        // Small, so the case moves little data; the limit a script gets is pinned by
+        // `a_read_larger_than_one_allocation_raises_memory_error`.
+        const LIMIT: usize = 64 * 1024;
+        // More than the limit and all a pipe can hold, so a read that goes on takes every byte.
+        const OFFERED: usize = 4 * 1024 * 1024;
+        let (root, _reach) = fixture();
         // A named pipe reports a size of 0 whatever a writer sends through it.
         let pipe = home(&root).join("grows.bin");
         let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).expect("a C string");
@@ -2492,19 +2499,13 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             }
             let _ = done.send(taken);
         });
-        let policy = permissive();
+        let Ok(held) = HeldPath::reach(&home(&root).join("grows.bin")) else {
+            panic!("the pipe is reachable");
+        };
 
-        let result = admit_and_perform(
-            &interceptor(&policy),
-            OsFunctionCall::ReadBytes(MontyPath::new("grows.bin".to_string())),
-            &reach,
-        )
-        .expect("admission allows a reachable path; perform refuses the size");
-        match result {
-            ExtFunctionResult::Error(exception) => {
-                assert_eq!(exception.exc_type(), ExcType::MemoryError);
-            }
-            other => panic!("a read past the limit must raise MemoryError: {other:?}"),
+        match read_within(&held, LIMIT) {
+            Err(exception) => assert_eq!(exception.exc_type(), ExcType::MemoryError),
+            Ok(bytes) => panic!("a read past the limit returned {} bytes", bytes.len()),
         }
         let taken = finished
             .recv_timeout(std::time::Duration::from_secs(60))
