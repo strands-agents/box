@@ -784,13 +784,13 @@ fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &P
     true
 }
 
-/// A `forbid` on writing, deleting, and moving each of `trusted`, and on moving or deleting each
-/// folder above it, so the Shell and Monty cannot change a file that a later run reads.
+/// A `forbid` on writing, deleting, and moving each of `trusted`, and on moving, deleting, or making
+/// each folder above it, so the Shell and Monty cannot change a file that a later run reads.
 fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[PathBuf]) {
     if trusted.is_empty() {
         return;
     }
-    let files: Vec<String> = trusted.iter().map(|file| tilde(home, file)).collect();
+    let mut files: Vec<String> = trusted.iter().map(|file| tilde(home, file)).collect();
     let mut parents: Vec<String> = Vec::new();
     for file in trusted {
         for parent in file
@@ -798,8 +798,11 @@ fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[P
             .skip(1)
             .take_while(|parent| *parent != home && parent.parent().is_some())
         {
+            let missing = !parent.exists();
             let parent = tilde(home, parent);
             if !parents.contains(&parent) {
+                // a missing folder could be made as a link to another one
+                files.extend(missing.then(|| parent.clone()));
                 parents.push(parent);
             }
         }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 use crate::files::{holds, io_error, open_real_directory, read_small};
-use crate::host::{expand_home, utf8};
+use crate::host::{canonical, expand_home, utf8};
 use crate::storage_files::write_beside;
 
 /// The launcher that npm brings.
@@ -46,24 +46,43 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
     ])
 }
 
-/// Why `box` doesn't start the server `table` with `npx`: its command names a program that the project
-/// has from another package, and anyone can publish a package of that name.
+/// Why `box` doesn't start the server `table` with `npx`: without a version, the command names the
+/// project's own package, or a program that the project has from another package, and anyone can
+/// publish a package of that name.
 pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
-    let project = table.get("env")?.get(PROJECT)?.as_str()?;
-    let words = table.get("command")?.as_array()?.iter().skip(1);
-    let name = words
-        .filter_map(toml::Value::as_str)
-        .find(|word| !word.starts_with('-') || *word == "-p" || word.starts_with("--package"))?;
-    let packages = Path::new(project).join("node_modules");
-    let unclear = !name.starts_with('-')
-        && !name.contains(['/', '@'])
-        && packages.join(".bin").join(name).exists()
-        && !packages.join(name).join("package.json").exists();
-    unclear.then(|| {
-        format!(
-            "runs `npx {name}`, and the project has a program of that name but no package \
-             {name:?}, so npx would download another one; name its package with `-p <package>`"
-        )
+    let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
+    let (options, packages) = options_and_packages(table)?;
+    let named = |option: &&str| *option == "-p" || option.starts_with("--package");
+    let installed = project.join("node_modules");
+    packages.into_iter().find_map(|package| {
+        let version = package.trim_start_matches('@').contains('@');
+        if version || package.starts_with(['.', '/']) {
+            return None;
+        }
+        let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
+        // a workspace links its packages there, and pnpm links to `node_modules/.pnpm`
+        let own = real.as_ref().is_some_and(|real| {
+            let mut below = real.strip_prefix(project).into_iter().flatten();
+            real.starts_with(project) && !below.any(|part| part == "node_modules")
+        });
+        if own {
+            return Some(format!(
+                "runs {package} with `npx`, and the project has its own package of that name, so npx \
+                 would download another one; write its version, such as `{package}@1.2.3`, to \
+                 download it, or declare the server in your profile"
+            ));
+        }
+        let program = !options.iter().any(named)
+            && !package.contains('/')
+            && installed.join(".bin").join(package).exists()
+            && !installed.join(package).join("package.json").exists();
+        program.then(|| {
+            format!(
+                "runs `npx {package}`, and the project has a program of that name but no package \
+                 {package:?}, so npx would download another one; name its package with \
+                 `-p <package>`, or write the version, such as `{package}@1.2.3`"
+            )
+        })
     })
 }
 
@@ -76,14 +95,12 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
         value.as_str().filter(|value| !value.is_empty())
     };
     let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
-    let command: Option<Vec<&str>> = table
-        .get("command")?
-        .as_array()?
-        .iter()
-        .map(toml::Value::as_str)
-        .collect();
-    let (options, packages) = options_and_packages(&command?);
-    if options.iter().any(|option| option.contains("registry")) {
+    let (options, packages) = options_and_packages(table)?;
+    let registry = |option: &&str| {
+        option.starts_with("--registry")
+            || option.starts_with("--@") && option.contains(":registry")
+    };
+    if options.iter().any(registry) {
         return None;
     }
     let user = env("npm_config_userconfig").map_or_else(
@@ -115,26 +132,26 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
     })
 }
 
-/// The options of `npx` in `command`, and each package that it takes: those of `-p`, or else the first
-/// other word.
-fn options_and_packages<'a>(command: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+/// The options of `npx` in the command of `table`, and each package that it takes: those of `-p`, or
+/// else the first other word.
+fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>)> {
     let (mut options, mut packages) = (Vec::new(), Vec::new());
-    let mut words = command.iter().skip(1);
+    let command = table.get("command")?.as_array()?;
+    let mut words = command.iter().skip(1).filter_map(toml::Value::as_str);
     while let Some(word) = words.next() {
-        if matches!(*word, "-p" | "--package") {
-            packages.extend(words.next());
-        } else if let Some(package) = word.strip_prefix("--package=") {
-            packages.push(package);
-        } else if word.starts_with('-') {
-            options.push(*word);
-        } else {
+        if !word.starts_with('-') {
             if packages.is_empty() {
-                packages.push(*word);
+                packages.push(word);
             }
             break;
         }
+        options.push(word);
+        if matches!(word, "-p" | "--package") {
+            packages.extend(words.next());
+        }
+        packages.extend(word.strip_prefix("--package="));
     }
-    (options, packages)
+    Some((options, packages))
 }
 
 /// The line of the npm settings `text` that names the registry of `package`, as its key and value.

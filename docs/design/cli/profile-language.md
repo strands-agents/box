@@ -1581,10 +1581,17 @@ that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes fr
 project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
 process in the box can write. It is not a file in the pack, because the installer removes the
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
-an npm script that the server runs later keeps its own folder. A command with no `-p` and no version
-can name a program that the project has from a package of another name. npm would then download the
-public package of that name, so `box` skips the server when `node_modules/.bin/<name>` exists and
-`node_modules/<name>/package.json` does not. It also skips a server when only the project's `.npmrc`
+an npm script that the server runs later keeps its own folder. npm then downloads each package that
+the command names, so `box` skips a server that would get another package than the project has
+(`npx::unclear_package`). It does so for a package with no version in two cases:
+
+- `node_modules/<package>` leads to a folder of the project outside each `node_modules`, as a workspace
+  links its own packages. pnpm links into `node_modules/.pnpm`, so its packages count as installed.
+- The command has no `-p`, `node_modules/.bin/<name>` exists, and `node_modules/<name>/package.json`
+  does not, so the program comes from a package of another name.
+
+An installed package does not skip the server: npm downloads the package of the same name. `box` also
+skips a server when only the project's `.npmrc`
 names the registry of its package (`npx::project_registry`), because npm would ask the public
 registry for a private name. The `env` and the options of the entry can name the registry, and so can
 a `.npmrc` that the server has a grant to read. `box` reads both files as lines of `key = value`. The

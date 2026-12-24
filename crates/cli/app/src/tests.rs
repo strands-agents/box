@@ -2738,8 +2738,8 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
         .expect("a profile in this workspace's own .box is protected by it");
 }
 
-/// **The policy closes each file that `box` imports MCP servers from**, and each link on the way,
-/// because the next run starts what the file says. A file of the project is
+/// **The policy closes each file that `box` imports MCP servers from**, each link on the way, and each
+/// missing folder above it, because the next run starts what the file says. A file of the project is
 /// not read, so it stays open.
 #[test]
 fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
@@ -2763,6 +2763,7 @@ fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
         "dot/second.json",
         "real.json",
         "new/absent.json",
+        "new",
     ];
     for (ids, paths) in [
         (&["file_write", "file_delete", "file_move"][..], &files[..]),

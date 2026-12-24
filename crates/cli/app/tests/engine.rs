@@ -3801,16 +3801,21 @@ fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
     std::fs::create_dir_all(scene.home().join("dot")).expect("a folder");
     std::fs::write(&settings, "{}").expect("a host MCP configuration");
     std::os::unix::fs::symlink("dot/agent.json", scene.home().join(".agent.json")).expect("a link");
-    let absent = "[[mcp-servers]]\nfile = \"${{ home }}/dot/absent.json\"\nkind = \"json\"\n\
-                  key = [\"mcpServers\"]\n";
-    scene.pack("servers", &format!("{AGENT_SERVERS}\n{absent}"));
+    let absent = ["dot", "newdir", "made"].map(|folder| {
+        format!(
+            "[[mcp-servers]]\nfile = \"${{{{ home }}}}/{folder}/absent.json\"\nkind = \"json\"\n\
+             key = [\"mcpServers\"]\n"
+        )
+    });
+    scene.pack("servers", &format!("{AGENT_SERVERS}\n{}", absent.concat()));
     scene.profile(
         "imports",
         &format!("packs = [\"servers\"]\n{PROBE}"),
         &format!("{PROBE_POLICY}\n@id(\"all_files\") permit (principal, action, resource);"),
     );
     let script = "for file in agent absent beside; do bash -c \"echo {} > $HOME/dot/$file.json\"; done\n\
-                  bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"; true";
+                  bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"\n\
+                  bash -c \"ln -s other $HOME/newdir\"; bash -c \"mkdir $HOME/made\"; true";
     let output = scene
         .command(&scene.workspace(), "imports", &["-c", script])
         .output()
@@ -3818,7 +3823,14 @@ fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
     succeeded(&output);
     let text = std::fs::read_to_string(&settings).expect("the settings stay in place");
     assert_eq!(text, "{}", "{}", stderr(&output));
-    assert!(!scene.home().join("dot/absent.json").exists());
+    for absent in ["dot/absent.json", "newdir", "made"] {
+        let path = scene.home().join(absent);
+        assert!(
+            !path.is_symlink() && !path.exists(),
+            "{absent}: {}",
+            stderr(&output)
+        );
+    }
     assert!(
         scene.home().join("dot/beside.json").is_file(),
         "the operator permit opens the file beside them: {}",

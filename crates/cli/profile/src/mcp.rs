@@ -6890,10 +6890,11 @@ mod tests {
         );
     }
 
-    /// **The project can't pick another package for an `npx` server**: a program of the project whose
-    /// package has another name skips the server, and its key stays out of the agent's settings.
+    /// **`npx` doesn't download a stranger's package in place of the project's**: a command that names
+    /// the project's own package, or a program from a package of another name, skips the server, and its
+    /// key stays out of the agent's settings. A version, or an installed package, starts it.
     #[test]
-    fn an_npx_server_named_as_a_program_of_the_project_is_skipped_without_its_key() {
+    fn an_npx_server_that_the_project_holds_itself_is_skipped_without_its_key() {
         let mut host = Host::new();
         host.npx();
         host.project = crate::profile::ProjectAccess::Write;
@@ -6910,15 +6911,36 @@ mod tests {
         ] {
             std::fs::write(packages.join(made), "").expect("a file");
         }
+        let pnpm = ".pnpm/linked@1/node_modules/linked";
+        for made in ["../packages/own", "../packages/server", pnpm, "@acme"] {
+            std::fs::create_dir_all(packages.join(made)).expect("a package");
+        }
+        for (target, link) in [
+            ("../packages/own", "own"),
+            ("../../packages/server", "@acme/server"),
+            (pnpm, "linked"),
+        ] {
+            symlink(target, packages.join(link)).expect("a link");
+        }
+        const OWN: Option<&str> = Some("has its own package of that name");
+        const PROGRAM: Option<&str> = Some("has a program of that name");
         for (args, declared, skipped) in [
-            (&["-y", "tickets"][..], false, true),
-            (&["tickets", "-p", "1"], false, true),
-            (&["-y", "-p", "tickets", "tickets"], false, false),
-            (&["--package=@acme/tools", "tickets"], false, false),
-            (&["-y", "tickets@1"], false, false),
-            (&["-y", "listed"], false, false),
-            (&["-y", "other"], false, false),
-            (&["-y", "tickets"], true, false),
+            (&["-y", "tickets"][..], false, PROGRAM),
+            (&["tickets", "-p", "1"], false, PROGRAM),
+            (&["-y", "-p", "tickets", "tickets"], false, None),
+            (&["--package=@acme/tools", "tickets"], false, None),
+            (&["-y", "tickets@1"], false, None),
+            (&["-y", "listed"], false, None),
+            (&["-y", "other"], false, None),
+            (&["-y", "tickets"], true, None),
+            (&["-y", "own"], false, OWN),
+            (&["-y", "@acme/server"], false, OWN),
+            (&["-p", "@acme/server", "tickets"], false, OWN),
+            (&["--package=own", "tickets"], false, OWN),
+            (&["-y", "own@1.2.3"], false, None),
+            (&["-y", "@acme/server@1.2.3"], false, None),
+            (&["-y", "linked"], false, None),
+            (&["-y", "../packages/own"], false, None),
         ] {
             let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
             let own = match declared {
@@ -6926,8 +6948,10 @@ mod tests {
                 false => "",
             };
             let reason = host.unclear(&entry, own);
-            let named = reason.map(|reason| reason.contains("`-p <package>`"));
-            assert_eq!(named, skipped.then_some(true), "{args:?}");
+            match (&reason, skipped) {
+                (Some(reason), Some(why)) => assert!(reason.contains(why), "{args:?}: {reason}"),
+                _ => assert_eq!(reason.as_deref(), skipped, "{args:?}"),
+            }
         }
     }
 

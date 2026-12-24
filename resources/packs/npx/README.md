@@ -16,7 +16,11 @@ change its entry:
   `["-y", "-p", "@acme/tools", "tickets-mcp"]`. With `["-y", "tickets-mcp"]`, npm would download the
   package called `tickets-mcp`, and anyone can publish one. So when your project has a program of
   that name but no package of that name, `box` skips the server and says so, and your agent doesn't
-  get the entry.
+  get the entry. A version in the entry, such as `tickets-mcp@1.4.0`, also starts it.
+- A package of your own project, such as `packages/tickets` in a monorepo, isn't used either. When
+  the entry names it without a version, `box` skips the server. To download the published package,
+  write its version. To run the one in your project, declare the server in your profile.
+  [Limitations](#limitations) says what the agent can then change.
 - A registry in the project's `.npmrc` isn't used. When that file names another registry than npm's
   public one for the server's package, such as `@acme:registry=https://npm.example.com` for
   `@acme/server`, `box` skips the server and says so, and your agent doesn't get the entry. Without
