@@ -326,6 +326,35 @@ fn directories_between<'a>(
         .take_while(move |ancestor| *ancestor != root && ancestor.starts_with(root))
 }
 
+/// Each directory from `home` down that a granted tree lies in, `home` included.
+fn directories_above_grants<'a>(
+    config: &'a ContainmentConfig,
+    home: &'a std::path::Path,
+) -> std::collections::BTreeSet<&'a std::path::Path> {
+    config
+        .authorizations()
+        .into_iter()
+        .filter(|granted| granted.scope == Scope::Root)
+        .flat_map(|granted| granted.resolved.ancestors().skip(1))
+        .filter(|directory| directory.starts_with(home))
+        .collect()
+}
+
+/// The rule that a refused lookup of a folder that marks a repository in `directory` answers `ENOENT`,
+/// whether the folder is there or not, so that a tool which looks for its repository goes on as on Linux.
+///
+/// Every other name keeps `EPERM`: Node's recursive `mkdir` of `~/.npm` never ends while `~/.npm`
+/// answers `ENOENT` and `~` is there.
+fn no_repository_rule(directory: &std::path::Path) -> Result<String> {
+    let mut rule = String::from("(deny file-test-existence");
+    for marker in [".git", ".hg", ".svn", ".jj"] {
+        let path = escaped(&directory.join(marker))?;
+        rule.push_str(&format!(" (literal \"{path}\")"));
+    }
+    rule.push_str(" (with errno 2))\n");
+    Ok(rule)
+}
+
 /// The ancestor-metadata rule a lookup needs, or nothing for the root, which has none.
 fn ancestor_rule(path: &str) -> String {
     if path == "/" {
@@ -661,6 +690,12 @@ pub(crate) fn render_profile_with_streams(
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
             "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
         ));
+        for directory in directories_above_grants(config, home) {
+            cells
+                .entry(DENY_EXISTENCE)
+                .or_default()
+                .push_str(&no_repository_rule(directory)?);
+        }
     }
     // Leaf discovery
     // (docs/design/decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated):
