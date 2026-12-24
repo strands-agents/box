@@ -395,6 +395,9 @@ impl CapabilitySet {
     /// none when a vault is registered only on routes that do not name the host.
     fn scanning_route_host(&self, target: &Target) -> Option<String> {
         let host = named_host(target);
+        // A set that registers each route of a vault, as Box builds it from `box.toml`, always
+        // finds one here: the vault scans the host for a route of its own, and that route is
+        // registered. Only a set that leaves such a route out reports nothing.
         self.credentials
             .iter()
             .filter(|credential| credential.scans_host(&host))
@@ -1711,6 +1714,25 @@ mod tests {
                     "{order:?} {host}"
                 );
             }
+        }
+        // An exact host written as long as the wildcard over it, in either order.
+        for routes in [
+            ["a.example.net/v1/", "*.example.net/v1/"],
+            ["*.example.net/v1/", "a.example.net/v1/"],
+        ] {
+            let set = CapabilitySet::new(
+                routes
+                    .into_iter()
+                    .map(|route| header_capability(route, "fake-value-0007").0)
+                    .collect(),
+            );
+            let mut target = Target::new("a.example.net", 443);
+            target.path = "/other".to_string();
+            assert_eq!(
+                set.scanning_route_host(&target).as_deref(),
+                Some("a.example.net"),
+                "{routes:?}"
+            );
         }
     }
 
