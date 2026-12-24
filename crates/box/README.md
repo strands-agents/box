@@ -851,7 +851,9 @@ The workload runs in its own process group with the terminal handed to it, so
 job control and Ctrl-C behave as they would outside the box. `SIGINT` is
 forwarded to that group; the group is terminated and the terminal restored when
 the run ends, however it ends. The exit code is the workload's, or `128 + signal`
-when it died from one. A containment setup failure is reported as its stage —
+when it died from one. A run whose agent exited with 0 exits with 1 when its
+[redirected output](../../docs/user/config.md#redirected-input-and-output) could not be written.
+A containment setup failure is reported as its stage —
 config read, config validation, containment apply, target environment, or target
 exec — and is never confused with an authentic workload exit.
 

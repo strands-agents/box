@@ -117,6 +117,7 @@ codes! {
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
     B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
     B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start.";
+    B0125 => strands_box error, "directories as standard streams", "The box's standard input, output, or error is a directory, so the box did not start.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";
     B0202 => strands_box note, "exposed credential stores", "A process's filesystem grant reaches a credential store.";
@@ -166,6 +167,7 @@ codes! {
     B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start.";
     B1006 => strands_box warning, "workloads paused at their CPU limit", "The workload reached `limits.cpu`, so Linux paused it for part of each period.";
     B1007 => strands_box warning, "workloads slowed near their memory limit", "The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit.";
+    B1008 => strands_box error, "failed copies of redirected streams", "Copying a standard stream that was redirected to a file failed, so part of the input or output is missing.";
     // Box: broker connections.
     B1101 => strands_box warning, "rejected broker clients", "The broker rejected a client of its socket.";
     B1102 => strands_box warning, "failed broker clients", "Serving a client of the broker's socket failed.";
