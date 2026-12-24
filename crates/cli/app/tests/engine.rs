@@ -919,6 +919,13 @@ fn the_agent_cannot_write_into_an_existing_project_configuration() {
 #[test]
 fn the_shell_cannot_write_the_project_configuration() {
     let scene = Scene::new();
+    scene.profile(
+        "probe",
+        &format!(
+            "{PROBE}env.STATE = \"${{{{ storage.state }}}}\"\n[storage]\ndirectories = [\"state\"]\n"
+        ),
+        PROBE_POLICY,
+    );
     for (workspace, spelled) in [
         (scene.workspace(), "~/project".to_string()),
         (scene.outside(), scene.outside().display().to_string()),
@@ -929,6 +936,10 @@ fn the_shell_cannot_write_the_project_configuration() {
             check("shell .box write", "bash -c 'echo bad > .box/profile.toml'"),
             check("shell .box delete", "bash -c 'rm -rf .box'"),
             check("shell .box move", "bash -c 'mv .box moved'"),
+            check(
+                "shell project move",
+                r#"bash -c "mv '$PWD' '$STATE/moved'""#,
+            ),
         ]
         .concat();
         let before = scene.runs();
@@ -937,7 +948,7 @@ fn the_shell_cannot_write_the_project_configuration() {
         assert_eq!(
             stdout(&output),
             "shell workspace write: yes\nshell .box write: no\nshell .box delete: no\n\
-             shell .box move: no\n",
+             shell .box move: no\nshell project move: no\n",
             "{spelled}"
         );
         assert!(workspace.join(".box").is_dir(), "{spelled}");
@@ -973,12 +984,17 @@ fn the_shell_cannot_write_the_project_configuration() {
                 "{action} {path} {rule} in {decisions:?}"
             );
         }
-        assert!(
-            decisions.iter().any(
-                |(action, _, rule)| action == "fs:move" && rule == "project_configuration_move"
-            ),
-            "{decisions:?}"
-        );
+        for moved in [
+            "project_configuration_move",
+            "project_configuration_folder_move",
+        ] {
+            assert!(
+                decisions
+                    .iter()
+                    .any(|(action, _, rule)| action == "fs:move" && rule == moved),
+                "{moved} in {decisions:?}"
+            );
+        }
     }
 }
 
