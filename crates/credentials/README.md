@@ -76,8 +76,9 @@ signed route the call is accepted and changes nothing, because there is no injec
 
 Use `attach_with_redactor` for expiring tokens and for signed AWS routes. Keep the returned
 scrubber with the request until its response completes. Looking up the destination again cannot
-identify which token an earlier request sent, or which credentials signed it. No destination- or
-host-based response method handles rotating tokens or signed routes.
+identify which token an earlier request sent, or which credentials signed it. `redact_leaks` and
+`other_route_redactors` cover the tokens a token route still redacts. They do not cover a token a
+request carried that the route no longer keeps, or a signed route's credentials.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
 `[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`

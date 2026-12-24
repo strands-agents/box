@@ -262,7 +262,7 @@ impl CredentialCapability {
     }
 
     /// Whether this credential's vault scans a response from `target`'s host and port for a fixed
-    /// secret, on any path, without building a scrubber.
+    /// secret or a kept token, on any path, without building a scrubber.
     pub(super) fn scans_host(&self, target: &Target) -> bool {
         self.store.scans_host(&target.host, target.port)
     }
