@@ -1592,6 +1592,11 @@ the command names, so `box` skips a server that would get another package than t
 - The command has no `-p`, `node_modules/.bin/<name>` exists, and `node_modules/<name>/package.json`
   does not, so the program comes from a package of another name.
 
+A package can also be a path. npm links to a folder and does not copy it, so the server's code stays
+where the path leads. `box` skips a path that leads into the project, as written or through a link,
+because the agent can change that code. It also skips a relative path that leads out of the project,
+because npm would look for it below the cache.
+
 An installed package does not skip the server: npm downloads the package of the same name. `box` also
 skips a server when only the project's `.npmrc`
 names the registry of its package (`npx::project_registry`), because npm would ask the public

@@ -395,14 +395,14 @@ opens:
   project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
   finds in your agent's settings takes neither. One that your profile declares itself does, until
   you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. So
-  does an entry that points `npx` into your project, such as one with `--prefix`.
-  `box` skips an `npx` server when the project has a local package of that name, or when only the
-  project's `.npmrc` names the registry. But the agent can remove or change what the project holds,
-  such as that line, and then npx downloads what the entry says from the public registry, as it does
-  outside the project. A version in the entry, or `-p` with a version, makes the choice of the package
-  yours, and `npm_config_registry` in its `env` the choice of the registry. A
-  server whose `HOME` is in your project keeps what it writes there, such as a cached token, where
-  the agent can read it.
+  does an entry with an option that points into your project, such as `--prefix`.
+  `box` skips an `npx` server when its package is a path into the project, when the project has a
+  local package of that name, or when only the project's `.npmrc` names the registry. But the agent
+  can remove or change what the project holds, such as that line, and then npx downloads what the
+  entry says from the public registry, as it does outside the project. A version in the entry, or
+  `-p` with a version, makes the choice of the package yours, and `npm_config_registry` in its `env`
+  the choice of the registry. A server whose `HOME` is in your project keeps what it writes there,
+  such as a cached token, where the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's

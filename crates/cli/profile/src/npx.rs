@@ -2,9 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::compile::without_parent_steps;
 use crate::error::Error;
 use crate::files::{holds, io_error, open_real_directory, read_small};
 use crate::host::{canonical, expand_home, utf8};
+use crate::lang::lies_under;
 use crate::storage_files::write_beside;
 
 /// The launcher that npm brings.
@@ -46,18 +48,31 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
     ])
 }
 
-/// Why `box` doesn't start the server `table` with `npx`: without a version, the command names a
-/// local package of the project, or a program that the project has from another package, and anyone can
-/// publish a package of that name.
-pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
+/// Why `box` doesn't start the server `table` with `npx`: its package is a path into the project or
+/// from it, or, without a version, the command names a local package of the project, or a program that
+/// the project has from another package, and anyone can publish a package of that name.
+pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String> {
     let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
     let (options, packages) = options_and_packages(table)?;
     let named = |option: &&str| *option == "-p" || option.starts_with("--package");
     let installed = project.join("node_modules");
     let (name, programs) = own_package(project);
     packages.into_iter().find_map(|package| {
-        let version = package.trim_start_matches('@').contains('@');
-        if version || package.starts_with(['.', '/']) {
+        if let Some(path) = path_of(package) {
+            let path = expand_home(home, Path::new(path));
+            let full = without_parent_steps(&project.join(&path).display().to_string());
+            let why = if lies_under(Path::new(&full), project) {
+                "and that path leads into the project, where the agent can change it; declare the \
+                 server in your profile"
+            } else if path.is_relative() {
+                "which box starts outside the project; write the full path, and add that folder to \
+                 the server's `read` and `write`"
+            } else {
+                return None;
+            };
+            return Some(format!("runs {package} with `npx`, {why}"));
+        }
+        if package.trim_start_matches('@').contains('@') {
             return None;
         }
         let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
@@ -88,6 +103,15 @@ pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
             )
         })
     })
+}
+
+/// The path that `package` is, alone or after a name and `@`, as npm reads it.
+fn path_of(package: &str) -> Option<&str> {
+    if package.starts_with(['.', '/']) || package.starts_with("~/") {
+        return Some(package);
+    }
+    let after_name = || path_of(package.get(1..)?.split_once('@')?.1);
+    package.strip_prefix("file:").or_else(after_name)
 }
 
 /// The name of the project's own package, and each program that its `package.json` gives it.

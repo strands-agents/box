@@ -985,7 +985,8 @@ pub(crate) fn detect(
             .and_then(|server| {
                 let mut table = server.table.clone();
                 lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
-                npx::unclear_package(&table).or_else(|| npx::project_registry(&table, context.home))
+                npx::unclear_package(&table, context.home)
+                    .or_else(|| npx::project_registry(&table, context.home))
             });
         // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
         if let Some(target) = target
@@ -6890,9 +6891,10 @@ mod tests {
         );
     }
 
-    /// **`npx` doesn't download a stranger's package in place of the project's**: a command that names
-    /// a local package, or a program from a package of another name, skips the server, and its
-    /// key stays out of the agent's settings. A version, or an installed package, starts it.
+    /// **`npx` runs no package of the project, and doesn't download a stranger's in its place**: a
+    /// command that names a local package, by its name or its path, or a program from a package of
+    /// another name, skips the server, and its key stays out of the agent's settings. A version, or an
+    /// installed package, starts it.
     #[test]
     fn an_npx_server_that_the_project_holds_itself_is_skipped_without_its_key() {
         let mut host = Host::new();
@@ -6925,6 +6927,7 @@ mod tests {
         for (target, link) in [
             ("../packages/own", "own"),
             (outside, "outside"),
+            ("../project/packages/own", "../../outside/own"),
             ("../../packages/server", "@acme/server"),
             (pnpm, "linked"),
         ] {
@@ -6932,6 +6935,9 @@ mod tests {
         }
         const LOCAL: Option<&str> = Some("has a local package of that name");
         const PROGRAM: Option<&str> = Some("has a program of that name");
+        const INSIDE: Option<&str> = Some("leads into the project");
+        const BESIDE: Option<&str> = Some("write the full path");
+        let full = |below: &str| host.home().join(below).display().to_string();
         for (args, declared, skipped) in [
             (&["-y", "tickets"][..], false, PROGRAM),
             (&["tickets", "-p", "1"], false, PROGRAM),
@@ -6949,7 +6955,18 @@ mod tests {
             (&["-y", "own@1.2.3"], false, None),
             (&["-y", "@acme/server@1.2.3"], false, None),
             (&["-y", "linked"], false, None),
-            (&["-y", "../packages/own"], false, None),
+            (&["-y", "./packages/own"], false, INSIDE),
+            (&["-y", "./node_modules/outside"], false, INSIDE),
+            (&["-p", "own@file:packages/own", "own"], false, INSIDE),
+            (&["-y", "~/project/packages/own"], false, INSIDE),
+            (&["-y", &full("outside/own")], false, INSIDE),
+            (
+                &["-y", &full("absent/../project/packages/own")],
+                false,
+                INSIDE,
+            ),
+            (&["-y", "../packages/own"], false, BESIDE),
+            (&["-y", "~/outside/tickets"], false, None),
             (&["-y", "root"], false, LOCAL),
             (&["-y", "root@1.2.3"], false, None),
             (&["-p", "root", "root"], false, None),
