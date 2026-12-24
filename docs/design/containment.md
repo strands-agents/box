@@ -768,6 +768,16 @@ its sandbox, the server's own file operations raise no policy decision. Its
 `[mcp.<name>.filesystem]` table takes six lists, as a tool's does, and refuses `metadata` and
 `exec`.
 
+Box refuses to start when a write grant covers the server's program, or the place where a missing
+program would appear, because a process that can write there chooses what the server runs. A symbolic
+link on the way counts where the link is. A `deny_write` or `deny` directory of the table that has
+the grant lifts the refusal for what lies below it. When a
+[tool grammar](decisions.md#a-tool-grammar-binds-on-the-program-file-and-the-called-name) has the name
+of a missing program, Box starts, because the grammar checks each later file there against its own
+program. A process that can write there can still swap the file between that check and the start. Box
+doesn't search for hard links of the program, and without such a grammar it doesn't pin the program's
+identity as it does for a tool.
+
 The startup report omits a local MCP server's grants. Check its `[mcp.<name>.filesystem]` table
 before allowing it to start.
 

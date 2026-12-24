@@ -485,12 +485,8 @@ async fn run_l7_legs(
 
     let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
-        Err(_) => {
-            return Ok(WorkloadResponse::refusal(
-                403,
-                b"response blocked by egress control",
-            ));
-        }
+        // The request has been sent; the workload gets the rule that refused the response.
+        Err(refusal) => return Ok(WorkloadResponse::refusal(403, refusal.body())),
     };
     if controls.requires_empty_body {
         while let Some(frame) = body.frame().await {

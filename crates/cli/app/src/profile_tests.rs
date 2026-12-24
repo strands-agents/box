@@ -2199,6 +2199,8 @@ fn project_access_decides_the_agents_reach_and_the_project_permits() {
             "project_configuration_write",
             "project_configuration_delete",
             "project_configuration_move",
+            "project_configuration_folder_move",
+            "project_configuration_folder_delete",
             "box_home_write",
         ] {
             assert!(
@@ -2403,6 +2405,18 @@ fn the_policy_forbids_writing_the_project_configuration() {
                  \"{configuration}/*\""
             )),
             "{forbid}"
+        );
+    }
+    for (action, verb) in [("fs:move", "move"), ("fs:delete", "delete")] {
+        let rule = format!(
+            "@id(\"project_configuration_folder_{verb}\") forbid (principal, action == \
+             Box::Action::{action:?}, resource) when {{ context.input.path == \"~/work/project\" \
+             || context.input.path == \"~/work\" }};"
+        );
+        assert!(
+            lines.contains(&rule.as_str()),
+            "{rule}\n{}",
+            compiled.policy
         );
     }
     for action in ["fs:read", "fs:write", "fs:delete", "fs:move"] {
@@ -9933,6 +9947,53 @@ fn the_pinned_box_core_accepts_each_policy_starter_in_a_run() {
             checked.errors()
         );
     }
+}
+
+#[test]
+fn a_project_outside_the_home_folder_keeps_each_folder_above_it_in_place() {
+    let scene = Scene::new();
+    let workspace = scene.home().with_file_name("outside").join("project");
+    std::fs::create_dir_all(&workspace).expect("a project folder");
+    let compiled = scene
+        .compile_in(&workspace, &profile(MINIMAL), None, "/usr/bin:/bin")
+        .expect("a compile");
+    let expected: Vec<String> = workspace
+        .ancestors()
+        .filter(|folder| *folder != Path::new("/"))
+        .map(|folder| folder.display().to_string())
+        .collect();
+    for verb in ["move", "delete"] {
+        let id = format!("@id(\"project_configuration_folder_{verb}\")");
+        let rule = compiled
+            .policy
+            .lines()
+            .find(|line| line.starts_with(&id))
+            .unwrap_or_else(|| panic!("{id} in {}", compiled.policy));
+        let named: Vec<&str> = rule
+            .split("context.input.path == \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(named, expected, "{rule}");
+    }
+}
+
+#[test]
+fn the_pinned_box_core_accepts_a_project_forty_folders_deep() {
+    let scene = Scene::new();
+    // more folders than one `||` chain can join
+    let workspace = scene.workspace().join(["folder"; 40].join("/"));
+    std::fs::create_dir_all(&workspace).expect("a project folder");
+    let compiled = scene
+        .compile_in(&workspace, &profile(MINIMAL), None, "/usr/bin:/bin")
+        .expect("a compile");
+    let instance = scene.instance();
+    std::fs::create_dir_all(&instance.directory).expect("the run directory");
+    let config = instance.directory.join("box.toml");
+    std::fs::write(&config, &compiled.box_toml).expect("box.toml");
+    std::fs::write(instance.directory.join("policy.dw"), &compiled.policy).expect("policy.dw");
+    let checked = strands_box::check_policy(config).expect("a policy check");
+    assert!(checked.errors().is_empty(), "{:?}", checked.errors());
 }
 
 #[test]

@@ -17,8 +17,18 @@ so it uses its own defaults and verifies the real server's certificate. Its tabl
 `HTTPS_PROXY`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO` and the other proxy and CA names, for a company
 proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the program may ask the
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
-On Linux, if the default bundle is a link outside `/etc/ssl`, such as into `/etc/pki`, add a `read`
-entry for it. The startup report shows a `native trust:` line for the program. See
+On Linux, a tool reads these paths where the machine has them, and nothing else under `/etc/ssl`:
+
+- the files `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf`. Where one is a link, the tool also
+  reads the one file it points to.
+- the folders `/etc/ssl/openssl.conf.d`, `/etc/ssl/engines3.d` and `/etc/ssl/engdef3.d`.
+- the folder `/etc/ssl/certs`, only where it is a folder of its own. Where it is a link, as on
+  Fedora, Red Hat Enterprise Linux, Amazon Linux and openSUSE, a tool reads neither the link nor
+  the folder it points to.
+
+If the program reads its certificates from another path, add an entry for it: a `read_file` entry
+for a file such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, or a `read` entry
+for `/etc/ssl/certs` itself where it is a link, which also grants the folder it points to. The startup report shows a `native trust:` line for the program. See
 [a native-egress process keeps its own proxy and trust settings](../design/decisions.md#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).
 
 ## Example
@@ -130,6 +140,44 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+
+### A credential in a response header name
+
+The gateway replaces a credential in a response's header values and body. A header name can't hold
+`[REDACTED]`, so a response whose header name holds a credential the response is scanned for is
+refused with `403`. The name matches in any letter case, with or without other text around the
+credential. The body is `response blocked by egress control: a header name holds a credential`,
+and it does not name the header.
+
+The request has already been sent when the response is refused. A `POST` has taken effect on the
+server, and a retry sends it again.
+
+Names are checked for the same credentials as the values and the body of that response, in these
+forms:
+
+| Route | Forms a name is checked for |
+|---|---|
+| `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
+| `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
+| `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
+| `query_param` | The credential as stored and each encoded spelling that [Placement](#placement) lists for the values and the body: percent-encoded, with a space written as `+`, and encoded once more. |
+| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
+| Any other | The credential as stored. |
+
+Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
+or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
+not list, or for a credential the response is not scanned for.
+
+A credential that holds a character a header name can't, such as `:`, `/`, `=`, or a space, matches
+a name only in an encoded form from the table. The whole `user:password` text holds `:`, so a name
+never matches it, and a base64 value that ends in `=` never matches either.
+
+A response that splits a credential across two header names, or across a name and its value, is
+delivered.
+
+A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
+response on its route with such a name is refused. That includes a short key stored as `<key>:`
+or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
 
 ## Several credentials on one route
 
@@ -428,15 +476,38 @@ Naming a profile with `aws://PROFILE` pins *which* identity signs and does not w
 has no setting that refuses a bare `aws://` outright. It always signs with a warning. So a
 deployment that must pin the identity writes `aws://PROFILE` rather than a bare `aws://`.
 
+Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sandbox:
+
+- The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
+  with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
+  `./bin/helper` or `--config ./helper.toml` is not found.
+- The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
+  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
+  full path.
+- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
+  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
+  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
+  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
+  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
+  folder on that `PATH` either, whatever policy permits.
+- The helper gets your other environment variables. One of them can still name code in the project,
+  such as `PYTHONPATH`, and a helper that reads it loads that code.
+- The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
+  helper runs on. So when a sign-in takes longer, finish it and try again.
+- When the helper fails, the error on stderr holds the last words that the helper wrote to its own
+  stderr, as they are. The shell can also print a part of the `credential_process` line there. So keep
+  secrets out of both.
+
 > **Writable `~/.aws` is a remote-code-execution path.** Both `aws://` forms read the profile files,
-> which include the `credential_process` setting: a program the AWS SDK **executes** to obtain
-> credentials. That program runs inside the box's trusted process, **outside** the sandbox. So if a
+> which include the `credential_process` setting: a program that Box **executes** to obtain
+> credentials. That program runs as a child of the box's trusted process, **outside** the sandbox. So if a
 > filesystem list grants the workload (the agent, a tool, the interpreter, or the Shell) write
 > access to `~/.aws` or any parent of it, the workload can write
 > `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
 > next `aws://` request. This covers a named profile as much as the bare form, since both resolve
-> `credential_process` through the SDK. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. That is the box's only mitigation for either form.
+> `credential_process`. **Grant write access to `~/.aws` only when every process that
+> can write there is trusted**. Box does not check the helper's own file against your write grants, so
+> keep that file, and each file that it links to, where no process of the box can write.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see
@@ -644,6 +715,7 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |
@@ -666,6 +738,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
 | `response blocked by egress control` | The server sent a compressed response to a credentialed request. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
