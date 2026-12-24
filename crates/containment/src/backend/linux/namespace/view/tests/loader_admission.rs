@@ -1000,9 +1000,11 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
     assert!(plans(&stated), "a stated read admits the dependency");
 
     // Only a link on the way to the library lies in the other process's tree.
-    let link = home.join("links/libdep.so");
-    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(&library, &link).unwrap();
+    // The link is a directory, so the library's own entry stays in the directory that holds it.
+    let linked = home.join("links/vendor");
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(home.join("vendor"), &linked).unwrap();
+    let link = linked.join("libdep.so");
     std::fs::write(
         &program,
         synthetic_elf(None, &[link.to_str().unwrap()], None),
