@@ -135,7 +135,7 @@ impl Refusals {
     /// Why `path` goes through a link in [`Self::cloned`], if it does.
     pub(crate) fn through_cloned_link(&self, path: &Path) -> Option<String> {
         let cloned = self.cloned.as_ref()?;
-        let came = |(holder, _): &(PathBuf, PathBuf)| within(holder, cloned);
+        let came = |(link, _): &(PathBuf, PathBuf)| within(link, cloned);
         links(path).iter().any(came).then(|| {
             format!(
                 "{} goes through a link that can have come with the profile file, whose text does not \

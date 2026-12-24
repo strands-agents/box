@@ -43,7 +43,9 @@ impl Grants {
 
 /// Where a box can change what `file` leads to: its real path, then the folder of each link to it.
 pub fn places(file: &Path) -> Vec<PathBuf> {
-    let holders = links(file).into_iter().map(|(holder, _)| holder);
+    let holders = links(file)
+        .into_iter()
+        .filter_map(|(link, _)| Some(link.parent()?.to_path_buf()));
     std::iter::once(resolved(file)).chain(holders).collect()
 }
 
