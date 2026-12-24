@@ -416,7 +416,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 
 - The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
   with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
-  `./bin/helper` or `--config ./helper.toml` is not found.
+  `./bin/helper` or `--config=../helper.toml` stops `box run`.
 - The helper, and each program that it starts by name, comes from the folders in the `PATH` of
   `box run`, or from `/usr/bin:/bin` when none is left. Box decides when it starts which folders the
   helper gets. It leaves out each entry that:
@@ -438,13 +438,24 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
   either, whatever policy permits.
 - Box follows `source_profile` from the profile that `aws://` names to the helper that runs. It reads
-  quotes, `~/`, `$NAME`, and `${NAME}` in the line as the shell does. When the line holds a command
-  substitution, a file pattern such as `*` or `{a,b}`, a `~user`, or another `${...}` form, Box can't
-  tell which files it names, and `box run` stops. Put such a line in a script, and write the full path
-  of the script in the profile.
+  quotes, `~/`, `$NAME`, and `${NAME}` in the line as the shell does. A quoted word can hold a line too,
+  as in `sh -c '<line>'`, so Box also reads each line inside the line.
+- `box run` stops when Box can't tell which files the line names. Put such a line in a script, and write
+  the full path of the script in the profile. The line can't hold:
+  - a command substitution, or a `${...}` form other than `${NAME}`
+  - `$NAME`, when `NAME` isn't set in the environment of `box run` or the line itself sets it
+  - a file pattern outside quotes, such as `*` or `{a,b}`, or a `~user`
+  - a new value for `PATH`
+  - `cd` or `pushd`, or a path that starts with `./` or `../`
+- A quoted word can also be text for another program, such as a filter for `jq`. So these stop
+  `box run` in a quoted word only in the places given here, and Box counts each file that the text names:
+  - a command substitution, where it gives the name of a program or touches a path
+  - a variable that isn't set, where it touches a path or the line sets it with `NAME=`
+  - a file pattern, below a folder that exists
 - Box doesn't check a folder that the line names, or a file that only the helper itself knows, such as
-  a module that it loads or a program that it starts through a link. It also doesn't know what another
-  box can write. Keep those where no box can write.
+  a module that it loads or a program that it starts through a link. A file that the line reads with
+  `source`, or a startup file of a shell such as `bash -l` or `zsh`, can set another `PATH`, and Box
+  doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
   box again. Until then, a request keeps the last credentials that are still valid, or fails.
@@ -674,6 +685,7 @@ itself was not measured.
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
 | `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. The folder must exist when the box starts, and no process of the box can have a write grant there. |
 | `the credential_process of profile "<profile>" names "<name>", which only <folder> holds` | A process of the box can write that folder, so Box leaves it out of the `PATH` of the helper. Install the helper in another folder of `PATH`, or remove the write grant that the message names. |
+| `Box can't tell which files the credential_process of profile "<profile>" runs` | Only a shell can read the line. Put it in a script, and write the full path of the script in the AWS profile. See what a line can't hold in [credential sources](#credential-sources). |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |
