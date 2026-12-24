@@ -149,6 +149,13 @@ forms:
 | Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
 | Any other | The credential as stored. |
 
+For a credsd token route with an expiry, names are checked for the tokens the header values of
+that response are replaced for: the token the request carried and each
+[earlier token](#credential-sources) Box kept when the request was sent. Names are also checked
+for each token Box keeps when the response headers arrive, which adds a token Box read after the
+request was sent. Each is checked in the forms the table gives for the route. An earlier token
+whose 30 seconds ended before the request was sent is not checked for.
+
 Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
 or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
 not list, or for a credential the response is not scanned for.
@@ -509,6 +516,35 @@ wait after each further failure, up to 10 seconds. During the wait, a request th
 token is refused without asking the daemon. Box counts time on both the system clock and a clock
 that a clock change can't move, and treats a token as expired when either clock says so. Once a
 route has an expiry, each replacement must include a valid future expiry.
+
+The gateway replaces the token with `[REDACTED]` in a response from the route's destinations. It
+also replaces each earlier token of the route, until 30 seconds past the expiry the daemon gave for
+that token on both clocks. This includes a response to a request that carried no placeholder on a
+route with `secret.required = false`. It also includes a response that was still arriving when Box
+read a new token, even if Box had no token to look for when that response began: the gateway looks
+for the new token in the bytes it still keeps back and in every later one.
+
+The gateway keeps back the end of a streamed response until more bytes arrive or the response ends.
+It keeps back the length of the longest token it looks for, less one byte, or up to five times that
+length with `query_param`. The number of tokens doesn't change that. With `basic_auth`, the gateway
+looks for the pair, its base64 text, and the password one after another, and keeps back the length
+of each of them, less one byte, for every token. A long event stream is delayed by that much.
+
+Box keeps every earlier token for its 30 seconds, with no upper limit on their number, and warns
+once with `B0602` when it keeps more than four for one credential. That happens when the daemon
+gives tokens that live under about 10 seconds, so have it give tokens that live longer. Each kept
+token adds one search to every response of the route. If the daemon gives again a token that Box
+replaced and still keeps, that token is replaced until 30 seconds past the later of its two
+expiries. Box keeps earlier tokens in memory only: a new `box run` looks for the token it reads at
+startup and the ones it reads after that, and not for a token an earlier run held.
+
+A response looks for the token its request carried until the response ends, also after that
+token's 30 seconds. A response that is open when another token passes its 30 seconds stops looking
+for that token when Box next reads one.
+
+The gateway does not look for an earlier token after its 30 seconds. A server whose clock is more
+than 30 seconds behind the daemon's, or one that accepts a token past the expiry the daemon gave,
+can return that token unreplaced.
 
 This route sends a GitHub token from credsd to `github.com` for Git over HTTPS.
 

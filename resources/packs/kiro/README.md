@@ -90,7 +90,8 @@ on your machine. The default agent comes in with the first copy of `cli.json`, s
 already ran, delete `home/.kiro/settings/cli.json` in the profile's storage folder,
 `~/.strands/box/storage/<profile>/default/agent/`, before the next run. Turning the input off again
 leaves the copied agents in the box, with any keys in their files: to take them out, set it to
-`false` and delete `home/.kiro/agents` and `home/.kiro/settings/cli.json` in that folder.
+`false` and delete `home/.kiro/agents` and `home/.kiro/settings/cli.json` in that folder. Until you
+do, each `box run` says that `~/.kiro/agents` was not copied and names the folder to delete.
 
 It is off by default, because each agent's file comes in whole:
 

@@ -2,7 +2,7 @@
 
 use zeroize::Zeroizing;
 
-use crate::{Destination, InjectMode, Secret};
+use crate::Destination;
 
 /// An outbound request, as much of it as the vault needs to decide what to attach.
 #[derive(Debug, Clone, Copy)]
@@ -192,27 +192,37 @@ pub struct Redactions {
 impl Redactions {
     /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
     #[cfg(test)]
-    pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
-        Self::scan_all(res, [(secret, inject)])
+    pub(crate) fn scan(
+        res: &Inbound<'_>,
+        secret: &crate::Secret,
+        inject: &crate::InjectMode,
+    ) -> Option<Self> {
+        Self::scan_all(
+            res,
+            [(
+                crate::legs::spellings(inject, secret.as_str()),
+                crate::legs::scans_forms_together(inject),
+            )],
+        )
     }
 
-    /// Scan `res` for each wire form of every `(secret, inject)` pair, returning `None` if none
-    /// is present. Headers are masked against all forms at once; the body is scanned one pair
-    /// after another, each as its placement asks.
-    pub(crate) fn scan_all<'s>(
+    /// Scan `res` for every form of each group, returning `None` when none appears. Headers are
+    /// masked against all forms at once; the body is scanned one group after another, each over
+    /// the bytes the groups before left: in one pass when the group's flag is set, and one pass
+    /// per form otherwise.
+    pub(crate) fn scan_all(
         res: &Inbound<'_>,
-        secrets: impl IntoIterator<Item = (&'s Secret, &'s InjectMode)>,
+        groups: impl IntoIterator<Item = (Vec<crate::legs::Spelling>, bool)>,
     ) -> Option<Self> {
         let mut forms = Vec::new();
         // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
-        for (secret, inject) in secrets {
-            let spellings = crate::legs::spellings(inject, secret.as_str());
-            if crate::legs::scans_forms_together(inject) {
-                // Spellings that overlap are masked together against the bytes as the pairs
-                // before left them, which are the original bytes for the first pair, as in a header.
+        for (spellings, together) in groups {
+            if together {
+                // Spellings that overlap are masked together against the bytes as the groups
+                // before left them, which are the original bytes for the first group, as in a header.
                 let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
                 let masked = mask_in_bytes(
                     scanned,
@@ -404,6 +414,7 @@ pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{InjectMode, Secret};
 
     fn inbound<'a>(headers: &'a [(String, String)], body: &'a [u8]) -> Inbound<'a> {
         Inbound {
