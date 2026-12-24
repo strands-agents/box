@@ -195,12 +195,19 @@ impl Program {
             }
         }
         let output = self.shell.run(command).await;
-        self.kernel.settle().await;
+        let ended_early = self.kernel.settle().await;
         Self::forward(&self.stdout, output.stdout).await;
         Self::forward(&self.stderr, output.stderr).await;
-        CallOutcome {
-            status: output.status,
+        // A command that saw only the first part of a file took it for the whole file, so its
+        // status 0 would report data that is not all there.
+        for read in &ended_early {
+            Self::forward(&self.stderr, ::diagnostics::diag!(text B1204, "{read}")).await;
         }
+        let status = match output.status {
+            0 if !ended_early.is_empty() => 1,
+            status => status,
+        };
+        CallOutcome { status }
     }
 
     /// Send text the Shell captured to the stream it belongs to.
@@ -480,6 +487,96 @@ mod tests {
             assert_eq!(outcome.status, 0);
             assert_eq!(*recorded.lock().unwrap(), vec!["/tmp/a".to_string()]);
         });
+    }
+
+    /// Permits every effect, and cuts `file` short when a command touches `signal`.
+    struct Shortens {
+        signal: String,
+        file: std::path::PathBuf,
+        length: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl box_shell::EffectInterceptor for Shortens {
+        async fn intercept(
+            &self,
+            effect: &box_shell::EffectAttempt<'_>,
+        ) -> io::Result<Box<dyn box_shell::EffectPermit>> {
+            if let box_shell::EffectAttempt::Filesystem { path, .. } = effect
+                && *path == self.signal
+            {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.file)?
+                    .set_len(self.length)?;
+            }
+            Ok(Box::new(SlowPermit {
+                path: None,
+                recorded: Arc::default(),
+            }))
+        }
+    }
+
+    /// The status and stderr of `script` on a 4 MiB host file `f` that another program cuts to
+    /// 1.5 MiB when the script touches `t`; `{dir}` in the script is the folder.
+    fn call_on_a_file_cut_short(script: &str) -> (i32, String) {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap();
+        let dir = dir.to_str().unwrap().to_string();
+        std::fs::write(format!("{dir}/f"), vec![b'a'; 4 * 1024 * 1024]).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let filesystem = Arc::new(
+                box_shell::Filesystem::serving(
+                    super::super::shell::shell_filesystem().unwrap(),
+                    &[(&dir, &dir)],
+                )
+                .unwrap(),
+            );
+            let kernel = Arc::new(box_shell::ShellKernel::over(
+                filesystem,
+                Arc::new(Shortens {
+                    signal: format!("{dir}/t"),
+                    file: format!("{dir}/f").into(),
+                    length: 3 * 512 * 1024,
+                }),
+            ));
+            let shell = strands_shell::Shell::with_kernel(
+                Arc::clone(&kernel) as Arc<dyn strands_shell::os::Kernel>
+            );
+            let hosted = super::super::shell::HostedShell { shell, kernel };
+            let (mut program, mut output, _control) = Program::adopt(hosted, None, 1024).unwrap();
+            let outcome = program.call(&script.replace("{dir}", &dir)).await;
+            let mut stderr = String::new();
+            while let Some(chunk) = output.drain_ready() {
+                if matches!(chunk.stream, Stream::Stderr) {
+                    stderr.push_str(&String::from_utf8_lossy(&chunk.data));
+                }
+            }
+            (outcome.status, stderr.replace(&dir, "{dir}"))
+        })
+    }
+
+    /// A command that read a host file to an end that came early does not report success.
+    #[test]
+    fn a_call_that_read_a_file_cut_short_exits_1_and_names_the_file() {
+        let (status, stderr) = call_on_a_file_cut_short("{ touch {dir}/t; wc -c; } < {dir}/f");
+        assert_eq!(status, 1, "{stderr}");
+        assert_eq!(
+            stderr,
+            "strands-box: error[B1204]: {dir}/f: the file is shorter than it was when it was opened\n"
+        );
+    }
+
+    /// A command that stopped reading before the early end keeps its status.
+    #[test]
+    fn a_call_that_stopped_reading_before_the_file_was_cut_short_keeps_status_0() {
+        let (status, stderr) = call_on_a_file_cut_short("{ touch {dir}/t; head -c 10; } < {dir}/f");
+        assert_eq!((status, stderr.as_str()), (0, ""));
     }
 
     /// A large backlog reaches the Shell in frames no larger than one chunk.
