@@ -519,15 +519,20 @@ impl OnDemand {
         let started = entries.iter().map(|(scheme, entry)| {
             let mut elements = entry.command.iter();
             let program = elements.next().map(PathBuf::from);
-            let paths = elements
-                .flat_map(|element| element.splitn(2, '='))
-                .filter(|it| it.contains('/'));
             // the program starts in `/`, with a fixed `PATH`, and can read `~/` itself
             let full = |path: &str| match path.strip_prefix("~/") {
                 Some(below) => home.join(below),
                 None => Path::new("/").join(path),
             };
-            let mut files: Vec<PathBuf> = paths.map(full).collect();
+            let mut files = Vec::new();
+            for element in elements {
+                let whole = element.splitn(2, '=').filter(|it| it.contains('/'));
+                let whole: Vec<_> = whole.map(full).collect();
+                if !whole.iter().any(|path| path.exists()) {
+                    files.extend(paths_inside(element).iter().map(|path| full(path)));
+                }
+                files.extend(whole);
+            }
             let run = program.iter().chain(&files);
             let run =
                 run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
@@ -565,6 +570,14 @@ impl OnDemand {
             folders,
         }
     }
+}
+
+/// Each path inside `text`, such as a script in the text of `sh -c` or a folder right after an option.
+fn paths_inside(text: &str) -> Vec<String> {
+    let text = text.replace("${HOME}/", "~/").replace("$HOME/", "~/");
+    let words = text.split(|next: char| next.is_whitespace() || "\"'`=:;,|&<>()$".contains(next));
+    let paths = words.filter_map(|word| Some(&word[word.find("~/").or_else(|| word.find('/'))?..]));
+    paths.map(str::to_string).collect()
 }
 
 impl Starter {

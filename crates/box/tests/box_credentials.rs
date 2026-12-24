@@ -841,8 +841,8 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
 }
 
 /// **No process of a box can write a script that the program of a secret source runs**, or the
-/// interpreter in the `#!` line of one, also where `deny_write` keeps it and where it is missing: the box
-/// stops before the program starts.
+/// interpreter in the `#!` line of one, also where `deny_write` keeps it, where it is missing, and where a
+/// longer text names it: the box stops before the program starts.
 #[test]
 fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
@@ -851,6 +851,8 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
     for name in [
         "source-script-kept",
         "source-script-missing",
+        "source-script-in-text",
+        "source-folder-of-option",
         "source-interpreter",
     ] {
         let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
@@ -875,8 +877,13 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
             std::fs::remove_file(&script).expect("no script");
         }
         let route = declared_route("api.example.test", "op://Personal/GitHub/token");
-        let config = declared_source("/bin/sh", &route)
-            .replace("\"read\"", &format!("{:?}", named.display().to_string()));
+        let line = format!("exec '{}' \"$1\"", named.display());
+        let (arguments, place) = match name {
+            "source-script-in-text" => (format!("\"-c\", {line:?}, \"--\""), &script),
+            "source-folder-of-option" => (format!("\"-I{}\"", kept.display()), &kept),
+            _ => (format!("{:?}", named.display().to_string()), &script),
+        };
+        let config = declared_source("/bin/sh", &route).replace("\"read\"", &arguments);
         let mut request = with_vault(name, &permit_egress_to("api.example.test", 443), &config)
             .agent_read(&[&folder])
             .agent_write(&[&folder]);
@@ -887,7 +894,7 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         let expected = format!(
             "this write grant can change {}, and the `command` of [secret-source.op] uses it outside \
              every sandbox",
-            script.display()
+            place.display()
         );
         assert_refused(&box_, &output, &[&expected]);
         let stderr = String::from_utf8_lossy(&output.stderr);
