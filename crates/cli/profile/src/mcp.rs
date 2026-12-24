@@ -8837,7 +8837,7 @@ mod tests {
                     ),
                 ),
                 (
-                    "file-url-escaped",
+                    "file-url-encoded",
                     &format!(
                         r#"{{"NOTES": "FILE://{}/lib"}}"#,
                         workspace
@@ -8959,7 +8959,7 @@ mod tests {
                     writable("NOTES", "~/project/lib lies in the workspace, ~/project")
                 ),
                 (
-                    "file-url-escaped",
+                    "file-url-encoded",
                     writable("NOTES", "~/project/lib lies in the workspace, ~/project")
                 ),
                 (
