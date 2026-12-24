@@ -83,6 +83,18 @@ If it points where the agent can write, the agent's code runs with the server's 
 Remote servers' hosts become reachable.
 Copied settings can expose keys to the agent, even for servers Box skips."""
 
+# A folder copy cannot drop keys, so each subagent's file comes in whole, with the `mcpServers` and
+# `hooks` in its frontmatter. [[mcp-servers]] and [[storage.hooks]] take one file and refuse a
+# folder, so the box's checks of MCP servers and hooks do not reach them. That is why the input is
+# off by default, as claude.import-mcp is, and as kiro.import-agents is for Kiro's agent files.
+[inputs.claude.import-agents]
+description = "Copy and update your subagents in ~/.claude/agents in the box."
+type = "bool"
+default = false
+warning = """Each subagent's file comes in whole, with its hooks and its MCP servers, and Box checks neither.
+The agent can read any key in a subagent's mcpServers, such as a header or an env value.
+Turning this off later leaves copies already in the box: delete agent/config/agents in the profile's storage."""
+
 # Your MCP servers. box declares each one the box can run, and lists each one it skips.
 [[mcp-servers]]
 file = "${{ home }}/.claude.json"
@@ -137,11 +149,13 @@ target = "config/commands"
 optional = true
 sync = true
 
+# Your subagents, copied whole: see claude.import-agents.
 [[storage.files]]
 source = "${{ home }}/.claude/agents"
 target = "config/agents"
 optional = true
 sync = true
+when = { variable = "inputs.claude.import-agents", equals = "true" }
 
 [[storage.files]]
 source = "${{ home }}/.claude/output-styles"
