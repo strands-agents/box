@@ -801,9 +801,10 @@ A program that expects a file on these streams sees a pipe instead:
   lose the rest, and still exit with status 0. The same happens with `| cat`. A program that sets
   `process.exitCode` and lets Node.js finish writes everything.
 
-`2>&1` keeps the order of the two streams. Runs that append to one file at the same time keep each
-line whole, up to 1 MiB. The start of a line waits up to half a second for the rest of it before it
-reaches the file, also when the line keeps growing.
+`2>&1` keeps the order of the two streams. Box writes a line to the file once it is complete, so runs
+that append to one file at the same time don't split each other's lines. It writes out an unfinished
+line after half a second, or at 1 MiB. The rest of that line comes later, and another run's text can
+land in between.
 
 Box reads ahead of the agent, and when the run ends it leaves the input where the agent stopped
 reading. So `while read -r task; do strands-box run ...; done < tasks.txt` runs once for each line.
