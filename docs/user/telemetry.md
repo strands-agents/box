@@ -60,11 +60,34 @@ the operator's home. These destinations are refused:
 | A relative path, such as `records.jsonl` | ``a file destination must be absolute or begin with `~/` `` |
 | A path that carries a `..` component | ``carries a `..` component`` |
 | A path inside `box_dir` and outside `private/` | `is inside the box directory ... but outside its private tree` |
+| A path through a symbolic link in a folder that a `write` grant covers | `is a symbolic link on the path of` |
+| A path whose last name is a symbolic link | `is a symbolic link, and a file destination must name the file itself` |
+| A FIFO or another special file in a folder that a `write` grant covers | `is not a regular file, and it lies in a folder that the <table> write grant <path> covers` |
 
-**Name a destination outside every path the agent may write.** Box does not compare the destination
-against `[agent.filesystem]`, so a file inside a granted directory is a file the agent can truncate. The
-default destination needs no such care, because it sits in the box directory, which the agent cannot
-reach.
+**Name a destination outside every path a process may write.** Box compares each `file` destination
+with the `write` and `write_file` entries of `[agent]`, each `[tool.<name>]`, and each stdio
+`[mcp.<name>]`. A process can truncate or replace a file that one of its entries covers, so the box
+starts with a warning:
+`strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>; name a destination outside every write grant`.
+An entry gives no warning when the same table closes the file, or a folder above it, with `deny` or
+`deny_write` under the name that this entry gives it.
+The default destination needs no such care, because it sits in the box's private tree, which no
+process can reach.
+
+Box refuses a destination whose path passes through a symbolic link in a folder that a `write` grant
+covers, because that process can change the link. If you made the link, name the file you intend by a
+path with no symbolic link. Otherwise, remove the link. A `deny` or `deny_write` entry on the folder
+does not change this. Box follows each other link on the path when the box starts.
+
+In a folder that a `write` grant covers, the destination must be a regular file or a new one. A `deny`
+or `deny_write` entry does not change this. If you made the special file, move it outside every
+`write` grant and name it there. Otherwise, remove it. Outside those folders, a FIFO is accepted, and
+the start waits until a program reads from it. When the run ends, Box reports each export to a FIFO as
+failed, although the program can have received the records.
+
+Box compares `filesystem` entries only. Policy decides a Shell or Python request, so add `forbid`
+rules on `fs:write`, `fs:delete`, and `fs:move` for the destination, and for each folder and symbolic
+link on its path.
 
 Declare one target per file. Two boxes that append to one file can tear a line.
 
@@ -445,6 +468,9 @@ message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
 | ``a file destination must be absolute or begin with `~/` `` | A file destination is relative. |
 | ``carries a `..` component`` | A destination carries `..`. |
 | `is inside the box directory ... but outside its private tree` | A file destination sits where a process could truncate it. |
+| `is a symbolic link on the path of` | A file destination's path passes through a symbolic link in a folder that a `write` grant covers. |
+| `is a symbolic link, and a file destination must name the file itself` | A file destination names a symbolic link, not a file. |
+| `is not a regular file, and it lies in a folder that the <table> write grant <path> covers` | A file destination names a FIFO or another special file, in a folder that a `write` grant covers. |
 | ``a `<kind>` target sets `<key>` itself, so leave it out`` | A vendor kind names a key it sets. |
 | `` `<key>` does not apply to a `<kind>` target `` | A key belongs to another kind. |
 | ``a `cloudwatch_logs` target needs `log_group` and `log_stream` `` | A CloudWatch Logs target names no group or stream. |

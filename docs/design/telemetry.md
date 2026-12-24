@@ -133,8 +133,25 @@ the box directory, regardless of a permit.
 
 A declared target replaces the default and does not inherit its protection. Box refuses a
 destination inside the box directory but outside its private tree. It also refuses paths containing
-`..`. It does not compare the destination with the workload's grants. If the operator puts the file
-in a directory the workload can write, the workload can truncate it.
+`..`.
+
+At startup, Box compares each declared file with the write grants of every process table: the agent,
+each tool, and each stdio MCP server. It refuses a destination whose path passes through a symbolic
+link in a folder that a write grant covers, because that process can change the link. A `deny` or
+`deny_write` entry on that folder does not lift the refusal, because the operator can name the file
+by its real path. A box whose destination a write grant covers still starts, with a `B0219` warning,
+because that process can truncate or replace the records. A `deny` or
+`deny_write` entry that closes the file under the name that the write grant gives it lifts the
+warning.
+
+Box follows each other link on the path one time, during that check. It then opens the path that it
+checked, one folder at a time and with no link followed, and creates each missing folder. If a
+folder on that path is a link by then, startup stops.
+
+When a write grant covers the folder of the file, Box opens the file without waiting and refuses it
+unless it is a regular file. Without this rule, a start can wait with no message. A `deny` or
+`deny_write` entry does not lift this refusal either. Outside those folders the operator can name a
+FIFO, and the start waits for its reader.
 
 A target can select Box denials, Box permits, relayed workload spans, and MCP routing diagnostics.
 See [a target names a set](decisions.md#a-target-names-a-set-of-signals). The `trace` selector also
@@ -206,6 +223,9 @@ admitted answer.
   because it never grants that directory, and Box rejects a `filesystem` grant that names it. A
   declared destination has neither guarantee. Put it outside every path granted to the workload, or
   the workload may be able to truncate it.
+- The destination check reads only the write grants of this box. It does not count a change that
+  policy permits through Strands Shell or Monty, or a change that another program or another box
+  makes.
 - The record file grows without bound. Box does not rotate or truncate it.
 - A slow target delays workload telemetry. The relay slot stays occupied during a write and its disk
   flush. Box does not bound the number of connections to the port. The slot limits concurrency, not

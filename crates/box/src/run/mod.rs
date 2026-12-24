@@ -29,6 +29,7 @@ pub(crate) mod descriptor_limit;
 #[cfg(unix)]
 pub(crate) mod diagnostics;
 pub(crate) mod events;
+pub(crate) mod file_targets;
 pub(crate) mod hardening;
 pub(crate) mod hosted;
 pub(crate) mod installation;
