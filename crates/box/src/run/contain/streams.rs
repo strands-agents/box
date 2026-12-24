@@ -36,12 +36,19 @@ pub(crate) struct Streams {
 
 /// Refuse a directory on a standard stream: its descriptor reaches every path below and above it.
 pub(crate) fn refuse_directories() -> Result<(), BoxError> {
-    let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), ::diagnostics::stderr());
-    for (stream, descriptor) in [
-        (STDIN, stdin.as_fd()),
-        (STDOUT, stdout.as_fd()),
-        (STDERR, stderr.as_fd()),
-    ] {
+    refuse_a_directory_among(
+        io::stdin().as_fd(),
+        io::stdout().as_fd(),
+        ::diagnostics::stderr().as_fd(),
+    )
+}
+
+fn refuse_a_directory_among(
+    stdin: BorrowedFd<'_>,
+    stdout: BorrowedFd<'_>,
+    stderr: BorrowedFd<'_>,
+) -> Result<(), BoxError> {
+    for (stream, descriptor) in [(STDIN, stdin), (STDOUT, stdout), (STDERR, stderr)] {
         if status(descriptor).is_ok_and(|found| found.st_mode & libc::S_IFMT == libc::S_IFDIR) {
             return Err(SuperviseError::DirectoryStream { stream }.into());
         }
@@ -79,10 +86,19 @@ impl Streams {
             io::stdout().as_fd(),
             ::diagnostics::stderr().as_fd(),
         )
-        .map_err(|source| SuperviseError::Spawn { source }.into())
     }
 
     fn standing_in_for(
+        stdin: BorrowedFd<'_>,
+        stdout: BorrowedFd<'_>,
+        stderr: BorrowedFd<'_>,
+    ) -> Result<Self, BoxError> {
+        refuse_a_directory_among(stdin, stdout, stderr)?;
+        Self::with_pipes_for_files(stdin, stdout, stderr)
+            .map_err(|source| SuperviseError::Spawn { source }.into())
+    }
+
+    fn with_pipes_for_files(
         stdin: BorrowedFd<'_>,
         stdout: BorrowedFd<'_>,
         stderr: BorrowedFd<'_>,
@@ -534,6 +550,23 @@ mod tests {
         let streams =
             Streams::standing_in_for(unreadable.as_fd(), writer.as_fd(), null.as_fd()).unwrap();
         assert!(streams.copies.running.is_empty());
+    }
+
+    #[test]
+    fn a_directory_never_stands_in_for_a_stream() {
+        let (directory, null) = (File::open("/").unwrap(), File::open("/dev/null").unwrap());
+        let (directory, null) = (directory.as_fd(), null.as_fd());
+        for [stdin, stdout, stderr] in [
+            [directory, null, null],
+            [null, directory, null],
+            [null, null, directory],
+        ] {
+            let refused = Streams::standing_in_for(stdin, stdout, stderr).err();
+            assert_eq!(
+                refused.map(|error| error.code()),
+                Some(::diagnostics::Code::B0125.into())
+            );
+        }
     }
 
     /// `> log 2>> log` opens the file twice, and each open keeps its own way to write.

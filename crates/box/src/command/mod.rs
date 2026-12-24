@@ -30,6 +30,7 @@ pub(crate) fn execute(cli: Cli, options: crate::RunOptions<'_>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(unix)]
     if matches!(cli.command, Command::Run { .. }) && options.terminal.is_none() {
         // Before the configuration is read, which creates the box directory.
         if let Err(error) = crate::run::contain::streams::refuse_directories() {
