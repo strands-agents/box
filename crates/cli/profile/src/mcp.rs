@@ -9207,6 +9207,11 @@ mod tests {
             ("not-a-name", "UV_INDEX", "a:b=/usr/share/index"),
             ("other-scheme", "UV_INDEX_URL", "a://wheels"),
             ("upper-case", "UV_INDEX_URL", "FILE:///usr/share/index"),
+            (
+                "upper-case-url",
+                "UV_INDEX_URL",
+                "HTTPS://pypi.example.com/simple",
+            ),
             ("file-word", "UV_INDEX_URL", "file:wheels"),
             (
                 "url-of-a-file",
@@ -9379,6 +9384,7 @@ mod tests {
         for (server, name, value) in kept {
             assert_eq!(mcp[server]["env"][name].as_str(), Some(value), "{server}");
         }
+        assert_eq!(servers.option_lines(&host.home()), Vec::new());
     }
 
     #[test]
