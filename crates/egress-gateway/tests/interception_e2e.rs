@@ -3092,6 +3092,16 @@ mod rotating_credsd {
         pattern: DestinationPattern,
         replies: Vec<(&'static str, String)>,
     ) -> (Arc<Vault>, String, JoinHandle<()>) {
+        token_store_checking(pattern, replies, PhantomCheck::Strict)
+    }
+
+    /// A vault with one token route on `pattern`, whose placeholder is checked as `check` says,
+    /// and the daemon that answers each read with the next of `replies`.
+    fn token_store_checking(
+        pattern: DestinationPattern,
+        replies: Vec<(&'static str, String)>,
+        check: PhantomCheck,
+    ) -> (Arc<Vault>, String, JoinHandle<()>) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "box-test-token-{}-{}.sock",
@@ -3148,11 +3158,14 @@ mod rotating_credsd {
             VaultConfig::new(Backend::local(), "tenant")
                 .credsd_socket(socket)
                 .require_every_route()
-                .route(RouteSpec::opaque(
-                    pattern,
-                    Locator::parse_uri("credsd://echo").unwrap(),
-                    InjectMode::header("Bearer {}", None).unwrap(),
-                )),
+                .route(
+                    RouteSpec::opaque(
+                        pattern,
+                        Locator::parse_uri("credsd://echo").unwrap(),
+                        InjectMode::header("Bearer {}", None).unwrap(),
+                    )
+                    .phantom_check(check),
+                ),
         )
         .unwrap();
         let phantom = opened.phantoms()[0].token().to_owned();
@@ -3270,6 +3283,137 @@ mod rotating_credsd {
             assert_eq!(header.as_deref(), Some("[REDACTED]"));
             assert_eq!(body, "[REDACTED]");
         }
+        daemon.join().unwrap();
+    }
+
+    /// A reply to a request that carries no placeholder on an optional token route is scrubbed
+    /// for the route's token, in its header and across the chunks of its body.
+    #[test]
+    fn a_reply_to_a_request_without_the_placeholder_on_an_optional_route_is_scrubbed() {
+        let host = "api.optional-echo.test";
+        let (seen, arrivals) = mpsc::sync_channel(1);
+        let upstream = TlsUpstream::start_custom(host, move |tls, request| {
+            seen.send(request.header("authorization")).unwrap();
+            tls.sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let (prefix, suffix) = INITIAL.split_at(INITIAL.len() / 2);
+            let (opening, closing) = (format!("token {prefix}"), format!("{suffix} end"));
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nX-Echo: {INITIAL}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                 {:X}\r\n{opening}\r\n{:X}\r\n{closing}\r\n0\r\n\r\n",
+                opening.len(),
+                closing.len()
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+        let port = upstream.port();
+        let pattern = pat(host, port);
+        let (store, _phantom, daemon) = token_store_checking(
+            pattern.clone(),
+            vec![(INITIAL, LONG_EXPIRY.into())],
+            PhantomCheck::Optional,
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.set_read_timeout(TIMEOUT);
+        client.send_request("GET", "/", &[], b"");
+        assert_eq!(
+            arrivals.recv_timeout(TIMEOUT).unwrap(),
+            None,
+            "nothing is attached"
+        );
+
+        let response = client.read_response();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let header = SeenRequest { raw: head.into() }.header("x-echo");
+        assert_eq!(header.as_deref(), Some("[REDACTED]"));
+        assert_eq!(body, "token [REDACTED] end");
+        daemon.join().unwrap();
+    }
+
+    /// A reply that is still arriving when Box reads the token again is scrubbed for the new
+    /// token too, and a later reply is still scrubbed for the token that read replaced.
+    #[test]
+    fn a_reply_that_spans_a_token_read_is_scrubbed_for_both_tokens() {
+        let host = "api.rotating-span.test";
+        let (seen, arrivals) = mpsc::sync_channel(2);
+        let (release_first, held) = mpsc::sync_channel(1);
+        let held = Mutex::new(held);
+        let upstream = TlsUpstream::start_custom(host, move |tls, request| {
+            let auth = request.header("authorization").unwrap();
+            let token = auth.strip_prefix("Bearer ").unwrap();
+            seen.send(token.to_owned()).unwrap();
+            tls.sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+            if request.raw.starts_with("GET /before ") {
+                // The head and the first chunk leave before the read, the rest after it.
+                let opening = format!("opened with {token}, ");
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                     {:X}\r\n{opening}\r\n",
+                    opening.len()
+                )
+                .unwrap();
+                tls.flush().unwrap();
+                held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                // Text follows the new token, so it is past the held tail before the reply ends.
+                let closing = format!("then {REFRESHED}, and the reply goes on after it");
+                write!(tls, "{:X}\r\n{closing}\r\n0\r\n\r\n", closing.len()).unwrap();
+            } else {
+                let body = format!("now {token}, earlier {INITIAL}");
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nX-Echo: {INITIAL}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            tls.flush().unwrap();
+        });
+        let port = upstream.port();
+        let pattern = pat(host, port);
+        let expiry = SystemTime::now() + Duration::from_secs(10);
+        let (store, phantom, daemon) = token_store(
+            pattern.clone(),
+            vec![(INITIAL, rfc3339(expiry)), (REFRESHED, LONG_EXPIRY.into())],
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let proxy = proxy_port(&handle);
+        let auth = format!("Bearer {phantom}");
+        let mut first = WorkloadClient::connect(proxy, host, port);
+        first.set_read_timeout(TIMEOUT);
+        first.send_request("GET", "/before", &[("Authorization", &auth)], b"");
+        assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), INITIAL);
+
+        // The second exchange starts once the first token has expired, so it waits for the read.
+        if let Ok(wait) = expiry.duration_since(SystemTime::now()) {
+            thread::sleep(wait.min(TIMEOUT));
+        }
+        assert!(SystemTime::now() >= expiry, "test token must expire");
+        let mut second = WorkloadClient::connect(proxy, host, port);
+        second.set_read_timeout(TIMEOUT);
+        second.send_request("GET", "/after", &[("Authorization", &auth)], b"");
+        assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), REFRESHED);
+        release_first.send(()).unwrap();
+
+        let response = first.read_response();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(
+            body,
+            "opened with [REDACTED], then [REDACTED], and the reply goes on after it"
+        );
+
+        let response = second.read_response();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let header = SeenRequest { raw: head.into() }.header("x-echo");
+        assert_eq!(header.as_deref(), Some("[REDACTED]"));
+        assert_eq!(body, "now [REDACTED], earlier [REDACTED]");
         daemon.join().unwrap();
     }
 }

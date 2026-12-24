@@ -11,6 +11,9 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   and redact diagnostics at construction, including reference bodies and JSON field names.
 - Streaming redaction must equal whole-body greedy redaction across every chunk split. Release its
   retained tail only on clean EOF; failure discards it. Keep memory bounded by credential length.
+  A credsd token route scans every token it keeps in one `JointScan`, so its tail is the longest
+  form's, however many tokens are kept; only `basic_auth` holds one tail per form of each kept
+  token, and the kept tokens have no cap.
   A `basic_auth` body is scanned one form per pass, each over the previous pass's output, so
   overlapping forms keep part of one, which
   `a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair` pins, and a last
