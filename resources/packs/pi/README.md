@@ -119,7 +119,7 @@ pi's bash tool has no default timeout. The model can pass an optional `timeout` 
 ### pi isn't found
 
 ```text
-box: error: ...: `agent.command.2`: `tool.pi.root` names no `[tool.pi]` with a `program` that this host has
+box: error: ...: `agent.command.2`: `tool.pi.root` names the folder of pi (@box/pi), and box skips that tool: it runs /bin/sh, which is the command of no tool table.
 ```
 
 pi's own installer (`curl -fsSL https://pi.dev/install.sh | sh`) puts a launcher script on your
