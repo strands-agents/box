@@ -1,0 +1,23 @@
+# What the agent may not read or change while go is one of its tools. @box/go extends this pack,
+# so a profile that names @box/go gets these entries too.
+[pack]
+name = "@box/go-denials"
+version = 1
+kind = "support"
+
+[inputs.xdg.config_home]
+description = "The folder that holds each program's settings folder: XDG_CONFIG_HOME, or ~/.config."
+from = "env:XDG_CONFIG_HOME"
+default = "${{ home }}/.config"
+
+[agent.filesystem]
+deny = [
+    # go reads each host's login for a private proxy or module host from this file
+    # (https://go.dev/ref/mod#private-module-proxy-auth).
+    { path = "${{ home }}/.netrc", optional = true },
+    # The file that `go env -w` writes, in the user's settings folder. A GOPROXY URL in it can
+    # carry a user name and password (https://pkg.go.dev/cmd/go#hdr-Environment_variables,
+    # https://go.dev/ref/mod#private-module-proxy-auth).
+    { path = "${{ inputs.xdg.config_home }}/go/env", optional = true, when = "linux" },
+    { path = "${{ home }}/Library/Application Support/go/env", optional = true, when = "macos" },
+]
