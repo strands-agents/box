@@ -33,8 +33,8 @@ pub(crate) struct Shared {
     current: String,
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
-    /// The SHA-256 of each file that the operator said yes to, by real path.
-    answers: BTreeMap<String, String>,
+    /// The SHA-256 of each version of a file that the operator said yes to, by real path.
+    answers: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Shared {
@@ -68,13 +68,17 @@ impl Shared {
                 Some(text) => format!("{:x}", Sha256::digest(text)),
                 None => sha256(&places[0])?,
             };
-            let before = answers.insert(places[0].display().to_string(), read.clone());
-            if before == Some(read) {
+            let approved = answers.entry(places[0].display().to_string()).or_default();
+            let changed = match approved.is_empty() {
+                true => "",
+                false => ". It changed since your last yes",
+            };
+            if !approved.insert(read) {
                 continue;
             }
             if writers.is_empty() {
                 text.push(format!(
-                    "{:?} sets what the box of `{}` can reach, such as your files and your keys",
+                    "{:?} sets what the box of `{}` can reach, such as your files and your keys{changed}",
                     tilde(&self.home, &used.file),
                     self.profile
                 ));
@@ -90,7 +94,7 @@ impl Shared {
             let profiles: BTreeSet<String> = names.map(|name| format!("`{name}`")).collect();
             let of = if profiles.is_empty() { "" } else { " of " };
             text.push(format!(
-                "a box{of}{} could write {:?}, which `{}` uses",
+                "a box{of}{} could write {:?}, which `{}` uses{changed}",
                 Vec::from_iter(profiles).join(" or "),
                 tilde(&self.home, &used.file),
                 self.profile

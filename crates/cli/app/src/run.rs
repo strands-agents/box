@@ -473,9 +473,14 @@ pub(crate) fn compile_run(
     })?;
     if let Some(shared) = settings.shared {
         let own = Grants::of(&compiled.box_toml, &host.home, |path| resolved_path(path));
-        let mut started = resolved.clone();
-        started.agent.command.extend_from_slice(&shared.arguments);
-        let used = used_files(started, workspace, &host.home, &host.search_path, &own);
+        let used = used_files(
+            resolved.clone(),
+            &shared.arguments,
+            workspace,
+            &host.home,
+            &host.search_path,
+            &own,
+        );
         let policies = source.profile.policy_files()?.into_iter();
         let read = std::iter::once((source.profile.path.clone(), Some(&*source.profile.text)))
             .chain(policies.map(|file| (file, source.policy)))

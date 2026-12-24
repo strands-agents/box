@@ -286,8 +286,8 @@ which of your files the box can read, which of your keys it can use, and which h
 `box` names the file, each of its `policies` files, and each hooks file or MCP settings file that can have
 come with it. Read them first, then pick **Run** or **Stop**.
 
-`box` remembers what you said yes to, and asks again when a file changes, also when you changed it
-yourself.
+`box` remembers each version that you said yes to, so a switch back to an earlier branch asks nothing.
+It asks again when a file has contents that you haven't said yes to, also when you changed it yourself.
 
 [`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
 cover other files that the profile names, such as a script beside it.
@@ -324,7 +324,8 @@ Check each file first, then run this once at a terminal without `--no-ask`, wher
 Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
 agent in that box could have changed what `release` is about to run with its own keys. Read the file
 first, such as with `git diff`, then run the command at a terminal without `--no-ask` and pick **Run**.
-`box` remembers your answer for this profile, and asks again when the file changes, whoever changed it.
+For this profile, `box` remembers each version of the file that you said yes to, and asks again when
+the file has other contents, whoever changed it.
 
 If that `claude` box is still running, the question also names it, because its agent can change the
 file again after you read it:

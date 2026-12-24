@@ -31,6 +31,9 @@ fn profile(host: &FakeHost, name: &str, rest: &str) {
     );
 }
 
+/// The end of a question about a file with an earlier yes.
+const CHANGED: &str = ". It changed since your last yes";
+
 fn publish(command: &Path) -> String {
     format!("[tool.publish]\ncommand = [\"{}\"]", command.display())
 }
@@ -79,13 +82,14 @@ fn shared_script(host: &FakeHost) -> PathBuf {
 }
 
 #[test]
-fn a_yes_holds_until_the_script_changes() {
+fn a_yes_holds_for_each_version_of_the_script() {
     let host = FakeHost::new();
     let file = shared_script(&host);
     let question = |boxes: &str| {
-        format!("a box{boxes} could write \"~/project/publish.sh\", which `release` uses")
+        format!("a box{boxes} could write \"~/project/publish.sh\", which `release` uses{CHANGED}")
     };
-    assert_eq!(asked(&host, "release"), [question(" of `claude`")]);
+    let first = question(" of `claude`").replace(CHANGED, "");
+    assert_eq!(asked(&host, "release"), [first]);
     run(&host, "release");
 
     profile(&host, "codex", WRITES_PROJECT);
@@ -94,7 +98,10 @@ fn a_yes_holds_until_the_script_changes() {
     script(&file, "echo v2");
     let both = " of `claude` or `codex`";
     assert_eq!(asked(&host, "release"), [question(both)]);
-    run(&host, "release");
+    for version in ["v1", "v2"] {
+        script(&file, &format!("echo {version}"));
+        run(&host, "release");
+    }
 
     for run in runs(&host) {
         std::fs::remove_file(run.join(PROFILE_RECORD)).expect("a profile name");
@@ -335,20 +342,20 @@ fn a_profile_file_that_runs_by_its_path_asks_about_each_version() {
     let file = project.join(".box/profile.toml");
     let rules = project.join(".box/rules.dw");
     let argument = file.display().to_string();
-    let asks = |names: &[&str]| {
+    let asks = |names: &[&str], end: &str| {
         let reach = "sets what the box of `byfile` can reach, such as your files and your keys";
-        let line = |name: &&str| format!("\"~/project/.box/{name}\" {reach}");
+        let line = |name: &&str| format!("\"~/project/.box/{name}\" {reach}{end}");
         let question = Vec::from_iter(names.iter().map(line)).join("\n");
         assert_eq!(asked_in(&host, &project, &argument), [question]);
         assert_eq!(asked_in(&host, &project, &argument), [""; 0], "the yes");
     };
     write(&file, BY_FILE);
     write(&rules, "");
-    asks(&["profile.toml", "rules.dw"]);
+    asks(&["profile.toml", "rules.dw"], "");
     write(&rules, "// new");
-    asks(&["rules.dw"]);
+    asks(&["rules.dw"], CHANGED);
     write(&file, &format!("{BY_FILE}[agent.env]\nA = \"1\"\n"));
-    asks(&["profile.toml"]);
+    asks(&["profile.toml"], CHANGED);
 
     profile(&host, "claude", WRITES_PROJECT);
     run(&host, "claude");
@@ -771,7 +778,7 @@ fn an_argument_asks_unless_only_the_same_profile_could_write_it() {
     for file in ["options", "started"] {
         write(&project.join(file), "v2");
     }
-    let both = ["options", "started"].map(|file| question("claude", file));
+    let both = ["options", "started"].map(|file| question("claude", file) + CHANGED);
     assert_eq!(user(command, WRITES_PROJECT), [both.join("\n")]);
     assert_eq!(user(command, WRITES_PROJECT), [""; 0]);
 
@@ -782,18 +789,30 @@ fn an_argument_asks_unless_only_the_same_profile_could_write_it() {
     assert_eq!(user(command, WRITES_PROJECT).len(), 1, "no name to read");
 }
 
-/// The value of a variable is judged as an argument is.
+/// Two boxes can share a file that both write, such as a database, without a question at each run.
 #[test]
-fn a_variable_asks_unless_only_the_same_profile_could_write_it() {
+fn a_typed_argument_or_a_variable_asks_only_when_the_run_cannot_write_the_file() {
     let host = FakeHost::new();
-    let file = host.project().join("start.sh");
-    write(&file, "v1");
-    let variable = format!("env.BASH_ENV = \"{}\"\n", file.display());
-    profile(&host, "user", &format!("{variable}{WRITES_PROJECT}"));
-    run(&host, "user");
-    run(&host, "user");
-    profile(&host, "user", &variable);
-    assert_eq!(asked(&host, "user").len(), 1, "out of its reach now");
+    let file = host.project().join("dev.db");
+    let variable = format!("env.DATABASE = \"{}\"\n", file.display());
+    profile(&host, "claude", WRITES_PROJECT);
+    run(&host, "claude");
+    for (lines, argument) in [(variable.as_str(), "--serve"), ("", "dev.db")] {
+        for (access, expected) in [(WRITES_PROJECT, 0), ("", 1)] {
+            write(&file, &format!("{lines}{access}"));
+            profile(&host, "user", &format!("{lines}{access}"));
+            let mut questions = Vec::new();
+            host.launcher()
+                .agent_arguments(&[argument.into()])
+                .prepare_asking("user", &host.project(), None, |shared| {
+                    questions.push(shared.text.clone());
+                    Ok(())
+                })
+                .result
+                .expect("a run");
+            assert_eq!(questions.len(), expected, "{lines}{access}");
+        }
+    }
 }
 
 /// `box` takes no hook from a hooks file that leads into the project.

@@ -1,6 +1,6 @@
 //! The files that a run starts or reads, and what a box could write.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -81,10 +81,12 @@ impl From<PathBuf> for Used<'_> {
 }
 
 /// Each program that a run of `profile` starts, with its `#!` interpreters, each file that it copies,
-/// each script of an imported hook, and each file that a command names as an argument or a process as
-/// the value of a variable, where the run's box has the grants `own`.
+/// each script of an imported hook, and each file that a command names as an argument. The same for
+/// `arguments`, which follow `--`, and the values of variables, but for a file that the grants `own` of
+/// the run's box let it write.
 pub fn used_files(
     mut profile: Resolved,
+    arguments: &[String],
     workspace: &Path,
     home: &Path,
     search_path: &OsStr,
@@ -96,6 +98,11 @@ pub fn used_files(
         .chain(&storage.hook_scripts)
         .map(|file| file.clone().into())
         .collect();
+    let is_own = |file: &Path| {
+        let places = places(file);
+        own.iter().any(|grants| grants.cover(&places))
+    };
+    let mut values = arguments.to_vec();
     for mut reach in reaches(&mut profile) {
         let path = reach.search_path.as_deref().map_or(search_path, OsStr::new);
         let folders: Vec<PathBuf> = std::env::split_paths(path).collect();
@@ -116,13 +123,14 @@ pub fn used_files(
             used.push(program.into());
         }
         reach.arguments.extend(reach.command.into_iter().skip(1));
-        reach.arguments.append(&mut reach.variables);
         for file in argument_files(&reach.arguments, workspace, home) {
-            let places = places(&file);
-            let own = own.iter().any(|grants| grants.cover(&places));
+            let own = is_own(&file);
             used.push(Used { own, ..file.into() });
         }
+        values.append(&mut reach.variables);
     }
+    let files = argument_files(&values, workspace, home).into_iter();
+    used.extend(files.filter(|file| !is_own(file)).map(Used::from));
     used
 }
 
@@ -135,6 +143,6 @@ pub struct SharedFiles {
     pub text: String,
     /// Whether `--no-ask` runs the files with no answer.
     pub no_ask_runs: bool,
-    /// What to keep on a yes: the real path of each file, with its SHA-256.
-    pub answers: BTreeMap<String, String>,
+    /// What to keep on a yes: the real path of each file, with the SHA-256 of each version.
+    pub answers: BTreeMap<String, BTreeSet<String>>,
 }
