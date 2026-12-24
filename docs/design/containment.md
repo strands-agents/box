@@ -545,6 +545,21 @@ dependencies, even when a later library is not writable. Existing content-read g
 trusted system-library allowances must cover reads on that branch. Write, Exec, metadata, and
 directory-listing permissions do not substitute for content Read on macOS.
 
+For a tool or a local MCP server, the workload's write reach is every process table's `write`
+and `write_file` entries, not that table's own. Box builds a tool's sandbox each time the tool
+starts, after the agent or another tool can have changed a library or a link on the way to one.
+`strands-box` states each other table's write grants to containment, which grant the tool nothing
+and restrict a branch they reach. The box starts, and the tool or server is refused when it starts.
+The refusal lists the other tables' write grants that hold a named file, each beside its table, or
+all of them when a link or a second name leads there.
+
+Three limits remain. The agent's sandbox is judged on the agent's own grants: Box builds it once,
+before any tool runs, and it stays the same whatever a tool is granted, so a library that a tool
+wrote in an earlier run keeps its automatic read there. Another table's `deny` and `deny_write`
+entries are not subtracted, so a library no process can change can still need a Read entry. The
+Strands Shell and Monty write where policy permits, which no table's list states. The Linux
+execution check below also judges a process's own write grants only.
+
 Linux also checks execution authority for each writable dependency, including the program's native
 loader. It refuses automatic executable access unless an explicit Exec grant covers the dependency
 or the workload has broad execution permission. This check applies inside system-library directories

@@ -210,6 +210,18 @@ pub(crate) struct DirectReach {
     pub(crate) write_protections: Vec<PathBuf>,
     /// The directory each of `write_protections` named when the run judged it.
     pub(crate) write_protection_identities: Vec<FileIdentity>,
+    /// What every other process table of the configuration may write.
+    pub(crate) other_writes: Vec<OtherWrite>,
+}
+
+/// One write grant of another process table, which this process's dependencies are judged against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OtherWrite {
+    /// The table that states the grant, as a refusal names it.
+    pub(crate) table: String,
+    /// The path the kernel checks.
+    pub(crate) path: PathBuf,
+    pub(crate) scope: Scope,
 }
 
 /// The places that decide which program a bare name finds on a `PATH`.
@@ -360,9 +372,22 @@ pub(crate) fn direct_grants(
         refusals,
         write_protections,
         write_protection_identities,
+        other_writes: Vec::new(),
         command: None,
         installation: None,
     })
+}
+
+/// Each `write` and `write_file` entry of `lists` as a grant, judged alone and against no other entry.
+pub(crate) fn write_grants(
+    lists: &Filesystem,
+    context: &FilesystemContext<'_>,
+) -> Result<Vec<DirectGrant>, ConfigError> {
+    lists
+        .entries()
+        .filter(|(kind, _)| matches!(kind, Grant::Write | Grant::WriteFile))
+        .map(|(kind, entry)| entry_grant(kind, entry, context).map_err(|(_, error)| error))
+        .collect()
 }
 
 /// Each real directory that a process cannot change, whatever `write` tree holds it. A `deny` entry

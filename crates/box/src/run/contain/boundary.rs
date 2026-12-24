@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{
-    self, DirectGrant, DirectReach, FilesystemContext, SearchPath,
+    self, DirectGrant, DirectReach, FilesystemContext, OtherWrite, SearchPath,
 };
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
@@ -117,6 +117,22 @@ impl ApprovedReach {
                 Ok((table.name.clone(), reach))
             })
             .collect::<Result<BTreeMap<_, _>, BoxError>>()?;
+        // Every table is one workload, so each is judged against what the others may write.
+        let writes: Vec<OtherWrite> = tables
+            .iter()
+            .flat_map(|(table, reach)| writes_of(table, reach))
+            .collect();
+        let tables = tables
+            .into_iter()
+            .map(|(table, mut reach)| {
+                reach.other_writes = writes
+                    .iter()
+                    .filter(|write| write.table != table)
+                    .cloned()
+                    .collect();
+                (table, reach)
+            })
+            .collect();
         Ok(Self {
             tables,
             hosted_mount_roots,
@@ -157,6 +173,40 @@ impl ApprovedReach {
     }
 }
 
+/// Each write grant that `table` states, as another table's dependencies are judged against it.
+fn writes_of<'a>(table: &'a str, reach: &'a DirectReach) -> impl Iterator<Item = OtherWrite> + 'a {
+    reach
+        .grants
+        .iter()
+        .filter(|grant| grant.operation == Operation::Write)
+        .map(move |grant| OtherWrite {
+            table: table.to_string(),
+            path: grant.resolved.clone(),
+            scope: grant.scope,
+        })
+}
+
+/// What every process table of `stored` but `table` may write, each entry judged alone.
+fn other_writes(
+    table: &str,
+    stored: &Record,
+    protected_sources: &[AuthoritySource],
+) -> Result<Vec<OtherWrite>, BoxError> {
+    let tables = stored.process_tables();
+    let mut writes = Vec::new();
+    for other in tables.tables.iter().filter(|other| other.name != table) {
+        let grants = with_context(&other.name, &tables, protected_sources, |context| {
+            filesystem::write_grants(&other.spec.filesystem, context)
+        })?;
+        writes.extend(grants.into_iter().map(|grant| OtherWrite {
+            table: other.name.clone(),
+            path: grant.resolved,
+            scope: grant.scope,
+        }));
+    }
+    Ok(writes)
+}
+
 /// Judge one spec's eight lists against this run's operator home, authority, and program search path.
 fn judge_filesystem(
     spec: &ProcessSpec,
@@ -174,6 +224,18 @@ pub(crate) fn judge_lists(
     tables: &ProcessTables,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
+    with_context(table, tables, protected_sources, |context| {
+        filesystem::direct_grants(&spec.filesystem, context)
+    })
+}
+
+/// Run `judge` against what the lists of `table` are judged against in this run.
+fn with_context<T>(
+    table: &str,
+    tables: &ProcessTables,
+    protected_sources: &[AuthoritySource],
+    judge: impl FnOnce(&FilesystemContext<'_>) -> Result<T, ConfigError>,
+) -> Result<T, BoxError> {
     let operator_home = crate::record::layout::operator_home_directory()?;
     // Canonical, because a `~/` entry resolves against it and carries the identity the kernel
     // checks.
@@ -203,7 +265,7 @@ pub(crate) fn judge_lists(
         search_path: search_path(tables),
         source_paths: &tables.source_paths,
     };
-    Ok(filesystem::direct_grants(&spec.filesystem, &context)?)
+    Ok(judge(&context)?)
 }
 
 /// The operator's `PATH`, when the configuration of `tables` finds a program there: a stdio MCP
@@ -543,10 +605,26 @@ impl Boundary {
                 approved
             }
             None => {
-                judged = judge_filesystem(spec, table, stored, site.protected_sources)?;
+                judged = DirectReach {
+                    other_writes: if launch.runtime_reach == RuntimeReach::Leaf {
+                        other_writes(table, stored, site.protected_sources)?
+                    } else {
+                        Vec::new()
+                    },
+                    ..judge_filesystem(spec, table, stored, site.protected_sources)?
+                };
                 &judged
             }
         };
+        // A leaf is built at each spawn, after another table may have written its dependencies, so
+        // a chain that table can write gains no read on its own word. The agent's boundary is
+        // built once, before any tool runs, and stays the same whatever a tool is granted.
+        if launch.runtime_reach == RuntimeReach::Leaf {
+            for write in &reach.other_writes {
+                containment =
+                    containment.state_workload_write(&write.path, write.scope, &write.table)?;
+            }
+        }
         let installation = match &reach.installation {
             Some(installation) => std::sync::Arc::clone(installation),
             None => std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?),
@@ -5881,6 +5959,109 @@ write = ["/Users/example/box-demo/aws-tmp"]
         let kept = at("tools/project/.venv/bin/absent");
         judge_a_server(&fixture, &kept, &tools, writing(&fixture, reach))
             .expect("only a kept folder holds the program");
+    }
+
+    /// A tool's boundary states what each other table writes, at startup and at a later judgement,
+    /// and the agent's states none.
+    #[test]
+    fn a_leaf_boundary_states_what_each_other_table_writes() {
+        let mut fixture = Fixture::new();
+        // Each table writes the `scratch` tree and the file `notes/api.md`, and reads `vendor`.
+        let tool = fixture.spec();
+        let mut agent = fixture.spec();
+        agent.filesystem.read.push(fixture.path("tools"));
+        agent.filesystem.write.push(fixture.path("tools"));
+        std::fs::create_dir_all(fixture.path("served")).expect("the server's folder");
+        let mut server = fixture.spec();
+        server.filesystem.read.push(fixture.path("served"));
+        server.filesystem.write.push(fixture.path("served"));
+        fixture.record.agent = Some(agent.clone());
+        fixture.record.tool.insert("t".to_string(), tool.clone());
+        fixture
+            .record
+            .contained_mcp
+            .insert("alpha".to_string(), ContainedMcp { spec: server });
+
+        let at = |relative: &str| {
+            fixture
+                .path(relative)
+                .canonicalize()
+                .expect("the fixture path")
+                .display()
+                .to_string()
+        };
+        let mut expected = std::collections::BTreeSet::new();
+        for (holder, tree) in [("[agent]", "tools"), ("[mcp.alpha]", "served")] {
+            expected.insert((holder.to_string(), at(tree), "root".to_string()));
+            expected.insert((holder.to_string(), at("scratch"), "root".to_string()));
+            expected.insert((holder.to_string(), at("notes/api.md"), "file".to_string()));
+        }
+        let stated = |boundary: Boundary| {
+            let config: serde_json::Value =
+                serde_json::from_str(&boundary.containment_config_text()).expect("the config");
+            config
+                .get("workload_writes")
+                .and_then(serde_json::Value::as_array)
+                .map(|writes| {
+                    let text = |write: &serde_json::Value, key: &str| {
+                        write[key].as_str().expect("a string").to_string()
+                    };
+                    writes
+                        .iter()
+                        .map(|write| {
+                            (
+                                text(write, "holder"),
+                                text(write, "path"),
+                                text(write, "scope"),
+                            )
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+        };
+
+        let approved = crate::test_support::with_operator_home(fixture.operator.path(), || {
+            ApprovedReach::judge(&fixture.record, &[])
+        })
+        .expect("every table is judged");
+        let fallback = fixture.path("project");
+        let translate = |spec: &ProcessSpec, table: &str, reach, approved| {
+            crate::test_support::with_operator_home(fixture.operator.path(), || {
+                Boundary::translate(
+                    spec,
+                    Launch {
+                        table,
+                        trailing: &[],
+                        fallback_workspace: &fallback,
+                        shebang_interpreters: ShebangInterpreters::Granted,
+                        runtime_reach: reach,
+                        argument_zero: None,
+                        egress: EgressMode::Gateway,
+                        approved,
+                    },
+                    &Site {
+                        attachment: &fixture.attachment,
+                        layout: &fixture.root,
+                        stored: &fixture.record,
+                        protected_sources: &[],
+                    },
+                )
+            })
+            .unwrap_or_else(|error| panic!("{table} translates: {error}"))
+        };
+        for judged in [approved.table("[tool.t]"), None] {
+            assert_eq!(
+                stated(translate(&tool, "[tool.t]", RuntimeReach::Leaf, judged)),
+                Some(expected.clone()),
+                "a tool's own writes are not another table's"
+            );
+        }
+        for judged in [approved.table("[agent]"), None] {
+            assert_eq!(
+                stated(translate(&agent, "[agent]", RuntimeReach::Agent, judged)),
+                None,
+                "the agent's boundary states no other table's writes"
+            );
+        }
     }
 
     /// The agent's boundary ignores tool and MCP grants, and adds one alias per added MCP program.

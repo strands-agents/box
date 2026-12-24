@@ -750,6 +750,17 @@ Apply the same interpreter grants under `[mcp.<name>.filesystem]` for a local se
 A tool interpreter granted through `read` or `read_file` can still need separate read grants for
 non-system libraries. Interpreter discovery does not automatically grant those libraries.
 
+<a id="libraries-another-table-can-write"></a>
+
+A tool or a local server also needs read grants for a library that another table can write, such
+as a library folder inside an `[agent.filesystem]` `write` entry. Box reads a tool's library list
+on its own only while no table's `write` or `write_file` entry reaches the program, a library, or a
+link on the way to one. Otherwise the box starts, and the tool or server fails when it starts, with
+`dependencies lack read access`. The message names each library and lists the other tables' write
+grants. Add the named files to `read_file` in the tool's or server's table, or keep its libraries
+outside every table's write entries. The agent's own libraries are judged on `[agent.filesystem]`
+alone.
+
 Alternatively, put the native interpreter in `command[0]` and grant read access to the script:
 
 ```toml
