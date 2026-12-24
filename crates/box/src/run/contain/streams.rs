@@ -11,6 +11,7 @@ use std::io::{self, PipeWriter, Read as _, Seek as _, SeekFrom, Take, Write as _
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::process::Stdio;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::error::{BoxError, SuperviseError};
 
@@ -19,7 +20,7 @@ const CHUNK: usize = 64 * 1024;
 /// The longest line that reaches a file in one write.
 const LINE: usize = 1024 * 1024;
 /// How long the start of a line waits for the rest of it.
-const IDLE_MS: libc::c_int = 500;
+const LINE_WAIT: Duration = Duration::from_millis(500);
 
 const STDIN: &str = "standard input";
 const STDOUT: &str = "standard output";
@@ -254,17 +255,26 @@ fn feed_until_stopped(
 /// Copy the agent's output into `file` until every writer has closed the pipe or the agent has ended.
 fn collect(mut reader: File, mut file: File, stopped: &OwnedFd) -> io::Result<()> {
     let mut chunk = vec![0; CHUNK];
+    // Runs that append to one file each write whole lines, so their lines do not mix.
     let mut held = Vec::new();
+    let mut held_since = Instant::now();
     loop {
-        // Runs that append to one file each write whole lines, so their lines do not mix.
-        let patience = if held.is_empty() { FOREVER } else { IDLE_MS };
-        match wait(Some((reader.as_fd(), libc::POLLIN)), stopped, patience)? {
-            Woken::Ready => {}
-            Woken::Idle => {
+        let patience = if held.is_empty() {
+            FOREVER
+        } else {
+            let left = LINE_WAIT.saturating_sub(held_since.elapsed());
+            if left.is_zero() {
+                // Checked before the wait, since a writer that never pauses keeps the pipe ready.
                 file.write_all(&held)?;
                 held.clear();
                 continue;
             }
+            // Rounded up, so the last millisecond does not spin.
+            libc::c_int::try_from(left.as_millis()).unwrap_or(0) + 1
+        };
+        match wait(Some((reader.as_fd(), libc::POLLIN)), stopped, patience)? {
+            Woken::Ready => {}
+            Woken::Idle => continue,
             Woken::Stopped => {
                 // Only what the pipe holds now: a process that outlived the agent can still write.
                 let left = pending(reader.as_fd())?;
@@ -279,14 +289,20 @@ fn collect(mut reader: File, mut file: File, stopped: &OwnedFd) -> io::Result<()
         match reader.read(&mut chunk) {
             Ok(0) => return file.write_all(&held),
             Ok(count) => {
+                if held.is_empty() {
+                    held_since = Instant::now();
+                }
                 let line_end = chunk[..count].iter().rposition(|byte| *byte == b'\n');
                 let mut whole = line_end.map_or(0, |end| held.len() + end + 1);
                 held.extend_from_slice(&chunk[..count]);
                 if held.len() >= LINE {
                     whole = held.len();
                 }
-                file.write_all(&held[..whole])?;
-                held.drain(..whole);
+                if whole > 0 {
+                    file.write_all(&held[..whole])?;
+                    held.drain(..whole);
+                    held_since = Instant::now();
+                }
             }
             // The agent can open its own pipe and take bytes from it first.
             Err(error)
@@ -448,10 +464,7 @@ mod tests {
 
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(copies.finish().is_empty()));
-        assert_eq!(
-            finished.recv_timeout(std::time::Duration::from_secs(10)),
-            Ok(true)
-        );
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(true));
 
         let mut copied = String::new();
         file.rewind().unwrap();
@@ -483,10 +496,24 @@ mod tests {
         let mut copies = Copies::default();
         let mut writer = copies.collect(STDOUT, file.try_clone().unwrap()).unwrap();
         writer.write_all(b"Continue? ").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while file.metadata().unwrap().len() < 10 {
-            assert!(std::time::Instant::now() < deadline, "the text never came");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(Instant::now() < deadline, "the text never came");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A row of progress dots grows for as long as the work takes.
+    #[test]
+    fn a_line_that_keeps_growing_reaches_the_file_before_it_ends() {
+        let file = tempfile::tempfile().unwrap();
+        let mut copies = Copies::default();
+        let mut writer = copies.collect(STDOUT, file.try_clone().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while file.metadata().unwrap().len() == 0 {
+            assert!(Instant::now() < deadline, "the dots never came");
+            writer.write_all(b".").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

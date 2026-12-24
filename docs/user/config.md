@@ -795,12 +795,15 @@ A program that expects a file on these streams sees a pipe instead:
   those needs the file's path and a grant for it.
 - Its input ends where the file ended when Box reached it. It doesn't see lines added later.
 - When its output can't be written, such as on a full disk, it gets a broken pipe rather than the
-  disk's error. Box prints `error[B1008]` with that error. If the agent still exits with status 0,
-  the run exits with status 1.
+  disk's error. Box prints `error[B1008]` with that error. It prints the same code when it can't read
+  the input file. If the agent still exits with status 0, the run exits with status 1.
+- On macOS, a Node.js program that calls `process.exit()` right after it writes more than 64 KiB can
+  lose the rest, and still exit with status 0. The same happens with `| cat`. A program that sets
+  `process.exitCode` and lets Node.js finish writes everything.
 
 `2>&1` keeps the order of the two streams. Runs that append to one file at the same time keep each
 line whole, up to 1 MiB. The start of a line waits up to half a second for the rest of it before it
-reaches the file.
+reaches the file, also when the line keeps growing.
 
 Box reads ahead of the agent, and when the run ends it leaves the input where the agent stopped
 reading. So `while read -r task; do strands-box run ...; done < tasks.txt` runs once for each line.

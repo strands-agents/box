@@ -603,5 +603,5 @@ variables, listed in [Installer variables](install.md#installer-variables).
 | `2` | The command line is wrong, such as an unknown flag. |
 | `130` | You pressed Ctrl+C at a prompt. |
 
-`box run` exits with the agent's status, or with `1` when the agent succeeded and its
-[redirected output](../user/config.md#redirected-input-and-output) couldn't be written.
+`box run` exits with the agent's status, or with `1` when the agent succeeded and Box couldn't copy its
+[redirected input or output](../user/config.md#redirected-input-and-output).
