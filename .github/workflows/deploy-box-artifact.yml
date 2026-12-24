@@ -71,10 +71,9 @@ on:
         default: false
         type: boolean
       native_filesystem_policy:
-        # Compile native policy into the CLI's macOS and Linux packages. Dry run only.
-        description: 'Experimental native filesystem policy (dry run only)'
+        description: 'Include native filesystem policy support in macOS and Linux CLI packages'
         required: false
-        default: false
+        default: true
         type: boolean
       skip_tests:
         # Fork testing only: skip the test and lint job so the release pipeline
@@ -129,10 +128,6 @@ jobs:
             true|false) ;;
             *) echo "::error::native_filesystem_policy must be true or false"; exit 1 ;;
           esac
-          if [ "${NATIVE_FILESYSTEM_POLICY:-false}" = true ] && [ "$DRY_RUN" != true ]; then
-            echo "::error::native_filesystem_policy requires dry_run=true"
-            exit 1
-          fi
 
           # 1. Derive the release channel from a strict version format. A pre-release
           #    (-preview.N) and a Linux preview (-linux-preview.N) publish as GitHub
@@ -774,7 +769,7 @@ jobs:
         # Every target lands in built/. Only qualified architectures enter release/.
         env:
           NEW_TAG: ${{ needs.scan.outputs.new_tag }}
-          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
+          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' }}
           LINUX_PREVIEW: ${{ needs.scan.outputs.linux_preview }}
           PUBLISH_LINUX_X86: ${{ needs.scan.outputs.publish_linux_x86 }}
         run: |
@@ -822,7 +817,7 @@ jobs:
       - name: Assert the expected tarballs, each carrying box
         env:
           NEW_TAG: ${{ needs.scan.outputs.new_tag }}
-          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
+          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' }}
           LINUX_PREVIEW: ${{ needs.scan.outputs.linux_preview }}
           PUBLISH_LINUX_X86: ${{ needs.scan.outputs.publish_linux_x86 }}
         run: |

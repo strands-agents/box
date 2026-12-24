@@ -659,16 +659,17 @@ pack.
 ## Experimental native filesystem policy
 
 With native filesystem policy, your policy also decides the file operations that the agent, its
-tools, and its local MCP servers make directly, on top of their filesystem grants. It needs a
-`box` built with the `native-filesystem-policy` Cargo feature, and:
+tools, and its local MCP servers make directly, on top of their filesystem grants. The default
+macOS and Linux packages include this support. Before you enable it in your profile, check the
+requirements for your platform.
 
 - On macOS: the [native policy requirements](../user/native-filesystem-policy.md#macos-requirements).
 - On Linux: an ARM64 or x86-64 machine with the required kernel support, and the `CAP_BPF` and
   `CAP_PERFMON` capabilities for `box`, which a normal install does not give it.
 
 See the
-[prerequisites in Box's own guide](../user/native-filesystem-policy.md)
-and the [build instructions](../dev/manual-testing.md#build-the-native-filesystem-policy-experiment).
+[prerequisites in Box's own guide](../user/native-filesystem-policy.md). For a custom build, follow
+the [native build instructions](../dev/manual-testing.md#build-the-native-filesystem-policy-experiment).
 
 These prerequisites apply only when you enable this feature. With it disabled, the
 [standard installation requirements](install.md#requirements) apply.
