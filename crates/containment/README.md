@@ -332,7 +332,9 @@ strands-box-contain-trampoline --config <file> --config-sha256 <64-lowercase-hex
 flags are required, and each may appear only once.
 `--setup-status-fd` and `--relay-control-fd` are optional. `--setup-status-fd`
 names an inherited descriptor for compact pre-exec failure reporting, and must
-not be `0`, `1`, or `2`. `--relay-control-fd` carries the workload's egress
+not be `0`, `1`, or `2`. With it, the trampoline prints no `H0402`: stderr then belongs to the
+workload, and the supervisor that built the config discloses `ContainmentConfig::warnings` itself.
+`--relay-control-fd` carries the workload's egress
 listener back to the box, and is Linux-only.
 
 The target environment is one JSON object of names and values.

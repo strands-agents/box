@@ -292,7 +292,10 @@ fn apply_containment(args: &Args, setup_status: &SetupStatus) -> Result<(), Exit
             format_args!("cannot load config: {error}"),
         )
     })?;
-    disclose_warnings(&config, &mut diagnostics::stderr());
+    // A supervisor built this config and discloses its warnings; stderr here is the workload's own.
+    if args.setup_status_fd.is_none() {
+        disclose_warnings(&config, &mut diagnostics::stderr());
+    }
 
     // Detection, backend selection, refusal, and apply are one unskippable operation.
     let egress_handoff = args.relay_control_fd.map(|descriptor| {
@@ -950,6 +953,60 @@ mod tests {
         let mut silent = Vec::new();
         disclose_warnings(&disjoint, &mut silent);
         assert!(silent.is_empty(), "a disjoint pair discloses nothing");
+    }
+
+    /// A supervised launch leaves the warning to its supervisor, because stderr is the workload's.
+    #[test]
+    fn a_supervised_launch_prints_no_containment_warning() {
+        use containment::{ContainmentConfig, Operation, Scope};
+        use sha2::{Digest as _, Sha256};
+        use std::os::fd::AsRawFd as _;
+
+        const CONFIG: &str = "BOX_UNIT_TRAMPOLINE_WARNING_CONFIG";
+        const SUPERVISED: &str = "BOX_UNIT_TRAMPOLINE_WARNING_SUPERVISED";
+        // Reexecuted, because `run` closes this process's descriptors.
+        if let Some(path) = std::env::var_os(CONFIG) {
+            let mut args = request_at(std::path::Path::new(&path));
+            args.config_sha256 = Sha256::digest(std::fs::read(&path).unwrap()).into();
+            let (_supervisor, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            if std::env::var_os(SUPERVISED).is_some() {
+                args.setup_status_fd = Some(writer.as_raw_fd());
+            }
+            let _ = super::run(&args);
+            std::process::exit(0);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let both = root.join("both");
+        std::fs::create_dir(&both).unwrap();
+        let config = ContainmentConfig::new()
+            .allow(&both, Operation::Exec, Scope::Root)
+            .unwrap()
+            .allow(&both, Operation::Write, Scope::Root)
+            .unwrap()
+            // Refused by every backend, so each launch stops just after the warning.
+            .allow("/usr", Operation::Read, Scope::Root)
+            .unwrap();
+        let path = root.join("config");
+        std::fs::write(&path, config.to_json().unwrap()).unwrap();
+        for supervised in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "tests::a_supervised_launch_prints_no_containment_warning",
+                    "--nocapture",
+                ])
+                .env(CONFIG, &path);
+            if supervised {
+                child.env(SUPERVISED, "1");
+            }
+            let output = child.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{output:?}");
+            assert!(stderr.contains("never a grantable tree"), "{stderr}");
+            assert_eq!(stderr.contains("warning[H0402]"), !supervised, "{stderr}");
+        }
     }
 
     #[test]

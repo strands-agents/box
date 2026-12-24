@@ -165,7 +165,7 @@ is what you intended.
 | `B0209` | note | A telemetry target receives each MCP tool call's arguments and output in clear text. | Remove `mcp_tool_calls` from the target's `include` unless it must receive them. See [a tool call](telemetry.md#a-tool-call). |
 | `B0210` | note | A process connects to the network directly, with no egress gateway, no network policy decision, and no credential injection. | Set `contain_egress = false` only for a program whose client cannot use a proxy. See [Network](mcp.md#network). |
 | `B0211` | note | Box gives a process with native egress no proxy and no certificate authority, so its client uses its own defaults. | No action when the program trusts its own roots. See [Network](mcp.md#network). |
-| `B0212` | warning | A process's write grant reaches the program it runs, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. See [what is refused](config.md#what-is-refused). |
+| `B0212` | warning | A process's write grant reaches a program it may run, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. See [what is refused](config.md#what-is-refused). |
 | `B0213` | note | The policy runs in log-only mode, so each denial is recorded and the action goes ahead. | Use log-only mode only to trial a policy where it is acceptable that the policy protects nothing. See [log-only mode](policy.md#log-only-mode). |
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
@@ -312,7 +312,7 @@ The alias prints these on the agent's stderr when the box refuses a call.
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
 | `H0401` | error | Applying a sandbox failed before its program started. | Read the stage in the text. See [check sandbox startup](linux-requirements.md#check-sandbox-startup) on Linux, and [check sandbox startup and the workload](macos-requirements.md#check-sandbox-startup-and-the-workload) on macOS. |
-| `H0402` | warning | A sandbox's configuration carries a limit the operator should know. | When a path is both writable and executable, remove the write, because the workload can replace a program it runs. See [what is refused](config.md#what-is-refused). |
+| `H0402` | warning | A sandbox's configuration carries a limit the operator should know. | When a path is both writable and executable, remove the write, because the workload can replace a program it runs. A box reports this as `B0212` instead. See [what is refused](config.md#what-is-refused). |
 
 <a id="h05"></a>
 
