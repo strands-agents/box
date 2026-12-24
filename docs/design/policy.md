@@ -58,8 +58,14 @@ Each box runs exactly one policy engine, inside its own trusted process, and eve
 engine. See [a box has exactly one policy engine](decisions.md#one-policy-engine-per-box). One
 engine means one history, so a rule can make a network decision depend on something the workload
 read through Strands Shell. With two engines, that rule would load in both and match in neither.
-Every decision runs in-process, behind one lock, with no network call. See [every decision is local
-and in-process](decisions.md#every-decision-is-local-and-in-process). The engine itself is the
+Every decision runs in-process, behind one lock, and the engine makes no network call. The one
+outside call is an `[enrichment.<name>]` helper program, which Box asks about a DNS name
+before the first `net:connect` decision on a host, or about a request body before its
+`http:request` decision, when the answer can change that decision, or about a response body before
+the workload receives it, when a history rule reads that answer. Its
+answer reaches the engine as a fact on the request or its outcome. See
+[every decision is local, and an enrichment helper is the one outside
+call](decisions.md#every-decision-is-local-and-in-process). The engine itself is the
 published Dogwood engine, pinned to an exact version, and everything Box adds around it sits behind
 one facade. See [the policy crate exposes one
 facade](decisions.md#the-policy-crate-exposes-one-facade).
@@ -217,6 +223,15 @@ test before it permits a commit. A connect response carries `output.connected`, 
 only for a connect that definitely failed. A refused connect still tells the workload that the port
 is closed, so it is a `::response` and a cap on connects counts it, and a rule that needs an open
 socket requires `output.connected: true`.
+In a box that declares `[enrichment.<name>]` tables, the `net:connect` events carry the
+`input.enrichment` record that the decision read, so a history rule can count unanswered hosts or
+match a past label, and the `http:request` events carry the body tables' record, never the body.
+An `http:request::response` event also carries the response tables' answer as
+`output.enrichment`, recorded before the workload receives the response, so a rule can refuse later
+egress after a labelled response. See
+[enrichment before the host decision](egress.md#enrichment-before-the-host-decision),
+[enrichment before the request decision](egress.md#enrichment-before-the-request-decision), and
+[enrichment before a response is released](egress.md#enrichment-before-a-response-is-released).
 
 For an HTTP request, the gateway records accepted request bytes and any received status when the
 upstream response completes, fails, or reaches its deadline. HTTP MCP calls record their outcome at
@@ -351,6 +366,22 @@ refuses a rule that carries an annotation other than `@id` or `@description`, be
 other: a denial message written as `@reason` would load and never reach the agent. It also refuses
 a rule that carries `@id` or `@description` twice, because lowering keeps only the last value: the
 rule would be named, or would deny, with a value its author did not choose.
+
+A box that declares `[enrichment.<name>]` tables gives `net:connect` a required `enrichment` record
+with one entry for each host table, `http:request` one with an entry for each body table, and the
+`http:request` output an optional one with an entry for each response table, and a box that
+declares none composes the shipped schema unchanged. Each entry is `answered` and one Bool for each
+label the table names, so strict validation refuses a rule that reads an entry no table declares
+or a label its table does not name, where a set of labels would have let a misspelled label load
+and never fire. The loader refuses an undeclared entry as well, so a box with an MCP server, which
+validates before its tool schemas arrive, refuses it at configuration too. A policy that reads an
+entry's labels and not its `answered` loads: a host the helper gave no answer about reads every
+label `false`, so a `forbid` on a label alone lets it through, and what an unanswered host means
+stays the operator's rule. The set of entries the
+rules read decides which helpers Box starts, and the startup disclosure names them, so a reload
+whose rules read a different set is refused and the box must restart to change it. So is a reload
+that changes which entries a `when temporal` clause reads, because such a clause makes Box ask
+about every name, and a response entry read from history makes the gateway hold responses.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;

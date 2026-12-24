@@ -115,15 +115,28 @@ Each outbound call is two decisions, both of which must permit.
 | `port` | Long | The destination port. |
 | `ip4?` | String | The IPv4 address the gateway connects to, as a dotted quad, such as `"203.0.113.7"`. Present for an IPv4 destination, and for an IPv6 destination that carries an IPv4 address in a wrapping Box recognises. |
 | `ip6?` | String | The IPv6 address the gateway connects to, as text, compressed and in lowercase, such as `"64:ff9b::cb00:7107"`. Present for every IPv6 destination, and absent for an IPv4 one. |
+| `enrichment` | Record | What each enrichment helper answered about `host`: one entry for each [`[enrichment.<name>]`](../config.md#enrichmentname) table whose `subject` is `"host"`, as `enrichment.<name>`. Present only in a box that declares such a table, and then on every `net:connect`. |
+| `enrichment.<name>.answered` | Bool | `true` when the helper answered about the host. `false` when it gave no answer in time, answered an error, or wasn't running, and when Box did not ask it, as for an IP address. [Ask an enrichment helper about each host](../egress.md#ask-an-enrichment-helper-about-each-host) lists when Box asks. |
+| `enrichment.<name>.<label>` | Bool | One field for each label the table's `labels` names: `true` when the helper gave that label at `min-confidence` or above, `false` otherwise. Every label is `false` when `answered` is `false`. |
 
-Both are absent before resolution, on the decision for the host. A destination that arrives wrapped
-carries both: dialling `64:ff9b::cb00:7107` gives `ip4 = "203.0.113.7"` and
+`ip4` and `ip6` are absent before resolution, on the decision for the host. A destination that
+arrives wrapped carries both: dialling `64:ff9b::cb00:7107` gives `ip4 = "203.0.113.7"` and
 `ip6 = "64:ff9b::cb00:7107"`. A plain IPv4 destination carries `ip4` alone, because one IPv4 address
 has many IPv6 encodings and there is no single IPv6 form to report.
 
 Compare either as a String behind its own guard, as
 `context.input has ip4 && context.input.ip4 == "203.0.113.7"`. An `ipaddr` comparison refuses to load
 with `expected ipaddr but saw String`.
+
+`enrichment` holds the same answer on the decision for the host and on the decision for each
+address. A rule reads an entry
+as `context.input.enrichment.threat.malware` or
+`context.input.enrichment.threat.answered`, with no guard. A rule that reads an entry no table
+declares, or a label its table does not name, refuses to load. [Rules on an enrichment answer](../policy.md#rules-on-an-enrichment-answer)
+shows the rule pair. `policy generate-schema` writes `enrichment` into the `net:connect` input of
+`actions.cedarschema`, with one entry for each host table its `--config` declares, into the
+`http:request` input, with one entry for each body table, and into the `http:request` output, as
+an optional `enrichment`, with one entry for each response table.
 
 **`http:request`**, once per request inside the connection, after TLS on an HTTPS connection:
 
@@ -135,6 +148,7 @@ with `expected ipaddr but saw String`.
 | `path` | String | The URL path in canonical form, without the query. It holds a character such as `@` or `:` as itself, never as its percent-escape. |
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
+| `enrichment` | Record | What each enrichment helper answered about the request body: one entry for each [`[enrichment.<name>]`](../config.md#enrichmentname) table whose `subject` names `"body"`, as `enrichment.<name>`, with `answered` and a Bool for each label as on `net:connect`. Present only in a box that declares such a table, and then on every `http:request`. [Ask an enrichment helper about each request body](../egress.md#ask-an-enrichment-helper-about-each-request-body) lists when Box asks. |
 
 Where a decision depends on `path`, Box refuses a path that servers split in more than one way, such
 as one with `//`, `%2F`, or `;`.
@@ -144,7 +158,7 @@ as one with `//`, `%2F`, or `;`.
 [reach a service on your machine](../policy.md#reach-a-service-on-your-machine).
 
 **`websocket:connect`**, once per WebSocket, on its handshake, in place of `http:request`. Its fields
-are those of `http:request` without `body_bytes`, because a handshake has no body. The reply's
+are those of `http:request` without `body_bytes` and `enrichment`, because a handshake has no body. The reply's
 `status` is on `output`. It is 101 when the server answered 101, even if the gateway then refused
 that reply because it didn't switch to WebSocket.
 
@@ -315,6 +329,15 @@ A `when temporal { … }` clause reads recorded events. The box records three ev
 | `A::response` | The operation ended, or its end is `indeterminate` | `requestId`, the `input` fields, and `output` when available |
 | `A::error` | The operation did not happen | `requestId` and the `input` fields |
 
+In a box that declares an [`[enrichment.<name>]`](../config.md#enrichmentname) table, each
+`net:connect` event carries its host entries, and each `http:request` event its body entries, as
+`enrichment` among its `input` fields, on `::request`, `::response`, and `::error` alike. A predicate matches an unanswered host as
+`Box::Action::"net:connect"::request{ input.enrichment.threat.answered: false }`, and a labelled
+one as `Box::Action::"net:connect"::request{ input.enrichment.threat.malware: true }`. Each
+`http:request::response` for an HTTP response carries its response entries as `output.enrichment`,
+matched as `Box::Action::"http:request"::response{ output.enrichment.pii.government_id: true }`.
+A rule reads `output.enrichment` only in a `when temporal` clause.
+
 `requestId` is a nonempty string that identifies one policy request within this box's history.
 Its recorded response or error carries the same identifier. A Shell write that writes a file records two responses under one identifier, `descriptor_issued` when it opens and how it ended when it closes, so a pairing on `requestId` matches it twice. Separate requests receive separate identifiers, even when their inputs are identical.
 Bind the same variable to `requestId` in two predicates to require events from the same request.
@@ -341,7 +364,7 @@ What each caller records as a response:
 |---|---|---|
 | `fs:*` | When the operation ends. A `test -e`, `test -L`, or `test -r` in the Shell, or an `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, or `Path.is_symlink()` in Python, that got an answer is a response even when the answer is "no": for example, a missing file in an existing folder. A check of a path inside the reachable paths that can't be resolved, such as one under a missing folder or under a folder the operating system won't let Box search, is also a response, although the reachable paths check refuses it. This holds only when the path has no `.` or `..` component, crosses no symbolic link, and isn't in Box's own state. Any other check that Box itself refuses is an error: the reach floor refuses it, or a guard refuses it because a path changed during the check. | `result`, spelled `Box::FsResponseResult::"<value>"`: `completed`, `descriptor_issued`, or `indeterminate` |
 | `net:connect` | When the connect attempt ends, whether the socket opened or not. A permitted host that the gateway can't resolve records a response with no `ip4` or `ip6`, and its decision is the permit, not a denial | `connected`, a Bool: `false` only when the connect definitely failed, for example because the destination refused it or the host didn't resolve. `true` when the socket opened or may have opened. |
-| `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received |
+| `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received. `enrichment?`, in a box with a response table that a `when temporal` clause reads: what each response table answered about the response body, with `answered` and a Bool for each label, present when a status was received, the reply is not a WebSocket, and some response table did not name the host in its `skip-hosts`. [Ask an enrichment helper about each response body](../egress.md#ask-an-enrichment-helper-about-each-response-body) lists when Box asks |
 | `shell:exec`, `shell:spawn` | When the command ends | `status`: the exit status. When a signal ends the command, `status` is `128` plus the signal number. |
 | A tool grammar action, `Tool::<name>::Action::"<action>"` | When a program the Shell started ends | `status`, as on `shell:spawn` |
 | `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: when the call completes or ends indeterminately over stdio, or when the upstream response completes, fails, or reaches its deadline over HTTP | none |

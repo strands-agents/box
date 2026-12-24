@@ -217,6 +217,7 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
 | Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
+| What an enrichment helper answered | `strands.box.enrichment.<name>.answered` (a Bool), `.labels` (an array of strings), `.how` (a string), and `.latency_ms` (an integer) on a `net:connect` decision for each host [`[enrichment.<name>]`](config.md#enrichmentname) table, and on an `http:request` decision for each body table |
 
 `strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
 values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
@@ -235,6 +236,31 @@ every would-deny, and `enforced` separates them from real blocks.
 
 A record whose cause is `internal_fault` also carries the key `error.type`, with the value
 `strands.box.policy.evaluation_error`.
+
+The `strands.box.enrichment.*` keys state the answer the decision read. An entry whose helper gave
+no answer carries `answered = false` and empty `labels`, and so does an entry that no rule reads.
+`labels` lists the labels whose Bool the decision read as `true`. A `net:connect` decision carries
+the host tables, an `http:request` decision carries the body tables, and no other action carries
+them. A response table's answer is recorded in the box's policy history with the request's
+outcome, which telemetry does not export. A box that declares no such table carries none of
+them, and no record carries a body. `.how` says how Box got the answer:
+
+| `.how` | Meaning |
+|---|---|
+| `asked` | The helper answered this decision's question. |
+| `cache` | Box held an answer from an earlier question. |
+| `skipped` | Box asked nothing, because the policy decides the request alike whatever the helper answers, or because the table's `skip-hosts` names the host. [Ask an enrichment helper about each host](egress.md#ask-an-enrichment-helper-about-each-host) states when that is. |
+| `address` | The host is an IP address, which Box never asks about. |
+| `unread` | No rule reads the entry. |
+| `timeout` | The helper did not answer within `timeout`. |
+| `error` | The helper answered an error. |
+| `down` | The helper stopped answering or was not running: it exited or wrote a line Box cannot read, it could not be started, or Box was still starting it again. |
+| `busy` | 64 questions to the helper were already waiting, or the bodies waiting to be written to it already held 32 MiB. |
+| `large` | The body is over the table's `max-body-bytes` or the gateway's read limit, so Box sent none of it. |
+| `encoded` | The request or response names a `Content-Encoding`, so Box sent none of its body. |
+| `streamed` | The response is an event stream (`text/event-stream`), so Box streamed it on without holding it, and sent none of it. |
+
+`.latency_ms` is the time the question took, and appears only when Box asked the helper.
 
 The action value carries the vocabulary term alone, so a reader sees `fs:read` rather than
 `Box::Action::"fs:read"`. Every other value is reported as the enforcement point holds it. A spawn
