@@ -363,7 +363,9 @@ impl CapabilitySet {
                 .into_iter()
                 .filter(|name| req.headers.contains(name))
                 .collect();
-            if let Some(line) = self.host_range_notice(&normalize_host(&target.host), &removed) {
+            if let Some(line) =
+                self.host_range_notice(&normalize_host(&target.host), false, &removed)
+            {
                 print_notice(&line);
             }
             for mutation in credential::whole_response_edits() {
@@ -494,12 +496,12 @@ impl CapabilitySet {
     /// The warning line for the first request on `route`'s host that leaves without the range
     /// fields in `removed`, naming that host as written and the fields, never a value or a target.
     fn range_notice(&self, route: &DestinationPattern, removed: &[&str]) -> Option<String> {
-        self.host_range_notice(&written_host(route), removed)
+        self.host_range_notice(&written_host(route), true, removed)
     }
 
-    /// The warning line of [`Self::range_notice`] for `host`: a route's host as written, or the
-    /// host of a request to another path of a route's host and port.
-    fn host_range_notice(&self, host: &str, removed: &[&str]) -> Option<String> {
+    /// The warning line of [`Self::range_notice`] for `host`, worded for a request `on_route` or for
+    /// one to another path of a route's host and port.
+    fn host_range_notice(&self, host: &str, on_route: bool, removed: &[&str]) -> Option<String> {
         if removed.is_empty() {
             return None;
         }
@@ -508,6 +510,14 @@ impl CapabilitySet {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(host.to_string());
+        let (request, download) = if on_route {
+            ("on this credential route", "on this route")
+        } else {
+            (
+                "to a host and port a credential route names",
+                "from this host and port",
+            )
+        };
         first.then(|| {
             // Not `diag!`: the crate's source constant exists only with `tls-intercept`, and a coded
             // message names its code's source.
@@ -515,9 +525,9 @@ impl CapabilitySet {
                 diagnostics::Source::StrandsBox,
                 diagnostics::Kind::Coded(diagnostics::Code::B0602),
                 format_args!(
-                    "{host}: a request on this credential route was sent without {fields}, so \
-                     the server returns the whole response. A resumed or ranged download on this \
-                     route fetches the whole body. Reported once for this host.",
+                    "{host}: a request {request} was sent without {fields}, so the server returns \
+                     the whole response. A resumed or ranged download {download} fetches the whole \
+                     body. Reported once for this host.",
                     fields = removed.join(", ")
                 ),
             )
@@ -1586,6 +1596,49 @@ mod tests {
         );
     }
 
+    /// A request off the route gets its own wording under its own host, and no line when a request
+    /// on the route already reported that host.
+    #[test]
+    fn a_request_off_the_route_is_reported_once_for_its_own_host() {
+        let set = CapabilitySet::default();
+        let off_route = |host: &str| {
+            format!(
+                "strands-box: warning[B0602]: {host}: a request to a host and port a credential \
+                 route names was sent without Range, so the server returns the whole response. A \
+                 resumed or ranged download from this host and port fetches the whole body. \
+                 Reported once for this host.\n"
+            )
+        };
+
+        // The route's host as written and the request's host are one host: one line for both.
+        let api = DestinationPattern::parse("api.example.com/v1/").unwrap();
+        assert!(set.range_notice(&api, &["Range"]).is_some());
+        assert_eq!(
+            set.host_range_notice("api.example.com", false, &["Range"]),
+            None
+        );
+        // In either order.
+        let other = DestinationPattern::parse("other.example.com/v1/").unwrap();
+        assert_eq!(
+            set.host_range_notice("other.example.com", false, &["Range"]),
+            Some(off_route("other.example.com"))
+        );
+        assert_eq!(set.range_notice(&other, &["Range"]), None);
+
+        // A wildcard route is reported under the host it writes, so each host under it that gets
+        // a request off the route is reported under its own name, once.
+        let wild = DestinationPattern::parse("*.example.net/v1/").unwrap();
+        assert!(set.range_notice(&wild, &["Range"]).is_some());
+        for host in ["a.example.net", "b.example.net"] {
+            assert_eq!(
+                set.host_range_notice(host, false, &["Range"]),
+                Some(off_route(host))
+            );
+            assert_eq!(set.host_range_notice(host, false, &["Range"]), None);
+        }
+        assert_eq!(set.host_range_notice("a.example.net", false, &[]), None);
+    }
+
     #[cfg(feature = "tls-intercept")]
     mod streaming {
         use super::*;
@@ -1852,10 +1905,10 @@ mod tests {
             // One line for each host, at its first request that lost a field.
             let notice = |host: &str| {
                 format!(
-                    "strands-box: warning[B0602]: {host}: a request on this credential route was \
-                     sent without Range, If-Range, so the server returns the whole response. A \
-                     resumed or ranged download on this route fetches the whole body. Reported \
-                     once for this host.\n"
+                    "strands-box: warning[B0602]: {host}: a request to a host and port a \
+                     credential route names was sent without Range, If-Range, so the server \
+                     returns the whole response. A resumed or ranged download from this host and \
+                     port fetches the whole body. Reported once for this host.\n"
                 )
             };
             assert_eq!(
