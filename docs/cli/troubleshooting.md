@@ -53,6 +53,21 @@ On Linux, a `deny` entry must name a path that exists when the run starts. Creat
 folder first, or deny an existing folder above it. On a Mac, a `deny` entry works for a path that
 doesn't exist yet.
 
+### A pack's `deny` entry stops a run
+
+```text
+... `agent.filesystem.deny[0]` = /home/you/.team-cli/token is optional, so it can be absent or made again during the run, which a deny does not follow, and `agent.filesystem.read[3]` = /home/you/.team-cli holds it; name a folder for `agent.filesystem.read[3]` that does not hold it
+```
+
+The agent has a grant on a folder, and a `deny` entry refuses the agent one file in it. The
+message names your profile, but the entry usually comes from a pack: a tool pack can keep a file
+its tool saves, such as a login, from the agent. The file doesn't have to exist, because the tool
+can write it during the run.
+
+In place of the folder the message names, grant the subfolder the agent needs. The README of the
+tool's pack says which files it refuses and why
+([Keep a tool's own files from the agent](packs.md#keep-a-tools-own-files-from-the-agent)).
+
 ### A toolchain is skipped
 
 ```text

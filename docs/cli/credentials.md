@@ -62,7 +62,14 @@ Neither form signs with an AWS SSO or `aws login` profile. To sign in that way, 
 Both `aws://` forms run any `credential_process` in your AWS configuration outside the box. The box
 can't write `~/.aws`, but if you move that configuration with `AWS_CONFIG_FILE` or
 `AWS_SHARED_CREDENTIALS_FILE`, keep the new place out of your project and every other folder the box
-can write.
+can write. Keep the `credential_process` program out of those folders too, and give its full path. The
+program starts in `/`, so a relative path doesn't find it. It has 5 seconds, so sign in before you
+start the box.
+
+A box with an `aws://` route doesn't start when it can write a folder on your `PATH`, because Box
+finds that program there. The usual case is a shell where the project's `.venv` is active. Run
+`deactivate` first, or list the folder in
+[`[filesystem] deny_write`](profiles.md#protect-a-folder-the-agent-runs-from).
 
 ## The credentials daemon
 

@@ -79,17 +79,26 @@ destination-based response method handles rotating tokens or signed routes.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
 `[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
-they also search for [the other forms of the credential](../../docs/user/egress.md#placement).
+and `InjectMode::QueryParam` they also search for
+[the other forms of the credential](../../docs/user/egress.md#placement).
 A signed route's scrubber searches for the session token, the secret access key, and the access
 key id it signed with, and also for some forms only in an error response: their percent-encodings
 and the space-separated hex bytes S3 echoes. Call `for_status(status)` with the response status
 before the first header or body chunk; it keeps those forms from status 400 up, drops them below,
 and returns `None` when no form is left.
 Use `redact_header()` for each header value and `push()` for each body chunk.
-`redact_header_all()` masks a header value for several scrubbers at once. Header masking finds
+`redact_header_all()` masks a header value for several scrubbers at once.
+`finds_in_header_name()` tells whether a header name holds a form of any of several scrubbers,
+ignoring ASCII case, so the caller can refuse a response it cannot mask. Pass it the scrubbers the
+response is scanned with, before `for_status()`: a name is searched for the error-only forms on
+every status. For `basic_auth` it skips the password of a pair whose user name is not empty, which
+can be one letter, and the user name of a pair that has a password. For `query_param` it searches
+for every spelling the values and the body are scanned for.
+Header masking finds
 every form in the original value and writes one marker over each stretch the forms cover, so
 overlapping forms leave no fragment. Each body form scans the previous form's output, so overlapping
-forms in a body can leave part of one.
+forms in a body can leave part of one, except under `InjectMode::QueryParam`, whose forms are
+masked together in a body as in a header.
 Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
 the byte length of each form it searches for, including any possible secret prefix. At clean
 completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross
@@ -120,7 +129,7 @@ through one. See [Declared secret sources](#declared-secret-sources).
 | `env://NAME` | A process environment variable. A nine-name denylist refuses `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `AWS_CREDENTIAL_EXPIRATION`, `AWS_PROFILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `LD_PRELOAD`, and `LD_LIBRARY_PATH`, case-insensitively. | soft when the variable is unset |
 | `file:///path` | File contents, trailing newline stripped. | soft when the file is missing or unreadable |
 | `op://vault/item/field` | The authenticated 1Password CLI. | hard: `op read` returns one exit code for missing, locked, and signed-out, so there is no "absent" signal to trust |
-| `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, credential_process, assume-role, or web identity). Not a single secret, so `Backend::resolve` rejects it. | hard |
+| `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, assume-role, or web identity) and Box's own `credential_process` runner. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `aws://` (no profile) | Structured AWS session credentials from the AWS SDK default credential provider chain (the host's ambient identity), driven on a worker thread and cached. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `SCHEME://NAME` or `SCHEME://NAME#FIELD`, for a declared `SCHEME` | The stdout of the declared program, or one string field of it. Only `Backend::declared` resolves it. | hard: a program cannot signal "absent" |
 | `credsd://credential` on `RouteSpec::signed_aws` | Structured AWS session credentials from one `credential/get` of that credential to the credsd daemon, on each request. Not a single secret, so `Backend::resolve` rejects it. | hard |

@@ -86,6 +86,7 @@ pub(crate) struct DogwoodEngine {
 /// The validated request gate and tool input/output types for one schema selection.
 #[derive(Debug)]
 pub(crate) struct RequestSchema {
+    pub(super) http_paths: crate::http_path::HttpPathRules,
     cedar: cedar_policy::Schema,
     tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
     tool_inputs: Arc<crate::mcp_input::ToolInputs>,
@@ -94,6 +95,7 @@ pub(crate) struct RequestSchema {
 impl From<ActionSchema> for RequestSchema {
     fn from(schema: ActionSchema) -> Self {
         Self {
+            http_paths: schema.http_paths,
             cedar: schema.cedar,
             tool_actions: schema.tool_actions,
             tool_inputs: Arc::new(schema.tool_inputs),
@@ -1587,6 +1589,8 @@ pub(crate) fn check_against(
         .chain(cap_warnings)
         .collect();
 
+    let mut effective_schema = effective_schema;
+    effective_schema.http_paths = crate::http_path::HttpPathRules::from_lowered(&lowered)?;
     Ok((canonical_policies, effective_schema, warnings))
 }
 

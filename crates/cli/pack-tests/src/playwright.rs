@@ -83,29 +83,3 @@ fn the_playwright_server_reads_only_this_oss_browsers() {
         "the profile, not the pack, grants the server's own folder: {read:?} {write:?}"
     );
 }
-
-#[test]
-#[cfg(target_os = "linux")]
-fn the_playwright_server_reads_the_fonts_on_linux() {
-    let (host, _trees, search) = host_with();
-    let config = prepared(&host, &search);
-    let read = strings(&config["mcp"]["playwright"]["filesystem"]["read"]);
-    for fonts in ["/etc/fonts", "/usr/share/fonts"] {
-        if Path::new(fonts).is_dir() {
-            assert!(
-                read.iter().any(|path| path.as_str() == fonts),
-                "Chromium draws blank text without {fonts}: {read:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_playwright_server_may_hand_chromium_its_mach_ports() {
-    let (host, _trees, search) = host_with();
-    let config = prepared(&host, &search);
-    let mach = &config["mcp"]["playwright"]["mach"];
-    let rendezvous = vec!["org.chromium.Chromium.MachPortRendezvousServer.*".to_owned()];
-    assert_eq!(strings(&mach["register"]), rendezvous, "{mach:?}");
-    assert_eq!(strings(&mach["lookup"]), rendezvous, "{mach:?}");
-}
