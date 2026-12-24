@@ -2967,7 +2967,13 @@ impl SandboxScene {
 
     /// Generate the schema from `work`, with `TMPDIR` in the scene.
     fn generate(&self) -> std::process::Output {
-        Command::new(box_binary())
+        let output = self.command().output();
+        output.expect("run the schema command")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(box_binary());
+        command
             .args(["policy", "generate-schema", "--config"])
             .arg(self.path("box.toml"))
             .arg("--output-dir")
@@ -2980,9 +2986,19 @@ impl SandboxScene {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
             )
-            .current_dir(self.path("work"))
-            .output()
-            .expect("run the schema command")
+            .current_dir(self.path("work"));
+        command
+    }
+
+    /// Put the box in the folder `box_dir`.
+    fn place_the_box(&self, box_dir: &Path) {
+        let config = std::fs::read_to_string(self.path("box.toml")).expect("the configuration");
+        let placed = config.replace(
+            &format!("{:?}", self.path("boxes/box")),
+            &format!("{box_dir:?}"),
+        );
+        assert_ne!(placed, config);
+        std::fs::write(self.path("box.toml"), placed).expect("write the configuration");
     }
 
     fn names_in(&self, folder: &str) -> Vec<String> {
@@ -3107,27 +3123,53 @@ fn an_unfinished_policy_stops_no_schema_and_stays_outside_every_write_grant() {
     }
 }
 
-/// A server whose list reaches the state of the declared box, which a run refuses, doesn't start.
+/// A server whose list reaches the state of the declared box, which a run refuses, doesn't start, and
+/// the message doesn't ask for more grants.
 #[cfg(unix)]
 #[test]
 fn a_list_that_reaches_the_declared_box_starts_no_server() {
     let script = server_script("local", &tools_response("read_page", "page"));
+    for (box_dir, table) in [("work", "[mcp.local]"), ("work/absent", "\"local\"")] {
+        let scene = SandboxScene::new(&script, |_| String::new());
+        scene.place_the_box(&scene.path(box_dir));
+
+        let output = scene.generate();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(table)
+                && stderr.contains("the grant would expose private Box state")
+                && !stderr.contains("Add each file"),
+            "{stderr}"
+        );
+        assert!(!scene.path("work/local.trace").exists());
+    }
+}
+
+/// A box folder that leaves no room for a longer name beside it stops no schema.
+#[cfg(unix)]
+#[test]
+fn a_long_box_directory_stops_no_schema() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let script = server_script("local", &tools_response("read_page", "page"));
     let scene = SandboxScene::new(&script, |_| String::new());
-    let config = std::fs::read_to_string(scene.path("box.toml")).expect("the configuration");
-    let boxes = scene.path("boxes/box").display().to_string();
-    let config = config.replace(&boxes, &scene.path("work").display().to_string());
-    std::fs::write(scene.path("box.toml"), config).expect("the box in the server's list");
+    // the socket of a box here has the longest path that a run accepts
+    let boxes = scene.path("boxes");
+    let room = 103 - boxes.join("b/run/box.sock").as_os_str().len();
+    let long = boxes.join("p".repeat(room - 1));
+    std::fs::create_dir(&long).expect("a long folder");
+    scene.place_the_box(&long.join("b"));
 
-    let output = scene.generate();
+    // outside the server's lists
+    let output = scene.command().env("TMPDIR", &boxes).output();
 
+    let output = output.expect("run the schema command");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("[mcp.local]")
-            && stderr.contains("the grant would expose private Box state"),
-        "{stderr}"
-    );
-    assert!(!scene.path("work/local.trace").exists());
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(scene.names_in("boxes").len(), 1, "no folder stays");
 }
 
 /// A server whose list reaches the file of an AWS helper, which a run refuses, doesn't start.

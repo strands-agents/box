@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use crate::error::{BoxError, ConfigError, LayoutError};
 use crate::record::config::RunContract;
 use crate::record::config::mcp::McpServer;
-use crate::record::layout::{BoxRoot, PRIVATE_DIRECTORY, RootLock};
+use crate::record::layout::{BROKER_SOCKET_PATH_LIMIT, BoxRoot, PRIVATE_DIRECTORY, RootLock};
 use crate::run::aws_helpers::AwsHelpers;
 use crate::run::broker::mcp::{RunningMcpServer, StartedMcpServer};
 use crate::run::caller::CallerToken;
@@ -85,14 +85,15 @@ impl SchemaBox {
         })
     }
 
-    /// Start `server` in the sandbox that its table describes.
+    /// Start `server` in the sandbox that its table describes; an error that holds a [`BoxError`] is a
+    /// refusal, before the server runs.
     pub(crate) async fn start(&self, server: &McpServer) -> io::Result<StartedMcpServer> {
-        let refused = |error: BoxError| io::Error::other(error.to_string());
         let boundary = self
             .launcher
             .prepare(server, server.arguments())
-            .map_err(refused)?;
-        let leaf = self.launcher.spawn(boundary).await.map_err(refused)?;
+            .map_err(io::Error::other)?;
+        let leaf = self.launcher.spawn(boundary).await;
+        let leaf = leaf.map_err(io::Error::other)?;
         RunningMcpServer::from_leaf(server, leaf)
     }
 }
@@ -115,7 +116,7 @@ fn refuse_box_state(approved: &ApprovedReach, box_dir: &Path) -> Result<(), Conf
 }
 
 /// A new folder beside `box_dir`, where no grant that a run accepts reaches it, or in the temporary
-/// folder when Box can make none there.
+/// folder when Box can make none there or its socket would have a path that is too long.
 fn directory_beside(box_dir: &Path) -> io::Result<TempDir> {
     let within = |parent: &Path| {
         tempfile::Builder::new()
@@ -124,8 +125,13 @@ fn directory_beside(box_dir: &Path) -> io::Result<TempDir> {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)
     };
+    let fits = |parent: &&Path| {
+        let socket = parent.join(".schema-XXXX/run/box.sock");
+        socket.as_os_str().len() <= BROKER_SOCKET_PATH_LIMIT
+    };
     box_dir
         .parent()
+        .filter(fits)
         .and_then(|parent| within(parent).ok())
         .map_or_else(|| within(&std::env::temp_dir()), Ok)
 }

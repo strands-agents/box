@@ -65,9 +65,14 @@ pub(crate) async fn generate_schema(
         for server in &servers {
             let response = list_tools(async || schema_box.start(server).await)
                 .await
-                .map_err(|source| McpSchemaError::Sandboxed {
-                    server: server.name.clone(),
-                    source,
+                .map_err(|source| {
+                    let server = server.name.clone();
+                    // a refusal, such as of a list that is too broad, states its own fix
+                    if source.get_ref().is_some_and(|it| it.is::<BoxError>()) {
+                        McpSchemaError::Discover { server, source }
+                    } else {
+                        McpSchemaError::Sandboxed { server, source }
+                    }
                 })?;
             let schema = generate_left_out_warned(&server.name, &response.to_string())?;
             generated.push((server.name.clone(), schema));
