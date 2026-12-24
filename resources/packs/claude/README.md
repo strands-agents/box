@@ -338,11 +338,10 @@ a `deny` entry refuses the read, as it does for any path.
 | In `agent/config` | What keeping it from the agent stops | What you lose in a box |
 | --- | --- | --- |
 | `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | The saved copy of server-managed settings: if Claude Code fetches them in a box, it can't save them. Whether settings that it fetches in a box apply to that run hasn't been tested. |
-| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | Nothing: a hook in a box runs in the box's shell, which gets no `CLAUDE_ENV_FILE`, so a hook has no variable file to write. |
+| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | Nothing, as of Claude Code 2.1.357: a hook in a box runs in the box's shell, which gets no `CLAUDE_ENV_FILE`, so a hook has no variable file to write. |
 
-The records of background sessions (`jobs`, `daemon`, and `daemon.json`) are not among them:
-Claude Code reads them to resume a session, so the agent can still write them, and a later run of
-the profile acts on what it finds there.
+`box` puts nothing at `jobs`, `daemon`, or `daemon.json`: Claude Code reads them to resume a
+session.
 
 On a run that finds nothing at one of these paths, `box` puts a placeholder there: a file that
 holds `{}`, or a folder with one note. On Linux a path has to be there for the box to refuse it.
