@@ -195,7 +195,8 @@ fn install_failing_server(bin: &Path, program: &str) {
     );
 }
 
-/// The lists that a server needs to run a script of `bin` and to write in `directory`.
+/// The lists that a server needs to run a script of `bin` and to write in `directory`, which Linux grants
+/// only together with a read.
 fn script_grants(server: &str, bin: &Path, directory: &Path) -> String {
     // `/bin/sh` and `/bin/bash` are one file on some Linux systems
     let shells: std::collections::BTreeSet<_> = ["/bin/sh", "/bin/bash"]
@@ -203,7 +204,7 @@ fn script_grants(server: &str, bin: &Path, directory: &Path) -> String {
         .into();
     let shells = Vec::from_iter(shells);
     format!(
-        "[mcp.{server}.filesystem]\nread = [{bin:?}]\nread_file = {shells:?}\nwrite = [{directory:?}]\n"
+        "[mcp.{server}.filesystem]\nread = [{bin:?}, {directory:?}]\nread_file = {shells:?}\nwrite = [{directory:?}]\n"
     )
 }
 
@@ -573,10 +574,15 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+    // after the grants of the server
+    let (grants, left_out) = stderr
+        .split_once("strands-box: warning")
+        .expect("a warning");
+    assert!(grants.contains("[mcp.repro] runs "), "{stderr}");
     assert_eq!(
-        stderr.trim(),
-        "strands-box: warning[B0403]: MCP server \"repro\" tool \"create_account\" is left out, \
-         and its calls are refused: unexpected token `-`"
+        left_out.trim(),
+        "[B0403]: MCP server \"repro\" tool \"create_account\" is left out, and its calls are \
+         refused: unexpected token `-`"
     );
     let actions =
         std::fs::read_to_string(working.join("schemas/actions.cedarschema")).expect("read actions");
@@ -2384,8 +2390,9 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
         box_dir = "/nonexistent/schema-generation"
             [mcp.duplicate]
             type = "stdio"
-            command = ["/usr/bin/env", "/bin/sh", {}]
+            command = ["/usr/bin/env", {:?}, {}]
             "#,
+                Path::new("/bin/bash").canonicalize().expect("a host shell"),
                 serde_json::to_string(&bin.join("fake-duplicate-mcp"))
                     .expect("quote the fake server path"),
             ),
@@ -2644,9 +2651,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
+fn a_server_below_a_path_that_is_not_utf8_does_not_start() {
     use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::ffi::OsStringExt as _;
 
     let root = tempfile::tempdir().expect("a fixture root");
     let home = root.path().join(OsString::from_vec(b"home-\xff".to_vec()));
@@ -2702,19 +2709,14 @@ fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
         .current_dir(&workspace)
         .output()
         .expect("run the schema command");
-    assert!(
-        output.status.success(),
-        "schema generation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(workspace.join("fake-path-mcp.trace").exists());
-    assert!(!lossy_workspace.join("fake-path-mcp.trace").exists());
-    assert_eq!(
-        std::fs::read(workspace.join("fake-path-mcp.home")).expect("the server's HOME trace"),
-        home.as_os_str().as_bytes()
-    );
-    assert!(directory.join("actions.cedarschema").is_file());
-    assert!(directory.join("events.dwschema").is_file());
+    // no sandbox can name such a path, so no server starts, here or under the lossy spelling
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the server starts");
+    assert!(stderr.contains("invalid UTF-8"), "{stderr}");
+    for workspace in [&workspace, &lossy_workspace] {
+        assert!(!workspace.join("fake-path-mcp.trace").exists());
+    }
+    assert!(!directory.exists());
 }
 
 #[test]
@@ -3072,8 +3074,11 @@ fn a_stdio_server_that_needs_more_than_its_lists_stops_the_command() {
     let output = scene.generate();
 
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // after the grants of the server
+    let error = stderr.find("strands-box: error").unwrap_or_default();
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
+        &stderr[error..],
         "strands-box: error[B0109]: cannot list the tools of MCP server \"local\": MCP server closed \
          stdout before it sent a complete response. `policy generate-schema` starts a stdio server \
          in its own sandbox, with the filesystem lists of its `[mcp.<name>]` table and no network. \

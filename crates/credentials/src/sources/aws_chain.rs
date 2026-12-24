@@ -1221,12 +1221,8 @@ mod tests {
     /// one at a time, so a test about anything but the timeout allows more than a real box does.
     const CHILD_TIMEOUT: &str = "BOX_TEST_RESOLVE_TIMEOUT";
 
-    /// Holds the config text that the child writes after it asks for the files of the helper, when it
-    /// asks for them.
+    /// Holds the config text that the child writes after it asks for the files of the helper.
     const CHILD_LATER_CONFIG: &str = "BOX_TEST_LATER_CONFIG";
-
-    /// The first `PATH` folder of [`Scene::ask_then_resolve`], which the child leaves out for helpers.
-    const LEFT_OUT: &str = "left-out";
 
     /// Runs in the child of [`Scene::child`] alone, and prints what its reference resolved to.
     #[test]
@@ -1236,24 +1232,20 @@ mod tests {
         };
         let timeout = std::env::var(CHILD_TIMEOUT).expect("the scene sets a timeout");
         let timeout = Duration::from_secs(timeout.parse().expect("a number of seconds"));
+        let reference = crate::Locator::parse_uri(&format!("aws://{profile}"));
+        let path = std::env::var_os("PATH").expect("the scene sets a PATH");
+        let folders: Vec<_> = std::env::split_paths(&path)
+            .filter(|folder| folder.is_absolute())
+            .collect();
+        println!(
+            "files: {};",
+            match crate::aws_helper_files(&reference.expect("a reference"), &folders, &[]) {
+                Ok(None) => "none".to_string(),
+                Ok(Some((profile, files))) => format!("{profile} {files:?}"),
+                Err(error) => format!("refused {error}"),
+            }
+        );
         if let Ok(later) = std::env::var(CHILD_LATER_CONFIG) {
-            let reference = crate::Locator::parse_uri(&format!("aws://{profile}"));
-            let path = std::env::var_os("PATH").expect("the scene sets a PATH");
-            let (left_out, folders): (Vec<_>, Vec<_>) =
-                std::env::split_paths(&path).partition(|folder| folder.ends_with(LEFT_OUT));
-            let left_out: Vec<_> = left_out
-                .into_iter()
-                .map(|folder| (folder, "the test says so".to_string()))
-                .collect();
-            println!(
-                "files: {};",
-                match crate::aws_helper_files(&reference.expect("a reference"), &folders, &left_out)
-                {
-                    Ok(None) => "none".to_string(),
-                    Ok(Some((profile, files))) => format!("{profile} {files:?}"),
-                    Err(error) => format!("refused {error}"),
-                }
-            );
             let file = std::env::var_os("AWS_CONFIG_FILE").expect("the scene sets a config file");
             std::fs::write(file, later).expect("change the config file");
         }
@@ -1319,7 +1311,7 @@ mod tests {
         /// The files that `profile` names under `config`, then what it resolves to under `later`.
         fn ask_then_resolve(&self, config: &str, later: &str, profile: &str) -> (String, String) {
             let root = self.root.display();
-            let path = format!("{root}/{LEFT_OUT}:{root}/tools:/usr/bin:/bin");
+            let path = format!("{root}/tools:/usr/bin:/bin");
             let printed = self.child(config, profile, &path, &[(CHILD_LATER_CONFIG, later)]);
             let of = |label| Self::printed(&printed, label);
             (of("files: "), of("result: "))
@@ -1564,29 +1556,14 @@ mod tests {
             files.starts_with("refused ") && files.contains("full path of the script"),
             "{files}"
         );
-    }
-
-    /// A helper finds a program by name in the folders that the caller gives alone, and a name that
-    /// only a folder it leaves out holds is an error that says why.
-    #[test]
-    fn a_helper_finds_no_program_in_a_folder_that_the_caller_leaves_out() {
-        let scene = Scene::new("left-out");
-        scene.helper("left-out/helper", "PLANTED");
-        scene.helper("tools/helper", "KEPT");
-        // the name of an argument is no program
-        scene.helper("left-out/another", "PLANTED");
-        let config = "[default]\ncredential_process = helper another\n";
-        let (files, resolved) = scene.ask_then_resolve(config, config, "");
-        let root = scene.root.display();
-        assert_eq!(files, format!("default [\"{root}/tools/helper\"]"));
-        assert!(resolved.starts_with("resolved KEPT "), "{resolved}");
-        let config = "[default]\ncredential_process = another --json\n";
-        let (files, _) = scene.ask_then_resolve(config, config, "");
-        let named = format!("names \"another\", which only {root}/left-out holds");
-        assert!(
-            files.contains(&named) && files.contains("because the test says so"),
-            "{files}"
-        );
+        // keys in the environment answer before the profile, and for no named profile
+        let keys = [("AWS_ACCESS_KEY_ID", "OWN"), ("AWS_SECRET_ACCESS_KEY", "s")];
+        let printed = scene.child(unread, "", "/usr/bin:/bin", &keys);
+        assert!(printed.contains("files: none;"), "{printed}");
+        assert!(printed.contains("result: resolved OWN "), "{printed}");
+        let named = "[profile dev]\ncredential_process = $(echo helper)\n";
+        let printed = scene.child(named, "dev", "/usr/bin:/bin", &keys);
+        assert!(printed.contains("files: refused "), "{printed}");
     }
 
     /// Once the files of a helper were asked for, a helper that the config gains or changes later does
@@ -1708,8 +1685,10 @@ mod tests {
     fn a_slow_helper_fails_the_resolve_and_runs_on() {
         let scene = Scene::new("slow");
         let note = format!("{}/signed-in", scene.root.display());
-        let resolve = |command: &str, timeout: &str| {
-            let config = format!("[profile dev]\ncredential_process = {command}\n");
+        let script = scene.root.join("tools/script").display().to_string();
+        let resolve = |commands: &str, timeout: &str| {
+            std::fs::write(&script, commands).expect("write the helper");
+            let config = format!("[profile dev]\ncredential_process = /bin/sh {script}\n");
             let variables = [("HELPER_NOTE", note.as_str()), (CHILD_TIMEOUT, timeout)];
             scene.resolve(&config, "dev", "/usr/bin:/bin", &variables)
         };

@@ -549,7 +549,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   backquote, `(`, `*`, `?`, `[`, `{`, `!` or `#`. It also stops when the line sets a variable before the
   program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
   of the script in the profile.
-- Box doesn't check a folder that an option of the line names, or a file that only the helper itself knows, such as
+- A write grant over a folder that holds a path of the line stops the box, also when the path is a
+  folder. Box doesn't check what is in such a folder, or a file that only the helper itself knows, such as
   a module that it loads or a program that it starts through a link. A startup file of a shell, such as
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box

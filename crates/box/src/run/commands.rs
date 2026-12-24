@@ -16,17 +16,14 @@ use crate::record::config::grammar::called_name;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::secret_source::SecretSourceEntry;
 use crate::record::layout::{
-    disk_identity, end_and_way, lies_within, open_without_following, operator_home_directory,
-    resolved_through_links,
+    disk_identity, end_and_way, lies_within, open_without_following, resolved_through_links,
 };
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
-use super::contain::executable::{candidates, resolve};
-use scripts::{interpreters, named_files};
+use super::contain::executable::{candidates, resolve, shebang_interpreter_chain};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
-mod scripts;
 
 #[derive(Debug, Default)]
 pub(crate) struct ConfiguredCommands {
@@ -54,10 +51,8 @@ struct OnDemand {
 enum Starter {
     /// A stdio MCP server, with its program as `command` spells it.
     Server { table: String, program: String },
-    /// The `credential_process` helper of an AWS profile that `table` uses.
-    AwsHelper { table: String, profile: String },
-    /// The program of a secret source, with the files that it runs.
-    SecretSource { table: String },
+    /// A program that Box starts outside every sandbox, as a refusal names it.
+    Unsandboxed { program: String },
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -185,7 +180,7 @@ impl ConfiguredCommands {
             .iter()
             .filter(|(_, server)| !grammar_refuses_a_late_program(record, &server.spec))
             .map(|(name, server)| OnDemand::server(format!("[mcp.{name}]"), &server.spec))
-            .chain(OnDemand::secret_sources(&record.secret_source)?)
+            .chain(OnDemand::secret_sources(&record.secret_source))
             .collect();
         Ok(Self {
             tools,
@@ -206,7 +201,10 @@ impl ConfiguredCommands {
                 let Ok(path) = file.canonicalize() else {
                     continue;
                 };
-                if path.metadata().is_ok_and(|metadata| metadata.nlink() > 1) {
+                if path
+                    .metadata()
+                    .is_ok_and(|it| it.is_file() && it.nlink() > 1)
+                {
                     let table = helper.table.clone();
                     let file = ConfiguredCommand::open(table, path.clone(), path, Vec::new())?;
                     self.linked_helper_files.push(file);
@@ -227,7 +225,7 @@ impl ConfiguredCommands {
     ) -> Result<Self, BoxError> {
         Ok(Self {
             sources: Self::source_programs(entries)?,
-            on_demand: OnDemand::secret_sources(entries)?,
+            on_demand: OnDemand::secret_sources(entries),
             ..Self::default()
         })
     }
@@ -431,7 +429,7 @@ impl ConfiguredCommands {
                 // `deny_write` and `deny` keep only what runs in a sandbox
                 let kept = match started.starter {
                     Starter::Server { .. } => kept.as_slice(),
-                    Starter::AwsHelper { .. } | Starter::SecretSource { .. } => &[],
+                    Starter::Unsandboxed { .. } => &[],
                 };
                 let changes = |place: &&PathBuf| match grant.scope {
                     // by identity, because the file can be a second name of the program
@@ -503,33 +501,33 @@ impl OnDemand {
         Self::of(Starter::Server { table, program }, &files)
     }
 
-    /// The files that the program of each secret source runs, as it starts: in `/`, with a fixed `PATH`.
-    fn secret_sources(
-        entries: &BTreeMap<String, SecretSourceEntry>,
-    ) -> Result<Vec<Self>, BoxError> {
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let home = operator_home_directory()?;
+    /// The files that the program of each secret source runs: each path that a later element of
+    /// `command` names, there or not, and each interpreter in a `#!` line.
+    fn secret_sources(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<Self> {
         let started = entries.iter().map(|(scheme, entry)| {
-            let arguments = entry.command.get(1..).unwrap_or_default();
-            let program = entry.command.first().map(PathBuf::from);
-            let mut files = named_files(arguments, &home, Path::new("/"));
-            files.extend(interpreters(
-                program.iter().chain(&files),
-                "/usr/bin:/bin".as_ref(),
-            ));
-            let table = format!("[secret-source.{scheme}]");
-            Self::of(Starter::SecretSource { table }, &files)
+            let mut elements = entry.command.iter();
+            let program = elements.next().map(PathBuf::from);
+            let paths = elements
+                .flat_map(|element| element.splitn(2, '='))
+                .filter(|it| it.contains('/'));
+            // the program starts in `/`, with a fixed `PATH`
+            let mut files: Vec<PathBuf> = paths.map(|path| Path::new("/").join(path)).collect();
+            let run = program.iter().chain(&files);
+            let run =
+                run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
+            files.extend(run.collect::<Vec<_>>());
+            let program = format!("the `command` of [secret-source.{scheme}]");
+            Self::of(Starter::Unsandboxed { program }, &files)
         });
-        Ok(started.collect())
+        started.collect()
     }
 
     fn aws_helper(helper: &AwsHelper) -> Self {
-        let starter = Starter::AwsHelper {
-            table: helper.table.clone(),
-            profile: helper.profile.clone(),
-        };
+        let program = format!(
+            "the `credential_process` helper of AWS profile {:?}, for {}",
+            helper.profile, helper.table
+        );
+        let starter = Starter::Unsandboxed { program };
         Self::of(starter, &helper.files)
     }
 
@@ -557,16 +555,10 @@ impl Starter {
                  every process's write grants{or_keep}, or give `command` the full path of a \
                  program outside them"
             ),
-            Self::AwsHelper { table, profile } => format!(
-                "this write grant can change a file that the `credential_process` helper of AWS \
-                 profile {profile:?} names, at {place}, and {table} runs that helper outside every \
-                 sandbox. Keep each file that the helper names, each interpreter in a `#!` line, \
-                 and each link on the way to one, outside every process's write grants"
-            ),
-            Self::SecretSource { table } => format!(
-                "this write grant can change a file that the `command` of {table} runs, at {place}, \
-                 outside every sandbox. Keep each file that `command` names, each interpreter in a \
-                 `#!` line, and each link on the way to one, outside every process's write grants"
+            Self::Unsandboxed { program } => format!(
+                "this write grant can change {place}, and {program} runs it outside every sandbox. \
+                 Keep each path that the command names, each interpreter in a `#!` line, and each \
+                 link on the way to one, outside every process's write grants"
             ),
         }
     }

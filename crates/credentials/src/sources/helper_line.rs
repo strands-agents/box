@@ -12,7 +12,7 @@ const SYNTAX: &str = "|&;<>()$`*?[{!#";
 /// `search_path`, or `None` when the line is more than a program with its arguments.
 ///
 /// A word that is no program, such as `--profile`, adds a file only when a folder of `search_path`
-/// holds that name.
+/// holds that name. A path counts whatever is there, because a file can appear or replace a folder later.
 pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let mut files = Vec::new();
     for name in names(line)? {
@@ -25,16 +25,6 @@ pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<Pat
             files.extend(found.filter(|file| file.symlink_metadata().is_ok()));
         }
     }
-    // a missing file can appear later, and so can one in place of a folder that is the program or its script
-    let words = words(line)?;
-    let started = |file: &PathBuf| {
-        let mut started = words
-            .iter()
-            .take(2)
-            .map(|word| word.trim_start_matches(['~', '/']));
-        started.any(|name| !name.is_empty() && file.ends_with(name))
-    };
-    files.retain(|file| !file.is_dir() || started(file));
     files.sort();
     files.dedup();
     Some(files)
@@ -156,9 +146,7 @@ mod tests {
             ("/a/python /a/helper.py", vec!["/a/helper.py", "/a/python"]),
             ("/a/helper --config=/a/c", vec!["/a/c", "/a/helper"]),
             ("/a=b/helper", vec!["/a", "/a=b/helper", "/b/helper"]),
-            ("/a/helper --cache /tmp", vec!["/a/helper"]),
-            ("/tmp --json", vec!["/tmp"]),
-            ("/a/python /tmp /", vec!["/a/python", "/tmp"]),
+            ("/a/helper --cache /tmp", vec!["/a/helper", "/tmp"]),
             ("helper file:///a/b:/a/c", vec![&found, "/a/b", "/a/c"]),
             (
                 "helper --role-arn arn:aws:iam::1:role/dev",

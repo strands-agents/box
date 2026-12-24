@@ -220,6 +220,19 @@ pub(crate) struct SearchPath {
     pub(crate) directories: Vec<PathBuf>,
 }
 
+impl SearchPath {
+    /// The first of these places that `grant` lets its process change, where no tree of `kept` holds it.
+    pub(crate) fn change(&self, grant: &DirectGrant, kept: &[&Path]) -> Option<&PathBuf> {
+        let replaced = self.names.iter().find(|name| grant.can_replace(name, kept));
+        let filled = || {
+            self.directories
+                .iter()
+                .find(|held| grant.can_fill(held, kept))
+        };
+        replaced.or_else(filled)
+    }
+}
+
 /// What the paths in one spec are judged against.
 ///
 /// The Box's own state is not named here: `boundary` refuses a grant that reaches or encloses the
@@ -665,11 +678,8 @@ fn require_no_writable_search_directory(
     kept: &[&Path],
     context: &FilesystemContext<'_>,
 ) -> Result<(), ConfigError> {
-    let SearchPath { names, directories } = &context.search_path;
     for grant in grants {
-        let replaced = names.iter().find(|name| grant.can_replace(name, kept));
-        let filled = || directories.iter().find(|held| grant.can_fill(held, kept));
-        let Some(place) = replaced.or_else(filled) else {
+        let Some(place) = context.search_path.change(grant, kept) else {
             continue;
         };
         let or_keep = grant.kept_by(place).map_or_else(String::new, |folder| {

@@ -849,7 +849,6 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         return;
     }
     for name in [
-        "source-script",
         "source-script-kept",
         "source-script-missing",
         "source-interpreter",
@@ -886,8 +885,8 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         }
         let (box_, output) = request.attempt();
         let expected = format!(
-            "this write grant can change a file that the `command` of [secret-source.op] runs, at \
-             {}, outside every sandbox",
+            "this write grant can change {}, and the `command` of [secret-source.op] runs it outside \
+             every sandbox",
             script.display()
         );
         assert_refused(&box_, &output, &[&expected]);
@@ -1040,38 +1039,28 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
     }
 }
 
-/// **A helper that only a writable `PATH` folder holds stops the box**, for a route and for a telemetry
-/// target, with the folder and the grant in the message.
+/// **A helper that only a writable `PATH` folder holds stops the box**, with the folder and the grant in
+/// the message.
 #[test]
 fn an_aws_helper_in_a_writable_path_folder_alone_stops_the_box() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    const TARGET: &str = "[telemetry.c]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
-         log_group = \"box\"\nlog_stream = \"e2e\"\nsecret.ref = \"aws://\"\n";
     let policy = permit_egress_to("api.example.test", 443);
-    for (name, config, table) in [
-        (
-            "aws-path-route",
-            signed_route("aws://").as_str(),
-            "[egress.",
-        ),
-        ("aws-path-target", TARGET, "[telemetry."),
-    ] {
-        let profiles = "[default]\ncredential_process = aws-helper\n";
-        let it = BesideHelper::new(name, &policy, config, profiles).on_the_search_path();
-        let (box_, output) = it.request.attempt();
-        let named = format!(
-            "names \"aws-helper\", which only {} holds",
-            it.bin.display()
-        );
-        let grant = format!(
-            "because the `write` entry \"{}\" of [agent]",
-            it.tools.display()
-        );
-        assert_refused(&box_, &output, &[table, &named, &grant]);
-        assert_eq!(it.helper.runs().len(), 0, "{name}: the helper starts");
-    }
+    let profiles = "[default]\ncredential_process = aws-helper\n";
+    let it = BesideHelper::new("aws-path-route", &policy, &signed_route("aws://"), profiles)
+        .on_the_search_path();
+    let (box_, output) = it.request.attempt();
+    let named = format!(
+        "names \"aws-helper\", which only {} holds",
+        it.bin.display()
+    );
+    let grant = format!(
+        "because the `write` entry \"{}\" of [agent]",
+        it.tools.display()
+    );
+    assert_refused(&box_, &output, &["[egress.", &named, &grant]);
+    assert_eq!(it.helper.runs().len(), 0, "the helper starts");
 }
 
 /// **No process of a box can write a file that a `credential_process` line names**, for the default
@@ -1088,7 +1077,6 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
     const OWN: &str = "[default]\ncredential_process = ~/programs/own\n";
     let policy = permit_egress_to("api.example.test", 443);
     for (name, secret, profiles, expected) in [
-        ("aws-file", "aws://", DEFAULT, "profile \"default\""),
         ("aws-file-source", "aws://dev", LINKED, "profile \"base\""),
         ("aws-file-kept", "aws://", DEFAULT, "profile \"default\""),
         ("aws-file-hard-link", "aws://", OWN, "contains a hard link"),

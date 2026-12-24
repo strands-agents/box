@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use aws_config::environment::EnvironmentVariableCredentialsProvider;
 use aws_config::profile::{Profile, ProfileFileCredentialsProvider, ProfileSet};
 use aws_config::provider_config::ProviderConfig;
 use aws_credential_types::Credentials;
@@ -43,25 +44,22 @@ const READ_FIRST: [&str; 8] = [
     "login_session",
 ];
 
-/// The `PATH` of each helper that [`aws_helper_files`] answered for, by its profile and its line, or
-/// `None` before the first call, when every helper may run with the operator's own.
-static ANSWERED: Mutex<Option<BTreeMap<(String, String), OsString>>> = Mutex::new(None);
+/// The `PATH` of each helper that [`aws_helper_files`] answered for, by its profile and its line; no
+/// other helper runs.
+static ANSWERED: Mutex<BTreeMap<(String, String), OsString>> = Mutex::new(BTreeMap::new());
 
 /// The AWS profile whose `credential_process` helper gives the `aws://` reference its credentials,
 /// with each file that the helper's line names, or `None` when no helper does.
 ///
 /// The helper finds a program by name in `folders` alone, and an error about a name that only a folder
-/// of `left_out` holds gives the reason beside that folder. From the first call on, this process runs
-/// a helper only when a call answered for it, so a helper that the AWS configuration gains later does
-/// not start.
+/// of `left_out` holds gives the reason beside that folder. This process runs a helper only when a call
+/// answered for it, so a helper that the AWS configuration gains later does not start.
 pub fn aws_helper_files(
     reference: &Locator,
     folders: &[PathBuf],
     left_out: &[(PathBuf, String)],
 ) -> crate::Result<Option<(String, Vec<PathBuf>)>> {
     let profile = AwsSource::parse_profile(reference)?;
-    let mut answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
-    let answered = answered.get_or_insert_default();
     let Some((profile, line)) = read_helper(profile.as_deref())? else {
         return Ok(None);
     };
@@ -82,6 +80,7 @@ pub fn aws_helper_files(
             folder.display()
         )));
     }
+    let mut answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
     answered.insert((profile.clone(), line), joined(folders));
     Ok(Some((profile, files)))
 }
@@ -90,6 +89,11 @@ pub fn aws_helper_files(
 fn read_helper(profile: Option<&str>) -> crate::Result<Option<(String, String)>> {
     let read = || {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        // without a profile, keys in the environment answer first, and no helper runs
+        let own_keys = EnvironmentVariableCredentialsProvider::new();
+        if profile.is_none() && runtime.block_on(own_keys.provide_credentials()).is_ok() {
+            return Ok(None);
+        }
         // a file that does not load names no helper, and the first resolve reports its error
         let profiles = runtime.block_on(load_profiles()).ok();
         Ok(profiles.and_then(|profiles| helper_of(&profiles, profile)))
@@ -205,14 +209,9 @@ struct Helper {
 }
 
 impl Helper {
-    /// The `PATH` that this helper runs with, or `None` when callers asked for the files of helpers
-    /// and not for the ones of this helper.
+    /// The `PATH` that this helper runs with, or `None` when no caller asked for its files.
     fn search_path(&self) -> Option<OsString> {
         let answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
-        let Some(answered) = answered.as_ref() else {
-            let own = std::env::var_os("PATH").unwrap_or_default();
-            return Some(joined(&std::env::split_paths(&own).collect::<Vec<_>>()));
-        };
         let this = (self.profile.clone(), self.command.clone());
         answered.get(&this).cloned()
     }

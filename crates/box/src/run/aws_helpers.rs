@@ -5,17 +5,15 @@
 //! | Leave each folder that a process of the box can write out of the helpers' `PATH` | [`HelperPath::judge`] |
 //! | Read the helper behind each `aws://` secret | [`AwsHelpers::read`] |
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use containment::{Operation, Scope};
+use containment::Operation;
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::AuthoritySource;
 use crate::record::config::Record;
-use crate::record::config::filesystem::DirectGrant;
-use crate::record::layout::{end_and_way, lies_within};
 
-use super::contain::boundary::judge_lists;
+use super::contain::boundary::{judge_lists, places_of};
 use super::contain::executable::{host_search_path, shebang_interpreter_chain};
 
 /// The helper behind each table that names an `aws://` secret; a table whose AWS profile names no
@@ -115,7 +113,11 @@ impl HelperPath {
         let mut path = Self::default();
         let search_path = host_search_path();
         for folder in std::env::split_paths(&search_path).filter(|folder| folder.is_absolute()) {
-            if let Some((table, grant)) = writes.iter().find(|(_, grant)| meets(grant, &folder)) {
+            let places = places_of([folder.clone()]);
+            if let Some((table, grant)) = writes
+                .iter()
+                .find(|(_, grant)| places.change(grant, &[]).is_some())
+            {
                 let reason = format!(
                     "the `{}` entry {:?} of {table} meets it",
                     grant.kind.key(),
@@ -129,79 +131,5 @@ impl HelperPath {
             }
         }
         Ok(path)
-    }
-}
-
-/// Whether the write grant `grant` lies in `folder`, holds it, or holds an entry on the way to it.
-fn meets(grant: &DirectGrant, folder: &Path) -> bool {
-    let (end, way) = end_and_way(folder);
-    let holds = |entry: &Path| grant.scope != Scope::File && lies_within(entry, &grant.resolved);
-    lies_within(&grant.resolved, &end)
-        || holds(&end)
-        || way.iter().filter_map(|entry| entry.parent()).any(holds)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::record::config::filesystem::{FilesystemContext, SearchPath, direct_grants};
-    use crate::record::config::process::Filesystem;
-
-    /// A write grant meets a folder that it holds, one that holds it, and one that a link or a `..` on
-    /// the way reaches through it, and no other.
-    #[test]
-    fn a_write_grant_meets_each_folder_that_it_can_change() {
-        use std::os::unix::fs::symlink;
-        let folder = tempfile::tempdir().expect("a folder");
-        let root = folder.path().canonicalize().expect("a real path");
-        for name in ["project/bin", "tools/bin/inner", "other"] {
-            std::fs::create_dir_all(root.join(name)).expect("a folder of PATH");
-        }
-        symlink(root.join("other"), root.join("project/out")).expect("a link out of the grant");
-        symlink(root.join("project/bin"), root.join("in")).expect("a link into the grant");
-        std::fs::write(root.join("tools/bin/program"), "").expect("a program");
-        let context = FilesystemContext {
-            table: "[agent]",
-            operator_home: &root,
-            policy: None,
-            authority_directories: Vec::new(),
-            upstream_trust: Vec::new(),
-            search_path: SearchPath::default(),
-            source_paths: &[],
-        };
-        for (list, entry, path, meets_it) in [
-            ("write", "project", "project/bin", true),
-            ("write", "project", "in", true),
-            ("write", "project", "project/out", true),
-            ("write", "project", "project/bin/../../other", true),
-            ("write", "project", "other", false),
-            ("write", "project", "tools/bin", false),
-            ("write", "tools/bin/inner", "tools/bin", true),
-            ("write_file", "tools/bin/program", "tools/bin", true),
-            ("write_file", "tools/bin/program", "tools", true),
-            ("write_file", "tools/bin/program", "other", false),
-        ] {
-            let entries = vec![root.join(entry)];
-            let lists = match list {
-                "write" => Filesystem {
-                    read: entries.clone(),
-                    write: entries,
-                    ..Filesystem::default()
-                },
-                _ => Filesystem {
-                    read_file: entries.clone(),
-                    write_file: entries,
-                    ..Filesystem::default()
-                },
-            };
-            let reach = direct_grants(&lists, &context).expect("the lists");
-            let mut writes = reach
-                .grants
-                .iter()
-                .filter(|it| it.operation == Operation::Write);
-            let found = writes.any(|grant| meets(grant, &root.join(path)));
-            assert_eq!(found, meets_it, "{list} {entry} and {path}");
-        }
     }
 }
