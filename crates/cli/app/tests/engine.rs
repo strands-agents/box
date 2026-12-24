@@ -2248,7 +2248,8 @@ env.STATE = "${{ storage.state }}"
 /// from the agent**, for a folder and for a file, on a first run that makes the placeholders and
 /// on a run that finds what an earlier run left there: the agent writes the rest of its storage,
 /// and neither reads nor writes the two paths. Linux refuses only a path that is there when the
-/// box starts, which is why the profile copies one.
+/// box starts, which is why the profile copies one. The profile is made up and uses keys that
+/// every profile has, so this describes the engine and does not depend on any pack.
 #[test]
 fn a_deny_on_a_placeholder_in_the_agents_storage_keeps_the_path_from_the_agent() {
     let scene = Scene::new();
@@ -2289,6 +2290,7 @@ filesystem.deny = ["${{ storage.state }}/records", "${{ storage.state }}/record.
             r#"read -r line < "$STATE/records/README.md""#,
         ),
         check("write the file", r#"echo bad > "$STATE/record.json""#),
+        // `read` fails on a file that reads as empty, as on Linux, and on a refused read.
         check("read the file", r#"read -r line < "$STATE/record.json""#),
     ]
     .concat();

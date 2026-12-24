@@ -782,7 +782,7 @@ fn claude_profile(host: &FakeHost, options: &[(&str, &str)], force: bool) {
 
 /// **Claude Code in a box reads and keeps no saved organization settings, background session
 /// record, or hook variable file**: each is a file that a later run of the profile acts on without
-/// asking, in every project, so what one run wrote would decide what the next one does. A record
+/// asking, and that no reset at the start of a run reaches. A record
 /// that an earlier run left, a file or a folder, stays on disk as it was and out of the agent's
 /// reach, and `box profile show` lists each placeholder.
 #[test]
@@ -930,6 +930,15 @@ fn a_claude_option_gives_back_only_its_own_records() {
         let used = FakeHost::new();
         claude_profile(&used, &[], false);
         assert_eq!(refused(&used), KEPT, "{option}, off");
+        let config = storage_root(&used.home().join(".strands/box"), "claude").join("agent/config");
+        for name in KEPT {
+            assert_eq!(
+                config.join(name).is_dir(),
+                ["daemon", "jobs", "session-env"].contains(&name),
+                "{option}: the placeholder at {name} is a folder where Claude Code keeps a folder, \
+                 and a file where it keeps a file"
+            );
+        }
         claude_profile(&used, &[(option, "true")], true);
         assert_eq!(refused(&used), still, "{option}, turned on after a run");
         let config = storage_root(&used.home().join(".strands/box"), "claude").join("agent/config");
