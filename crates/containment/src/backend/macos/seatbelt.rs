@@ -595,7 +595,7 @@ pub(crate) fn render_profile_with_streams(
         }
     }
 
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(config, MECHANISM)?;
     let write_roots = config.grants_in(Operation::Write, Scope::Root);
     let mut fixed_ancestors = BTreeSet::new();
     for protected in config.write_protections() {

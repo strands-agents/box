@@ -614,26 +614,35 @@ fn name_permit_not_literal_loopback() {
     assert!(!connects(LOCAL_LLM, "localhost", 4259, "127.0.0.1"));
 }
 
-/// The address leg sees `ip4 = "127.0.0.1"`, so a loopback forbid also refuses the name, and an
-/// exception on the name opens it again.
+/// The address leg sees `ip4 = "127.0.0.1"`, so a loopback forbid also refuses the name, and the
+/// guide's rule, which leaves the name out, refuses each other way to the loopback.
 #[test]
 fn ip_forbid_still_applies() {
     let forbid = r#"forbid (principal, action == Box::Action::"net:connect", resource)
         when { context.input has ip4 && context.input.ip4 like "127.*" };"#;
-    let excepted = r#"forbid (principal, action == Box::Action::"net:connect", resource)
-        when { context.input has ip4 && context.input.ip4 like "127.*" &&
-               context.input.host != "host.box.internal" };"#;
-    let host = "host.box.internal";
-    assert!(!connects(
-        &format!("{LOCAL_LLM}{forbid}"),
-        host,
-        4259,
-        "127.0.0.1"
-    ));
-    assert!(connects(
-        &format!("{LOCAL_LLM}{excepted}"),
-        host,
-        4259,
-        "127.0.0.1"
-    ));
+    let named = format!("{LOCAL_LLM}{forbid}");
+    assert!(!connects(&named, "host.box.internal", 4259, "127.0.0.1"));
+
+    // `no_loopback` in docs/user/policy.md, beside a permit for every host
+    let guide = r#"permit (principal, action == Box::Action::"net:connect", resource);
+        forbid (principal, action == Box::Action::"net:connect", resource)
+        when {
+          context.input.host != "host.box.internal" && (
+            (context.input has ip4 && (
+              context.input.ip4 like "127.*" || context.input.ip4 == "0.0.0.0")) ||
+            (context.input has ip6 && (
+              context.input.ip6 == "::1" || context.input.ip6 == "::")))
+        };"#;
+    for (host, address, permitted) in [
+        ("host.box.internal", "127.0.0.1", true),
+        ("example.com", "192.0.2.1", true),
+        ("example.com", "[2001:db8::1]", true),
+        ("2130706433", "127.0.0.1", false),
+        ("0.0.0.0", "0.0.0.0", false),
+        ("localhost", "[::1]", false),
+        ("example.com", "[::]", false),
+    ] {
+        let connected = connects(guide, host, 4259, address);
+        assert_eq!(connected, permitted, "{host} at {address}");
+    }
 }

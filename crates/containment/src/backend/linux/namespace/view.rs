@@ -366,7 +366,7 @@ impl MountView {
             }
         }
 
-        missing.require_complete(MECHANISM)?;
+        missing.require_complete(config, MECHANISM)?;
 
         // Enclosing mounts and canonical sources precede the entries that depend on them.
         entries[scaffold..].sort_by_key(|entry| entry.target.components().count());
@@ -1841,7 +1841,7 @@ fn elf_dependencies(
     let mut missing = MissingReads::default();
     let dependencies =
         collect_elf_dependencies(executable, config, &mut missing, &mut BTreeSet::new())?;
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(config, MECHANISM)?;
     Ok(dependencies)
 }
 

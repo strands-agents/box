@@ -250,6 +250,12 @@ must read the other folder, run `box` from a folder that holds both projects ins
 can then change everything in it. `box` won't let the agent write `~/.strands/box` or any folder above it,
 such as your home directory.
 
+Name the narrowest folder that does the job. A grant on a folder reaches every file in it, and a
+program's folder in your home often holds the login it saved as well as the files you meant to
+share. The packs you use refuse the agent the files they know about, but only you know what else
+a folder holds
+([Grants added to a profile are the operator's to check](limitations.md#grants-added-to-a-profile-are-the-operators-to-check)).
+
 ### Protect a folder the agent runs from
 
 When the agent runs a program from your project, such as a Python `.venv`, the agent could replace

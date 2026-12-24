@@ -51,7 +51,7 @@ fn refusal(reason: String) -> ContainmentError {
 fn dylib_closure(executable: &Path) -> Result<Vec<PathBuf>, ContainmentError> {
     let mut missing = MissingReads::default();
     let images = collect_dylibs(executable, &ContainmentConfig::new(), &mut missing)?;
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(&ContainmentConfig::new(), MECHANISM)?;
     Ok(images.into_iter().map(|grant| grant.resolved).collect())
 }
 
@@ -675,7 +675,7 @@ pub(crate) mod tests {
     fn checked(app: &Path, config: &ContainmentConfig) -> Result<Vec<PathGrant>, ContainmentError> {
         let mut missing = MissingReads::default();
         let result = collect_dylibs(app, config, &mut missing)?;
-        missing.require_complete(MECHANISM)?;
+        missing.require_complete(config, MECHANISM)?;
         Ok(result)
     }
 
@@ -1013,5 +1013,71 @@ pub(crate) mod tests {
                 .to_string();
             assert!(error.contains(expected), "{needed:?}: {error}");
         }
+    }
+
+    #[test]
+    fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let library = planted_image(&root, "vendor/libdep.dylib", &synthetic_macho(&[], &[]));
+        let app = planted_image(
+            &root,
+            "project/app",
+            &synthetic_macho(&[(library.to_str().unwrap(), false)], &[]),
+        );
+        let reads = |config: &ContainmentConfig| {
+            checked(&app, config)
+                .unwrap_or_else(|error| panic!("{error}"))
+                .iter()
+                .any(|grant| grant.resolved == library)
+        };
+        let refusal = |config: &ContainmentConfig| {
+            let error = checked(&app, config)
+                .expect_err("the dependency needs a stated grant")
+                .to_string();
+            assert!(error.contains("1 dependencies lack read access"), "{error}");
+            error
+        };
+
+        // A process with no write grant of its own, as a tool's table gives.
+        let own = ContainmentConfig::new;
+        assert!(reads(&own()), "a chain no process writes keeps its reads");
+        let elsewhere = own()
+            .state_workload_write(root.join("notes"), Scope::Root, "[agent]")
+            .unwrap();
+        assert!(reads(&elsewhere), "a write elsewhere changes nothing");
+
+        let written = own()
+            .state_workload_write(root.join("project"), Scope::Root, "[agent]")
+            .unwrap();
+        let error = refusal(&written);
+        assert!(
+            error.contains("[agent]") && error.contains(root.join("project").to_str().unwrap()),
+            "the refusal names the other process's grant: {error}"
+        );
+        refusal(
+            &own()
+                .state_workload_write(root.join("vendor"), Scope::Root, "[tool.other]")
+                .unwrap(),
+        );
+        let rendered = crate::backend::macos::seatbelt::render_profile(
+            &written
+                .clone()
+                .allow(&app, Operation::Exec, Scope::File)
+                .unwrap()
+                .set_network(crate::Network::localhost().connect(8080))
+                .unwrap(),
+        )
+        .expect_err("the profile needs a stated grant")
+        .to_string();
+        assert!(
+            rendered.contains("lack read access") && rendered.contains("[agent]"),
+            "{rendered}"
+        );
+
+        let stated = written
+            .allow(&library, Operation::Read, Scope::File)
+            .unwrap();
+        assert!(reads(&stated), "a stated read admits the dependency");
     }
 }

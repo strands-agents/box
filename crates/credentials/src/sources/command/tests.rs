@@ -79,7 +79,7 @@ fn shell() -> File {
 /// The bounds a test runs under, unless it tests a bound.
 const TEST_BOUNDS: Bounds = Bounds {
     timeout: Duration::from_secs(10),
-    stdout: STDOUT_LIMIT,
+    ..BOUNDS
 };
 
 /// A source over a fixed operator environment, so no test reads the real one.

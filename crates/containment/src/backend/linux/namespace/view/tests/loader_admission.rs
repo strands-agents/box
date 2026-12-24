@@ -902,3 +902,132 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
         assert!(error.contains(expected), "{needed:?}: {error}");
     }
 }
+
+#[test]
+fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let library = planted_image(&home, "vendor/libdep.so", &synthetic_elf(None, &[], None));
+    let program = planted_image(
+        &home,
+        "project/bin/tool",
+        &synthetic_elf(None, &[library.to_str().unwrap()], None),
+    );
+    // A process with no write grant of its own, as a tool's table gives.
+    let own = || {
+        ContainmentConfig::new()
+            .allow(&program, Operation::Exec, Scope::File)
+            .unwrap()
+            .anchored_at(&home)
+    };
+    let plans = |config: &ContainmentConfig| {
+        elf_dependencies(&program, config)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .iter()
+            .any(|dependency| dependency.resolved == library)
+    };
+    let refusal = |config: &ContainmentConfig| {
+        let error = elf_dependencies(&program, config)
+            .err()
+            .expect("the dependency needs a stated grant")
+            .to_string();
+        assert!(error.contains("1 dependencies lack read access"), "{error}");
+        error
+    };
+
+    assert!(plans(&own()), "a chain no process writes keeps its reads");
+    let elsewhere = own()
+        .state_workload_write(home.join("notes"), Scope::Root, "[agent]")
+        .unwrap();
+    assert!(plans(&elsewhere), "a write elsewhere changes nothing");
+
+    let written = own()
+        .state_workload_write(home.join("project"), Scope::Root, "[agent]")
+        .unwrap();
+    let error = refusal(&written);
+    assert!(
+        error.contains("[agent]") && error.contains(home.join("project").to_str().unwrap()),
+        "the refusal names the other process's grant: {error}"
+    );
+    let both = written
+        .clone()
+        .state_workload_write(home.join("notes"), Scope::Root, "[tool.other]")
+        .unwrap();
+    let error = refusal(&both);
+    assert!(
+        error.contains("[agent]") && !error.contains("[tool.other]"),
+        "the refusal names only the grant that holds the program: {error}"
+    );
+    let planned = MountView::plan(&written)
+        .expect_err("the view needs a stated grant")
+        .to_string();
+    assert!(
+        planned.contains("lack read access") && planned.contains("[agent]"),
+        "{planned}"
+    );
+    let json = written.to_json().unwrap();
+    refusal(&ContainmentConfig::from_json(&json).unwrap());
+    let project = home.join("project");
+    let relative = json.replace(project.to_str().unwrap(), "project");
+    assert!(
+        ContainmentConfig::from_json(&relative).is_err(),
+        "{relative}"
+    );
+    assert!(
+        own()
+            .state_workload_write("project", Scope::Root, "[agent]")
+            .is_err()
+    );
+    assert!(
+        own()
+            .state_workload_write(&project, Scope::Dir, "[agent]")
+            .is_err()
+    );
+    refusal(
+        &own()
+            .state_workload_write(&program, Scope::File, "[agent]")
+            .unwrap(),
+    );
+    refusal(
+        &own()
+            .state_workload_write(home.join("vendor"), Scope::Root, "[tool.other]")
+            .unwrap(),
+    );
+
+    let stated = written
+        .allow(&library, Operation::Read, Scope::File)
+        .unwrap();
+    assert!(plans(&stated), "a stated read admits the dependency");
+
+    // Only a link on the way to the library lies in the other process's tree.
+    let link = home.join("links/libdep.so");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&library, &link).unwrap();
+    std::fs::write(
+        &program,
+        synthetic_elf(None, &[link.to_str().unwrap()], None),
+    )
+    .unwrap();
+    assert!(plans(&own()), "a link no process writes keeps its reads");
+    refusal(
+        &own()
+            .state_workload_write(home.join("links"), Scope::Root, "[agent]")
+            .unwrap(),
+    );
+
+    // A second name of the library can lie in any tree, and one named exactly is the same file.
+    std::fs::write(
+        &program,
+        synthetic_elf(None, &[library.to_str().unwrap()], None),
+    )
+    .unwrap();
+    let alias = home.join("aliases/libdep.so");
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::fs::hard_link(&library, &alias).unwrap();
+    refusal(&elsewhere);
+    refusal(
+        &own()
+            .state_workload_write(&alias, Scope::File, "[agent]")
+            .unwrap(),
+    );
+}

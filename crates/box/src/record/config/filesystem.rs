@@ -78,6 +78,60 @@ impl DirectGrant {
         }
     }
 
+    /// Whether this grant lets the process replace `name`, an entry of a folder, which no tree of
+    /// `kept` holds.
+    pub(crate) fn can_replace(&self, name: &Path, kept: &[&Path]) -> bool {
+        // by the folder of `name`, because `name` can be a link that leads into `tree`
+        let holds = |tree: &Path| {
+            name.parent()
+                .is_some_and(|folder| lies_within(folder, tree))
+        };
+        self.operation == Operation::Write
+            && self.scope != Scope::File
+            && holds(&self.resolved)
+            && !self.kept_in(kept).any(|tree| name == tree || holds(tree))
+    }
+
+    /// Whether this grant lets the process change which files are in `folder`, or a file there,
+    /// where no tree of `kept` holds `folder`.
+    fn can_fill(&self, folder: &Path, kept: &[&Path]) -> bool {
+        self.operation == Operation::Write
+            && match self.scope {
+                Scope::File => self
+                    .resolved
+                    .parent()
+                    .is_some_and(|held| lies_within(held, folder) && lies_within(folder, held)),
+                _ => {
+                    lies_within(folder, &self.resolved)
+                        && !self.kept_in(kept).any(|tree| lies_within(folder, tree))
+                }
+            }
+    }
+
+    /// The folder to list in `deny_write` so that this grant can't change `place` on the search
+    /// path: the one that holds `place`, because a program in `.venv/bin` also loads files of
+    /// `.venv`, or `place` itself when the grant is on that one.
+    fn kept_by<'a>(&self, place: &'a Path) -> Option<&'a Path> {
+        let below = |folder: &&Path| {
+            self.scope != Scope::File
+                && *folder != self.resolved
+                && folder.starts_with(&self.resolved)
+                && std::fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir())
+        };
+        [place.parent(), Some(place)]
+            .into_iter()
+            .flatten()
+            .find(below)
+    }
+
+    /// The trees of `kept` that this grant can't change. By spelling, as the sandbox keeps them: a
+    /// second mount of the same folder is another grant.
+    fn kept_in<'a>(&self, kept: &[&'a Path]) -> impl Iterator<Item = &'a Path> {
+        kept.iter()
+            .copied()
+            .filter(|tree| tree.starts_with(&self.resolved))
+    }
+
     /// **Look the grant up once, as the identity the run approved.** A link entry is looked up by
     /// its own name, so the box shows the file there too. The containment grant is
     /// built from this one lookup, so a link hop swapped after the spawn check cannot move it to
@@ -156,6 +210,28 @@ pub(crate) struct DirectReach {
     pub(crate) write_protections: Vec<PathBuf>,
     /// The directory each of `write_protections` named when the run judged it.
     pub(crate) write_protection_identities: Vec<FileIdentity>,
+    /// What every other process table of the configuration may write.
+    pub(crate) other_writes: Vec<OtherWrite>,
+}
+
+/// One write grant of another process table, which this process's dependencies are judged against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OtherWrite {
+    /// The table that states the grant, as a refusal names it.
+    pub(crate) table: String,
+    /// The path the kernel checks.
+    pub(crate) path: PathBuf,
+    pub(crate) scope: Scope,
+}
+
+/// The places that decide which program a bare name finds on a `PATH`.
+#[derive(Debug, Default)]
+pub(crate) struct SearchPath {
+    /// Each entry on the way to a directory, which leads elsewhere once replaced.
+    pub(crate) names: Vec<PathBuf>,
+    pub(crate) directories: Vec<PathBuf>,
+    /// Which programs this box finds there, as a refusal says it.
+    pub(crate) programs: String,
 }
 
 /// What the paths in one spec are judged against.
@@ -174,10 +250,8 @@ pub(crate) struct FilesystemContext<'a> {
     /// The files and directories `SSL_CERT_FILE` and `SSL_CERT_DIR` name, from which the egress
     /// gateway reads the host's trusted roots.
     pub(crate) upstream_trust: Vec<PathBuf>,
-    /// Every directory a declared MCP program is searched for in, which is the operator's own
-    /// `PATH`. A declared program is always a bare name, so the box resolves it there, outside
-    /// containment, and a writable directory on that path is a program the workload chose.
-    pub(crate) program_search_directories: Vec<PathBuf>,
+    /// The operator's `PATH`, empty when this box finds no program there.
+    pub(crate) search_path: SearchPath,
     /// Each `reads` and `deny` entry of a secret source of this configuration.
     pub(crate) source_paths: &'a [ProtectedPath],
 }
@@ -267,6 +341,8 @@ pub(crate) fn direct_grants(
     }
     require_no_grant_is_wholly_refused(&grants, &refusals, context)?;
     require_nothing_sensitive_stays_reachable(&grants, &refusals, context)?;
+    let kept = kept_trees(&refusals, &write_protections);
+    require_no_writable_search_directory(&grants, &kept, context)?;
     require_supported_grants(&grants, context)?;
     let access: Vec<_> = grants
         .iter()
@@ -296,9 +372,42 @@ pub(crate) fn direct_grants(
         refusals,
         write_protections,
         write_protection_identities,
+        other_writes: Vec::new(),
         command: None,
         installation: None,
     })
+}
+
+/// Each `write` and `write_file` entry of `lists` as a grant, judged alone and against no other entry.
+pub(crate) fn write_grants(
+    lists: &Filesystem,
+    context: &FilesystemContext<'_>,
+) -> Result<Vec<DirectGrant>, ConfigError> {
+    lists
+        .entries()
+        .filter(|(kind, _)| matches!(kind, Grant::Write | Grant::WriteFile))
+        .map(|(kind, entry)| entry_grant(kind, entry, context).map_err(|(_, error)| error))
+        .collect()
+}
+
+/// Each real directory that a process cannot change, whatever `write` tree holds it. A `deny` entry
+/// can also name a link, whose folder the process may still replace, so it keeps nothing.
+pub(crate) fn kept_trees<'a>(
+    refusals: &'a [Refusal],
+    write_protections: &'a [PathBuf],
+) -> Vec<&'a Path> {
+    let is_real = |refusal: &&Refusal| {
+        refusal
+            .path
+            .canonicalize()
+            .is_ok_and(|real| real == refusal.path)
+    };
+    let denied = refusals.iter().filter(is_real);
+    denied
+        .map(|refusal| &refusal.path)
+        .chain(write_protections)
+        .map(PathBuf::as_path)
+        .collect()
 }
 
 fn covers(outer: &DirectGrant, inner: &DirectGrant) -> bool {
@@ -577,6 +686,41 @@ fn denial(entry: &Path, context: &FilesystemContext<'_>) -> Result<Refusal, Conf
     })
 }
 
+/// Refuse a write grant that can change which program a bare name finds on the search path.
+fn require_no_writable_search_directory(
+    grants: &[DirectGrant],
+    kept: &[&Path],
+    context: &FilesystemContext<'_>,
+) -> Result<(), ConfigError> {
+    let SearchPath {
+        names,
+        directories,
+        programs,
+    } = &context.search_path;
+    for grant in grants {
+        let replaced = names.iter().find(|name| grant.can_replace(name, kept));
+        let filled = || directories.iter().find(|held| grant.can_fill(held, kept));
+        let Some(place) = replaced.or_else(filled) else {
+            continue;
+        };
+        let or_keep = grant.kept_by(place).map_or_else(String::new, |folder| {
+            format!(", or list {} in `deny_write`", folder.display())
+        });
+        return Err(refuse(
+            context,
+            &grant.authored,
+            &format!(
+                "`{}` lets a process change {}, which is on the search path, so the process chooses \
+                 which program this box finds there by name: {programs}. Leave that directory out of \
+                 `PATH`, or keep it outside every write grant{or_keep}",
+                grant.kind.key(),
+                place.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A `deny_write` entry, which names an existing directory.
 fn write_protection(
     entry: &Path,
@@ -658,7 +802,7 @@ pub(crate) fn judge_read_grant(path: &Path) -> Result<bool, (GrantRefusal, BoxEr
         policy: None,
         authority_directories: Vec::new(),
         upstream_trust: Vec::new(),
-        program_search_directories: Vec::new(),
+        search_path: SearchPath::default(),
         source_paths: &[],
     };
     entry_grant(Grant::Read, path, &context)
@@ -807,24 +951,6 @@ fn entry_grant(
         (Grant::Deny, _) => unreachable!("a denial is built by `denial`"),
         (Grant::DenyWrite, _) => unreachable!("a write protection is built by `write_protection`"),
     };
-
-    // A writable search directory is the same defect one step earlier: the box execs a bare name
-    // off the operator's `PATH`, so whoever writes that directory picks the program. Only a
-    // WRITE entry reaches it, because reading a directory on the search path grants nothing.
-    if kind.writes() {
-        for directory in &context.program_search_directories {
-            if directory.starts_with(&resolved) {
-                return Err(other(&format!(
-                    "{} is at or above {}, which is on the search path this box resolves a \
-                     bare-name MCP program against. That program starts outside containment at \
-                     the operator's identity, so a writable directory there is a program the \
-                     workload chooses",
-                    resolved.display(),
-                    directory.display()
-                )));
-            }
-        }
-    }
 
     // The floor beneath every grant: a system tree, the whole filesystem, the machine's own stores.
     // A credential store named exactly is the one exception, and it is stated rather than silent.
@@ -1127,7 +1253,7 @@ mod tests {
                 policy: None,
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
-                program_search_directories: Vec::new(),
+                search_path: SearchPath::default(),
                 source_paths: &[],
             }
         }
@@ -2373,23 +2499,116 @@ mod tests {
         assert!(refusal.contains("SSL_CERT_DIR"), "{refusal}");
     }
 
-    /// **A write entry enclosing a directory on the MCP program search path is refused.**
+    /// **A write entry that can change a directory on the program search path is refused**, unless a
+    /// `deny` or `deny_write` entry keeps that directory, and each link on the way to it.
     #[test]
     fn a_writable_search_directory_is_refused() {
+        use std::os::unix::fs::symlink;
         let fixture = Fixture::new();
         let home = &fixture.home;
-        let context = FilesystemContext {
-            program_search_directories: vec![home.join("scratch/bin")],
+        let bin = home.join("scratch/tools/bin");
+        let current = home.join("scratch/current");
+        let left = home.join("scratch/project/left");
+        let context = |names: &[&PathBuf], directory: &PathBuf| FilesystemContext {
+            search_path: SearchPath {
+                names: names.iter().map(|name| (*name).clone()).collect(),
+                directories: vec![directory.clone()],
+                programs: "a helper".to_string(),
+            },
             ..fixture.context()
         };
-        let refusal = fixture.refusal(
-            &context,
-            &format!("write = [{:?}]", text(&home.join("scratch"))),
+        let lists = |lists: &[(&str, &str)]| -> String {
+            lists
+                .iter()
+                .map(|(list, entry)| format!("{list} = [{:?}]\n", text(&home.join(entry))))
+                .collect()
+        };
+        let refused = |context: &FilesystemContext<'_>, entries: &[(&str, &str)], at: &PathBuf| {
+            let refusal = fixture.refusal(context, &lists(entries));
+            let place = format!("{}, which is on the search path", at.display());
+            assert!(refusal.contains(&place), "{entries:?}: {refusal}");
+            assert!(refusal.contains("by name: a helper."), "{refusal}");
+            refusal
+        };
+        let direct = context(&[], &bin);
+        let scratch = [("read", "scratch"), ("write", "scratch")];
+        let keeping = |list, entry| [scratch[0], scratch[1], (list, entry)];
+
+        // missing, so a process can create it
+        let refusal = refused(&direct, &scratch, &bin);
+        assert!(
+            !refusal.contains("deny_write"),
+            "nothing to list: {refusal}"
         );
-        assert!(refusal.contains("search path"), "{refusal}");
+        std::fs::create_dir_all(bin.join("data")).expect("the search directory");
+        // the folder that the refusal names lifts it
+        let tools = [("read", "scratch/tools"), ("write", "scratch/tools")];
+        for (grants, folder) in [(scratch, "scratch/tools"), (tools, "scratch/tools/bin")] {
+            let refusal = refused(&direct, &grants, &bin);
+            let advice = format!(", or list {} in `deny_write`", home.join(folder).display());
+            assert!(refusal.contains(&advice), "{refusal}");
+            let kept = [grants[0], grants[1], ("deny_write", folder)];
+            fixture.reach(&direct, &lists(&kept));
+        }
+        fixture.reach(&direct, &lists(&[("read", "scratch")]));
+        for list in ["deny_write", "deny"] {
+            fixture.reach(&direct, &lists(&keeping(list, "scratch/tools/bin")));
+            refused(&direct, &keeping(list, "scratch/tools/bin/data"), &bin);
+        }
+
+        // a file of the directory is a program there, and a file beneath a folder of it is not
+        for file in ["helper", "data/notes"] {
+            std::fs::write(bin.join(file), "").expect("a file");
+        }
+        let refusal = refused(&direct, &[("write_file", "scratch/tools/bin/helper")], &bin);
+        assert!(
+            !refusal.contains("deny_write"),
+            "it keeps no file: {refusal}"
+        );
         fixture.reach(
-            &context,
-            &format!("read = [{:?}]", text(&home.join("scratch"))),
+            &direct,
+            &lists(&["read_file", "write_file"].map(|list| (list, "scratch/tools/bin/data/notes"))),
+        );
+
+        // a link can lead elsewhere later, whatever keeps the directory that it leads to now
+        symlink(&bin, &current).expect("a link to the search directory");
+        let linked = context(&[&current], &bin);
+        refused(
+            &linked,
+            &keeping("deny_write", "scratch/tools/bin"),
+            &current,
+        );
+        refused(&linked, &keeping("deny", "scratch/current"), &current);
+        // a link in a kept folder stays
+        let inner = home.join("scratch/tools/latest");
+        symlink(&bin, &inner).expect("a second link to the search directory");
+        fixture.reach(
+            &context(&[&inner], &bin),
+            &lists(&keeping("deny_write", "scratch/tools")),
+        );
+
+        // a grant that reaches the same folder by another path keeps nothing
+        #[cfg(target_os = "macos")]
+        {
+            let twin = Path::new("/System/Volumes/Data").join(text(home).trim_start_matches('/'));
+            let twin = twin.join("scratch");
+            let twice = format!(
+                "{}write = [{:?}, {:?}]\n",
+                lists(&[("deny_write", "scratch/tools/bin")]),
+                text(&home.join("scratch")),
+                text(&twin)
+            );
+            let refusal = fixture.refusal(&direct, &twice);
+            assert!(refusal.contains(&text(&twin)), "{refusal}");
+        }
+
+        // `..` leaves a folder, which decides by its place and not by what it holds
+        std::fs::create_dir_all(&left).expect("a folder that the path leaves");
+        let parent = context(&[&left], &home.join("elsewhere"));
+        refused(&parent, &[("write", "scratch/project")], &left);
+        fixture.reach(
+            &parent,
+            &lists(&["read", "write"].map(|list| (list, "scratch/project/left"))),
         );
     }
 

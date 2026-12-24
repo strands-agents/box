@@ -161,7 +161,7 @@ the same four plus `network`. One translator turns each of them into a set of sa
   entry is exact. `write` doesn't imply `read`.
 
 On Linux, the trusted process prepares filesystem grants for each new sandbox launch.
-It keeps open references to the objects it approved and sends their recorded identities to the launcher.
+It resolves permitted links first, then opens the resolved path without following links in any component. It keeps open references to the objects it approved and sends their recorded identities to the launcher.
 The launcher reopens each grant's path and refuses a different object before applying the sandbox.
 
 This check covers the handoff for one launch. It compares object identity, not file contents.
@@ -545,6 +545,21 @@ dependencies, even when a later library is not writable. Existing content-read g
 trusted system-library allowances must cover reads on that branch. Write, Exec, metadata, and
 directory-listing permissions do not substitute for content Read on macOS.
 
+For a tool or a local MCP server, the workload's write reach is every process table's `write`
+and `write_file` entries, not that table's own. Box builds a tool's sandbox each time the tool
+starts, after the agent or another tool can have changed a library or a link on the way to one.
+`strands-box` states each other table's write grants to containment, which grant the tool nothing
+and restrict a branch they reach. The box starts, and the tool or server is refused when it starts.
+The refusal lists the other tables' write grants that hold a named file, each beside its table, or
+all of them when a link or a second name leads there.
+
+Three limits remain. The agent's sandbox is judged on the agent's own grants: Box builds it once,
+before any tool runs, and it stays the same whatever a tool is granted, so a library that a tool
+wrote in an earlier run keeps its automatic read there. Another table's `deny` and `deny_write`
+entries are not subtracted, so a library no process can change can still need a Read entry. The
+Strands Shell and Monty write where policy permits, which no table's list states. The Linux
+execution check below also judges a process's own write grants only.
+
 Linux also checks execution authority for each writable dependency, including the program's native
 loader. It refuses automatic executable access unless an explicit Exec grant covers the dependency
 or the workload has broad execution permission. This check applies inside system-library directories
@@ -787,6 +802,16 @@ whether it starts, and each tool call then passes through the broker for a polic
 its sandbox, the server's own file operations raise no policy decision. Its
 `[mcp.<name>.filesystem]` table takes six lists, as a tool's does, and refuses `metadata` and
 `exec`.
+
+Box refuses to start when a write grant covers the server's program, or the place where a missing
+program would appear, because a process that can write there chooses what the server runs. A symbolic
+link on the way counts where the link is. A `deny_write` or `deny` directory of the table that has
+the grant lifts the refusal for what lies below it. When a
+[tool grammar](decisions.md#a-tool-grammar-binds-on-the-program-file-and-the-called-name) has the name
+of a missing program, Box starts, because the grammar checks each later file there against its own
+program. A process that can write there can still swap the file between that check and the start. Box
+doesn't search for hard links of the program, and without such a grammar it doesn't pin the program's
+identity as it does for a tool.
 
 The startup report omits a local MCP server's grants. Check its `[mcp.<name>.filesystem]` table
 before allowing it to start.

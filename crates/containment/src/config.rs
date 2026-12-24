@@ -40,6 +40,9 @@ pub struct ContainmentConfig {
     /// Program files that keep the link count they had when opened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     command_identities: Vec<CommandIdentity>,
+    /// Paths that another process of the same workload may write. They grant this process nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    workload_writes: Vec<WorkloadWrite>,
     #[serde(deserialize_with = "deserialize_validated_network")]
     network: Network,
     process: Process,
@@ -114,6 +117,7 @@ impl ContainmentConfig {
             write_protections: Vec::new(),
             write_protected_trees: Vec::new(),
             command_identities: Vec::new(),
+            workload_writes: Vec::new(),
             network: Network::Blocked,
             process: Process::default(),
             backend_override: BackendOverride::None,
@@ -380,6 +384,30 @@ impl ContainmentConfig {
         Ok(self)
     }
 
+    /// State a tree or file that `holder`, another process of the same workload, may write, so a dependency chain there gains no read without a stated grant.
+    pub fn state_workload_write(
+        mut self,
+        path: impl AsRef<Path>,
+        scope: Scope,
+        holder: &str,
+    ) -> Result<Self> {
+        let write = WorkloadWrite {
+            path: path.as_ref().to_path_buf(),
+            scope,
+            holder: holder.to_string(),
+        };
+        write.validate()?;
+        if !self.workload_writes.contains(&write) {
+            self.workload_writes.push(write);
+        }
+        Ok(self)
+    }
+
+    /// Every path that another process of the same workload may write.
+    pub(crate) fn workload_writes(&self) -> &[WorkloadWrite] {
+        &self.workload_writes
+    }
+
     /// Refuse a write-protected tree that no write grant reaches, or that a refusal already removes.
     fn require_protectable(&self, tree: &Path) -> Result<()> {
         if !self
@@ -520,6 +548,9 @@ impl ContainmentConfig {
         config.validate_discovery()?;
         for tree in &config.write_protected_trees {
             config.require_protectable(&tree.path)?;
+        }
+        for write in &config.workload_writes {
+            write.validate()?;
         }
         Ok(config)
     }
@@ -890,6 +921,33 @@ where
             Ok(path.canonicalize().unwrap_or(path))
         })
         .collect()
+}
+
+/// One path that another process of the same workload may write, beside the table that grants it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkloadWrite {
+    pub(crate) path: PathBuf,
+    pub(crate) scope: Scope,
+    pub(crate) holder: String,
+}
+
+impl WorkloadWrite {
+    fn validate(&self) -> Result<()> {
+        if !self.path.is_absolute() {
+            return Err(ContainmentError::ConfigValidation(format!(
+                "a write grant of another process must be an absolute path: {}",
+                self.path.display()
+            )));
+        }
+        if self.scope == Scope::Dir {
+            return Err(ContainmentError::ConfigValidation(format!(
+                "a write grant of another process names a file or a tree, not one directory entry: {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// One directory whose tree is write-protected, with the identity it had when it was named.
