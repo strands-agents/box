@@ -71,7 +71,7 @@ impl Refusals {
             return Err(format!("{} holds `..`", path.display()));
         }
         if let Some(reason) = self.refusal(path, false) {
-            return Err(format!("{reason}; box copies no file from there"));
+            return Err(format!("{reason}; {COPIES_NOTHING}"));
         }
         if path.exists() && !path.is_dir() {
             return Err(format!("{} is not a directory", path.display()));
@@ -91,9 +91,66 @@ impl Refusals {
             false => self.reach(path).or_else(|| self.protects(path)),
         };
         match refused {
-            Some(reason) => Err(format!("{reason}; box copies no file from there")),
+            Some(reason) => Err(format!("{reason}; {COPIES_NOTHING}")),
             None => Ok(()),
         }
+    }
+
+    /// Refuse to read `source` when a step on the way to it lies in a refused root, with a reason
+    /// that `consequence` ends. It refuses a source that leads to nothing too, because that step
+    /// decides where the source leads.
+    pub fn check_way(&self, source: &Path, consequence: &str) -> Result<(), String> {
+        self.check_steps(source, &tilde(&self.home, source), consequence)
+    }
+
+    /// Refuse `path` when a step on the way to it, such as a link that it follows, lies in a
+    /// refused root, because what can write there decides where `path` leads.
+    ///
+    /// `subject` names the path in the reason, and `consequence` ends the reason. A step on the way
+    /// to box's own packs, or in them, passes the root that holds them.
+    pub fn check_steps(&self, path: &Path, subject: &str, consequence: &str) -> Result<(), String> {
+        let too_many = || format!("{subject} follows too many links");
+        let shipped = self.shipped.as_deref().map(resolved);
+        let roots: Vec<Root<'_>> = self
+            .roots
+            .iter()
+            .map(|(written, what)| {
+                let real = resolved(written);
+                Root {
+                    written,
+                    holds_shipped: shipped.as_ref().is_some_and(|packs| within(packs, &real)),
+                    real,
+                    identity: identity(written),
+                    what,
+                }
+            })
+            .collect();
+        for step in steps(path).ok_or_else(too_many)? {
+            // No box can write a folder that holds box's own packs, so none can change an entry of
+            // one, such as the link to the current release, and the step must lead to the packs.
+            let to_shipped = shipped.as_ref().is_some_and(|packs| {
+                within(&step, packs)
+                    || (step.parent().is_some_and(|folder| within(packs, folder))
+                        && within(packs, &resolved(&step)))
+            });
+            // A root reached under another spelling, such as another letter case, is the same
+            // folder.
+            let id = identity(&step);
+            let root = roots.iter().find(|root| {
+                (within(&step, root.written)
+                    || within(&step, &root.real)
+                    || (id.is_some() && root.identity == id))
+                    && !(root.holds_shipped && to_shipped)
+            });
+            if let Some(root) = root {
+                return Err(format!(
+                    "{subject} passes through {}, {}; {consequence}",
+                    root.what,
+                    tilde(&self.home, root.written)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// How `path` is, holds, or lies in a path that a secret source protects, as written or real,
@@ -159,6 +216,71 @@ impl Refusals {
     }
 }
 
+/// How the reason of a refused copy ends.
+const COPIES_NOTHING: &str = "box copies no file from there";
+
+/// How the reason of a refused step ends. It does not name the place where the path ends, because a
+/// box can choose that place.
+pub(crate) const LINK_STRAIGHT: &str =
+    "box copies nothing through there; to bring it in, link straight to a place outside it";
+
+/// The most links that one path may pass through.
+const MAX_LINKS: usize = 40;
+
+/// A refused root as [`Refusals::check_steps`] compares it.
+struct Root<'a> {
+    written: &'a Path,
+    /// Whether box's own packs lie in it.
+    holds_shipped: bool,
+    real: PathBuf,
+    identity: Option<(u64, u64)>,
+    what: &'a str,
+}
+
+/// Each file, folder, and link that the resolution of `path` goes through, in order, or `None` when
+/// it follows more than [`MAX_LINKS`] links.
+fn steps(path: &Path) -> Option<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut remaining = path.to_path_buf();
+    let mut current = PathBuf::new();
+    let mut links = 0;
+    loop {
+        let mut components = remaining.components();
+        let Some(component) = components.next() else {
+            return Some(found);
+        };
+        let rest = components.as_path().to_path_buf();
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(name) => {
+                let next = current.join(name);
+                found.push(next.clone());
+                if let Ok(target) = std::fs::read_link(&next) {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return None;
+                    }
+                    remaining = target.join(rest);
+                    continue;
+                }
+                current = next;
+            }
+        }
+        remaining = rest;
+    }
+}
+
+/// The device and inode that `path` leads to, or `None` when it leads to nothing.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
 enum Overlap {
     Same,
     Inside,
@@ -212,6 +334,8 @@ pub struct Plan {
     pub followed: Vec<(PathBuf, PathBuf)>,
     /// Each link or entry that is not copied, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Each path of `skipped` that the host still has.
+    on_host: Vec<PathBuf>,
     /// What `keep` takes from the source, for a row with `keep`.
     pub kept: Option<Kept>,
 }
@@ -250,6 +374,73 @@ impl Stamp {
     }
 }
 
+/// What the lookup of a row's source finds.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Source<T> {
+    Found(T),
+    /// The host lacks the source, and the row is optional.
+    Absent,
+    /// The source of an optional row passes through a refused root. The load prints the reason
+    /// unless the source leads to nothing, which `absent` says. An update then prints it when an
+    /// earlier copy stays.
+    LeftOut {
+        reason: String,
+        absent: bool,
+    },
+}
+
+#[cfg(test)]
+impl<T: std::fmt::Debug> Source<T> {
+    pub(crate) fn found(self) -> T {
+        match self {
+            Self::Found(found) => found,
+            other => panic!("a source, not {other:?}"),
+        }
+    }
+}
+
+/// The real path of the source of `file`, checked as written and real.
+fn find_source(file: &StorageFile, refusals: &Refusals) -> Result<Source<PathBuf>, String> {
+    let root = canonical(&file.source);
+    if let Some(root) = &root
+        && let Err(reason) = refusals.check(root)
+    {
+        return Err(reason);
+    }
+    // A refused step counts wherever it leads, so a source that leads to nothing there is not one
+    // that the host lacks.
+    if let Err(reason) = refusals.check_way(&file.source, LINK_STRAIGHT) {
+        return match file.optional {
+            true => Ok(Source::LeftOut {
+                reason,
+                absent: root.is_none(),
+            }),
+            false => Err(reason),
+        };
+    }
+    match root {
+        Some(root) => Ok(Source::Found(root)),
+        None if file.optional => Ok(Source::Absent),
+        None => Err(format!(
+            "{} does not exist; mark the row `optional = true` if a host can lack it",
+            file.source.display()
+        )),
+    }
+}
+
+/// Whether the copy leaves out the source of `file`, rather than the host lacking it.
+pub(crate) fn leaves_out_source(file: &StorageFile, refusals: &Refusals) -> bool {
+    matches!(find_source(file, refusals), Ok(Source::LeftOut { .. }))
+}
+
+/// [`find_source`] for a reader that takes a source that is left out as absent.
+fn source_root(file: &StorageFile, refusals: &Refusals) -> Result<Option<PathBuf>, String> {
+    match find_source(file, refusals)? {
+        Source::Found(root) => Ok(Some(root)),
+        Source::Absent | Source::LeftOut { .. } => Ok(None),
+    }
+}
+
 /// What `file` does now: nothing when its target exists, else the copy it makes.
 pub(crate) fn state(file: &StorageFile, refusals: &Refusals) -> Result<State, String> {
     if std::fs::symlink_metadata(&file.target).is_ok() {
@@ -258,16 +449,9 @@ pub(crate) fn state(file: &StorageFile, refusals: &Refusals) -> Result<State, St
             None => Ok(State::InStorage),
         };
     }
-    let Some(root) = canonical(&file.source) else {
-        if file.optional {
-            return Ok(State::Absent);
-        }
-        return Err(format!(
-            "{} does not exist; mark the row `optional = true` if a host can lack it",
-            file.source.display()
-        ));
+    let Some(root) = source_root(file, refusals)? else {
+        return Ok(State::Absent);
     };
-    refusals.check(&root)?;
     if let Some(edit) = &file.edit {
         return edited_plan(file, edit, &root);
     }
@@ -294,19 +478,13 @@ pub(crate) fn state(file: &StorageFile, refusals: &Refusals) -> Result<State, St
     Ok(State::WillCopy(plan))
 }
 
-/// The host side of `file` as a copy would take it now, or `None` for an optional source the host
-/// lacks.
-pub(crate) fn host_tree(file: &StorageFile, refusals: &Refusals) -> Result<Option<Plan>, String> {
-    let Some(root) = canonical(&file.source) else {
-        if file.optional {
-            return Ok(None);
-        }
-        return Err(format!(
-            "{} does not exist; mark the row `optional = true` if a host can lack it",
-            file.source.display()
-        ));
+/// The host side of `file` as a copy would take it now.
+pub(crate) fn host_tree(file: &StorageFile, refusals: &Refusals) -> Result<Source<Plan>, String> {
+    let root = match find_source(file, refusals)? {
+        Source::Found(root) => root,
+        Source::Absent => return Ok(Source::Absent),
+        Source::LeftOut { reason, absent } => return Ok(Source::LeftOut { reason, absent }),
     };
-    refusals.check(&root)?;
     refuse_exclude_on_a_file(file, &root)?;
     let mut plan = Plan::default();
     add(
@@ -320,7 +498,7 @@ pub(crate) fn host_tree(file: &StorageFile, refusals: &Refusals) -> Result<Optio
         },
         &mut plan,
     );
-    Ok(Some(plan))
+    Ok(Source::Found(plan))
 }
 
 /// Refuse `exclude` on a row whose source `root` is one file, which has no entries to leave out.
@@ -336,6 +514,28 @@ fn refuse_exclude_on_a_file(file: &StorageFile, root: &Path) -> Result<(), Strin
 }
 
 impl Plan {
+    /// Leave out `path`, which the host still has.
+    fn skip(&mut self, path: PathBuf, reason: String) {
+        self.on_host.push(path.clone());
+        self.skipped.push((path, reason));
+    }
+
+    /// Leave out `path`, which `box` cannot `action` because of `error`.
+    fn skip_failed(&mut self, path: PathBuf, action: &str, error: &std::io::Error) {
+        let reason = format!("box cannot {action} it: {error}");
+        if error.kind() == std::io::ErrorKind::NotFound {
+            self.skipped.push((path, reason));
+        } else {
+            self.skip(path, reason);
+        }
+    }
+
+    /// Whether the host still has the entry at `path`, or one that holds it, which the copy leaves
+    /// out.
+    pub(crate) fn leaves_out(&self, path: &Path) -> bool {
+        self.on_host.iter().any(|entry| within(path, entry))
+    }
+
     /// Whether the copy is a folder rather than one file.
     pub(crate) fn is_folder(&self) -> bool {
         matches!(self.items.first(), Some((path, Item::Directory)) if path.as_os_str().is_empty())
@@ -410,16 +610,9 @@ impl HostFile<'_> {
 /// What a row with `fill` adds to its copy: the host file, read now and checked as for a copy. A
 /// host that lacks the file adds nothing.
 fn fill_state(file: &StorageFile, edit: &Edit, refusals: &Refusals) -> Result<State, String> {
-    let Some(root) = canonical(&file.source) else {
-        if file.optional {
-            return Ok(State::InStorage);
-        }
-        return Err(format!(
-            "{} does not exist; mark the row `optional = true` if a host can lack it",
-            file.source.display()
-        ));
+    let Some(root) = source_root(file, refusals)? else {
+        return Ok(State::InStorage);
     };
-    refusals.check(&root)?;
     if !std::fs::metadata(&root)
         .map_err(|error| format!("box cannot read it: {error}"))?
         .is_file()
@@ -469,6 +662,7 @@ fn edited_plan(file: &StorageFile, edit: &Edit, root: &Path) -> Result<State, St
         )],
         followed: Vec::new(),
         skipped: Vec::new(),
+        on_host: Vec::new(),
         kept: edit.keep.as_ref().map(|_| kept),
     }))
 }
@@ -533,8 +727,7 @@ fn add(
     let metadata = match std::fs::metadata(real) {
         Ok(metadata) => metadata,
         Err(error) => {
-            plan.skipped
-                .push((relative, format!("box cannot read it: {error}")));
+            plan.skip_failed(relative, "read", &error);
             return;
         }
     };
@@ -550,8 +743,7 @@ fn add(
         return;
     }
     if !metadata.is_dir() {
-        plan.skipped
-            .push((relative, "it is not a file or a directory".into()));
+        plan.skip(relative, "it is not a file or a directory".into());
         return;
     }
     let mut entries = Vec::new();
@@ -561,16 +753,14 @@ fn add(
                 match entry {
                     Ok(entry) => entries.push(entry),
                     Err(error) => {
-                        plan.skipped
-                            .push((relative.clone(), format!("box cannot list it: {error}")));
+                        plan.skip_failed(relative.clone(), "list", &error);
                         return;
                     }
                 }
             }
         }
         Err(error) => {
-            plan.skipped
-                .push((relative, format!("box cannot list it: {error}")));
+            plan.skip_failed(relative, "list", &error);
             return;
         }
     }
@@ -588,15 +778,13 @@ fn add(
             .iter()
             .any(|excluded| excluded.to_lowercase() == name)
         {
-            plan.skipped
-                .push((child, "the row's `exclude` names it".into()));
+            plan.skip(child, "the row's `exclude` names it".into());
             continue;
         }
         let kind = match entry.file_type() {
             Ok(kind) => kind,
             Err(error) => {
-                plan.skipped
-                    .push((child, format!("box cannot read it: {error}")));
+                plan.skip_failed(child, "read", &error);
                 continue;
             }
         };
@@ -604,27 +792,43 @@ fn add(
             if kind.is_dir() || kind.is_file() {
                 add(&path, child, root, stack, walk, plan);
             } else {
-                plan.skipped
-                    .push((child, "it is not a file or a directory".into()));
+                plan.skip(child, "it is not a file or a directory".into());
             }
             continue;
         }
-        let Some(target) = canonical(&path) else {
-            plan.skipped
-                .push((child, "the link points at nothing".into()));
-            continue;
+        let target = match std::fs::canonicalize(&path) {
+            Ok(target) => target,
+            Err(error) => {
+                // A refused step counts wherever it leads.
+                if let Err(reason) = refusals.check_steps(&path, "the link", LINK_STRAIGHT) {
+                    plan.skip(child, reason);
+                } else if error.kind() == std::io::ErrorKind::NotFound {
+                    plan.skipped
+                        .push((child, "the link points at nothing".into()));
+                } else {
+                    plan.skip_failed(child, "read", &error);
+                }
+                continue;
+            }
         };
         if stack.iter().any(|directory| within(directory, &target)) {
-            plan.skipped
-                .push((child, "the link points at a folder that holds it".into()));
+            plan.skip(child, "the link points at a folder that holds it".into());
             continue;
         }
-        if within(&target, root) {
+        let inside = within(&target, root);
+        let checked = if inside {
+            Ok(())
+        } else {
+            refusals.check(&target)
+        };
+        if let Err(reason) =
+            checked.and_then(|()| refusals.check_steps(&path, "the link", LINK_STRAIGHT))
+        {
+            plan.skip(child, reason);
+            continue;
+        }
+        if inside {
             add(&target, child, root, stack, walk, plan);
-            continue;
-        }
-        if let Err(reason) = refusals.check(&target) {
-            plan.skipped.push((child, reason));
             continue;
         }
         plan.followed.push((child.clone(), target.clone()));
@@ -1274,6 +1478,210 @@ mod tests {
         assert!(file.target.join("installed/SKILL.md").is_file());
         assert!(!file.target.join("packs").exists());
         assert!(!file.target.join("planted").exists());
+    }
+
+    #[test]
+    fn a_link_that_passes_through_a_place_a_box_can_write_is_left_out() {
+        let fixture = Fixture::new();
+        fixture.write("notes/private/SKILL.md", "private");
+        fixture.write("tools/skills/installed/SKILL.md", "installed");
+        fixture.write(".claude/skills/own/SKILL.md", "own");
+        fixture.write("work/app/README.md", "project");
+        let skills = fixture.home.join(".claude/skills");
+        let project = fixture.home.join("work/app");
+        let link = |target: &Path, at: PathBuf| symlink(target, at).expect("a link");
+        // Each link of the project leads out of it, as a repository does that links a skill to a
+        // shared folder, so each real target passes the checks.
+        link(&fixture.home.join("notes/private"), project.join("skill"));
+        link(&fixture.home.join("notes"), project.join("folder"));
+        link(&skills.join("own"), project.join("back"));
+        // One step, a step in the middle of the path, a relative path, a link to a link, and a
+        // step that leads back into the source.
+        link(&project.join("skill"), skills.join("a-step"));
+        link(&project.join("folder/private"), skills.join("b-middle"));
+        link(Path::new("../../work/app/skill"), skills.join("c-relative"));
+        link(&project.join("skill"), fixture.home.join("tools/hop"));
+        link(&fixture.home.join("tools/hop"), skills.join("d-chain"));
+        link(&project.join("back"), skills.join("e-back"));
+        // A link to a link outside each such place, as a tool installer or a dotfiles manager
+        // makes.
+        link(
+            &fixture.home.join("tools/skills/installed"),
+            fixture.home.join("tools/current"),
+        );
+        link(
+            &fixture.home.join("tools/current"),
+            skills.join("f-trusted"),
+        );
+
+        for sync in [false, true] {
+            let file = StorageFile {
+                sync,
+                ..fixture.row(".claude/skills", "config/skills")
+            };
+            let plan = match sync {
+                false => fixture.plan(&file),
+                true => host_tree(&file, &fixture.refusals())
+                    .expect("a tree")
+                    .found(),
+            };
+            assert_eq!(
+                plan.followed,
+                vec![(
+                    PathBuf::from("f-trusted"),
+                    fixture.home.join("tools/skills/installed")
+                )]
+            );
+            let through = "the link passes through the workspace, ~/work/app; box copies nothing \
+                           through there; to bring it in, link straight to a place outside it";
+            assert_eq!(
+                plan.skipped,
+                vec![
+                    (PathBuf::from("a-step"), through.to_string()),
+                    (PathBuf::from("b-middle"), through.to_string()),
+                    (PathBuf::from("c-relative"), through.to_string()),
+                    (PathBuf::from("d-chain"), through.to_string()),
+                    (PathBuf::from("e-back"), through.to_string()),
+                ]
+            );
+            let files: Vec<&Path> = plan.files().map(|file| file.relative).collect();
+            assert_eq!(
+                files,
+                [Path::new("f-trusted/SKILL.md"), Path::new("own/SKILL.md")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_that_passes_through_a_place_a_box_can_write_is_refused() {
+        let fixture = Fixture::new();
+        fixture.write("notes/private.json", r#"{"theme": "dark"}"#);
+        fixture.write("work/app/README.md", "project");
+        let step = fixture.home.join("work/app/settings.json");
+        symlink(fixture.home.join("notes/private.json"), &step).expect("a link out of the project");
+        std::fs::create_dir_all(fixture.home.join(".claude")).expect("a folder");
+        symlink(&step, fixture.home.join(".claude/settings.json")).expect("a link");
+        let whole = fixture.row(".claude/settings.json", "config/settings.json");
+        let filled = fixture.edited(
+            ".claude/settings.json",
+            "config/settings.json",
+            Edit {
+                keep: Some(vec![vec!["theme".into()]]),
+                set: Vec::new(),
+                fill: true,
+                ..shell("")
+            },
+        );
+        let reason = "~/.claude/settings.json passes through the workspace, ~/work/app; box copies \
+                      nothing through there; to bring it in, link straight to a place outside it";
+        let refusals = fixture.refusals();
+        assert_eq!(
+            refusals.check_way(&whole.source, LINK_STRAIGHT),
+            Err(reason.to_string())
+        );
+        let required = |file: &StorageFile| StorageFile {
+            optional: false,
+            ..file.clone()
+        };
+        assert_eq!(state(&whole, &refusals), Ok(State::Absent));
+        assert_eq!(
+            host_tree(&whole, &refusals),
+            Ok(Source::LeftOut {
+                reason: reason.to_string(),
+                absent: false
+            })
+        );
+        assert_eq!(state(&required(&whole), &refusals), Err(reason.to_string()));
+        assert_eq!(
+            host_tree(&required(&whole), &refusals),
+            Err(reason.to_string())
+        );
+        assert_eq!(state(&filled, &refusals), Ok(State::Absent));
+        std::fs::create_dir_all(filled.target.parent().expect("a parent")).expect("a folder");
+        std::fs::write(&filled.target, "{}").expect("a copy in storage");
+        assert_eq!(
+            state(&filled, &refusals),
+            Ok(State::InStorage),
+            "a row that adds values to its copy adds none from there"
+        );
+        assert_eq!(
+            state(&required(&filled), &refusals),
+            Err(reason.to_string())
+        );
+        std::fs::remove_file(fixture.home.join("notes/private.json")).expect("remove");
+        assert_eq!(
+            refusals.check_way(&whole.source, LINK_STRAIGHT),
+            Err(reason.to_string()),
+            "a source that leads to nothing"
+        );
+    }
+
+    #[test]
+    fn a_link_to_boxs_own_packs_through_the_linked_release_folder_is_followed() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".strands/box/packages/v1/resources/packs/kiro/box.md",
+            "guidance",
+        );
+        symlink(
+            fixture.home.join(".strands/box/packages/v1"),
+            fixture.home.join(".strands/box/packages/current"),
+        )
+        .expect("a link");
+        let packs = fixture
+            .home
+            .join(".strands/box/packages/current/resources/packs");
+        fixture.write(".kiro/steering/own.md", "own");
+        fixture.write("work/app/README.md", "project");
+        let steering = fixture.home.join(".kiro/steering");
+        symlink(packs.join("kiro/box.md"), steering.join("box.md")).expect("a link");
+        let step = fixture.home.join("work/app/box.md");
+        symlink(packs.join("kiro/box.md"), &step).expect("a link in the project");
+        symlink(&step, steering.join("project.md")).expect("a link");
+        let kept = fixture.write(".strands/box/storage/other/own.md", "own");
+        let kept = kept.with_file_name("box.md");
+        symlink(packs.join("kiro/box.md"), &kept).expect("a link in a storage folder");
+        symlink(&kept, steering.join("storage.md")).expect("a link");
+        fixture.write("dotfiles/packs/team.md", "team");
+        let own = fixture.home.join(".strands/box/packs");
+        symlink(fixture.home.join("dotfiles/packs"), &own).expect("a link out of the box home");
+        symlink(own.join("team.md"), steering.join("team.md")).expect("a link");
+        // An installed box names its packs by their real path, and a link can name them through
+        // the link to the current release.
+        let real = fixture
+            .home
+            .join(".strands/box/packages/v1/resources/packs");
+        for shipped in [packs, real] {
+            let refusals = Refusals {
+                shipped: Some(shipped),
+                ..fixture.refusals()
+            };
+            let file = fixture.row(".kiro/steering", "home/.kiro/steering");
+            let State::WillCopy(plan) = state(&file, &refusals).expect("a state") else {
+                panic!("a copy");
+            };
+            assert_eq!(
+                plan.followed,
+                vec![(
+                    PathBuf::from("box.md"),
+                    fixture
+                        .home
+                        .join(".strands/box/packages/v1/resources/packs/kiro/box.md")
+                )]
+            );
+            assert_eq!(
+                plan.skipped,
+                [
+                    ("project.md", "the workspace, ~/work/app"),
+                    ("storage.md", "the box home, ~/.strands/box"),
+                    ("team.md", "the box home, ~/.strands/box"),
+                ]
+                .map(|(name, place)| (
+                    PathBuf::from(name),
+                    format!("the link passes through {place}; {LINK_STRAIGHT}")
+                ))
+            );
+        }
     }
 
     #[test]

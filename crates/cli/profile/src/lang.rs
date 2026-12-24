@@ -12,7 +12,7 @@ use crate::mcp;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
-use crate::storage_files::{Refusals, StorageFile};
+use crate::storage_files::{LINK_STRAIGHT, Refusals, StorageFile};
 
 /// The opening of a placeholder.
 pub(crate) const OPEN: &str = "${{";
@@ -4105,7 +4105,8 @@ pub struct Storage {
     pub launcher_caches: Vec<PathBuf>,
     /// Each copy row of `[[storage.files]]`: the agent's, then each tool's.
     pub files: Vec<StorageFile>,
-    /// Each host import omitted because its environment-derived root is unsafe.
+    /// Each host import omitted because its environment-derived root is unsafe, and each optional
+    /// source that a copy reads as absent.
     pub skipped: Vec<(PathBuf, String)>,
     /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
     /// whose target no other row copies to.
@@ -4302,6 +4303,8 @@ struct Resolver<'a, S> {
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Each optional copy source that a copy reads as absent, with the reason.
+    left_out: Vec<(PathBuf, String)>,
     /// Each turned-off row that [`Storage::turned_off`] holds.
     turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
@@ -4434,6 +4437,7 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        left_out: Vec::new(),
         turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
@@ -4508,7 +4512,11 @@ pub(crate) fn expand(
         tool_states: resolver.states.clone(),
         launcher_caches: Vec::new(),
         files,
-        skipped: resolver.skipped.into_values().collect(),
+        skipped: resolver
+            .skipped
+            .into_values()
+            .chain(resolver.left_out)
+            .collect(),
         turned_off: resolver.turned_off,
         links,
         hooks,
@@ -5576,16 +5584,34 @@ impl<S: Sources> Resolver<'_, S> {
             let relative = string_field(row, "target", &at)?
                 .ok_or_else(|| format!("`{at}` needs `target`"))?;
             let (target, relative) = self.target_in(&relative, &at, tool)?;
-            if let Some(reason) = &refused {
-                if !optional {
-                    return Err(format!("`{at} source`: {reason}"));
-                }
-            } else {
+            if refused.is_none() {
                 refusals
                     .check(&source)
                     .map_err(|reason| format!("`{at} source`: {reason}"))?;
             }
+            // The copy reads such a source as absent, so the row's `set` values still apply. A source
+            // that is absent now gets no line, and the copy checks each step again when it reads it.
+            let left_out = match &refused {
+                None if canonical(&source).is_some() => {
+                    refusals.check_way(&source, LINK_STRAIGHT).err()
+                }
+                _ => None,
+            };
+            if let Some(reason) = &refused
+                && !optional
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             let edit = self.edit(row, &at)?;
+            // Only `sync` and `fill` read the source again once a copy is in storage.
+            let once = !sync && edit.as_ref().is_none_or(|edit| !edit.fill);
+            let in_storage = std::fs::symlink_metadata(&target).is_ok();
+            if let Some(reason) = &left_out
+                && !optional
+                && !(once && in_storage)
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             if sync && edit.is_some() {
                 return Err(format!(
                     "`{at} sync = true` works only on a row without `kind`, `keep`, `set`, or \
@@ -5637,6 +5663,15 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(reason) = refused {
                 self.skipped
                     .insert(target.clone(), (source.clone(), reason));
+            }
+            if let Some(reason) = left_out {
+                let stored = in_storage || edit.as_ref().is_some_and(|edit| !edit.set.is_empty());
+                let reason = if once && stored {
+                    format!("{reason}, then delete the copy in storage to take a fresh one")
+                } else {
+                    reason
+                };
+                self.left_out.push((source.clone(), reason));
             }
             files.push(StorageFile {
                 source,
@@ -5861,7 +5896,8 @@ impl<S: Sources> Resolver<'_, S> {
     }
 
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies
-    /// where a box can write or in a path that a secret source protects.
+    /// where a box can write, is reached through such a place, or lies in a path that a secret
+    /// source protects.
     fn mcp_sources(
         &mut self,
         rows: &[toml::Value],
@@ -5935,12 +5971,20 @@ impl<S: Sources> Resolver<'_, S> {
             for (place, key) in written.keys.iter().enumerate() {
                 keys.push(self.text(key, &format!("{at} key[{place}]"), false)?);
             }
-            let refused = refused.or_else(|| {
-                refusals
-                    .reach(&file)
-                    .or_else(|| refusals.protects(&file))
-                    .map(|reason| format!("{reason}; box reads no MCP configuration from there"))
-            });
+            let refused = refused
+                .or_else(|| {
+                    refusals
+                        .reach(&file)
+                        .or_else(|| refusals.protects(&file))
+                        .map(|reason| {
+                            format!("{reason}; box reads no MCP configuration from there")
+                        })
+                })
+                .or_else(|| {
+                    let straight = "box reads no MCP configuration through there; to have it \
+                                    read, link straight to a place outside it";
+                    refusals.check_way(&file, straight).err()
+                });
             sources.push(mcp::Source {
                 target,
                 active,

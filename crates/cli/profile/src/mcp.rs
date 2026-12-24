@@ -437,7 +437,8 @@ pub(crate) struct Source {
     pub(crate) env_var_locations: BTreeMap<String, Role>,
     /// How the harness writes a variable in a string, such as `${NAME}`.
     pub(crate) env_var_syntax: Option<Syntax>,
-    /// Why `box` does not read the file, when it lies where a box can write.
+    /// Why `box` does not read the file, when a box can write it or a step on the way to it, or when
+    /// a secret source protects it.
     pub(crate) refused: Option<String>,
 }
 
@@ -3199,7 +3200,12 @@ fn stays(path: &Path, real: &Path, what: &str, context: &Context<'_>) -> Result<
     check_links(path, real, what, context.home, &roots)
 }
 
-/// Check each link that selects an MCP executable, script, or project.
+/// Check each link on the way to a program, a script, a project, or a filesystem entry.
+///
+/// [`Refusals::check_steps`] has another rule on purpose. It refuses each step in a refused root,
+/// because a box can replace a plain folder there with a link. This one refuses only a link there,
+/// because its callers decide on their own whether the path may lie there. It also checks that no
+/// step changes during the walk.
 pub(crate) fn check_links(
     path: &Path,
     real: &Path,
