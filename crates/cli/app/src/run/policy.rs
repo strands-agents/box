@@ -487,9 +487,7 @@ pub(super) mod tests {
                 "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
                  [inputs.agent.path]\ntype = \"program\"\nprogram = \"agent\"\n\
                  search = [\"${{ home }}/bin\"]\n[run]\ncommand = [\"${{ inputs.agent.path }}\"]\n\
-                 [own-server]\nport-flag = \"--port\"\n\
-                 [storage]\ndirectories = [\"tmp\"]\nrunnable = [\"tmp\"]\n\
-                 [env]\nTMPDIR = \"${{ storage.tmp }}\"\n",
+                 [own-server]\nport-variable = \"ACME_PORT\"\n",
             )
             .unwrap();
             std::fs::write(

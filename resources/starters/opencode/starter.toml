@@ -1,0 +1,33 @@
+# `box profile create opencode` asks these questions. A run never reads this file.
+[starter]
+name = "@box/opencode"
+label = "OpenCode"
+packs = ["@box/opencode"]
+ask = ["bedrock.region", "bedrock.sign-in"]
+
+[[source]]
+id = "aws-region"
+pack = "@box/bedrock"
+label = "Region"
+input = "bedrock.region"
+places = [{ env = "AWS_REGION" }, { env = "AWS_DEFAULT_REGION" }]
+
+[[question]]
+id = "provider"
+prompt = "Which model provider should OpenCode use?"
+default = "bedrock"
+
+[[question.choice]]
+id = "bedrock"
+label = "Amazon Bedrock"
+packs = ["@box/bedrock"]
+
+[[question.choice]]
+id = "anthropic"
+label = "The Anthropic API"
+packs = ["@box/anthropic"]
+
+[[question.choice]]
+id = "openai"
+label = "The OpenAI API"
+packs = ["@box/openai"]

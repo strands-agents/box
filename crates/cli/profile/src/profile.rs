@@ -93,7 +93,7 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
-    /// How the agent's program serves its own client, from a pack's `[own-server]`.
+    /// How the agent's own server learns its port, from a pack's `[own-server]`.
     #[serde(skip)]
     pub own_server: Option<crate::own_server::OwnServer>,
 }

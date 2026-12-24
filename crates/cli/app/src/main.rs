@@ -440,24 +440,6 @@ fn agent_help() -> Result<(), Error> {
 }
 
 fn main() -> ExitCode {
-    // In the agent's sandbox, before anything reads the box home.
-    #[cfg(target_os = "macos")]
-    {
-        let mut arguments = std::env::args_os().skip(1);
-        match arguments
-            .next()
-            .as_deref()
-            .and_then(std::ffi::OsStr::to_str)
-        {
-            Some(strands_box_cli::OWN_SERVER_VERB) => {
-                return strands_box_cli::launch_own_server(arguments.collect());
-            }
-            Some(strands_box_cli::OWN_SERVER_AGAIN_VERB) => {
-                return strands_box_cli::start_own_server_again(arguments.collect());
-            }
-            _ => {}
-        }
-    }
     let mut command = command_style(cli());
     command.build();
     let parse_error = |error: clap::Error| {

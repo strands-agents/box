@@ -1,0 +1,127 @@
+# OpenCode in a box, with one model provider from another pack. Tested with @opencode/cli 2.5.1, 2.6.1,
+# 2.6.4, and 2.6.7 (Bun 1.4.4) from npm.
+[pack]
+name = "@box/opencode"
+version = 1
+kind = "agent"
+extend = ["@box/base"]
+# The PATH below names git's folder, and OpenCode searches with rg.
+include = ["@box/rg", "@box/git"]
+
+[run]
+command = ["${{ inputs.opencode.path }}", { slot = "agent-args" }]
+
+[inputs.opencode.path]
+description = "The OpenCode program."
+type = "program"
+program = "opencode"
+search = [{ env = "PATH" }]
+installation = ["npm"]
+
+# OpenCode is a client of a server that it starts itself, always on port 0. No setting changes the 0
+# (cli/src/services/standalone.ts), so own-port.js puts this port in its place.
+[own-server]
+port-variable = "BOX_OWN_PORT"
+
+# OpenCode keeps config, data (sessions, sqlite db, logs), cache (bin/, node_modules) and state in
+# the four XDG folders; even `--version` creates them.
+[storage]
+directories = ["home", "config", "data", "cache", "state", "tmp"]
+# What OpenCode writes here and then runs: Bun copies each native library that the program packs into
+# tmp and loads it, so without this the full-screen interface stops at start. OpenCode puts its own rg
+# in cache.
+runnable = ["cache", "tmp"]
+
+[env]
+XDG_CONFIG_HOME = "${{ storage.config }}"
+XDG_DATA_HOME = "${{ storage.data }}"
+XDG_CACHE_HOME = "${{ storage.cache }}"
+XDG_STATE_HOME = "${{ storage.state }}"
+TMPDIR = "${{ storage.tmp }}"
+HOME = "${{ storage.home }}"
+SHELL = "${{ box }}/bin/bash"
+PATH = "${{ tool.git.root }}:/usr/bin:/bin"
+OPENCODE_DISABLE_AUTOUPDATE = "1"
+# Machines run the model's shell and file tools on other computers, outside the box.
+OPENCODE_FLAGS = "-machines"
+# A box refuses macOS's file watching, and OpenCode's watcher library sometimes crashes the server
+# when a watch fails to start.
+OPENCODE_FILEWATCHER_DISABLE = "1"
+# The pack's own settings file, which OpenCode reads after the ones in its configuration folder.
+OPENCODE_CONFIG = "${{ storage.config }}/opencode-box/opencode.json"
+# Undo's snapshots run git directly, and git stops on EPERM from a config file the box does not grant.
+GIT_CONFIG_NOSYSTEM = "1"
+# Bun loads this file before the program's own code. Bun does not document the variable.
+BUN_INSPECT_PRELOAD = { value = "${{ pack }}/own-port.js", when = "macos" }
+
+# Your organization's OpenCode settings, read as on your machine: the system configuration folder,
+# its two settings files by name so that a file deployed as a link is read where it points, and on
+# macOS the device's managed preferences, which OpenCode reads with plutil (core/src/config.ts;
+# docs/design/cli/decisions.md#an-organizations-agent-policy-applies-in-the-box). A managed
+# preference for one user of the Mac does not reach the box: no placeholder names the user.
+[filesystem]
+read = [
+    "${{ inputs.opencode.path }}",
+    # Bun lists the folder of own-port.js.
+    "${{ pack }}",
+    "${{ tool.git.root }}/git",
+    # A distro's own rg is on the PATH above, and OpenCode runs it first.
+    { path = "/usr/bin/rg", optional = true, when = "linux" },
+    # The libraries that OpenCode's native parts load. Each distro keeps them in one of these folders,
+    # and the agent can also run each program there.
+    { path = "/usr/lib64", optional = true, when = "linux" },
+    { path = "/usr/lib/aarch64-linux-gnu", optional = true, when = "linux" },
+    { path = "/usr/lib/x86_64-linux-gnu", optional = true, when = "linux" },
+    { path = "/Library/Application Support/opencode", optional = true, when = "macos" },
+    { path = "/etc/opencode", optional = true, when = "linux" },
+]
+read_file = [
+    { path = "/Library/Managed Preferences/ai.opencode.managed.plist", optional = true, when = "macos" },
+    # The `@` picker's git library stops on EPERM from this file, and then hides each dotfile
+    # (GIT_CONFIG_NOSYSTEM reaches only the git program). Every user of the Mac can read it.
+    { path = "/etc/gitconfig", optional = true, when = "macos" },
+    { path = "/Library/Application Support/opencode/opencode.json", optional = true, when = "macos" },
+    { path = "/Library/Application Support/opencode/opencode.jsonc", optional = true, when = "macos" },
+    { path = "/etc/opencode/opencode.json", optional = true, when = "linux" },
+    { path = "/etc/opencode/opencode.jsonc", optional = true, when = "linux" },
+]
+exec = [
+    "${{ inputs.opencode.path }}",
+    "${{ tool.git.root }}/git",
+    { path = "/usr/bin/rg", optional = true, when = "linux" },
+    { path = "/usr/bin/plutil", optional = true, when = "macos" },
+    # The first line of many scripts that OpenCode starts.
+    { path = "/usr/bin/env", optional = true },
+]
+
+# What the box does, and the profile to change (docs/design/cli/decisions.md#an-agent-pack-tells-its-agent-about-the-box).
+# OpenCode has no flag that adds to its prompt, so the guidance is an `instructions` entry.
+[[storage.files]]
+source = "${{ pack }}/opencode.json"
+target = "config/opencode-box/opencode.json"
+kind = "json"
+
+[[storage.files.set]]
+key = ["instructions"]
+value = ["${{ pack }}/box.md", "${{ storage.config }}/opencode/box-profile.toml"]
+
+# The profile line. The box's shell gets none of the agent's variables, so each run writes it here.
+[[storage.files]]
+source = "${{ pack }}/box-profile.toml"
+target = "config/opencode/box-profile.toml"
+kind = "toml"
+
+[[storage.files.set]]
+key = ["box_profile"]
+value = "This run's box profile is the folder ${{ profile }}, and its file is ${{ profile.file }}."
+
+# Each terminal has a server of its own, which ends with it: OpenCode's background service is one for
+# all of them, and another box cannot reach it (cli/src/services/service-config.ts).
+[[storage.files]]
+source = "${{ pack }}/service.json"
+target = "config/opencode/service.json"
+kind = "json"
+
+[[storage.files.set]]
+key = ["disabled"]
+value = true

@@ -62,6 +62,15 @@ options = ["codex.import-mcp=false"]
 needs = ["codex"]
 args = ["mcp", "list"]
 
+# OpenCode starts its server on the port that the box opened, and reads the pack's settings file.
+# `--version` would need no server.
+[[launch]]
+id = "opencode"
+profile = "launch-opencode"
+with = "opencode,bedrock"
+needs = ["opencode"]
+args = ["mcp", "list"]
+
 # Kiro CLI's V3 engine starts from the runtime folder that KIRO_RUNTIME_DIR names, and reads its
 # sessions in the profile's storage. The pack's agent.skip-permissions starts `chat`, which takes
 # no --version. The route needs a KIRO_API_KEY, and the runner sets a stand-in when none is set.

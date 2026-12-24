@@ -18,7 +18,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
-| `[own-server]` | Agent packs. | How the agent's program names the port of the server that it starts for itself. See [The agent's own server](#the-agents-own-server). |
+| `[own-server]` | Agent packs. | The variable that gives the agent the port of the server that it starts for itself. See [The agent's own server](#the-agents-own-server). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
@@ -74,34 +74,29 @@ also runs on macOS.
 Some agents are a client of their own server: the agent starts its own program a second time, as a
 server on a loopback port that the kernel picks. On Linux that works in a box as it is. On a Mac every
 program shares one loopback, so the box opens one port for the agent, and `[own-server]` tells `box`
-how the agent names a port:
+which variable the port goes in:
 
 ```toml
 [own-server]
-port-flag = "--port"
+port-variable = "ACME_PORT"
 ```
 
 | Key | What it does |
 | --- | --- |
-| `port-flag` | The flag before the server's port. When the agent starts its own program with this flag and `0`, as in `serve --port 0`, the server gets the run's port. Every other start of the program passes as it is. |
+| `port-variable` | The variable of the agent that holds the run's port on a Mac. On Linux `box` doesn't set it, and the server can take any port. |
+
+Each run gets a free port of its own. The pack has to get it to the server: when the agent reads its
+port from a variable, name that one. Otherwise the pack can bring a small script that the agent's
+runtime loads first and that puts the port where the agent looks for it.
 
 The agent keeps the rest: when its server starts and ends, and the password between the two. Each run
 needs a server of its own, because no other run's port is open in its box. Turn off a background
 service that outlives the agent in the agent's own settings.
 
-On a Mac the agent must be a compiled program that starts its server by the path that it was started
-by, because `box` puts a small script there once the agent runs. So `TMPDIR` must name a folder that
-`[storage] runnable` lists, and the path of `box` can hold no space and no `#`. `box` stops the run
-for a script, another `TMPDIR`, or such a path. It cannot see that an agent starts its server by
-another path, and that server gets no port.
-
-There the agent runs from a path in `TMPDIR`. Its libraries load as before, but an agent that looks for
-its other files beside its own path, such as a resource folder, does not find them.
-
 On a Mac another program can call the port, so the server needs a password. It must listen on
 `127.0.0.1`. A server in Node, Python, Go or Java sets a socket option that the box refuses there, and
 fails with `Operation not permitted` until its code stops that. One that Bun runs works, unless its
-code asks for the option. Box Core's [`loopback_ports`](../user/config.md#loopback_ports) has the
+code insists on the option. Box Core's [`loopback_ports`](../user/config.md#loopback_ports) has the
 whole rule.
 
 ## `[pack]`

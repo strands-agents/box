@@ -408,32 +408,6 @@ fn resolve_tools(
     // After the checks that need every tool, so a script whose interpreter only `extend` brings
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
-    // On Linux the agent starts its server as it does without a box.
-    if cfg!(target_os = "macos")
-        && resolved.own_server.is_some()
-        && let Some(program) = resolved.agent.command.first_mut()
-    {
-        let tmp = resolved.agent.env.get("TMPDIR").map(Path::new);
-        if !tmp.is_some_and(|tmp| resolved.storage.runnable.iter().any(|folder| folder == tmp)) {
-            return Err(invalid(format!(
-                "the agent's `TMPDIR` is {}, and its pack's `[{}]` needs a folder that \
-                 `[storage] runnable` lists",
-                tmp.map_or("not set".into(), |tmp| tmp.display().to_string()),
-                crate::own_server::TABLE
-            )));
-        }
-        let found = match resolved.agent.env.get("PATH") {
-            _ if Path::new(program).is_absolute() => Some(PathBuf::from(&*program)),
-            Some(path) => crate::host::find_on(path.as_ref(), program),
-            None => sources.search(program),
-        };
-        *program = crate::own_server::compiled_program(program, found, &resolved.inputs).map_err(
-            |reason| Error::NotOnHost {
-                path: path.to_path_buf(),
-                reason,
-            },
-        )?;
-    }
     resolved.tools = tools;
     Ok((resolved, expanded.mcp_sources))
 }

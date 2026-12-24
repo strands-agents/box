@@ -436,17 +436,17 @@ pub(crate) fn compile_run(
     let mut own_port = None;
     #[cfg(target_os = "macos")]
     if let Some(own) = resolved.own_server.clone() {
-        let executable = crate::installation::executable()
-            .map_err(|source| io_error("find", Path::new("box"), source))?;
         let port = match settings.own_port {
             Some(port) => port,
             None => {
-                let (port, claim) = crate::own_server::port_for(&source.profile.path, workspace)?;
+                let (port, claim) = crate::own_server::free_port()?;
                 own_port = Some(claim);
                 port
             }
         };
-        crate::own_server::give_the_agent_a_port(&mut resolved.agent, &own, &executable, port)?;
+        let agent = &mut resolved.agent;
+        agent.env.insert(own.port_variable, port.to_string());
+        agent.loopback_ports = vec![port];
     }
     let declared = plugin::sources(&layers)
         .into_iter()

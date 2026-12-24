@@ -311,10 +311,11 @@ box: Profiles
     packs @box/claude, @box/bedrock, @box/cargo, @box/git, @box/node, @box/npm, @box/pnpm, @box/yarn
 
 Starters:
-  claude  Claude Code
-  codex   Codex
-  kiro    Kiro CLI
-  pi      pi
+  claude    Claude Code
+  codex     Codex
+  kiro      Kiro CLI
+  opencode  OpenCode
+  pi        pi
 ```
 
 A profile that `box` can't read shows `! invalid:` and the reason. The list doesn't read the packs,

@@ -1,25 +1,21 @@
 //! A pack's `[own-server]`: the agent's program starts itself again as the server that it calls.
 
-use std::path::PathBuf;
-
-use crate::host;
-use crate::lang::{Input, PASSED_OVER, Refusal};
-use crate::program::shebang;
+use crate::lang::Refusal;
 
 /// The pack table for an agent that is a client of its own server.
 pub const TABLE: &str = "own-server";
 
-/// How the agent's program serves its own client, from a pack's `[own-server]`.
+/// How the agent's own server learns its port, from a pack's `[own-server]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnServer {
-    /// The flag before the port 0 that the agent's program starts its server on, such as `--port`.
-    pub port_flag: String,
+    /// The variable that holds the run's port on macOS.
+    pub port_variable: String,
 }
 
 impl OwnServer {
     /// The `[own-server]` of `table`, or `None` when it has none.
     pub(crate) fn of(table: &toml::Table) -> Result<Option<Self>, Refusal> {
-        const KEY: &str = "port-flag";
+        const KEY: &str = "port-variable";
         let Some(section) = table.get(TABLE) else {
             return Ok(None);
         };
@@ -37,82 +33,56 @@ impl OwnServer {
         };
         value
             .as_str()
-            .filter(|flag| {
-                flag.starts_with('-')
-                    && flag.len() > 1
-                    && !flag.contains(|c: char| c == '=' || c.is_whitespace())
+            .filter(|name| {
+                !name.is_empty()
+                    && !name.starts_with(|c: char| c.is_ascii_digit())
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             })
-            .map(|flag| {
+            .map(|name| {
                 Some(Self {
-                    port_flag: flag.to_string(),
+                    port_variable: name.to_string(),
                 })
             })
             .ok_or_else(|| {
                 Refusal::at(
-                    format!("`{TABLE}.{KEY}` is one flag, such as \"--port\""),
+                    format!("`{TABLE}.{KEY}` is the name of a variable, such as \"ACME_PORT\""),
                     &[TABLE, KEY],
                 )
             })
     }
 }
 
-/// The real path of the agent's program `program`, which Box Core would start from `found`, or why
-/// no own server can run with it. `box` is the first program of the command, and only that one does
-/// Box Core find on `PATH`, follow through a link, and start through the interpreters of its `#!`
-/// line.
-pub(crate) fn compiled_program(
-    program: &str,
-    found: Option<PathBuf>,
-    inputs: &[Input],
-) -> Result<String, String> {
-    let found = found
-        .filter(|found| host::is_executable_file(found))
-        .ok_or_else(|| format!("no `{program}` that the agent can start"))?;
-    let real = host::resolved(&found);
-    if shebang(&real).is_empty() {
-        return host::utf8(&real).map_err(|error| error.to_string());
-    }
-    let name = program.rsplit('/').next().unwrap_or_default();
-    let remedy = match inputs.iter().find(|input| input.value == program) {
-        Some(input) => format!(
-            ". Set `{}` in your profile's `[options]` to the compiled program that the script \
-             starts",
-            input.name
-        ),
-        None => String::new(),
-    };
-    Err(format!(
-        "no compiled `{name}` that the agent can start{PASSED_OVER}{} (a script, which the box \
-         cannot start){remedy}",
-        found.display()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// **`[own-server]` holds one flag**, and a table that says anything else is refused.
+    /// **`[own-server]` names one variable**, and a table that says anything else is refused.
     #[test]
-    fn own_server_holds_one_flag() {
+    fn own_server_names_one_variable() {
         let of = |text: &str| {
             OwnServer::of(&toml::from_str(text).expect("the table parses"))
-                .map(|own| own.map(|own| own.port_flag))
+                .map(|own| own.map(|own| own.port_variable))
                 .map_err(|refusal| refusal.reason)
         };
         assert_eq!(of("[run]\n"), Ok(None));
         assert_eq!(
-            of("[own-server]\nport-flag = \"--port\"\n"),
-            Ok(Some("--port".into()))
+            of("[own-server]\nport-variable = \"ACME_PORT\"\n"),
+            Ok(Some("ACME_PORT".into()))
         );
         for (table, said) in [
             ("own-server = 1", "is a table"),
-            ("[own-server]\n", "needs `port-flag`"),
+            ("[own-server]\n", "needs `port-variable`"),
             ("[own-server]\nport = 1\n", "unknown"),
-            ("[own-server]\nport-flag = 1\n", "one flag"),
-            ("[own-server]\nport-flag = \"port\"\n", "one flag"),
-            ("[own-server]\nport-flag = \"--port=0\"\n", "one flag"),
-            ("[own-server]\nport-flag = \"--port 0\"\n", "one flag"),
+            ("[own-server]\nport-variable = 1\n", "name of a variable"),
+            ("[own-server]\nport-variable = \"\"\n", "name of a variable"),
+            (
+                "[own-server]\nport-variable = \"1PORT\"\n",
+                "name of a variable",
+            ),
+            (
+                "[own-server]\nport-variable = \"A=B\"\n",
+                "name of a variable",
+            ),
         ] {
             let refused = of(table).expect_err(table);
             assert!(refused.contains(said), "{table}: {refused}");

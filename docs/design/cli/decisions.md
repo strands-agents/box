@@ -319,9 +319,13 @@ placeholder.
   folder, and Kiro CLI reads every file below `steering`. A copy holds no placeholder, so the pack
   sets `BOX_PROFILE` to `${{ profile }}` in the agent's environment, and the text names the
   variable.
+- `@box/opencode` names `${{ pack }}/box.md` in the `instructions` of a settings file of its own,
+  which each run writes and `OPENCODE_CONFIG` points at. OpenCode has no flag that adds text to its
+  prompt, so this row is an exception to the `command` rule too. The profile line is in a second file
+  that the row names, because the box's shell gets none of the agent's variables.
 
-Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. All four texts hold the same `## Your shell` section and the same sentences about when a change
-takes effect. The shell section tells the agent that its shell runs under a policy and is not a full
+Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. Every
+text holds the same `## Your shell` section and the same sentences about when a change takes effect. The shell section tells the agent that its shell runs under a policy and is not a full
 bash, and to try a simpler, portable form when a result is unexpected or empty. It names no command
 and no task, and it leaves the refusal advice to "When the box refuses". Shorten or remove the shell
 section when the Shell gaps that it covers are fixed.
@@ -1408,15 +1412,15 @@ only one run attempt per process, even when that attempt fails.
 ### An agent starts its own server as it does without a box, and `box` gives it the port
 
 Some agents are a client of a server that is the same program, such as OpenCode. The agent starts that
-server, makes its password, and ends it, as it does without a box. `box` changes one thing, on macOS
-alone: where the agent asks for port 0, its server gets the one port that Box Core opened for the agent.
-The port must be known before the box starts, because a grant names it, and every process of a Mac
-shares one loopback. A box on Linux has a loopback of its own, where any port works.
+server, makes its password, and ends it, as it does without a box. `box` does one thing, on macOS
+alone: it picks one port for the run, and Box Core opens that port for the agent. The port must be known
+before the box starts, because a grant names it, and every process of a Mac shares one loopback. A box on
+Linux has a loopback of its own, where any port works.
 
-The agent finds its program by the path that it was started under. So from the agent's first
-instruction on, that path holds a script of `box`, which becomes the program with the run's port. The
+The agent gets the port in a variable that its pack names, and the pack gets it to the server. The
 server runs in the agent's sandbox with the agent's grants, so it gets no authority that the agent
-lacks.
+lacks. OpenCode always asks for port 0 and reads no variable, so its pack has Bun load a script of three
+lines that puts the port in its arguments.
 
 **Rejected.** `box` starts the server, waits for its address, and starts the agent with it: `box` then
 repeats what the agent already does, needs a list of the commands that take no address, and an agent
@@ -1424,15 +1428,17 @@ that is given an address treats its server as one on another machine, as OpenCod
 grant for port 0 or for every loopback port: the agent then reaches each service of the host's user. The
 agent's background service: it outlives its client and serves the next one, so one run would use the
 grants and the policy of another. A Unix socket: OpenCode takes only a host and a port. A server outside
-the agent's sandbox: it reads and writes files and starts commands without the agent's limits.
+the agent's sandbox: it reads and writes files and starts commands without the agent's limits. A
+script of `box` in the place of the agent's program, from the agent's first instruction on: it works for
+each compiled agent and needs no script in the pack, but it needs a link in a folder that the agent may
+run, a start that stops before the first instruction, and a parent that ends the agent, for one agent.
 
-**Cost.** Each run starts a server, and a run cannot join the server of another. An agent that starts
-its server by another path, or names its port in another form, needs a change here. The agent must be
-allowed to run a file in its `TMPDIR`, where the script is, and the path of `box` can hold no space and no `#`.
-An agent that looks for its own files beside the path that it was started by finds none in that folder.
-Another run or another program can have the profile's port, and that run then uses another one.
-When the server dies, an agent that calls the port again sends its password to a program that took the
-port, as it does without a box; `box` can't tell that from an agent that ends its server first.
+**Cost.** Each run starts a server, and a run cannot join the server of another. A pack whose agent reads
+no variable depends on how its agent starts: OpenCode's script is loaded through `BUN_INSPECT_PRELOAD`,
+which Bun does not document, and every Bun program of the agent loads it too. When that stops, OpenCode
+ends before its first screen on macOS. When the server dies, an agent that calls the port again sends
+its password to a program that took the port, as it does without a box; `box` can't tell that from an
+agent that ends its server first.
 
 <a id="telemetry-owns-observation-and-payload-construction"></a>
 ### The telemetry crate owns observation and payload construction

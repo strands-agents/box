@@ -1464,7 +1464,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     {
         return Err(Refusal::at(
             format!(
-                "`[{}]` belongs in an agent pack: it names the port flag of the agent's own server",
+                "`[{}]` belongs in an agent pack: it is about the agent's own server",
                 crate::own_server::TABLE
             ),
             &[crate::own_server::TABLE],
@@ -4294,7 +4294,7 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
-    /// How the agent's program serves its own client, from `[own-server]`.
+    /// How the agent's own server learns its port, from a pack's `[own-server]`.
     pub(crate) own_server: Option<crate::own_server::OwnServer>,
 }
 

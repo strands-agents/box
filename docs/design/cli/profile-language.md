@@ -630,37 +630,14 @@ names `[agent]` and `[tool.<name>]`
 
 `lang::check_kind` takes `[own-server]` in an agent pack only, and `OwnServer::of` reads it
 ([the key](../../cli/packs-reference.md#the-agents-own-server)). On Linux a run does nothing with it. On
-macOS `own_server::port_for` picks a port, Box Core opens it as `[agent] loopback_ports`, and the
-agent's command becomes `box __own-server <port> <flag> <command>`, which runs in the agent's sandbox
-with the agent's grants:
+macOS `own_server::free_port` picks a port, Box Core opens it as `[agent] loopback_ports`, and the
+agent gets it in the variable that the pack names.
 
-1. It makes a folder in `TMPDIR` with a link to the agent's program, and has the kernel load the
-   program by that link, stopped before its first instruction.
-2. It renames a script over the link, and lets the agent run. The script is `#!<box> __own-server-again`,
-   and its second line holds the agent's program, the flag, and the port.
-3. The agent starts its server by the path that it was started by. That is the script now, so `box`
-   becomes the agent's program with the port in the place of `0`. The agent can resolve the path first,
-   as Bun does, because the script is a file and no link.
-4. It ends as the agent ends. The terminal and Box Core send each signal to the whole group, so it only
-   passes on a hangup, which the kernel sends to the leader of the session alone. When `box run` is
-   killed, its parent changes, and it ends the agent.
-
-The agent gains no reach: it may already run its program, `box`, and each file in that folder, and the
-port is its own. The sandbox lets a process signal only its children, so the launcher stays as the
-agent's parent.
-
-Box Core lets an agent run the first program of its command, which is `box` here. So
-`own_server::compiled_program` puts the real path of the agent's program in the command, and the run
-grants the agent that path in `exec`. A script agent would fail with no reason, so it counts as a
-program that the host lacks: `box profile create` saves the profile and names the option to set, and a
-run stops. A run also stops when `TMPDIR` names no `[storage] runnable` folder, where the script could
-not start.
-
-The port comes from the profile's path and the workspace. The run holds a UDP socket of the same number
-until it ends, which no TCP bind conflicts with, so a second run that draws the port takes the next one
-before the first run's server listens. A run also takes the next one for up to 30 seconds after
-a server that closed a connection itself, because the kernel keeps that port. A policy edit compiles the profile again and keeps the run's
-port, or the edit would need a restart.
+The port is a random one below the ports that macOS gives outgoing connections, so no connection takes
+it between the pick and Box Core's hold, and no other program can know it before the run. The run holds
+a UDP socket of the same number until it ends, which no TCP bind conflicts with, so a second run that
+draws the port takes another one before the first run's server listens. A policy edit compiles the
+profile again and keeps the run's port, or the edit would need a restart.
 
 ### Tool packs
 

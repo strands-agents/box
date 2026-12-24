@@ -170,6 +170,8 @@ jobs:
       CLAUDE_CODE_SHA256: 64c327e92b2c5e0f78c0a980c5a518121e1f0d140ca771ca5dd4488d1a2dcb3f
       CODEX_VERSION: "0.166.0"
       CODEX_SHA256: c48824462fc57681eafb0925d97b11b589010475613904f570b42fea53e240d5
+      OPENCODE_VERSION: "2.6.7"
+      OPENCODE_SHA256: bf2b1383856fdc248da80b46602680db66fd9f6dc65dc72b74f397792b5daddd
       # Kiro's installer checks the package against the SHA-256 in Kiro's own release index, and the
       # job checks the installer against this SHA-256. A new installer script fails the check until
       # this changes.
@@ -266,6 +268,10 @@ jobs:
           echo "$CODEX_SHA256  $RUNNER_TEMP/codex.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/codex.tar.gz" -C "$RUNNER_TEMP"
           install -m 755 "$RUNNER_TEMP/codex-aarch64-apple-darwin" "$bin/codex"
+          curl -fsSL -o "$RUNNER_TEMP/opencode.tgz" "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-$OPENCODE_VERSION.tgz"
+          echo "$OPENCODE_SHA256  $RUNNER_TEMP/opencode.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/opencode.tgz" -C "$RUNNER_TEMP"
+          install -m 755 "$RUNNER_TEMP/package/bin/opencode" "$bin/opencode"
           curl -fsSL -o "$RUNNER_TEMP/kiro-install.sh" https://cli.kiro.dev/install
           echo "$KIRO_INSTALL_SHA256  $RUNNER_TEMP/kiro-install.sh" | shasum -a 256 -c -
           bash "$RUNNER_TEMP/kiro-install.sh" --version "$KIRO_CLI_VERSION" --force --no-modify-path
@@ -283,6 +289,7 @@ jobs:
           export PATH="$PWD/target/debug:$HOME/.local/bin:$PATH"
           claude --version
           codex --version
+          opencode --version
           kiro-cli --version
           python3 test-corpus/run_corpus.py --layer launch --install-profiles --no-skip \
             --timeout 120 --out "$RUNNER_TEMP/launch-out"

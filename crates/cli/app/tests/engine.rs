@@ -1232,9 +1232,8 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
     assert_eq!(stdout(&output), "saved|typed\n");
 }
 
-/// **An agent that starts itself again as its own server on port 0 gets the one port that its box has**
-/// on a Mac, the same one in a later run, and port 0 on Linux, where the box has a loopback of its
-/// own. The pack names the agent by its path and then by its name on `PATH`.
+/// **An agent with its own server gets the port of its box in the variable that its pack names** on a
+/// Mac, and no variable on Linux, where the box has a loopback of its own.
 #[test]
 fn an_agents_own_server_gets_the_port_of_its_box() {
     let scene = Scene::new();
@@ -1245,43 +1244,24 @@ version = 1
 kind = "agent"
 
 [run]
-command = ["PROGRAM"]
+command = ["/bin/bash", "-c", "echo \"port $ACME_PORT\""]
 
 [own-server]
-port-flag = "--port"
-
-[storage]
-directories = ["tmp"]
-runnable = ["tmp"]
-
-[env]
-PATH = "/usr/bin:/bin"
-TMPDIR = "${{ storage.tmp }}"
+port-variable = "ACME_PORT"
 "#;
-    let itself = r#""$BASH" -c 'echo "$0 $*"' serve --port 0"#;
+    scene.pack("served", pack);
     scene.profile("served", "packs = [\"served\"]", PROBE_POLICY);
-    for program in ["/bin/bash", "bash"] {
-        scene.pack("served", &pack.replace("PROGRAM", program));
-        let output = scene
-            .command(&scene.workspace(), "served", &["-c", itself])
-            .output()
-            .expect("box runs");
-        succeeded(&output);
-        let ports: std::collections::BTreeSet<String> = scene
-            .runs()
-            .iter()
-            .map(|run| {
-                let text = std::fs::read_to_string(run.join("box.toml")).expect("box.toml");
-                let file: toml::Table = toml::from_str(&text).expect("TOML");
-                let ports = file["agent"].get("loopback_ports");
-                ports.map_or("0".into(), |ports| ports.to_string())
-            })
-            .collect();
-        assert_eq!(ports.len(), 1, "each run has the profile's port: {ports:?}");
-        let port = ports.first().expect("a port").replace(['[', ']'], "");
-        assert_eq!(port == "0", cfg!(target_os = "linux"), "{port}");
-        assert_eq!(stdout(&output), format!("serve --port {port}\n"));
-    }
+    let output = scene
+        .command(&scene.workspace(), "served", &[])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let text = std::fs::read_to_string(scene.runs()[0].join("box.toml")).expect("box.toml");
+    let file: toml::Table = toml::from_str(&text).expect("TOML");
+    let ports = file["agent"].get("loopback_ports");
+    let port = ports.map_or(String::new(), |ports| ports[0].to_string());
+    assert_eq!(stdout(&output), format!("port {port}\n"));
+    assert_eq!(port.is_empty(), cfg!(target_os = "linux"));
 }
 
 #[test]
