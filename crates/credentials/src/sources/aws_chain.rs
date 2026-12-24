@@ -385,12 +385,13 @@ fn real_setup(timeout: Duration) -> Result<ResolveFn> {
             }
             // `aws://PROFILE` resolves only that profile through a `ProfileFileCredentialsProvider`:
             // static keys, `credential_process`, assume-role, or web identity. It never reads the
-            // ambient `AWS_*` keys or instance metadata, and a missing profile is a hard error, so a
-            // named route signs as the profile it names or refuses, and the audit's `Profile(_)` is
-            // true. The region is the profile's own (env first, then the named profile, then the
-            // shared fallback), so an assume-role or web-identity STS call for a GovCloud, China, or
-            // VPC-endpoint profile reaches the right endpoint. Both region providers read only env
-            // and files, so this never reaches IMDS.
+            // ambient `AWS_*` keys or instance metadata, unless the profile, or a source profile
+            // of its role, names one of them or the container endpoint as its `credential_source`,
+            // and a missing profile is a hard error, so a named route signs as the profile it names
+            // or refuses, and the audit's `Profile(_)` is true. The region is the profile's own (env
+            // first, then the named profile, then the shared fallback), so an assume-role or
+            // web-identity STS call for a GovCloud, China, or VPC-endpoint profile reaches the right
+            // endpoint. Both region providers read only env and files, so this never reaches IMDS.
             Some(profile) => {
                 let named_region = runtime
                     .block_on(
@@ -1498,6 +1499,73 @@ mod tests {
         assert!(
             said.starts_with("refused ") && said.contains("No such file"),
             "the web identity's absent token file ends the chain: {said}"
+        );
+    }
+
+    /// A named profile that holds only `credential_source` signs with that source while the others
+    /// answer too, and is refused without it.
+    #[test]
+    fn a_profile_with_one_credential_source_reads_only_that_source() {
+        let scene = Scene::new("one-source");
+        let host = metadata_host();
+        let keys: &[(&str, &str)] = &[
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+        ];
+        let instance: &[(&str, &str)] = &[
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+        ];
+        let container_uri = format!("{host}/container");
+        let container: &[(&str, &str)] =
+            &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str())];
+        let resolve = |source: &str, variables: &[&[(&str, &str)]]| {
+            let config = format!("[profile one]\ncredential_source = {source}\n");
+            scene.resolve(&config, "one", "/usr/bin:/bin", &variables.concat())
+        };
+        let every = [keys, instance, container];
+        assert_eq!(
+            resolve("Ec2InstanceMetadata", &every),
+            format!("resolved INSTANCE T {HELPER_EXPIRY}")
+        );
+        assert_eq!(
+            resolve("EcsContainer", &every),
+            format!("resolved CONTAINER T {HELPER_EXPIRY}")
+        );
+        assert_eq!(resolve("Environment", &every), "resolved ENVKEY  None");
+        for (source, others) in [
+            ("Ec2InstanceMetadata", [keys, container]),
+            ("EcsContainer", [keys, instance]),
+            ("Environment", [instance, container]),
+        ] {
+            let said = resolve(source, &others);
+            assert!(said.starts_with("refused "), "{source}: {said}");
+        }
+    }
+
+    /// A named profile with a web identity token is refused without the token's file, while the
+    /// environment keys, the container endpoint and the instance metadata all answer.
+    #[test]
+    fn a_profile_with_a_web_identity_token_reads_only_that_token() {
+        let scene = Scene::new("web-identity");
+        let host = metadata_host();
+        let container_uri = format!("{host}/container");
+        let others = [
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str()),
+        ];
+        let web = format!(
+            "[profile web]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+             web_identity_token_file = {}/absent-token\n",
+            scene.root.display()
+        );
+        let said = scene.resolve(&web, "web", "/usr/bin:/bin", &others);
+        assert!(
+            said.starts_with("refused ") && said.contains("No such file"),
+            "the absent token file ends the resolve: {said}"
         );
     }
 
