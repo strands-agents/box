@@ -647,9 +647,13 @@ pub(crate) fn derive_service_region(host: &str) -> Option<(String, String)> {
         [_, service, region] if *service == "execute-api" => {
             Some(("execute-api".to_string(), (*region).to_string()))
         }
-        // Any other multi-label form is non-standard → fail closed. A re-routed backend whose host is
-        // not derivable (a gateway or custom domain) carries an explicit scope on its `aws://` auth
-        // instead (`RouteSpec::aws_scope`), so Box holds no per-vendor host shapes.
+        // {graph-id}.{region}.neptune-graph.amazonaws.com — Neptune Analytics data plane. The service
+        // label comes last, after the region. The id is AWS-assigned, so the host stays out of
+        // `is_customer_created_host`; `a_neptune_analytics_host_is_not_customer_created` pins that.
+        [_, region, "neptune-graph"] => Some(("neptune-graph".to_string(), (*region).to_string())),
+        // Any other multi-label form is non-standard → fail closed. Box holds only the shapes listed
+        // above; a re-routed backend on any other host (a gateway or custom domain) carries an
+        // explicit scope on its `aws://` auth instead (`RouteSpec::aws_scope`).
         _ => None,
     }
 }
@@ -1076,6 +1080,65 @@ mod tests {
         assert_eq!(
             derive_service_region("x.gateway.something-else.us-east-1.amazonaws.com"),
             None
+        );
+    }
+
+    /// A Neptune Analytics data-plane host, `<graph-id>.<region>.neptune-graph.amazonaws.com`, derives
+    /// `(neptune-graph, <region>)`.
+    #[test]
+    fn a_neptune_analytics_data_plane_host_is_derived() {
+        assert_eq!(
+            derive_service_region("g-abc123.us-east-1.neptune-graph.amazonaws.com"),
+            Some(("neptune-graph".to_string(), "us-east-1".to_string()))
+        );
+        assert_eq!(
+            derive_service_region("G-ABC123.EU-West-1.Neptune-Graph.amazonaws.com."),
+            Some(("neptune-graph".to_string(), "eu-west-1".to_string()))
+        );
+        // The control-plane host already derived through the two-label arm.
+        assert_eq!(
+            derive_service_region("neptune-graph.us-east-1.amazonaws.com"),
+            Some(("neptune-graph".to_string(), "us-east-1".to_string()))
+        );
+    }
+
+    /// A host that only resembles the Neptune Analytics shape stays underivable.
+    #[test]
+    fn a_lookalike_of_the_neptune_analytics_host_is_not_derived() {
+        assert_eq!(
+            derive_service_region("g-abc123.us-east-1.neptune-graph-other.amazonaws.com"),
+            None
+        );
+        assert_eq!(
+            derive_service_region("g-abc123.neptune-graph.us-east-1.amazonaws.com"),
+            None
+        );
+        // An endpoint-specific private name carries more labels and is not derived either; it
+        // needs an explicit scope, like the other `vpce` names.
+        assert_eq!(
+            derive_service_region("vpce-0abc-1def.neptune-graph.us-east-1.vpce.amazonaws.com"),
+            None
+        );
+    }
+
+    /// A graph id is assigned by AWS, so a Neptune Analytics host stays out of the customer-created set.
+    #[test]
+    fn a_neptune_analytics_host_is_not_customer_created() {
+        assert!(!is_customer_created_host(
+            "g-abc123.us-east-1.neptune-graph.amazonaws.com"
+        ));
+    }
+
+    /// Regression pin: an S3 Vectors host already derives through the `.api.aws` suffix.
+    #[test]
+    fn an_s3_vectors_host_is_derived() {
+        assert_eq!(
+            derive_service_region("s3vectors.us-east-1.api.aws"),
+            Some(("s3vectors".to_string(), "us-east-1".to_string()))
+        );
+        assert_eq!(
+            derive_service_region("s3vectors.us-east-1.amazonaws.com"),
+            Some(("s3vectors".to_string(), "us-east-1".to_string()))
         );
     }
 

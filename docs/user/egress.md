@@ -526,9 +526,10 @@ that its routes name. The name is the credential's name in `creds list`.
 An `aws://` route, or a `credsd://` route that signs, takes no placement, `header`, `prefix`, `param`, `inject`, or
 `phantom_prefix`. The gateway signs each request to the destinations. The service and region come
 from the host, which ends in `.amazonaws.com` or `.api.aws`: `<service>.<region>.amazonaws.com`, a
-global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
+global `<service>.amazonaws.com` (signed for `us-east-1`), an API Gateway
 `<id>.execute-api.<region>.amazonaws.com` that the route names exactly, as
-[Destinations](#destinations) explains. Any other shape, such as a PrivateLink (`vpce`) host or an
+[Destinations](#destinations) explains, or a Neptune Analytics graph
+`<graph-id>.<region>.neptune-graph.amazonaws.com` (signed as `neptune-graph`). Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
 
 The gateway replaces the credentials it signed a request with, wherever they appear in the response,
