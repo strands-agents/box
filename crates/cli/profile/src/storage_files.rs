@@ -387,8 +387,6 @@ pub(crate) enum Source<T> {
         reason: String,
         absent: bool,
     },
-    /// `box` refuses the source, with the reason.
-    Refused(String),
 }
 
 #[cfg(test)]
@@ -407,18 +405,18 @@ fn find_source(file: &StorageFile, refusals: &Refusals) -> Result<Source<PathBuf
     if let Some(root) = &root
         && let Err(reason) = refusals.check(root)
     {
-        return Ok(Source::Refused(reason));
+        return Err(reason);
     }
     // A refused step counts wherever it leads, so a source that leads to nothing there is not one
     // that the host lacks.
     if let Err(reason) = refusals.check_way(&file.source, LINK_STRAIGHT) {
-        return Ok(match file.optional {
-            true => Source::LeftOut {
+        return match file.optional {
+            true => Ok(Source::LeftOut {
                 reason,
                 absent: root.is_none(),
-            },
-            false => Source::Refused(reason),
-        });
+            }),
+            false => Err(reason),
+        };
     }
     match root {
         Some(root) => Ok(Source::Found(root)),
@@ -430,12 +428,16 @@ fn find_source(file: &StorageFile, refusals: &Refusals) -> Result<Source<PathBuf
     }
 }
 
+/// Whether the copy leaves out the source of `file`, rather than the host lacking it.
+pub(crate) fn leaves_out_source(file: &StorageFile, refusals: &Refusals) -> bool {
+    matches!(find_source(file, refusals), Ok(Source::LeftOut { .. }))
+}
+
 /// [`find_source`] for a reader that takes a source that is left out as absent.
 fn source_root(file: &StorageFile, refusals: &Refusals) -> Result<Option<PathBuf>, String> {
     match find_source(file, refusals)? {
         Source::Found(root) => Ok(Some(root)),
         Source::Absent | Source::LeftOut { .. } => Ok(None),
-        Source::Refused(reason) => Err(reason),
     }
 }
 
@@ -482,7 +484,6 @@ pub(crate) fn host_tree(file: &StorageFile, refusals: &Refusals) -> Result<Sourc
         Source::Found(root) => root,
         Source::Absent => return Ok(Source::Absent),
         Source::LeftOut { reason, absent } => return Ok(Source::LeftOut { reason, absent }),
-        Source::Refused(reason) => return Ok(Source::Refused(reason)),
     };
     refuse_exclude_on_a_file(file, &root)?;
     let mut plan = Plan::default();
@@ -1593,7 +1594,7 @@ mod tests {
         assert_eq!(state(&required(&whole), &refusals), Err(reason.to_string()));
         assert_eq!(
             host_tree(&required(&whole), &refusals),
-            Ok(Source::Refused(reason.to_string()))
+            Err(reason.to_string())
         );
         assert_eq!(state(&filled, &refusals), Ok(State::Absent));
         std::fs::create_dir_all(filled.target.parent().expect("a parent")).expect("a folder");

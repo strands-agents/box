@@ -1295,18 +1295,24 @@ record, `copies.json` in the storage root, and compares the host file and the co
   stays. A file the host no longer has stays as the box left it, the run prints it once, and the
   record drops it.
 - **An entry that the host still has and the copy leaves out**, such as a link that the source checks
-  refuse or a folder that `box` cannot list, is not gone. What an earlier run copied from it stays.
-  The record keeps it, and each run and `box profile show` name it until the operator deletes it in
-  storage. A row whose own source the checks refuse does the same, and the run gives the reason. A
-  refused step counts wherever it leads, so this also holds while the link points at nothing. Any
-  other link that points at nothing counts as an entry the host no longer has.
+  refuse or a folder that `box` cannot list, is not gone. What an earlier run copied from it stays,
+  and each run and `box profile show` name it until the operator deletes it in storage. The run did
+  not read the host file, so the record keeps the entry, also after a delete in storage. A file that
+  the box deleted then stays deleted when a later run reads the source again, until the host file
+  changes. An optional row whose source passes through a refused place does the same while storage
+  holds its copy, and the run gives the reason. A refused step counts wherever it leads, so this also
+  holds while the link points at nothing. Any other link that points at nothing counts as an entry
+  the host no longer has.
 - **A row with no record**, such as a copy made before the row had `sync`: each file that differs
   from the host stays as the box left it, and the run prints it once. The record takes the host
   file, so a later host edit replaces the copy. A record that is missing, is not a file, has another
-  hard link, or does not parse counts as no record.
+  hard link, or does not parse counts as no record. A run that refuses the source or leaves it out
+  leaves such a row without a record. A host file that a run could not read or left out of a folder,
+  or that was absent while storage held the copy, counts as new to the row later, so it replaces the
+  box's file.
 - **A host file new to a row with a record**, or one the host deleted and then made again, replaces
-  the box's file of that name, as a host edit does. A row for one file keeps an empty record when
-  storage holds no copy and the host has no file to copy, so the same holds for it.
+  the box's file of that name, as a host edit does. A run that leaves out the source of a row while
+  storage holds no copy empties the record of the row, so the same holds after it.
 - **A copy that `box` cannot read**, such as a link, a file with another hard link, or a file of a
   size that matches neither the host file nor the record, counts as changed, and `box` does not read
   it. A copy that `box` cannot write is printed, and the run goes on.
@@ -1685,7 +1691,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A path escapes its root | The rules under [Values](#values). |
 | A storage path escapes storage | Each storage directory name is one plain path component, and a copy's `target` starts with a declared storage directory, then plain names. |
 | A copy carries a credential into the box | Each pack names only the files its agent needs, and `box` copies only what a row names and does not judge what a file holds ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). The one exception is a `reads` or `deny` path of a declared secret source. A copy row or a tool's link row whose source meets one, as written or real, stops the load. A link that a copy follows to one is left out ([What stays on the host](plugins.md#what-stays-on-the-host)). |
-| A copy reads what a box planted | A source, and each link that a copy follows, cannot reach the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, and no step on the way to its target can lie in one. `box`'s own packs in `~/.strands/box` are the exception, because a run cannot write them. |
+| A copy reads what a box planted | A source, and each link that a copy follows, cannot reach the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, and no step on the way to its target can lie in one. `box`'s own packs in `~/.strands/box` are the exception, because a run cannot write them. The places are those of the current run: a link through the workspace of another run is followed. |
 | A box redirects a later copy | A copy is built in the run directory, out of every box's reach. `box` opens each folder on the way to the target without following a link, and moves the copy into the folder it holds open, so a folder that a box swaps for a link receives nothing. The move replaces nothing: a target that exists, a link included, is left alone, except that a row with `set` rewrites its values and stops the run at a link or a hard link, and a row with `fill` adds what it lacks and leaves a link or a hard link alone ([copies](#copies)). |
 | A source file changes after the check | A first copy takes a file only when the file it opens has the device, inode, size, and times it planned, and reaches storage only when every file still has them once the copy is made ([copies](#copies)). A `sync` update reads a file only when it has the device and inode it planned. |
 | The box rewrites what a later run trusts | The policy forbids writes, deletes, and moves in `~/.strands/box` except the run's own storage, and `box run` refuses a write grant there ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). |

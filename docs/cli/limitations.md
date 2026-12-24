@@ -254,8 +254,10 @@ in `~/.strands/box`, in a folder the agent can write, or in a folder that a
 [plugin](plugins.md) keeps on your machine. A link that passes through your project or a folder the
 agent can write doesn't come in either, even when it ends outside, because the agent can change
 where it leads. `box` leaves all of these out and prints a line for each one when the run starts. To
-bring such a skill in, link straight to its folder. Keep the skills you link outside every project
-folder. Don't link a folder with secrets into your skills: `box` copies what the link points to.
+bring such a skill in, link straight to its folder. Of your projects, `box` checks only the one you
+run in, and it follows a link that passes through another one. So keep the skills you link outside
+every project folder. Don't link a folder with secrets into your skills: `box` copies what the link
+points to.
 
 To turn a copy off, set the agent pack's option under `[options]`, such as
 `claude.import-skills = false`. `box profile show` lists the options a profile takes. An agent pack
@@ -273,7 +275,7 @@ own configuration instead. `box` also doesn't read a file of yours that it reach
 your project or in a folder the agent can write, because the agent can change where that link leads.
 It prints a `did not read` line for it when the run starts. Servers that an earlier run saved stay
 in the agent's settings, but they get no access from `box` by themselves. Link straight to the file
-instead.
+instead. As with skills, `box` checks only the project you run in, not your other projects.
 
 This affects only a profile with import on. Import is off until you set the agent pack's option
 under `[options]`, such as `claude.import-mcp = true`. To stop, set it to `false`: the servers
