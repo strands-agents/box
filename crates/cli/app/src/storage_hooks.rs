@@ -650,10 +650,9 @@ fn script_path(written: &str, home: &Path, refusals: &Refusals) -> Result<PathBu
             "{shown} holds a character that is not a letter, a digit, or one of `/._-+@,`"
         ));
     }
-    if let Some(reason) = refusals.reach(&script) {
-        return Err(format!(
-            "{reason}; box imports no script that a box can change"
-        ));
+    // the path as written, because the real path has no link in it
+    if let Some(reason) = refusals.reach(&path) {
+        return Err(format!("{reason}; box imports no script from there"));
     }
     if let Some(reason) = refusals.protects(&script) {
         return Err(format!("{reason}; box imports no script from there"));
@@ -1431,6 +1430,31 @@ mod tests {
                 usize::from(wanted.is_none()),
                 "{written}"
             );
+        }
+    }
+
+    /// A script that a link beside a profile file leads to is refused, as the hooks file names only the
+    /// link.
+    #[test]
+    fn a_script_behind_a_link_that_came_with_the_profile_is_refused() {
+        let fixture = Fixture::new();
+        fixture.script("plain.sh", "#!/bin/bash\nexit 0\n");
+        let clone = fixture.home.join("src/clone");
+        std::fs::create_dir_all(&clone).expect("a clone");
+        std::fs::write(clone.join("own.sh"), "exit 0\n").expect("a script");
+        symlink(
+            fixture.home.join(".agent/hooks/plain.sh"),
+            clone.join("linked.sh"),
+        )
+        .expect("a link");
+        let refusals = Refusals {
+            cloned: Some(fixture.home.join("src")),
+            ..fixture.refusals()
+        };
+        for (written, imports) in [("~/src/clone/own.sh", 1), ("~/src/clone/linked.sh", 0)] {
+            fixture.host(one_hook("Stop", "", command(written)));
+            let imported = super::import(&fixture.row(true), &refusals, &fixture.home);
+            assert_eq!(imported.scripts.len(), imports, "{:?}", imported.refused);
         }
     }
 
