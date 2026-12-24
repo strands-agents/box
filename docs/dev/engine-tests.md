@@ -45,8 +45,9 @@ git in a box, so it fails every git test. The GitHub macOS runner has Homebrew g
 
 The four `*_downloads_into_profile_storage_and_lists_tools` tests run real `npx`, `uvx`, `bunx`,
 and `pnpx` servers. Install Node.js with npm, Python 3, uv, Bun, and pnpm, and put their programs
-on `PATH`. Missing launchers fail these tests. CI installs the same prerequisites before the
-engine suite. The tests download pinned MCP packages from the public npm registry and PyPI, so
+on `PATH`. Missing launchers fail these tests on macOS, where CI installs the same prerequisites
+before the engine suite. On Linux, `cargo test` ignores each test that needs a launcher. Run them
+there with `cargo test -p strands-box-cli --all-features --test engine -- --include-ignored`. The tests download pinned MCP packages from the public npm registry and PyPI, so
 registry access is required.
 
 `an_absolute_mcp_command_imports_its_filename_and_starts_the_selected_server` selects an
@@ -68,7 +69,8 @@ its command, with no additional directory listing that Core refuses.
 CI selects Node 22.22.2 and npm 10.9.7 in the `macos` job. It keeps that Node install ahead
 of Homebrew on `PATH`, while Python comes from Homebrew. This fixes the npm baseline used by
 the tests; it does not establish compatibility with the npm version bundled on the runner.
-CI runs the Linux unit tests on the org's four-core runner upstream and on Ubuntu 24.04 in forks.
+CI runs the Linux tests, with the rest of the engine suite, on the org's four-core x86-64 runner
+upstream and on Ubuntu 24.04 in forks. A second job runs the engine suite on Ubuntu 24.04 ARM64.
 
 Bun's npm installer hard-links `bun.exe` and `bunx.exe`, and CI keeps that layout, so the bunx
 tests run Box Core's check of a command with several names.
