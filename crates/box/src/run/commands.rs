@@ -521,7 +521,7 @@ impl OnDemand {
             let program = elements.next().map(PathBuf::from);
             // the program starts in `/`, with a fixed `PATH`, and can read `~/` itself
             let full = |path: &str| match path.strip_prefix("~/") {
-                Some(below) => home.join(below),
+                Some(below) => home.join(below.trim_start_matches('/')),
                 None => Path::new("/").join(path),
             };
             let paths = elements.flat_map(|element| paths_in(element));
@@ -574,7 +574,7 @@ fn paths_in(element: &str) -> Vec<String> {
     // a shell reads `"$HOME"/tools` as one word
     let bare = text.replace(['"', '\''], "");
     let words = bare.split(|next: char| next.is_whitespace() || "`=:;,|&<>()$".contains(next));
-    let words = words.map(|word| word.trim_matches(['[', ']', '{', '}']));
+    let words = words.map(|word| word.trim_matches(['[', ']', '{', '}', '@']));
     // each quoted part, such as `"/a/R&D tools"`, or the whole element when it has no quote
     let quoted = ['"', '\''].into_iter().flat_map(|quote| text.split(quote));
     let after_equals = text.split_once('=').map(|(_, value)| value);
@@ -1050,7 +1050,7 @@ mod tests {
         for file in [&script, &missing] {
             source.command.push(file.display().to_string());
         }
-        source.command.push("--key=~/absent/key".into());
+        source.command.push("--key=~//absent/key".into());
         source.command.push("--cache=/tmp".into());
         let home = operator_home_directory().expect("a home");
         let home = home.canonicalize().expect("a real path");
@@ -1073,6 +1073,7 @@ mod tests {
             ("/a/x=y/run", "/a/x=y/run", true),
             ("RUN=/a/My Tools/run", "/a/My Tools/run", true),
             ("-I/a/My Tools", "/a/My Tools", true),
+            ("@/a/options", "/a/options", true),
             ("kv/app/key", "/app/key", false),
         ] {
             let paths = paths_in(element);
