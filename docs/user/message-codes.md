@@ -170,6 +170,7 @@ is what you intended.
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0217` | note | Policy rules name these directories as a location, which grants no access. | Check each directory. A rule on the location matches only paths reported under these roots. See [locations](config.md#locations). |
 | `B0218` | note | A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output. | No action when the endpoint may hold them. Otherwise leave payloads out of an `otlp` target's `accepts`, leave `trace` out of `include` on a target that takes only spans, or remove the target. `accepts` also leaves out Box's own records of that payload. See [`include`](telemetry.md#include). |
 
 <a id="b03"></a>
