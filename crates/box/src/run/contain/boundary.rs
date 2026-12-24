@@ -175,6 +175,8 @@ impl ApprovedReach {
 
 /// Each write grant that `table` states, as another table's dependencies are judged against it.
 fn writes_of<'a>(table: &'a str, reach: &'a DirectReach) -> impl Iterator<Item = OtherWrite> + 'a {
+    // `deny_write` and `deny` keep a directory from the table, whatever `write` tree holds it
+    let kept = filesystem::kept_trees(&reach.refusals, &reach.write_protections);
     reach
         .grants
         .iter()
@@ -183,10 +185,16 @@ fn writes_of<'a>(table: &'a str, reach: &'a DirectReach) -> impl Iterator<Item =
             table: table.to_string(),
             path: grant.resolved.clone(),
             scope: grant.scope,
+            kept: kept
+                .iter()
+                .filter(|tree| grant.scope == Scope::Root && tree.starts_with(&grant.resolved))
+                .map(|tree| tree.to_path_buf())
+                .collect(),
         })
 }
 
-/// What every process table of `stored` but `table` may write, each entry judged alone.
+/// What every process table of `stored` but `table` may write. A table that does not judge whole
+/// has each write entry judged alone and keeps nothing, so its fault cannot refuse this table.
 fn other_writes(
     table: &str,
     stored: &Record,
@@ -195,6 +203,10 @@ fn other_writes(
     let tables = stored.process_tables();
     let mut writes = Vec::new();
     for other in tables.tables.iter().filter(|other| other.name != table) {
+        if let Ok(reach) = judge_lists(&other.spec, &other.name, &tables, protected_sources) {
+            writes.extend(writes_of(&other.name, &reach));
+            continue;
+        }
         let grants = with_context(&other.name, &tables, protected_sources, |context| {
             filesystem::write_grants(&other.spec.filesystem, context)
         })?;
@@ -202,6 +214,7 @@ fn other_writes(
             table: other.name.clone(),
             path: grant.resolved,
             scope: grant.scope,
+            kept: Vec::new(),
         }));
     }
     Ok(writes)
@@ -615,8 +628,12 @@ impl Boundary {
         // Every table is one workload: a dependency chain another table can write gains no read
         // on its own word. A stated write grants this process nothing.
         for write in &reach.other_writes {
-            containment =
-                containment.state_workload_write(&write.path, write.scope, &write.table)?;
+            containment = containment.state_workload_write(
+                &write.path,
+                write.scope,
+                &write.table,
+                &write.kept,
+            )?;
         }
         let installation = match &reach.installation {
             Some(installation) => std::sync::Arc::clone(installation),
@@ -5964,6 +5981,9 @@ write = ["/Users/example/box-demo/aws-tmp"]
         let mut agent = fixture.spec();
         agent.filesystem.read.push(fixture.path("tools"));
         agent.filesystem.write.push(fixture.path("tools"));
+        // The agent keeps one directory of its `tools` tree from itself.
+        std::fs::create_dir_all(fixture.path("tools/kept")).expect("the kept folder");
+        agent.filesystem.deny_write.push(fixture.path("tools/kept"));
         std::fs::create_dir_all(fixture.path("served")).expect("the server's folder");
         let mut server = fixture.spec();
         server.filesystem.read.push(fixture.path("served"));
@@ -5984,10 +6004,24 @@ write = ["/Users/example/box-demo/aws-tmp"]
                 .to_string()
         };
         let mut expected = std::collections::BTreeSet::new();
-        for (holder, tree) in [("[agent]", "tools"), ("[mcp.alpha]", "served")] {
-            expected.insert((holder.to_string(), at(tree), "root".to_string()));
-            expected.insert((holder.to_string(), at("scratch"), "root".to_string()));
-            expected.insert((holder.to_string(), at("notes/api.md"), "file".to_string()));
+        let none = String::new();
+        for (holder, tree, kept) in [
+            ("[agent]", "tools", at("tools/kept")),
+            ("[mcp.alpha]", "served", none.clone()),
+        ] {
+            expected.insert((holder.to_string(), at(tree), "root".to_string(), kept));
+            expected.insert((
+                holder.to_string(),
+                at("scratch"),
+                "root".to_string(),
+                none.clone(),
+            ));
+            expected.insert((
+                holder.to_string(),
+                at("notes/api.md"),
+                "file".to_string(),
+                none.clone(),
+            ));
         }
         let stated = |boundary: Boundary| {
             let config: serde_json::Value =
@@ -6006,6 +6040,15 @@ write = ["/Users/example/box-demo/aws-tmp"]
                                 text(write, "holder"),
                                 text(write, "path"),
                                 text(write, "scope"),
+                                write["kept"]
+                                    .as_array()
+                                    .map(|kept| {
+                                        kept.iter()
+                                            .map(|tree| tree.as_str().expect("a path"))
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .unwrap_or_default(),
                             )
                         })
                         .collect::<std::collections::BTreeSet<_>>()
@@ -6051,10 +6094,25 @@ write = ["/Users/example/box-demo/aws-tmp"]
         let mut expected = std::collections::BTreeSet::new();
         for (holder, tree) in [("[tool.t]", None), ("[mcp.alpha]", Some("served"))] {
             if let Some(tree) = tree {
-                expected.insert((holder.to_string(), at(tree), "root".to_string()));
+                expected.insert((
+                    holder.to_string(),
+                    at(tree),
+                    "root".to_string(),
+                    none.clone(),
+                ));
             }
-            expected.insert((holder.to_string(), at("scratch"), "root".to_string()));
-            expected.insert((holder.to_string(), at("notes/api.md"), "file".to_string()));
+            expected.insert((
+                holder.to_string(),
+                at("scratch"),
+                "root".to_string(),
+                none.clone(),
+            ));
+            expected.insert((
+                holder.to_string(),
+                at("notes/api.md"),
+                "file".to_string(),
+                none.clone(),
+            ));
         }
         for judged in [approved.table("[agent]"), None] {
             assert_eq!(

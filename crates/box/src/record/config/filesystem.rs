@@ -222,6 +222,8 @@ pub(crate) struct OtherWrite {
     /// The path the kernel checks.
     pub(crate) path: PathBuf,
     pub(crate) scope: Scope,
+    /// The directories inside `path` that the table cannot change.
+    pub(crate) kept: Vec<PathBuf>,
 }
 
 /// The places that decide which program a bare name finds on a `PATH`.

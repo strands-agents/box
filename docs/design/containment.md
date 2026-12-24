@@ -556,9 +556,11 @@ when none does, as when a link or a second name leads there. A multiply linked f
 table's write directory only on the same filesystem, since a hard link cannot cross one. A tool's or a server's grants therefore give the agent's
 sandbox no access, and can only add this restriction to it.
 
-Two limits remain. Another table's `deny` and `deny_write` entries are not subtracted, so a
-library no process can change can still need a Read entry. The Strands Shell and Monty write where
-policy permits, which no table's list states. The Linux execution check below also judges a
+A directory that another table keeps from itself with `deny_write`, or with `deny` on a real
+directory, is stated beside that table's write grant and is not counted as written, so a program
+the operator placed there keeps its automatic reads. Two limits remain. A `deny` or `deny_write`
+entry on a single file is not subtracted, so a library no process can change can still need a
+Read entry. The Strands Shell and Monty write where policy permits, which no table's list states. The Linux execution check below also judges a
 process's own write grants only.
 
 Linux also checks execution authority for each writable dependency, including the program's native

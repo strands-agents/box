@@ -192,11 +192,7 @@ fn another_process_writes(
         }
     }
     any_link_path(config, image, &path, backend, |node| {
-        writes.iter().any(|write| match write.scope {
-            Scope::Root => node.starts_with(&write.path),
-            Scope::File => node == write.path,
-            Scope::Dir => false,
-        })
+        writes.iter().any(|write| write.reaches(node))
     })
 }
 

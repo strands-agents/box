@@ -955,21 +955,39 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
 
     assert!(plans(&own()), "a chain no process writes keeps its reads");
     let elsewhere = own()
-        .state_workload_write(home.join("notes"), Scope::Root, "[agent]")
+        .state_workload_write(home.join("notes"), Scope::Root, "[agent]", &[])
         .unwrap();
     assert!(plans(&elsewhere), "a write elsewhere changes nothing");
 
     let written = own()
-        .state_workload_write(home.join("project"), Scope::Root, "[agent]")
+        .state_workload_write(home.join("project"), Scope::Root, "[agent]", &[])
         .unwrap();
     let error = refusal(&written);
     assert!(
         error.contains("[agent]") && error.contains(home.join("project").to_str().unwrap()),
         "the refusal names the other process's grant: {error}"
     );
+    // A directory the other process cannot change is not written, and one elsewhere changes nothing.
+    let stating = |kept: &str| {
+        own().state_workload_write(
+            home.join("project"),
+            Scope::Root,
+            "[agent]",
+            &[PathBuf::from(kept)],
+        )
+    };
+    let bin = home.join("project/bin");
+    assert!(
+        plans(&stating(bin.to_str().unwrap()).unwrap()),
+        "a kept directory holds the program"
+    );
+    refusal(&stating(home.join("project/other").to_str().unwrap()).unwrap());
+    assert!(stating("project/bin").is_err(), "a relative kept directory");
+    let reloaded = stating(bin.to_str().unwrap()).unwrap().to_json().unwrap();
+    assert!(plans(&ContainmentConfig::from_json(&reloaded).unwrap()));
     let both = written
         .clone()
-        .state_workload_write(home.join("notes"), Scope::Root, "[tool.other]")
+        .state_workload_write(home.join("notes"), Scope::Root, "[tool.other]", &[])
         .unwrap();
     let error = refusal(&both);
     assert!(
@@ -996,22 +1014,22 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
     assert!(error.contains("notes"), "{error}");
     assert!(
         own()
-            .state_workload_write("project", Scope::Root, "[agent]")
+            .state_workload_write("project", Scope::Root, "[agent]", &[])
             .is_err()
     );
     assert!(
         own()
-            .state_workload_write(&project, Scope::Dir, "[agent]")
+            .state_workload_write(&project, Scope::Dir, "[agent]", &[])
             .is_err()
     );
     refusal(
         &own()
-            .state_workload_write(&program, Scope::File, "[agent]")
+            .state_workload_write(&program, Scope::File, "[agent]", &[])
             .unwrap(),
     );
     refusal(
         &own()
-            .state_workload_write(home.join("vendor"), Scope::Root, "[tool.other]")
+            .state_workload_write(home.join("vendor"), Scope::Root, "[tool.other]", &[])
             .unwrap(),
     );
 
@@ -1034,7 +1052,7 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
     assert!(plans(&own()), "a link no process writes keeps its reads");
     refusal(
         &own()
-            .state_workload_write(home.join("links"), Scope::Root, "[agent]")
+            .state_workload_write(home.join("links"), Scope::Root, "[agent]", &[])
             .unwrap(),
     );
 
@@ -1052,13 +1070,13 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
     // A tree on another filesystem, or one that is gone, cannot hold a second name.
     for tree in [Path::new("/proc"), &home.join("absent")] {
         let apart = own()
-            .state_workload_write(tree, Scope::Root, "[agent]")
+            .state_workload_write(tree, Scope::Root, "[agent]", &[])
             .unwrap();
         assert!(plans(&apart), "{tree:?} holds no second name");
     }
     refusal(
         &own()
-            .state_workload_write(&alias, Scope::File, "[agent]")
+            .state_workload_write(&alias, Scope::File, "[agent]", &[])
             .unwrap(),
     );
 }

@@ -759,7 +759,8 @@ link on the way to one. Otherwise the process fails with `dependencies lack read
 agent at startup, and a tool or a local server when it starts. A library that has a second hard
 link counts as reached by any table's `write` directory on the same filesystem. The message names each library and
 lists the other tables' write grants. Add the named files to `read_file` in the affected table, or
-keep its libraries outside every table's write entries.
+keep its libraries outside every table's write entries or inside a directory that table lists in
+`deny_write`.
 
 Alternatively, put the native interpreter in `command[0]` and grant read access to the script:
 

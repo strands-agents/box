@@ -1030,12 +1030,12 @@ pub(crate) mod tests {
         let own = ContainmentConfig::new;
         assert!(reads(&own()), "a chain no process writes keeps its reads");
         let elsewhere = own()
-            .state_workload_write(root.join("notes"), Scope::Root, "[agent]")
+            .state_workload_write(root.join("notes"), Scope::Root, "[agent]", &[])
             .unwrap();
         assert!(reads(&elsewhere), "a write elsewhere changes nothing");
 
         let written = own()
-            .state_workload_write(root.join("project"), Scope::Root, "[agent]")
+            .state_workload_write(root.join("project"), Scope::Root, "[agent]", &[])
             .unwrap();
         let error = refusal(&written);
         assert!(
@@ -1044,7 +1044,7 @@ pub(crate) mod tests {
         );
         refusal(
             &own()
-                .state_workload_write(root.join("vendor"), Scope::Root, "[tool.other]")
+                .state_workload_write(root.join("vendor"), Scope::Root, "[tool.other]", &[])
                 .unwrap(),
         );
         let rendered = crate::backend::macos::seatbelt::render_profile(
