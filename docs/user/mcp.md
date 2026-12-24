@@ -90,10 +90,10 @@ when policy permits `shell:spawn` for it. When an experimental tool grammar bind
 program, the grammar's action decides the start in place of `shell:spawn`, as for a
 [spawn in the Shell](shell.md#shellspawn). By default, the box runs the `command` and arguments from `box.toml`.
 
-Servers start on demand, so an unused server program can be missing when Box starts. When a
-command matches a declared server and its executable's filename matches an installed tool grammar's
-program name, starting that server requires the file identity and called name that Box bound at
-startup. A later executable cannot receive general `shell:spawn` permission instead. If Box reports
+Servers start on demand, so an unused server program can be missing when Box starts, unless a write
+grant covers the place where it would appear and no tool grammar has its name. When a command matches
+a declared server and its executable's filename matches an installed tool grammar's program name,
+starting that server requires the file identity and called name that Box bound at startup. A later executable cannot receive general `shell:spawn` permission instead. If Box reports
 `its tool grammar requires an approved program file`, it refuses that server's start and keeps running.
 
 If the program was missing or unreadable when Box started, make it readable and executable by
@@ -132,6 +132,17 @@ Arguments retain the token rules described below.
 An invalid absolute target fails without falling back to `PATH`.
 The filename comes from the path as written. A symbolic link named `uvx` keeps that name even
 when its target is named `uv`.
+
+Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
+in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
+otherwise, because a process that can write the program, such as one in a project's `.venv` or
+`node_modules`, chooses what the server runs. See
+[configured command integrity](config.md#configured-command-integrity).
+
+Box checks only the first element of `command`. It doesn't check a script that a later element names,
+the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's `workspace`,
+which is the agent's workspace unless you set it. If the agent can write there, name the directory in
+`deny_write`, or give the server a `workspace` outside every write grant.
 
 Selecting a path adds no filesystem grants beyond the command's implicit executable grant and the
 runtime minimum. Declare the server's other files and directories in
@@ -444,7 +455,39 @@ schema from a `box.toml` without that server. For a token, you can instead give 
 AWS has no such stand-in.
 
 `policy generate-schema` also runs the load checks of `box run` on each remote MCP server. A server
-whose `secret`, destinations, or name the loader rejects stops the whole run.
+whose `secret`, destinations, or name the loader rejects stops the whole run. These include the
+checks on a credential for `host.box.internal`: a destination with no port, or with a port that an
+`[[agent.ingress]]` entry uses as its `listen` port or its `workload_port`, stops the run before
+any server is contacted.
+
+`policy generate-schema` reaches a remote server at `/mcp` on its first destination. A server with
+no credential (no `secret` and no `credential` table) uses HTTPS with no port or port 443, and plain
+HTTP with port 80 or any other port, and follows redirects. Discovery maps `host.box.internal` to
+`127.0.0.1` only for a server with a credential. With no credential, it looks that name up as it
+does any other host, through a proxy from the environment when one is set, so the server is
+usually not reached; write it `127.0.0.1:<port>`.
+
+A server with a `secret` or a `credential` table gets its credential as `box run` sends it: over
+HTTPS on every port of a host that is not this machine, or over plain HTTP to `host.box.internal`,
+which discovery reaches at `127.0.0.1` and never through a proxy. Such a server at
+`127.0.0.1:<port>` or `localhost:<port>`, on any port other than 443, stops the run when the file
+loads, before a stdio server starts or a server is contacted, and the error names the server and
+says to write it `host.box.internal:<port>`. When such a server on a port other than 443 cannot be
+reached over HTTPS, the error says so.
+
+A request with a credential follows a redirect only when its status is 307 or 308 and it keeps the
+scheme, host, and port of the server's URL, such as a redirect from `/mcp` to `/mcp/`, and it
+follows at most ten of them for one request. The host is compared as the redirect writes it, so
+`mcp.example.com.` with a trailing dot is another host than `mcp.example.com`. Any other redirect
+stops the run: one to another scheme, host, or port, and one with any other status, such as 301,
+302, or 303, which would repeat the request as a `GET`. The error names the status and the host
+the redirect points at.
+
+When a server answers with an HTTP status that is not a success, the discovery error prints at most
+256 characters of the server's reply, and marks a longer reply with `...`. Where the reply repeats
+a credential header's value as discovery sent it, or the part of that value after its last space
+(the token of `Bearer <token>`), the error prints `[REDACTED]` in its place. A credential that the
+reply repeats in another form, such as Base64, is printed as the server sent it.
 
 When a server's `secret.ref` names a scheme that a
 [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares, `policy generate-schema`
@@ -474,6 +517,7 @@ stops the whole run, and the error names the server.
 | `modern MCP requests cannot use a legacy handshake connection` | The client mixed the modern request protocol with a legacy handshake. Start a new connection using one protocol era. |
 | `an MCP frame with a carriage return or a line feed before its line end is refused` | A client sent a stdio server a frame that holds a carriage return before its line end. The client gets the JSON-RPC error `-32600`, and the frame does not reach the server. Send each message as one line that ends in a line feed, or in a carriage return and a line feed. |
 | `MCP input answers do not match a pending server request` | A retry changed its original parameters or request state, used a consumed or evicted continuation, or arrived on another connection. Restart the operation. |
+| `an MCP request id that is a number must be an integer of at most 2^53 - 1 in magnitude` | The client sent a message, or a stdio server sent a reply, whose ID is a number written with a fraction or an exponent, such as `3.0`, or is `-0`, or is an integer beyond 2^53 - 1. The `requestId` of a modern cancellation follows the same rule. Box closes the connection and stops the server. Use string IDs or smaller integers. |
 | `too many retained cancelled MCP requests; reconnect` | Box already retains 1,024 cancelled request IDs without replies. Cancelling another active request closes the connection and stops the server. Start a new connection. |
 | `too much retained cancelled MCP request data; reconnect` | A cancellation exceeds the 16 MiB limit for retained request IDs and method names. Box closes the connection and stops the server. Start a new connection. |
 | `failed to record MCP response: ...` | Box could not save the call's outcome. The connection stops. |

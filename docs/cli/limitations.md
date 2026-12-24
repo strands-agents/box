@@ -64,8 +64,9 @@ native filesystem policy will change.
 `box` refuses a filesystem `write` grant over the places a later run trusts, such as
 `~/.local/bin` and its own install folders, and its own rules keep the box's shell out of them.
 But it doesn't check the rules in your policy. A rule that permits writes across your home lets
-the shell change the rest of it, such as another folder on your `PATH` or an agent's settings,
-with no warning. Keep write rules to the folders the agent needs, or add a `forbid` beside a broad
+the shell change the rest of it, such as an agent's settings, with no warning. That includes another
+folder on your `PATH`, unless the box signs with `aws://` or starts an MCP server. Keep write rules
+to the folders the agent needs, or add a `forbid` beside a broad
 one ([Keep write rules narrow](policies.md#keep-write-rules-narrow)).
 
 ## The agent can plant code that runs outside the box later
@@ -78,35 +79,93 @@ after a run:
 
 | File | What runs it |
 | --- | --- |
-| `.git/hooks/*`, and `.git/config` (`core.hooksPath`, `core.fsmonitor`, aliases) | `git`. Even `git status` runs `core.fsmonitor`, and `git status` doesn't list either file. |
+| `.git/hooks/*`, and `.git/config` (such as `core.hooksPath`, `core.fsmonitor`, aliases) | `git`. Even `git status` runs `core.fsmonitor`, and `git status` doesn't list either file. A shell prompt or an editor can run `git` for you, even during the run. |
 | The agent's project settings, such as Claude Code's `.claude/settings.json` and `.mcp.json` | Your agent, the next time you run it in the project outside the box. For Claude Code, they also set the next box run's permissions. |
-| `package.json` scripts, `.npmrc` | `npm install`, `npm test`, and the like. |
-| `Makefile`, `build.rs`, `.cargo/config.toml`, other build files | `make`, `cargo build`, and other build tools. |
+| `package.json` scripts, `.npmrc`, pnpm's `.pnpmfile.cjs` (or `.mjs`) and `pnpm-workspace.yaml`, Yarn's `.yarnrc.yml` or `.yarnrc` (such as `yarnPath`, `plugins`) and `.yarn/`, Bun's `bunfig.toml` (such as `preload`), and lock files | `npm install`, `npm test`, and the like. Even `yarn --version` runs a `yarnPath` file. |
+| `Makefile`, `build.rs`, `.cargo/config.toml`, `rust-toolchain.toml`, `.python-version`, other build files | `make`, `cargo build`, `uv sync`, and other build tools. |
+| `node_modules`, `.venv`, cargo's `target`, `.cache`, and other folders that a tool fills | `npm`, `pnpm`, `yarn`, and `bun` run programs from `node_modules`, and `uv` starts the Python in `.venv`. `cargo` can run what was built in `target`. The next box run reuses `.cache`. |
 | `.envrc` | `direnv`, as soon as you `cd` into the project. |
 | `.vscode/` (`tasks.json`, `settings.json`, `launch.json`) | VS Code. |
 | A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | `strands-box policy generate-schema`, if you run it to write MCP tool rules, because it starts each server outside the box, in the folder you run it from. |
 | A program, its `#!` interpreter, or a file that a [secret source](plugins.md) of one of your profiles names | Box Core, outside the box, when a box with that profile starts in another folder. `box` refuses such a program only in the project of the run, so keep it outside every project. |
 
-After a run, and before you run anything in the project:
+The table isn't complete, and the check below can miss a change, such as one hidden in `.git`. If
+you don't trust the work, run the agent in [a clone](#run-the-agent-in-a-clone), or give it
+read-only access when it only needs to read. Use the clone too in these cases:
 
-1. Before you run any `git` command, read `.git/config` and list the hooks:
+- `.git` is a file, as in a linked worktree, or it holds a `config.worktree` file.
+- The project holds a submodule or another repository.
+- A shell prompt, an editor, or a dev server uses the project before you can check it.
+
+You can also keep a folder such as `.git/hooks`, but not a file such as `.git/config`, read-only in
+the box ([Keep a file from every process](file-rules.md#keep-a-file-from-every-process)).
+
+Before each run in the project itself, check the last run, commit your work, save a copy of
+`.git/config`, and note the commit:
+
+```sh
+cp .git/config ~/my-app.gitconfig
+git rev-parse HEAD
+```
+
+After the run, before you run anything in the project, `git` included:
+
+1. Delete `.cache`, then check `.git` and look for a second repository:
 
    ```sh
-   cat .git/config
+   rm -rf .cache
+   diff ~/my-app.gitconfig .git/config
    ls .git/hooks | grep -v '\.sample$'
+   ls .git/commondir .git/config.worktree
+   find . -mindepth 2 -name .git
    ```
 
-   Look for a hook you didn't add, and for `core.hooksPath`, `core.fsmonitor`, an `alias`, or a
-   `filter` or `diff` driver that you didn't set.
+   `.cache` goes first because uv keeps a file named `.git` in it. `diff` and `find` should print
+   nothing, the first `ls` only your own hooks, and the second `ls` no file. Read each hook,
+   including in a `core.hooksPath` folder you set. If `diff` shows a change you didn't make, delete
+   `.git/config` and copy the saved file back. Delete a hook, file, or repository you didn't add.
+   With no copy, clone your remote again into another folder, from an address you know, compare the
+   two configs, and look up each line that differs.
 
-2. Run `git status --ignored` and `git diff`, and read each change. `--ignored` matters: a file
-   your `.gitignore` hides, such as `.envrc` or `.claude/settings.local.json`, shows up only with
-   it.
-3. Open each file from the table that changed or is new, even when its diff looks harmless.
+2. Run `git status --ignored` and `git diff <commit>`, with the commit you noted, or the last one
+   you pushed, and read each change. Plain `git diff` misses what the agent committed. `--ignored`
+   shows a file that your `.gitignore` hides, such as `.envrc` or `.claude/settings.local.json`,
+   but a new or ignored folder is one line, whatever is in it.
+3. Read each file from the table that is changed or new, even when its diff looks harmless, and
+   each ignored file you keep.
+4. Delete each ignored folder or file from step 2 that a tool can build again, such as:
 
-If you don't trust the work, clone the project into a new folder and run `box run claude` there
-instead. When you've read the changes (step 1 first), bring back the ones you want as a patch:
-run `git diff > ~/agent.patch` in the clone, and `git apply ~/agent.patch` in your project.
+   ```sh
+   rm -rf node_modules .venv target
+   ```
+
+   Do this last: the rebuild runs what the files from step 3 say.
+
+### Run the agent in a clone
+
+A clone holds only committed work, so first commit what the agent needs, `.gitignore` included.
+Make a new clone for each run, and keep your shell prompt and editor out of it:
+
+```sh
+git clone --no-local ~/src/my-app ~/src/my-app-box
+cp ~/src/my-app-box/.git/config ~/my-app-box.gitconfig
+git -C ~/src/my-app-box rev-parse HEAD
+(cd ~/src/my-app-box && box run claude)
+```
+
+`--no-local` keeps the clone's `.git` apart from your project's, and `rev-parse` prints the commit
+to note. After the run, do step 1 on the clone with full paths and `~/my-app-box.gitconfig`, then
+write a patch with that commit:
+
+```sh
+git -C ~/src/my-app-box add -A
+git -C ~/src/my-app-box diff-index --cached --binary <commit> > ~/agent.patch
+git apply --stat ~/agent.patch
+```
+
+`--stat` lists each file in the patch and marks a binary one, which you can't check by reading.
+Read the whole patch, as in step 3, then run `git apply ~/agent.patch` in your project. To leave out
+a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
 ## File times on macOS
 
@@ -189,8 +248,9 @@ server that a tool starts never takes a caller:
 
 The box records no denial for the refused port, so the run shows only the program's own error.
 Box Core tracks the port limit as [strands-agents/box#285](https://github.com/strands-agents/box/issues/285).
-Until it's fixed, run the server outside the box, or check the work another way, such as with the
-project's tests.
+Until it's fixed, do the
+[check after a run](#the-agent-can-plant-code-that-runs-outside-the-box-later) and then run the
+server outside the box, or check the work another way, such as with the project's tests.
 
 The agent's own server is the one exception. A profile can give the agent ports to serve on, with
 `ingress` in [the `[agent]` table](profiles-reference.md#the-agent-table), and an agent pack can give
@@ -216,8 +276,9 @@ pack keeps its cache in the project's `.cache/<tool>` folder ([Tools](profiles-r
 unless its README says it keeps the cache in its own storage, and a pack that writes another folder
 names it in its README, such as cargo's `target` and node's `.npm`. Add `/.cache` and those folders
 to the project's `.gitignore`. That
-hides them from plain `git status`, which is why step 2 of the
-[check after a run](#the-agent-can-plant-code-that-runs-outside-the-box-later) uses `--ignored`.
+hides them from plain `git status`, and `--ignored` shows only their names, so the
+[check after a run](#the-agent-can-plant-code-that-runs-outside-the-box-later) has you delete
+them.
 
 ## Some tools need the box to check the whole project
 
@@ -419,6 +480,31 @@ What is different from a Mac:
   See
   [Operating system and container permissions](../user/linux-requirements.md#operating-system-and-container-permissions)
   in Box's guide, which lists each error.
+
+## Grants added to a profile are the operator's to check
+
+A pack grants what its agent or tool needs and no more, and a tool pack can also refuse the agent
+the files its tool keeps private, such as a saved login
+([Keep a tool's own files from the agent](packs.md#keep-a-tools-own-files-from-the-agent)). That
+covers the tools whose packs you use, and the files those packs name.
+
+A grant you add in your profile is yours. `box` checks it against the places Box Core always
+refuses, such as `~/.ssh` and `~/.aws`, and against the `deny` entries of your packs. It has no
+list of every program's private files, so a `read` on a folder that another program keeps a token
+in goes through. Before you add a folder, look at what's in it, and grant the subfolder you need
+instead of its parent. `box profile show --full <profile>` prints every grant of a run.
+
+A pack's `deny` entries don't decide the box's shell or Python. Those follow your policy
+([Where file rules apply](file-rules.md)), so a rule that permits reading a folder also permits
+reading a file a pack refuses the agent there. To close a path to the shell and Python as well,
+list it in your profile's `[filesystem] deny`, or write a `forbid` for it.
+
+A pack's `deny` entries are on the agent, and on each local MCP server that `box` declares from
+the agent's settings, which takes the agent's list. They don't apply to a grant in a
+`[tool.<name>]` table or in an `[mcp.<name>]` table you write, and `box` doesn't check your project folder against them: run `box` in a
+folder that holds a tool's private file, and a file that appears during the run is the agent's to
+read. To refuse a path to every process, list it in your profile's
+`[filesystem] deny` ([Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process)).
 
 ## Packs get the same trust as the profile
 

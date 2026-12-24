@@ -312,7 +312,8 @@ interpreters are part of the code the operator must trust.
    each read. It resolves bound secrets, raises its own open-file limit, and starts the gateway
    with its own certificate authority.
    The gateway reads the host's trusted roots once, and Box prints how many it added on stderr.
-   It refuses a write grant that covers a configured tool program or the program of a secret source.
+   It refuses a write grant that covers the program of a configured tool, a secret source, or a
+   stdio MCP server, unless `deny_write` keeps the server's program.
    It checks each process specification's filesystem grants, then binds the broker socket.
    A grant it cannot check stops startup, and so does a writable grant over the host trust that
    `SSL_CERT_FILE` or `SSL_CERT_DIR` names.

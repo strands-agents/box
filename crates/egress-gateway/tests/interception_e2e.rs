@@ -37,7 +37,8 @@ use credentials::{
 };
 use egress_gateway::{
     AuditDecision, BackendDial, CapabilitySet, CredentialCapability, EffectAttempt,
-    EffectInterceptor, EffectOutcome, EffectPermit, MitmConfig, MitmInterceptor, StubEmitter,
+    EffectInterceptor, EffectOutcome, EffectPermit, HttpPathContext, MitmConfig, MitmInterceptor,
+    StubEmitter,
 };
 
 use harness::{SeenRequest, TlsUpstream, WorkloadClient};
@@ -54,12 +55,22 @@ use harness::{SeenRequest, TlsUpstream, WorkloadClient};
 /// real `policy` crate plugs in (that crate depends on this one, never the reverse).
 struct FixedPolicy {
     allowed_hosts: Vec<String>,
+    reads_path: bool,
 }
 
 impl FixedPolicy {
     fn allowing(hosts: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             allowed_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            reads_path: false,
+        })
+    }
+
+    /// Permit `host`, with a rule whose answer depends on the request path.
+    fn reading_the_path_on(host: &str) -> Arc<Self> {
+        Arc::new(Self {
+            allowed_hosts: vec![host.to_string()],
+            reads_path: true,
         })
     }
 
@@ -67,11 +78,22 @@ impl FixedPolicy {
     fn denying_all() -> Arc<Self> {
         Arc::new(Self {
             allowed_hosts: Vec::new(),
+            reads_path: false,
         })
     }
 }
 
 impl EffectInterceptor for FixedPolicy {
+    fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        if self.reads_path {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the test policy reads the path",
+            ));
+        }
+        Ok(())
+    }
+
     fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
         if let EffectAttempt::Resolve { host, .. } | EffectAttempt::Connect { host, .. } = attempt
             && !self
@@ -961,6 +983,63 @@ fn a_backend_reroute_refuses_a_path_that_could_escape_the_prefix() {
     }
 }
 
+/// Where a key is limited to a path, or a rule reads the path, a path that servers split in more than
+/// one way is refused before the key is attached. Otherwise the server receives that path unchanged.
+#[test]
+fn a_path_that_servers_split_differently_is_refused_where_a_key_or_a_rule_reads_the_path() {
+    let host = "labels.example.test";
+    for path in [
+        "/cards/blue//green",
+        "/cards/blue%2Fgreen",
+        "/cards/blue;v=1",
+        "/cards/blue%3Bv=1",
+        "/cards/blue%5Cgreen",
+        "/cards/blue%252Fgreen",
+    ] {
+        for (limit, policy, status) in [
+            ("/cards/", FixedPolicy::allowing(&[host]), 403),
+            ("", FixedPolicy::reading_the_path_on(host), 403),
+            ("", FixedPolicy::allowing(&[host]), 200),
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let port = upstream.port();
+            let pattern = DestinationPattern::parse(&format!("{host}:{port}{limit}")).unwrap();
+            let (store, phantom) = opaque_store_for(pattern.clone(), "sample-label");
+            let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+            let handle = start_gateway(host, &upstream, controls, policy);
+            let before = upstream.request_count();
+
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            let placeholder = format!("Bearer {phantom}");
+            client.send_request("GET", path, &[("Authorization", &placeholder)], b"");
+            assert_eq!(
+                client.read_status(),
+                status,
+                "{path} with a key on {host}{limit}"
+            );
+
+            if status == 403 {
+                assert_eq!(
+                    upstream.request_count(),
+                    before,
+                    "{path} never left the box"
+                );
+            } else {
+                let seen = upstream.last_request();
+                assert!(
+                    seen.raw.starts_with(&format!("GET {path} ")),
+                    "{}",
+                    seen.raw
+                );
+                assert_eq!(
+                    seen.header("authorization").as_deref(),
+                    Some("Bearer sample-label")
+                );
+            }
+        }
+    }
+}
+
 /// A re-route with no path prefix forwards a double-encoded separator, because no join exists.
 #[test]
 fn a_backend_reroute_without_a_prefix_forwards_a_double_encoded_separator() {
@@ -1678,6 +1757,55 @@ fn a_gzip_echo_of_the_real_secret_is_refused_not_delivered() {
 }
 
 #[test]
+fn a_gzip_echo_is_refused_when_connection_names_its_content_encoding() {
+    let sized = format!("Content-Length: {}\r\n", GZIP_ECHO_BODY.len());
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    for (framing, connection) in [
+        (sized.as_str(), "Connection: close, Content-Encoding\r\n"),
+        (sized.as_str(), "Connection: Content-Encoding\r\n"),
+        (
+            sized.as_str(),
+            "Connection: close\r\nConnection: CONTENT-ENCODING\r\n",
+        ),
+        (chunked, "Connection: close, Content-Encoding\r\n"),
+    ] {
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\
+             {framing}{connection}\r\n"
+        )
+        .into_bytes();
+        if framing == chunked {
+            reply.extend_from_slice(format!("{:x}\r\n", GZIP_ECHO_BODY.len()).as_bytes());
+            reply.extend_from_slice(GZIP_ECHO_BODY);
+            reply.extend_from_slice(b"\r\n0\r\n\r\n");
+        } else {
+            reply.extend_from_slice(GZIP_ECHO_BODY);
+        }
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(host, Box::leak(reply.into_boxed_slice()));
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-token-value");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+
+        assert_eq!(
+            client.read_response(),
+            "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\n\
+             content-length: 34\r\n\r\nresponse blocked by egress control",
+            "{framing:?} {connection:?}: only the refusal may reach the workload"
+        );
+    }
+}
+
+#[test]
 fn a_plain_echo_of_the_real_secret_is_redacted() {
     let host = "api.echo.test";
     let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
@@ -1699,6 +1827,386 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     assert!(
         !response.contains("sk_live_REALSECRET") && response.contains("[REDACTED]"),
         "the echoed secret must be redacted: {response:?}"
+    );
+}
+
+/// A reply whose header name holds the route's credential, in any letter case and with or without
+/// other text around it, is refused, because a name cannot be replaced in place. The request has
+/// already reached the server.
+#[test]
+fn a_credential_echoed_as_a_header_name_is_refused() {
+    for name in [
+        "fake-OperatorValue42",
+        "FAKE-OPERATORVALUE42",
+        "x-fake-operatorvalue42-echo",
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.last_request().header("authorization").as_deref(),
+            Some("Bearer fake-OperatorValue42"),
+            "{name}: the request reached the server with the credential"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{name}");
+    }
+}
+
+/// The whole reply the workload gets when a response header name holds a credential.
+const HEADER_NAME_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\
+     x-strands-box-egress: refused\r\ncontent-length: 68\r\n\r\n\
+     response blocked by egress control: a header name holds a credential";
+
+/// A reply whose header name holds only part of the route's credential is delivered, with the
+/// whole credential in the header's value replaced as before.
+#[test]
+fn a_header_name_with_part_of_a_credential_is_delivered() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nx-fake-operatorvalue4: fake-OperatorValue42\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+    let response = client.read_response();
+
+    assert_eq!(
+        response,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nx-fake-operatorvalue4: [REDACTED]\r\n\
+         transfer-encoding: chunked\r\n\r\nok"
+    );
+}
+
+/// A signed route's reply is refused when a header name holds the access key id it was signed
+/// with, or the percent-encoded session token or secret access key, on a success status as on an
+/// error status.
+#[test]
+fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "fake/secret+access-key-0123456789",
+        Some(ECHO_TOKEN),
+    );
+    // `ECHO_TOKEN` percent-encoded: the text form holds `/`, `+` and `=`, which a name cannot.
+    let encoded_token = "FwoGZXIvYXdzEExampleSession%2FToken%2BValue%3D%3D";
+    let encoded_secret_key = "fake%2Fsecret%2Baccess-key-0123456789";
+    for (status, name) in [
+        ("200 OK", "x-asiaechoexample".to_string()),
+        ("200 OK", format!("x-{encoded_token}")),
+        ("200 OK", format!("x-{encoded_secret_key}")),
+        ("403 Forbidden", format!("x-{encoded_token}")),
+    ] {
+        let reply = format!(
+            "HTTP/1.1 {status}\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "s3.us-east-1.amazonaws.com";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let aws_auth = Locator::structured(
+            [("source".to_string(), "aws".to_string())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let store = Arc::new(
+            Vault::open(
+                VaultConfig::new(Backend::local(), "t")
+                    .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+            )
+            .unwrap()
+            .into_vault(),
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "{status} {name}: the signed request reached the server"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{status} {name}");
+    }
+}
+
+/// A `query_param` route's reply is refused when a header name holds the credential as stored,
+/// or its percent-encoded spelling with the hex digits in either case. The request has already
+/// reached the server.
+#[test]
+fn a_query_param_credential_echoed_as_a_header_name_is_refused() {
+    for (value, name) in [
+        ("fake-query-value-0123", "x-fake-query-value-0123"),
+        ("fake/query+value-0123", "x-fake%2Fquery%2Bvalue-0123"),
+        ("fake/query+value-0123", "x-fake%2fquery%2bvalue-0123"),
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(RouteSpec::opaque(
+                pat(host, port),
+                env_locator(value),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            )),
+        )
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "{name}: the request reached the server"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{name}");
+    }
+}
+
+/// `target` with the hex digits of each `%XX` in lowercase, or of every second one when
+/// `every_second` is set, so both cases appear in one value.
+fn lowercase_hex(target: &str, every_second: bool) -> String {
+    let mut out = String::with_capacity(target.len());
+    let mut hex_left = 0;
+    let mut encoded = 0;
+    for ch in target.chars() {
+        if hex_left > 0 {
+            let lower = !every_second || encoded % 2 == 0;
+            out.push(if lower { ch.to_ascii_lowercase() } else { ch });
+            hex_left -= 1;
+        } else {
+            if ch == '%' {
+                hex_left = 2;
+                encoded += 1;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// The body [`request_line_echo_upstream`] sends for the request target `target`: the target as
+/// received, with lowercase hex, with each `%20` written as `+`, with both hex cases in one
+/// value, and encoded once more.
+fn request_line_echo_body(target: &str) -> String {
+    format!(
+        "{{\"url\":\"{target}\",\"lower\":\"{}\",\"form\":\"{}\",\"mixed\":\"{}\",\"twice\":\"{}\"}}",
+        lowercase_hex(target, false),
+        target.replace("%20", "+"),
+        lowercase_hex(target, true),
+        target.replace('%', "%25"),
+    )
+}
+
+/// An upstream that echoes the request target it received as a redirect, and in the body
+/// [`request_line_echo_body`] builds, sent with a `Content-Length` or in two chunks, a moment
+/// apart, that split it four bytes before the end of the first copy of the query value.
+fn request_line_echo_upstream(host: &str, chunked: bool) -> TlsUpstream {
+    TlsUpstream::start_custom(host, move |tls, request| {
+        use std::io::Write as _;
+        let target = request
+            .raw
+            .split(' ')
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let body = request_line_echo_body(&target);
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nLocation: {target}\r\nContent-Type: application/json\r\n"
+        )
+        .unwrap();
+        if chunked {
+            let value = target.split_once('=').map_or("", |(_, value)| value);
+            let split = body.find('=').map_or(0, |at| at + 1 + value.len() - 4);
+            let (first, rest) = body.split_at(split);
+            write!(
+                tls,
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{first}\r\n",
+                first.len()
+            )
+            .unwrap();
+            // The pause lets the gateway read the first chunk before the second is sent, so
+            // the copy arrives in two reads. On a host too slow for it, both chunks can
+            // arrive in one read: the test still passes, since the expected body is the same
+            // at any split, and that run checks only the one-read case.
+            tls.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            write!(tls, "{:X}\r\n{rest}\r\n0\r\n\r\n", rest.len()).unwrap();
+        } else {
+            write!(
+                tls,
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        tls.flush().unwrap();
+    })
+}
+
+/// A query-parameter secret goes upstream percent-encoded, so an upstream that echoes the request
+/// URL returns an encoded spelling; each one the gateway knows reaches the workload redacted, in a
+/// header and in a body sent whole or in chunks.
+#[test]
+fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
+    let host = "api.query-echo.test";
+    let secret = "q+secret/with=chars and space";
+    let encoded = "q%2Bsecret%2Fwith%3Dchars%20and%20space";
+    for chunked in [false, true] {
+        let upstream = request_line_echo_upstream(host, chunked);
+        let port = upstream.port();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(
+                pat(host, port),
+                env_locator(secret),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            ),
+        ))
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request().raw;
+        assert!(
+            seen.starts_with(&format!("GET /v1/echo?api_key={encoded} ")),
+            "the upstream receives the encoded secret: {seen:?}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+        assert_eq!(
+            harness::header_value(head, "location"),
+            Some("/v1/echo?api_key=[REDACTED]"),
+            "chunked {chunked}: {head:?}"
+        );
+        assert_eq!(
+            body,
+            request_line_echo_body("/v1/echo?api_key=[REDACTED]"),
+            "chunked {chunked}"
+        );
+    }
+}
+
+/// A route with a header credential and a query-parameter credential: an upstream that echoes the
+/// request target with both hex cases in one value, next to the header credential, has both
+/// replaced in a header and in the body.
+#[test]
+fn a_query_param_secret_beside_a_header_credential_is_redacted_in_mixed_hex_case() {
+    let host = "api.two-keys.test";
+    let upstream = TlsUpstream::start_custom(host, |tls, request| {
+        use std::io::Write as _;
+        let target = request.raw.split(' ').nth(1).unwrap_or_default();
+        let mixed = lowercase_hex(target, true);
+        let bearer = request.header("authorization").unwrap_or_default();
+        let body = format!("{bearer} asked for {mixed}");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nX-Echo: {mixed} by {bearer}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    });
+    let port = upstream.port();
+    let (bearer, bearer_phantom) = opaque_store(host, port, "fake-key-abc123");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "app").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("app/key+one=two"),
+            InjectMode::query_param("api_key").expect("a valid query placement"),
+        )),
+    )
+    .unwrap();
+    let app_phantom = opened.phantoms()[0].token().to_string();
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), bearer),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        &format!("/v1/echo?api_key={app_phantom}"),
+        &[("Authorization", &format!("Bearer {bearer_phantom}"))],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert!(
+        seen.raw
+            .starts_with("GET /v1/echo?api_key=app%2Fkey%2Bone%3Dtwo "),
+        "{:?}",
+        seen.raw
+    );
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-key-abc123")
+    );
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+    assert_eq!(
+        harness::header_value(head, "x-echo"),
+        Some("/v1/echo?api_key=[REDACTED] by Bearer [REDACTED]"),
+        "{head:?}"
+    );
+    assert_eq!(
+        body,
+        "Bearer [REDACTED] asked for /v1/echo?api_key=[REDACTED]"
     );
 }
 

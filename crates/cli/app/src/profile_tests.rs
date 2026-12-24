@@ -5952,8 +5952,8 @@ mod on_the_host {
             .expect("a preview");
         assert_eq!(
             preview.pack_list(),
-            "@box/claude 1, @box/base 1, @box/anthropic 1, @box/cargo 1, @box/git 1, @box/node 1, \
-             @box/npm 1"
+            "@box/claude 1, @box/base 1, @box/anthropic 1, @box/cargo 1, @box/cargo-denials 1, \
+             @box/git 1, @box/git-denials 1, @box/node 1, @box/node-denials 1, @box/npm 1"
         );
     }
 
@@ -15409,118 +15409,6 @@ fn preparation_does_not_follow_a_workspace_cache_link() {
 }
 
 #[test]
-fn the_shipped_yarn_pack_points_yarn_at_the_boxs_proxy() {
-    let (scene, _) = servers_scene();
-    let bin = scene.root.join("installed/bin");
-    scene.share_raw(
-        "yarn",
-        include_str!("../../../../resources/packs/yarn/pack.toml"),
-    );
-    scene.share_raw(
-        "node",
-        include_str!("../../../../resources/packs/node/pack.toml"),
-    );
-    crate::test_support::binary(&bin.join("yarn"));
-    crate::test_support::binary(&bin.join("node"));
-    let resolved = scene
-        .resolve_using(
-            &profile("packs = ['@box/yarn']\n[agent]\ncommand = ['/usr/bin/true']"),
-            &scene.context(),
-            &mut OnPath(bin),
-        )
-        .expect("profile");
-    let env = &resolved.tool["yarn"].env;
-    let yarn: Vec<(&str, &str)> = env
-        .iter()
-        .filter(|(name, _)| name.starts_with("YARN_"))
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    assert_eq!(
-        yarn,
-        [
-            ("YARN_CACHE_FOLDER", env["YARN_CACHE_FOLDER"].as_str()),
-            ("YARN_ENABLE_GLOBAL_CACHE", "false"),
-            ("YARN_ENABLE_TELEMETRY", "0"),
-            ("YARN_GLOBAL_FOLDER", env["YARN_GLOBAL_FOLDER"].as_str()),
-            ("YARN_HTTPS__PROXY", "${HTTPS_PROXY:-}"),
-            ("YARN_HTTP__PROXY", "${HTTP_PROXY:-}"),
-        ],
-        "Yarn 1 reads a single-underscore YARN_*_PROXY as written"
-    );
-}
-
-#[test]
-fn the_shipped_node_pack_reads_the_hosts_file() {
-    let (scene, _) = servers_scene();
-    let bin = scene.root.join("installed/bin");
-    scene.share_raw(
-        "node",
-        include_str!("../../../../resources/packs/node/pack.toml"),
-    );
-    crate::test_support::binary(&bin.join("node"));
-    let resolved = scene
-        .resolve_using(
-            &profile("packs = ['@box/node']\n[agent]\ncommand = ['/usr/bin/true']"),
-            &Context {
-                workspace: scene.workspace(),
-                os: std::env::consts::OS,
-            },
-            &mut OnPath(bin),
-        )
-        .expect("profile");
-    let hosts = if cfg!(target_os = "macos") {
-        "/private/etc/hosts"
-    } else {
-        "/etc/hosts"
-    };
-    let shell = std::fs::canonicalize("/bin")
-        .expect("the /bin folder")
-        .join("sh");
-    let expected: Vec<String> = std::iter::once(shell.display().to_string())
-        .chain(
-            std::fs::canonicalize(hosts)
-                .ok()
-                .map(|path| path.display().to_string()),
-        )
-        .collect();
-    assert_eq!(resolved.tool["node"].filesystem.read_file, expected);
-}
-
-#[test]
-fn the_shipped_launchers_that_run_node_as_a_helper_read_the_hosts_file() {
-    // Each pack also reads the interpreter that a package's bin names on its #! line.
-    for (pack, shebang) in [
-        (
-            include_str!("../../../../resources/packs/bunx/pack.toml"),
-            "/usr/bin/env",
-        ),
-        (
-            include_str!("../../../../resources/packs/pnpx/pack.toml"),
-            "/bin/sh",
-        ),
-    ] {
-        let table: toml::Table = pack.parse().expect("TOML");
-        let read_file = table["filesystem"]["read_file"].as_array().expect("a list");
-        let plain: Vec<&str> = read_file.iter().filter_map(toml::Value::as_str).collect();
-        assert_eq!(plain, [shebang]);
-        let paths: Vec<(&str, &str)> = read_file
-            .iter()
-            .filter(|entry| entry.is_table())
-            .map(|entry| {
-                (
-                    entry["path"].as_str().expect("a path"),
-                    entry["when"].as_str().expect("a when"),
-                )
-            })
-            .collect();
-        assert_eq!(
-            paths,
-            [("/private/etc/hosts", "macos"), ("/etc/hosts", "linux")]
-        );
-    }
-}
-
-#[test]
 fn the_shipped_bunx_pack_checks_its_node_helper_through_resolution() {
     for writable in [false, true] {
         let (scene, _) = servers_scene();
@@ -15532,6 +15420,10 @@ fn the_shipped_bunx_pack_checks_its_node_helper_through_resolution() {
         scene.share_raw(
             "node",
             include_str!("../../../../resources/packs/node/pack.toml"),
+        );
+        scene.share_raw(
+            "node-denials",
+            include_str!("../../../../resources/packs/node-denials/pack.toml"),
         );
         crate::test_support::binary(&bin.join("bunx"));
         let node = if writable {

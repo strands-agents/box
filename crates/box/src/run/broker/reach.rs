@@ -30,9 +30,67 @@ use std::path::{Component, Path, PathBuf};
 use policy::{PathRefusal, PathResolver};
 
 use crate::record::config::AuthoritySource;
-use crate::record::layout::{disk_identity, has_ancestor_among, lies_within};
+use crate::record::config::filesystem::SearchPath;
+use crate::record::layout::{disk_identity, folded, has_ancestor_among, lies_within};
 use crate::run::broker::invalid_input;
 use crate::run::commands::CommandMutationRefusal;
+
+/// Host paths that no interpreter may change, whatever policy permits.
+#[derive(Debug)]
+struct Unchangeable {
+    paths: Vec<PathBuf>,
+
+    /// The entries that no interpreter may replace, and whose contents it may change.
+    names: Vec<PathBuf>,
+
+    /// The on-disk identities of the paths that existed when the set was declared.
+    identities: Vec<(u64, u64)>,
+
+    /// The on-disk identities of each path, each name, and their existing ancestors.
+    enclosing: Vec<(u64, u64)>,
+
+    /// What a refusal says of a path.
+    reason: &'static str,
+}
+
+impl Unchangeable {
+    fn new(paths: &[PathBuf], names: &[PathBuf], reason: &'static str) -> Self {
+        // The identities are taken once, as the deny floor's are. Judging each path with
+        // `lies_within` stats it and each ancestor per mutation: with `SSL_CERT_DIR=/etc/ssl/certs`
+        // (366 trust paths) that measured about 6.5 ms per mutation, against 20 µs without them.
+        let mut identities = Vec::new();
+        let mut enclosing = Vec::new();
+        for path in paths {
+            identities.extend(disk_identity(path));
+        }
+        for path in paths.iter().chain(names) {
+            enclosing.extend(path.ancestors().filter_map(disk_identity));
+        }
+        for set in [&mut identities, &mut enclosing] {
+            set.sort_unstable();
+            set.dedup();
+        }
+        Self {
+            paths: paths.iter().map(|path| folded(path)).collect(),
+            names: names.iter().map(|name| folded(name)).collect(),
+            identities,
+            enclosing,
+            reason,
+        }
+    }
+
+    /// Whether changing `path` would change, replace, or move a path or a name of the set: `path` is
+    /// one or encloses one, or lies within a path, by spelling or on-disk identity.
+    fn changes_with(&self, path: &Path) -> bool {
+        let mut all = self.paths.iter().chain(&self.names);
+        let spelled = folded(path);
+        !(self.paths.is_empty() && self.names.is_empty())
+            && (self.paths.iter().any(|kept| spelled.starts_with(kept))
+                || all.any(|kept| kept.starts_with(&spelled))
+                || has_ancestor_among(path, &self.identities)
+                || disk_identity(path).is_some_and(|id| self.enclosing.binary_search(&id).is_ok()))
+    }
+}
 
 /// The set of paths the interpreters may name, and the resolver that admits one.
 #[derive(Debug)]
@@ -58,14 +116,8 @@ pub(super) struct Reach {
     commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     installation: Option<std::sync::Arc<crate::run::installation::TrustedInstallation>>,
 
-    /// The host trust the egress gateway reads, which no interpreter may change.
-    upstream_trust: Vec<PathBuf>,
-
-    /// The on-disk identities of the host trust paths that existed when the set was declared.
-    upstream_trust_identities: Vec<(u64, u64)>,
-
-    /// The on-disk identities of each host trust path and its existing ancestors.
-    upstream_trust_enclosing: Vec<(u64, u64)>,
+    /// Each set of host paths that no interpreter may change.
+    unchangeable: Vec<Unchangeable>,
 
     /// The operator home both interpreters may name under policy.
     shared: Option<String>,
@@ -237,9 +289,7 @@ impl Reach {
             forbidden_exactly: protected_sources.to_vec(),
             commands: std::sync::Arc::default(),
             installation: None,
-            upstream_trust: Vec::new(),
-            upstream_trust_identities: Vec::new(),
-            upstream_trust_enclosing: Vec::new(),
+            unchangeable: Vec::new(),
             shared: shared
                 .map(|home| utf8(&home, "the operator home"))
                 .transpose()?,
@@ -252,6 +302,11 @@ impl Reach {
         mut self,
         commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     ) -> Self {
+        self.unchangeable.push(Unchangeable::new(
+            &[],
+            &commands.server_places(),
+            SERVER_PROGRAM,
+        ));
         self.commands = commands;
         self
     }
@@ -264,38 +319,30 @@ impl Reach {
         self
     }
 
-    pub(super) fn with_upstream_trust(mut self, upstream_trust: &[PathBuf]) -> Self {
-        // The identities are taken once, as the deny floor's are. Judging each trust path with
-        // `lies_within` stats it and each ancestor per mutation: with `SSL_CERT_DIR=/etc/ssl/certs`
-        // (366 trust paths) that measured about 6.5 ms per mutation, against 20 µs without them.
-        let mut identities = Vec::new();
-        let mut enclosing = Vec::new();
-        for trust in upstream_trust {
-            identities.extend(disk_identity(trust));
-            enclosing.extend(trust.ancestors().filter_map(disk_identity));
-        }
-        for set in [&mut identities, &mut enclosing] {
-            set.sort_unstable();
-            set.dedup();
-        }
-        self.upstream_trust = upstream_trust.to_vec();
-        self.upstream_trust_identities = identities;
-        self.upstream_trust_enclosing = enclosing;
+    /// Keep every interpreter from changing the host trust that the egress gateway reads.
+    pub(super) fn with_upstream_trust(mut self, paths: &[PathBuf]) -> Self {
+        self.unchangeable
+            .push(Unchangeable::new(paths, &[], UPSTREAM_TRUST));
         self
     }
 
-    /// Whether changing `path` would change, replace, or move the host trust the gateway reads:
-    /// `path` is a trust path or lies within one, or encloses one, by spelling or on-disk identity.
-    fn changes_upstream_trust(&self, path: &Path) -> bool {
-        if self.upstream_trust.is_empty() {
-            return false;
-        }
-        let enclosing = &self.upstream_trust_enclosing;
-        self.upstream_trust
+    /// Keep every interpreter from changing which program a bare name finds on the operator's `PATH`.
+    pub(super) fn with_search_path(mut self, places: &SearchPath) -> Self {
+        self.unchangeable.push(Unchangeable::new(
+            &places.directories,
+            &places.names,
+            SEARCH_DIRECTORY,
+        ));
+        self
+    }
+
+    /// Why no interpreter may change `path`, when it is in a set of [`Self::unchangeable`].
+    fn unchangeable(&self, path: &Path) -> Option<&'static str> {
+        let set = self
+            .unchangeable
             .iter()
-            .any(|trust| path.starts_with(trust) || trust.starts_with(path))
-            || has_ancestor_among(path, &self.upstream_trust_identities)
-            || disk_identity(path).is_some_and(|id| enclosing.binary_search(&id).is_ok())
+            .find(|set| set.changes_with(path))?;
+        Some(set.reason)
     }
 
     /// The directory a relative path means, and what the interpreters report as `PWD`.
@@ -408,8 +455,8 @@ impl Reach {
         if mutates && let Some(refusal) = self.commands.mutation_refusal(named) {
             return Err(Refused::new(reported_as, command_mutation_reason(refusal)));
         }
-        if mutates && self.changes_upstream_trust(named) {
-            return Err(Refused::new(reported_as, UPSTREAM_TRUST));
+        if mutates && let Some(reason) = self.unchangeable(named) {
+            return Err(Refused::new(reported_as, reason));
         }
         if !self.is_inside_the_set(named) {
             return Err(Refused::new(reported_as, OUTSIDE_THE_SET));
@@ -449,8 +496,8 @@ impl Reach {
         if mutates && let Some(refusal) = self.commands.mutation_refusal(approved) {
             return Err(Refused::new(reported_as, command_mutation_reason(refusal)));
         }
-        if mutates && self.changes_upstream_trust(approved) {
-            return Err(Refused::new(reported_as, UPSTREAM_TRUST));
+        if mutates && let Some(reason) = self.unchangeable(approved) {
+            return Err(Refused::new(reported_as, reason));
         }
         // The authority this run loaded is trusted Box state wherever it sits, so no operation
         // reaches it; changing its enclosing directory is refused too. It keeps its own reason, so
@@ -555,6 +602,12 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
         }
     }
 }
+
+const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path where this box finds the \
+     program of an MCP server or of an AWS `credential_process`, which no policy may change";
+
+const SERVER_PROGRAM: &str = "is or holds the program of a stdio MCP server, or a link on the way to \
+     it, which no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
@@ -1271,7 +1324,7 @@ mod linked_command_mutation_tests {
     use std::sync::Arc;
 
     use crate::record::config::Record;
-    use crate::record::config::process::ProcessSpec;
+    use crate::record::config::process::{ContainedMcp, ProcessSpec};
     use crate::run::commands::ConfiguredCommands;
 
     fn fixture() -> (tempfile::TempDir, Reach, PathBuf) {
@@ -1287,6 +1340,28 @@ mod linked_command_mutation_tests {
         std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755))
             .expect("executable command");
         std::fs::hard_link(&command, staging.join("alias")).expect("preexisting hard link");
+        for folder in ["servers", "search"] {
+            std::fs::create_dir(home.join(folder)).expect("a server's folder");
+        }
+        std::fs::write(home.join("servers/notes"), "").expect("a server's program");
+        std::fs::hard_link(home.join("servers/notes"), home.join("output/second"))
+            .expect("a second name of it");
+        let spec = |command: &Path, search: &str| ProcessSpec {
+            file_watching: false,
+            mach: Default::default(),
+            native_filesystem_policy: None,
+            command: vec![command.display().to_string()],
+            workspace: None,
+            env: BTreeMap::from([("PATH".to_string(), search.to_string())]),
+            filesystem: Default::default(),
+            network: None,
+            grammar: None,
+            ingress: Vec::new(),
+            loopback_ports: Vec::new(),
+        };
+        let server = |command: &Path| ContainedMcp {
+            spec: spec(command, &home.join("search").display().to_string()),
+        };
         let record = Record {
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
@@ -1300,26 +1375,14 @@ mod linked_command_mutation_tests {
             name: "linked-command-reach".to_string(),
             policy: None,
             agent: None,
-            tool: BTreeMap::from([(
-                "reader".to_string(),
-                ProcessSpec {
-                    file_watching: false,
-                    mach: Default::default(),
-                    native_filesystem_policy: None,
-                    command: vec![command.display().to_string()],
-                    workspace: None,
-                    env: Default::default(),
-                    filesystem: Default::default(),
-                    network: None,
-                    grammar: None,
-                    ingress: Vec::new(),
-                    loopback_ports: Vec::new(),
-                },
-            )]),
+            tool: BTreeMap::from([("reader".to_string(), spec(&command, "/usr/bin:/bin"))]),
             egress: Default::default(),
             remote_mcp: Default::default(),
             mcp: Default::default(),
-            contained_mcp: Default::default(),
+            contained_mcp: BTreeMap::from([
+                ("notes".to_string(), server(&home.join("servers/notes"))),
+                ("missing".to_string(), server(Path::new("missing"))),
+            ]),
             telemetry: Default::default(),
             secret_source: Default::default(),
         };
@@ -1339,6 +1402,31 @@ mod linked_command_mutation_tests {
                 result.expect_err("mutation is refused").to_string(),
                 format!("{reported_as}: {reason}")
             );
+        }
+    }
+
+    /// **No interpreter changes a stdio server's program, whatever policy permits**, or creates one
+    /// that is missing.
+    #[test]
+    fn a_stdio_servers_program_refuses_mutation() {
+        let (_temporary, reach, home) = fixture();
+        let other_case = cfg!(target_os = "macos").then_some("search/MISSING");
+        for relative in [
+            "servers/notes",
+            "servers",
+            "output/second",
+            "search/missing",
+            "search",
+        ]
+        .into_iter()
+        .chain(other_case)
+        {
+            mutation_refused_for(&reach, &home.join(relative), relative, SERVER_PROGRAM);
+        }
+        for relative in ["servers/beside", "search/beside"] {
+            reach
+                .approve_mutation(&home.join(relative), relative)
+                .expect("another file of the folder remains reachable");
         }
     }
 
@@ -1372,6 +1460,51 @@ mod linked_command_mutation_tests {
         reach
             .approve_mutation(&home.join("output/other.pem"), "other.pem")
             .expect("an unrelated write remains reachable");
+    }
+
+    /// **A directory where the box finds a program by name keeps its programs, whatever policy
+    /// permits**, and a new folder beside it stays reachable.
+    #[test]
+    fn a_search_directory_refuses_mutation_and_stays_readable() {
+        let (_temporary, reach, home) = fixture();
+        std::fs::create_dir_all(home.join("project/bin")).expect("a search directory");
+        std::fs::write(home.join("project/bin/helper"), "").expect("a program");
+        std::fs::create_dir_all(home.join("left/inner")).expect("a folder that the path leaves");
+        // a link that leads nowhere yet has no identity on disk
+        std::os::unix::fs::symlink(home.join("later"), home.join("entry")).expect("a link");
+        let reach = reach.with_search_path(&SearchPath {
+            names: vec![home.join("left/inner"), home.join("entry")],
+            directories: vec![home.join("project/bin"), home.join("absent/bin")],
+            programs: String::new(),
+        });
+        // a Mac's disk finds a missing directory under each letter case
+        let other_case: &[&str] = if cfg!(target_os = "macos") {
+            &["Absent", "absent/BIN/helper", "ab\u{17f}ent/bin/helper"]
+        } else {
+            &[]
+        };
+        for relative in [
+            "project/bin/helper",
+            "project/bin/sh",
+            "project/bin",
+            "project",
+            "left/inner",
+            "left",
+            "entry",
+        ]
+        .into_iter()
+        .chain(other_case.iter().copied())
+        {
+            mutation_refused_for(&reach, &home.join(relative), relative, SEARCH_DIRECTORY);
+        }
+        reach
+            .approve(&home.join("project/bin/helper"), "helper")
+            .expect("reading remains reachable");
+        for relative in ["project/source", "left/inner/source"] {
+            reach
+                .approve_mutation(&home.join(relative), relative)
+                .expect("a write that changes no directory of the path remains reachable");
+        }
     }
 
     /// **Stated limit: policy alone decides a read or a change of a `reads` or `deny` path of a
