@@ -41,8 +41,11 @@ write = ["${{ inputs.stash.control-root }}"]
 # ... is already used by a Stash daemon for another data root". The rest of the data root stays
 # out of the box: the daemon's state, and each mount's config, notes, queues, and logs. So
 # `stash search` warns that it could not open the mount's search log and still prints its
-# results, `stash hook` at a session start cannot read the mount's config, and the commands that
-# change a mount or the daemon work on the data root's files and are for the operator, outside
-# the box.
+# results, and `stash hook` at a session start cannot read the mount's config. `stash daemon
+# start`, `daemon stop`, `delete`, `update`, and `attach` take command.lock in the data root, and
+# `stash redrive` reads the mount's files there, so they fail in the box. `stash create`, `bind`,
+# `compact`, `tool call`, and `note save` ask the daemon through the socket and still work, so
+# this grant does not limit what the agent asks the daemon to do: a policy rule on the stash
+# commands does (README.md).
 read_file = ["${{ inputs.stash.data-root }}/daemon.lock"]
 write_file = ["${{ inputs.stash.data-root }}/daemon.lock"]
