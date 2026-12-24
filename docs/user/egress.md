@@ -587,7 +587,8 @@ To hold a route to one source, write a profile that states only that source, and
 | Static keys | `aws_access_key_id` and `aws_secret_access_key` |
 | A helper program | `credential_process` |
 | The EC2 instance role | `credential_source = Ec2InstanceMetadata` |
-| The ECS or EKS container role | `credential_source = EcsContainer` |
+| The ECS task role or EKS Pod Identity (the container endpoint) | `credential_source = EcsContainer` |
+| A web identity token, such as EKS IAM Roles for Service Accounts | `role_arn` and `web_identity_token_file` |
 | The `AWS_*` keys in the shell of `box run` | `credential_source = Environment` |
 
 ```ini
@@ -604,6 +605,11 @@ secret.ref   = "aws://instance-only"
 
 When that source gives no credentials, the request fails. Box doesn't try another source for a
 named profile.
+
+Box accepts a profile that holds `credential_source` alone. The AWS CLI and the other AWS SDKs read
+`credential_source` only beside a `role_arn`, and find no credentials in such a profile. So
+`aws sts get-caller-identity --profile instance-only` fails for a profile that Box signs with, and
+can't confirm it.
 
 The profile is a file on your machine, so this holds only while the workload can't change the AWS
 configuration files. The note below states that limit.
