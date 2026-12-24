@@ -45,6 +45,8 @@ struct OnDemand {
     starter: Starter,
     /// Each place where a change makes another file start, whether one is there or not.
     places: Vec<PathBuf>,
+    /// Each of them that is a folder, where a change of a file inside can do the same.
+    folders: Vec<PathBuf>,
 }
 
 /// Which part of the configuration starts a program on demand.
@@ -377,6 +379,12 @@ impl ConfiguredCommands {
         places.cloned().collect()
     }
 
+    /// Each folder of [`Self::on_demand_places`], where no file may change either.
+    pub(crate) fn on_demand_folders(&self) -> Vec<PathBuf> {
+        let folders = self.on_demand.iter().flat_map(|started| &started.folders);
+        folders.cloned().collect()
+    }
+
     pub(crate) fn mutation_refusal(&self, path: &Path) -> Option<CommandMutationRefusal> {
         if self.protected().any(|command| command.enclosed_by(path)) {
             return Some(CommandMutationRefusal::CommandOrAncestor);
@@ -437,7 +445,9 @@ impl ConfiguredCommands {
                     Scope::File => lies_within(place, &grant.resolved),
                     Scope::Root | Scope::Dir => grant.can_replace(place, kept),
                 };
-                let Some(place) = started.places.iter().find(changes) else {
+                let fills = |folder: &&PathBuf| lies_within(&grant.resolved, folder);
+                let filled = || started.folders.iter().find(fills);
+                let Some(place) = started.places.iter().find(changes).or_else(filled) else {
                     continue;
                 };
                 let folder = place.parent().and_then(|folder| grant.kept_by(folder));
@@ -538,14 +548,21 @@ impl OnDemand {
     }
 
     fn of(starter: Starter, files: &[PathBuf]) -> Self {
-        let places = files.iter().flat_map(|file| {
-            let (end, mut places) = end_and_way(file);
+        let home = operator_home_directory().unwrap_or_default();
+        let (mut places, mut folders) = (Vec::new(), Vec::new());
+        for file in files {
+            let (end, way) = end_and_way(file);
+            places.extend(way);
+            // a folder that holds the whole home says nothing about what runs
+            if end.is_dir() && !lies_within(&home, &end) {
+                folders.push(end.clone());
+            }
             places.push(end);
-            places
-        });
+        }
         Self {
             starter,
-            places: places.collect(),
+            places,
+            folders,
         }
     }
 }

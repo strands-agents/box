@@ -975,11 +975,12 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
     let policy = permit_egress_to("api.example.test", 443);
     for (name, kept) in [("aws-path", false), ("aws-path-kept", true)] {
         let upstream = RecordingUpstream::start();
-        let profiles = "[default]\ncredential_process = aws-helper exec dev ~/argument\n";
+        let profiles = "[default]\ncredential_process = aws-helper exec dev ~/argument ~/folder\n";
         let it = BesideHelper::new(name, &policy, &signed_route_to(&upstream), profiles);
         std::fs::write(it.bin.join("dev"), "").expect("a program with the name of an argument");
         let home = it.request.operator_home().to_path_buf();
         std::fs::write(home.join("argument"), "").expect("a file in the arguments");
+        std::fs::create_dir(home.join("folder")).expect("a folder in the arguments");
         let programs = home.join("programs");
         std::fs::create_dir(&programs).expect("the operator's programs");
         let own = StandInProgram::new(&helper_that_signs_as("OPERATOR"));
@@ -1007,7 +1008,8 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
              mkdir {home}/missing; cp {bin}/aws-helper {home}/missing/; \
              chmod 755 {home}/missing/aws-helper; \
              printf new > {programs}/another; printf new > {programs}/aws-helper; \
-             printf new > {home}/argument; printf new > {bin}/another; \
+             printf new > {home}/argument; printf new > {home}/folder/new; \
+             printf new > {bin}/another; \
              printf new > {home}/beside'; echo READY; \
              zsh -lc 'curl -sS https://api.example.test/'",
             bin = it.bin.display(),
@@ -1033,6 +1035,7 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
         assert!(!programs.join("another").exists(), "{output:?}");
         let argument = std::fs::read_to_string(home.join("argument"));
         assert_eq!(argument.expect("the file"), "", "{output:?}");
+        assert!(!home.join("folder/new").exists(), "{output:?}");
         // the helper never looks in a folder under a write grant
         assert!(it.bin.join("another").exists(), "{output:?}");
         assert!(home.join("beside").exists(), "{output:?}");
@@ -1075,11 +1078,13 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
     const LINKED: &str = "[profile dev]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
          source_profile = base\n[profile base]\ncredential_process = {tools}/bin/aws-helper\n";
     const OWN: &str = "[default]\ncredential_process = ~/programs/own\n";
+    const FOLDER: &str = "[default]\ncredential_process = ~/programs/own {tools}\n";
     let policy = permit_egress_to("api.example.test", 443);
     for (name, secret, profiles, expected) in [
         ("aws-file-source", "aws://dev", LINKED, "profile \"base\""),
         ("aws-file-kept", "aws://", DEFAULT, "profile \"default\""),
         ("aws-file-hard-link", "aws://", OWN, "contains a hard link"),
+        ("aws-file-folder", "aws://", FOLDER, "/tools, and the"),
         (
             "aws-file-interpreter",
             "aws://",

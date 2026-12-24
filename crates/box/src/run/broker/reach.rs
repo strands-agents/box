@@ -303,7 +303,7 @@ impl Reach {
         commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     ) -> Self {
         self.unchangeable.push(Unchangeable::new(
-            &[],
+            &commands.on_demand_folders(),
             &commands.on_demand_places(),
             ON_DEMAND_PROGRAM,
         ));
@@ -607,8 +607,8 @@ const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path 
      program of an MCP server or of an AWS `credential_process`, which no policy may change";
 
 const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server, a file that an AWS \
-     `credential_process` or the `command` of a secret source runs, or a link on the way to one, which \
-     no policy may change";
+     `credential_process` or the `command` of a secret source runs, or a link on the way to one, or is \
+     in a folder that one of them names, which no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
