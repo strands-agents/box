@@ -100,7 +100,7 @@ jobs:
 
       - name: Install the launchers of the engine suite
         run: |
-          pipx install uv
+          sudo python3 -m pip install --break-system-packages uv==0.13.7
           npm install --global pnpm@10.34.9 bun@1.4.4
           command -v npx uvx bunx pnpx python3 node
 
@@ -143,7 +143,7 @@ jobs:
 
       - name: Install the launchers of the engine suite
         run: |
-          pipx install uv
+          sudo python3 -m pip install --break-system-packages uv==0.13.7
           npm install --global pnpm@10.34.9 bun@1.4.4
           command -v npx uvx bunx pnpx python3 node
 
