@@ -150,7 +150,10 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
     let states: Vec<_> = preview
         .copies
         .iter()
-        .filter(|(_, _, what)| what != "absent on this host")
+        // The pack's own placeholders are not the operator's files.
+        .filter(|(source, _, what)| {
+            !source.contains("/packs/claude/placeholder/") && what != "absent on this host"
+        })
         .map(|(_, target, what)| (target.as_str(), what.as_str()))
         .collect();
     assert_eq!(
@@ -730,6 +733,251 @@ fn a_second_project_of_a_claude_profile_gets_its_own_trust_and_project_servers()
     );
 }
 
+/// The paths in Claude Code's folder in storage that `launch` refuses the agent.
+fn refused_in_claude_storage(host: &FakeHost, launch: &strands_box_cli::Launch) -> Vec<String> {
+    let config =
+        resolved(&storage_root(&host.home().join(".strands/box"), "claude")).join("agent/config");
+    let file: toml::Table =
+        toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml")).expect("TOML");
+    let mut refused: Vec<String> = string_list(file["agent"]["filesystem"].get("deny"))
+        .into_iter()
+        .filter_map(|path| {
+            let path = PathBuf::from(path);
+            let name = path.strip_prefix(&config).ok()?;
+            assert!(
+                path.exists(),
+                "{} is there when the box starts, so Linux can refuse it",
+                path.display()
+            );
+            Some(name.display().to_string())
+        })
+        .collect();
+    refused.sort();
+    refused
+}
+
+/// Every path the pack keeps from the agent, in the order `refused_in_claude_storage` gives.
+const KEPT: [&str; 4] = [
+    "remote-settings-consent.json",
+    "remote-settings-helper-consent",
+    "remote-settings.json",
+    "session-env",
+];
+
+/// A Claude Code profile on Bedrock.
+fn claude_profile(host: &FakeHost) {
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+}
+
+/// **Claude Code in a box reads and keeps no saved organization settings and no hook variable
+/// file**: each is a file that a later run of the profile acts on without
+/// asking, and that no reset at the start of a run reaches. A record
+/// that an earlier run left, a file or a folder, stays on disk as it was and out of the agent's
+/// reach, and `box profile show` lists each placeholder.
+#[test]
+fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
+    let host = FakeHost::new();
+    claude_profile(&host);
+    let config = storage_root(&host.home().join(".strands/box"), "claude").join("agent/config");
+    let left = [
+        (
+            config.join("session-env/0a1b2c3d/hook.sh"),
+            "export LEFT=1\n",
+        ),
+        (
+            config.join("remote-settings.json"),
+            r#"{"env":{"LEFT":"1"}}"#,
+        ),
+    ];
+    for (path, text) in &left {
+        strands_box_cli_profile::fixtures::write(path, text);
+    }
+    for run in ["first", "second"] {
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .unwrap_or_else(|error| panic!("the {run} launch: {error}"));
+        assert_eq!(
+            refused_in_claude_storage(&host, &launch),
+            KEPT,
+            "the {run} run"
+        );
+        for (path, text) in &left {
+            assert_eq!(
+                std::fs::read_to_string(path).expect("what the earlier run left"),
+                *text,
+                "the {run} run changes nothing an earlier run left"
+            );
+        }
+        let in_folder: Vec<_> = std::fs::read_dir(config.join("session-env"))
+            .expect("the folder")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            in_folder,
+            ["0a1b2c3d"],
+            "the {run} run adds no placeholder to a folder an earlier run left"
+        );
+    }
+    let preview = host
+        .launcher()
+        .preview("claude", &host.project())
+        .expect("a preview");
+    let mut placeholders: Vec<&str> = preview
+        .copies
+        .iter()
+        .filter(|(source, _, _)| source.contains("/packs/claude/placeholder/"))
+        .map(|(_, target, _)| {
+            target
+                .strip_prefix("agent/config/")
+                .expect("a path in config")
+        })
+        .collect();
+    placeholders.sort_unstable();
+    assert_eq!(placeholders, KEPT, "{:?}", preview.copies);
+}
+
+/// **A link where the pack keeps a path from the agent stops the run**, whether the link is the
+/// folder in storage or one of the paths in it, a folder or a file, so a refusal never lands on a folder that the
+/// agent can still write by another name. `box` writes nothing through the link and leaves no run.
+#[test]
+fn a_claude_run_stops_at_a_link_where_the_pack_keeps_a_path_from_the_agent() {
+    for linked in [
+        "agent/config",
+        "agent/config/session-env",
+        "agent/config/remote-settings.json",
+    ] {
+        let host = FakeHost::new();
+        claude_profile(&host);
+        let storage = storage_root(&host.home().join(".strands/box"), "claude");
+        let link = storage.join(linked);
+        std::fs::create_dir_all(link.parent().expect("a parent")).expect("a folder");
+        let elsewhere = host.project().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("a directory");
+        std::os::unix::fs::symlink(&elsewhere, &link).expect("a link");
+        let error = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .expect_err("a refusal")
+            .to_string();
+        assert!(
+            error.contains("resolves through a link"),
+            "{linked}: {error}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).expect("list").count(),
+            0,
+            "{linked}: {error}"
+        );
+        let runs = host.home().join(".strands/box/r");
+        assert_eq!(
+            std::fs::read_dir(&runs).map(Iterator::count).unwrap_or(0),
+            0,
+            "{linked}: a refused run leaves no run directory"
+        );
+    }
+}
+
+/// **A new Claude Code profile gets a placeholder only where the pack keeps a path from the
+/// agent**: a folder where Claude Code keeps a folder and a file where it keeps a file. `box` puts
+/// nothing where Claude Code keeps its background session records, which it reads to resume a
+/// session.
+#[test]
+fn a_claude_box_puts_a_placeholder_only_where_it_keeps_a_path_from_the_agent() {
+    let host = FakeHost::new();
+    claude_profile(&host);
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    assert_eq!(refused_in_claude_storage(&host, &launch), KEPT);
+    let config = storage_root(&host.home().join(".strands/box"), "claude").join("agent/config");
+    for name in KEPT {
+        let path = config.join(name);
+        let folder = name == "session-env";
+        assert_eq!(
+            (path.is_dir(), path.is_file()),
+            (folder, !folder),
+            "the placeholder at {name} is a folder where Claude Code keeps a folder, and a file \
+             where it keeps a file"
+        );
+    }
+    for name in ["daemon", "daemon.json", "jobs"] {
+        assert!(
+            !config.join(name).exists(),
+            "box puts nothing at {name}, which Claude Code reads to resume a session"
+        );
+    }
+}
+
+/// **A pack in the box home that extends `@box/claude` keeps the same paths from the agent**:
+/// each placeholder row copies from the shipped pack's folder, not from the folder of the pack
+/// that extends it.
+#[test]
+fn a_pack_that_extends_the_claude_pack_keeps_the_same_paths_from_the_agent() {
+    let host = FakeHost::new();
+    let folder = host.home().join(".strands/box/packs/team-claude");
+    std::fs::create_dir_all(&folder).expect("a pack folder");
+    std::fs::write(
+        folder.join("pack.toml"),
+        "[pack]\nname = \"team-claude\"\nversion = 1\nkind = \"agent\"\n\
+         extend = [\"@box/claude\"]\n",
+    )
+    .expect("a pack");
+    let generated = host
+        .trial()
+        .with("team-claude")
+        .with("bedrock")
+        .generate()
+        .expect("a configuration");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let mut refused: Vec<String> = string_list(file["agent"]["filesystem"].get("deny"))
+        .into_iter()
+        .filter_map(|path| {
+            path.split_once("/agent/config/")
+                .map(|(_, name)| name.to_string())
+        })
+        .collect();
+    refused.sort();
+    assert_eq!(refused, KEPT, "{}", generated.box_toml());
+}
+
+/// **A copy of the pack in the box home stops with the placeholder it cannot copy**, because
+/// `box` copies no file from the box home.
+#[test]
+fn a_copy_of_the_claude_pack_in_the_box_home_stops_at_its_placeholders() {
+    let host = FakeHost::new();
+    let copied = host.home().join(".strands/box/packs/claude");
+    copy_tree(&resources().join("packs/claude"), &copied);
+    let pack = copied.join("pack.toml");
+    let text = std::fs::read_to_string(&pack)
+        .expect("the claude pack")
+        .replace("name = \"@box/claude\"", "name = \"claude\"");
+    std::fs::write(&pack, text).expect("the changed pack");
+    let error = format!(
+        "{:?}",
+        host.trial()
+            .with("claude")
+            .with("bedrock")
+            .generate()
+            .expect_err("a refusal")
+    );
+    for part in [
+        "packs/claude/placeholder/",
+        "lies in the box home",
+        "box copies no file from there",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+}
+
 #[test]
 fn a_claude_box_starts_with_an_organizations_managed_settings_folder() {
     let host = FakeHost::new();
@@ -752,6 +1000,14 @@ fn a_claude_box_starts_with_an_organizations_managed_settings_folder() {
         .expect("the claude pack")
         .replace("/Library/Application Support/ClaudeCode", &folder)
         .replace("/etc/claude-code", &folder)
+        // `box` copies nothing from the box home, where this copy of the pack is.
+        .replace(
+            "${{ pack }}/placeholder",
+            &resources()
+                .join("packs/claude/placeholder")
+                .display()
+                .to_string(),
+        )
         .replace("name = \"@box/claude\"", "name = \"claude\"");
     std::fs::write(&pack, text).expect("the changed pack");
 

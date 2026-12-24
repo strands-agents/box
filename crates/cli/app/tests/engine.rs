@@ -2244,6 +2244,83 @@ env.STATE = "${{ storage.state }}"
     assert_only_the_linux_project_configuration(&configuration);
 }
 
+/// **A `deny` on a placeholder that the profile copies into the agent's storage keeps the path
+/// from the agent**, for a folder and for a file, on a first run that makes the placeholders and
+/// on a run that finds what an earlier run left there: the agent writes the rest of its storage,
+/// and neither reads nor writes the two paths. Linux refuses only a path that is there when the
+/// box starts, which is why the profile copies one. The profile is made up and uses keys that
+/// every profile has, so this describes the engine and does not depend on any pack.
+#[test]
+fn a_deny_on_a_placeholder_in_the_agents_storage_keeps_the_path_from_the_agent() {
+    let scene = Scene::new();
+    let placeholder = scene.home().join("placeholder");
+    std::fs::create_dir_all(&placeholder).expect("a folder");
+    std::fs::write(placeholder.join("README.md"), "kept from the agent\n").expect("a note");
+    std::fs::write(scene.home().join("placeholder.json"), "{}\n").expect("a file");
+    scene.profile(
+        "kept",
+        r#"
+[storage]
+directories = ["state"]
+
+[[storage.files]]
+source = "${{ home }}/placeholder"
+target = "state/records"
+
+[[storage.files]]
+source = "${{ home }}/placeholder.json"
+target = "state/record.json"
+
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.PATH = "/usr/bin:/bin"
+env.STATE = "${{ storage.state }}"
+filesystem.deny = ["${{ storage.state }}/records", "${{ storage.state }}/record.json"]
+"#,
+        PROBE_POLICY,
+    );
+    let script = [
+        check("write beside", r#"echo ok > "$STATE/kept.txt""#),
+        check(
+            "write in the folder",
+            r#"echo bad > "$STATE/records/new.json""#,
+        ),
+        check(
+            "read in the folder",
+            r#"read -r line < "$STATE/records/README.md""#,
+        ),
+        check("write the file", r#"echo bad > "$STATE/record.json""#),
+        // `read` fails on a file that reads as empty, as on Linux, and on a refused read.
+        check("read the file", r#"read -r line < "$STATE/record.json""#),
+    ]
+    .concat();
+    let state = scene
+        .home()
+        .join(".strands/box/storage/kept/default/agent/state");
+    for run in ["first", "second"] {
+        let output = scene
+            .command(&scene.workspace(), "kept", &["-c", &script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        assert_eq!(
+            stdout(&output),
+            "write beside: yes\nwrite in the folder: no\nread in the folder: no\n\
+             write the file: no\nread the file: no\n",
+            "the {run} run: {}",
+            stderr(&output)
+        );
+        assert!(!state.join("records/new.json").exists(), "the {run} run");
+        assert_eq!(
+            std::fs::read_to_string(state.join("record.json")).expect("the file"),
+            if run == "first" { "{}\n" } else { "left\n" },
+            "the {run} run"
+        );
+        // What a run could have left there before the profile kept the paths from the agent.
+        std::fs::write(state.join("record.json"), "left\n").expect("a record");
+    }
+}
+
 /// On Linux, `.box` is the empty directory `box` creates so the run can deny it. Elsewhere it
 /// does not exist.
 fn assert_only_the_linux_project_configuration(configuration: &Path) {
