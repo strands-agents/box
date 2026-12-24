@@ -604,8 +604,9 @@ destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
 secret.ref   = "aws://instance-only"
 ```
 
-When that source gives no credentials, the request fails. Box doesn't try another source for a
-named profile.
+When that source gives no credentials, the request fails. For a
+[telemetry target](telemetry.md), `box run` stops, because Box checks that credential before the
+workload starts. Box doesn't try another source for a named profile.
 
 Box accepts a profile that holds `credential_source` alone. The AWS CLI reads `credential_source`
 only beside a `role_arn`. For a profile that holds it alone, the CLI goes on to its own sources, so
