@@ -42,10 +42,16 @@ struct Reading {
     sender: tokio::sync::mpsc::WeakSender<bytes::Bytes>,
 }
 
-/// The host files that reader tasks on one Program's filesystem still send, shared by every
-/// Call's kernel.
+/// The most reads that ended early one Call reports.
+const LATE_READS_KEPT: usize = 16;
+
+/// The host files that reader tasks on one Program's filesystem still send, and the reads that
+/// ended early, shared by every Call's kernel.
 #[derive(Default)]
-pub(crate) struct Readers(StdMutex<Vec<Reading>>);
+pub(crate) struct Readers {
+    reading: StdMutex<Vec<Reading>>,
+    late: StdMutex<Vec<String>>,
+}
 
 impl Readers {
     /// Remember that a task sends the file through `sender` until its reader closes.
@@ -65,10 +71,31 @@ impl Readers {
             .any(|reading| reading.device == device && reading.inode == inode)
     }
 
+    /// Remember a read that ended before the file's end, for the Call that ends next.
+    fn ended_early(&self, read: String) {
+        let mut late = self
+            .late
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if late.len() < LATE_READS_KEPT {
+            late.push(read);
+        }
+    }
+
+    /// Each read that ended early since the last look, as the file's name and what happened.
+    pub(crate) fn take_ended_early(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .late
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// The tasks whose reader is still open; one that finished or whose reader closed is forgotten.
     fn live(&self) -> std::sync::MutexGuard<'_, Vec<Reading>> {
         let mut reading = self
-            .0
+            .reading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reading.retain(|task| {
@@ -474,7 +501,8 @@ pub(super) async fn open(
     host_path: &Path,
     flags: &OpenFlags,
     expected: Option<&HostIdentity>,
-    readers: &Readers,
+    readers: &Arc<Readers>,
+    name: &str,
 ) -> io::Result<(Fd, Option<Writer>)> {
     // A write that is not an append empties the file at the open, or cuts it to what was written
     // at the close, so it waits until no reader of this filesystem still has bytes of it to come.
@@ -497,10 +525,7 @@ pub(super) async fn open(
         // length of 0 bounds nothing, because procfs reports 0 for files that hold content, and
         // neither does the length of a pipe, which some systems report as the bytes waiting in it.
         let metadata = file.metadata()?;
-        let length = match metadata.len() {
-            length if metadata.is_file() && length > 0 => length,
-            _ => u64::MAX,
-        };
+        let length = read_length(metadata.is_file(), metadata.len());
         let mut reader = file.take(length);
         let mut start = Vec::new();
         reader
@@ -510,7 +535,12 @@ pub(super) async fn open(
         let (tx, rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
         if start.len() == HOST_READ_AT_OPEN && reader.limit() > 0 {
             readers.track(metadata.dev(), metadata.ino(), tx.downgrade());
-            tokio::task::spawn_local(fill(reader, vec![0; HOST_READ_CHUNK], tx));
+            let late = Late {
+                readers: Arc::clone(readers),
+                name: name.to_string(),
+                bounded: length != u64::MAX,
+            };
+            tokio::task::spawn_local(send_rest(reader, tx, late));
         }
         let fd = proc.alloc_fd(FdKind::ChannelReader {
             rx,
@@ -547,18 +577,58 @@ pub(super) async fn open(
     ))
 }
 
-/// Send the rest of `file` in chunks until its end, a read error, or the reader closing.
-///
-/// A read error after the open ends the stream, which the reader sees as the file's end.
+/// Send the rest of `file` in chunks, and answer whether it reached the file's end, not a reader
+/// that closed, or fail with the read error that stopped it.
 async fn fill(
     mut file: impl io::Read,
     mut chunk: Vec<u8>,
-    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
-) {
-    while let Ok(bytes) = read_chunk(&mut file, &mut chunk) {
-        if bytes.is_empty() || tx.send(bytes).await.is_err() {
-            return;
+    tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
+) -> io::Result<bool> {
+    loop {
+        let bytes = read_chunk(&mut file, &mut chunk)?;
+        if bytes.is_empty() {
+            return Ok(true);
         }
+        if tx.send(bytes).await.is_err() {
+            return Ok(false);
+        }
+    }
+}
+
+/// How far a read of a host file goes: a regular file's length at the open, and otherwise its end.
+fn read_length(is_file: bool, length: u64) -> u64 {
+    if is_file && length > 0 {
+        length
+    } else {
+        u64::MAX
+    }
+}
+
+/// Where a reader task reports a read that ended early.
+struct Late {
+    readers: Arc<Readers>,
+    name: String,
+    /// Whether the read stops at the length the file had at the open.
+    bounded: bool,
+}
+
+/// Send the rest of `reader`, and report a failed read, or a file that ended before the length it
+/// had at the open, once the reader has taken every chunk before that point.
+async fn send_rest<R: io::Read>(
+    mut reader: io::Take<R>,
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    late: Late,
+) {
+    let what = match fill(&mut reader, vec![0; HOST_READ_CHUNK], &tx).await {
+        Ok(true) if late.bounded && reader.limit() > 0 => {
+            "the file is shorter than it was when it was opened".to_string()
+        }
+        Ok(_) => return,
+        Err(error) => format!("a read failed before the end of the file: {error}"),
+    };
+    // A reader that closes with chunks still waiting, as `head -c 10` does, did not need the rest.
+    if tx.reserve_many(tx.max_capacity()).await.is_ok() {
+        late.readers.ended_early(format!("{}: {what}", late.name));
     }
 }
 
@@ -1077,13 +1147,14 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async {
             let mut proc = Process::new(PathBuf::from("/"), Default::default());
-            let readers = Readers::default();
+            let readers = Arc::new(Readers::default());
             let _fd = open(
                 &mut proc,
                 &path,
                 &OpenFlags::read(),
                 Some(&identity),
                 &readers,
+                "big",
             )
             .await
             .expect("the open succeeds");
@@ -1118,7 +1189,8 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let (tx, mut rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
-            fill(Steps(steps.into()), vec![0; HOST_READ_CHUNK], tx).await;
+            let _ = fill(Steps(steps.into()), vec![0; HOST_READ_CHUNK], &tx).await;
+            drop(tx);
             let mut received = 0;
             while let Some(bytes) = rx.recv().await {
                 received += bytes.len();
@@ -1168,13 +1240,14 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async {
             let mut proc = Process::new(PathBuf::from("/"), Default::default());
-            let readers = Readers::default();
+            let readers = Arc::new(Readers::default());
             let _fd = open(
                 &mut proc,
                 &path,
                 &OpenFlags::read(),
                 Some(&identity),
                 &readers,
+                "even",
             )
             .await
             .expect("the open succeeds");
@@ -1209,6 +1282,91 @@ mod tests {
         assert!(readers.hold(1, 2));
         drop(tx);
         assert!(!readers.hold(1, 2), "the task sent everything");
+    }
+
+    /// What `send_rest` reports for a source of `steps` capped at `length`, when the reader takes
+    /// every chunk, or closes first.
+    fn reported(steps: Vec<io::Result<usize>>, length: Option<u64>, reads: bool) -> Vec<String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let readers = Arc::new(Readers::default());
+            let late = Late {
+                readers: Arc::clone(&readers),
+                name: "/ws/f".to_string(),
+                bounded: length.is_some(),
+            };
+            let (tx, mut rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+            let source = io::Read::take(Steps(steps.into()), length.unwrap_or(u64::MAX));
+            if reads {
+                tokio::join!(send_rest(source, tx, late), async {
+                    while rx.recv().await.is_some() {}
+                });
+            } else {
+                drop(rx);
+                send_rest(source, tx, late).await;
+            }
+            readers.take_ended_early()
+        })
+    }
+
+    #[test]
+    fn only_the_first_reads_that_ended_early_are_kept() {
+        let readers = Readers::default();
+        for read in 0..LATE_READS_KEPT + 4 {
+            readers.ended_early(read.to_string());
+        }
+        let kept: Vec<String> = (0..LATE_READS_KEPT).map(|read| read.to_string()).collect();
+        assert_eq!(readers.take_ended_early(), kept);
+        assert!(readers.take_ended_early().is_empty(), "each is told once");
+    }
+
+    #[test]
+    fn a_read_that_ends_early_is_reported_once_its_reader_took_what_came_before() {
+        const LENGTH: u64 = 4 * HOST_READ_CHUNK as u64;
+        let failing = || {
+            vec![
+                Ok(HOST_READ_CHUNK),
+                Err(io::Error::other("the device stopped answering")),
+            ]
+        };
+        assert_eq!(
+            reported(failing(), Some(LENGTH), true),
+            ["/ws/f: a read failed before the end of the file: the device stopped answering"]
+        );
+        assert_eq!(
+            reported(vec![Ok(HOST_READ_CHUNK)], Some(LENGTH), true),
+            ["/ws/f: the file is shorter than it was when it was opened"]
+        );
+        let none: [&str; 0] = [];
+        assert_eq!(
+            reported(failing(), Some(LENGTH), false),
+            none,
+            "the reader closed before the failure mattered"
+        );
+        assert_eq!(
+            reported(
+                (0..4).map(|_| Ok(HOST_READ_CHUNK)).collect(),
+                Some(LENGTH),
+                true
+            ),
+            none,
+            "the file ended at its length"
+        );
+        assert_eq!(
+            reported(vec![Ok(HOST_READ_CHUNK)], None, true),
+            none,
+            "a source with no length ends where it ends"
+        );
+    }
+
+    #[test]
+    fn only_a_regular_file_with_a_length_is_read_to_that_length() {
+        assert_eq!(read_length(true, 5), 5);
+        assert_eq!(read_length(true, 0), u64::MAX, "procfs reports 0");
+        assert_eq!(read_length(false, 5), u64::MAX, "a pipe may report a size");
+        assert_eq!(read_length(false, 0), u64::MAX);
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub struct Filesystem {
     /// Write descriptors whose outcome is recorded when they close, across every Call's kernel.
     writes: Arc<Writes>,
     /// Host files that a reader still has bytes to come from, across every Call's kernel.
-    readers: host::Readers,
+    readers: Arc<host::Readers>,
 }
 
 impl Filesystem {
@@ -62,7 +62,7 @@ impl Filesystem {
             mounts,
             generation: tokio::sync::Mutex::new(0),
             writes: Arc::new(Writes::default()),
-            readers: host::Readers::default(),
+            readers: Arc::new(host::Readers::default()),
         })
     }
 
@@ -325,6 +325,7 @@ impl ShellKernel {
                         &flags,
                         path.host.as_ref(),
                         &self.backend.readers,
+                        &path.path,
                     )
                     .await
                 }
@@ -1107,9 +1108,10 @@ impl ShellKernel {
 }
 
 impl ShellKernel {
-    /// End a Call: record each fallback stage that never ran as indeterminate, then wait until
-    /// each closed write on this kernel's filesystem has recorded its outcome.
-    pub async fn settle(&self) {
+    /// End a Call: record each fallback stage that never ran as indeterminate, wait until each
+    /// closed write on this kernel's filesystem has recorded its outcome, and answer with each host
+    /// file whose read ended early, as its name and what happened.
+    pub async fn settle(&self) -> Vec<String> {
         let unrun = std::mem::take(
             &mut *self
                 .decided
@@ -1120,6 +1122,7 @@ impl ShellKernel {
             decided.drop_unrun();
         }
         self.backend.writes.closed_recorded().await;
+        self.backend.readers.take_ended_early()
     }
 
     /// The latest decision a pre-start check made for this command, when one is held.

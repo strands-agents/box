@@ -131,6 +131,67 @@ fn a_larger_file_can_be_rewritten_once_its_reader_closed() {
     assert_eq!(after, b"x\n");
 }
 
+/// Run `script` on a larger file `f` that another program cuts to `left` bytes when the script
+/// touches `t`, and answer with the run and what the kernel reports once it settles.
+fn on_a_file_cut_short(script: &str, left: u64) -> (strands_shell::Output, Vec<String>) {
+    let folder = support::Folder::standard();
+    let file = folder.ws.join("f");
+    std::fs::write(&file, vec![b'a'; 4 * AT_OPEN]).expect("a file");
+    let hook = support::Hook(move |effect: &box_shell::EffectAttempt<'_>| {
+        if let box_shell::EffectAttempt::Filesystem { path, .. } = effect
+            && *path == "/workspace/t"
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|file| file.set_len(left))
+                .expect("the file is cut short");
+        }
+    });
+    let source = folder.ws.to_str().expect("UTF-8").to_string();
+    support::run(async {
+        let (mut shell, kernel) = support::builder()
+            .bind_direct(source, "/workspace")
+            .effect_interceptor(std::sync::Arc::new(hook))
+            .build_with_kernel()
+            .expect("shell builds");
+        shell.proc.cwd = std::path::PathBuf::from("/workspace");
+        let out = shell.run(script).await;
+        (out, kernel.settle().await)
+    })
+}
+
+#[test]
+fn a_read_of_a_file_that_became_shorter_is_reported_when_the_call_settles() {
+    const LEFT: u64 = 3 * AT_OPEN as u64 / 2;
+    let (out, ended_early) = on_a_file_cut_short("{ touch t; wc -c; } < f", LEFT);
+    assert_eq!(out.stdout, format!("{LEFT}\n"), "{}", out.stderr);
+    assert_eq!(
+        ended_early,
+        ["/workspace/f: the file is shorter than it was when it was opened"]
+    );
+}
+
+#[test]
+fn a_command_that_stopped_reading_a_file_that_became_shorter_reports_nothing() {
+    const LEFT: u64 = 3 * AT_OPEN as u64 / 2;
+    let (out, ended_early) = on_a_file_cut_short("{ touch t; head -c 10; } < f", LEFT);
+    assert_eq!((out.status, out.stdout.as_str()), (0, "aaaaaaaaaa"));
+    assert_eq!(ended_early, [""; 0]);
+    // Cut to less than the reader can have waiting, so the read has ended before `head` closes.
+    let (out, ended_early) =
+        on_a_file_cut_short("{ touch t; head -c 10; } < f", AT_OPEN as u64 + 10);
+    assert_eq!((out.status, out.stdout.as_str()), (0, "aaaaaaaaaa"));
+    assert_eq!(ended_early, [""; 0]);
+}
+
+#[test]
+fn a_file_read_whole_reports_nothing_when_the_call_settles() {
+    let (out, ended_early) = on_a_file_cut_short("wc -c < f", 0);
+    assert_eq!(out.stdout, format!("{}\n", 4 * AT_OPEN), "{}", out.stderr);
+    assert_eq!(ended_early, [""; 0]);
+}
+
 #[test]
 fn the_timeout_stops_a_read_of_a_host_file_that_is_still_arriving() {
     // Far more than a command can count before the timeout, on any build.
@@ -206,14 +267,15 @@ fn a_named_pipe_in_a_host_folder_is_read_to_its_end() {
             .expect("the read opens the other end");
         let _ = writer.write_all(&vec![b'x'; SIZE]);
     });
-    let ran = folder.run("wc -c pipe");
-    assert_eq!(ran.out.status, 0, "{}", ran.out.stderr);
-    assert_eq!(
-        ran.out.stdout,
-        format!("{SIZE} pipe\n"),
-        "{}",
-        ran.out.stderr
-    );
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(folder.run("wc -c pipe").out);
+    });
+    let out = finished
+        .recv_timeout(STUCK)
+        .expect("the Shell returns from the read");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{SIZE} pipe\n"), "{}", out.stderr);
 }
 
 host_case!(
