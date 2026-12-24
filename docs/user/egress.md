@@ -544,10 +544,11 @@ default credential provider chain, in order: the `AWS_*` environment variables, 
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance
 metadata: the host's **ambient** identity. `aws://PROFILE` resolves **only** the named profile: its
 static keys, `credential_process`, assume-role, or web identity. It never reads the ambient `AWS_*`
-keys or instance metadata, unless the profile itself names one of them as its `credential_source`.
-Like the AWS CLI's `--profile`, a missing profile is refused rather than signing as the ambient
-identity. Naming a profile pins *which* identity signs; it does not
-avoid `credential_process` (see the writable-`~/.aws` note below).
+keys, the container endpoint or instance metadata, unless the profile, or the source profile of its
+role, names the environment, the container endpoint or instance metadata as its
+`credential_source`. Like the AWS CLI's `--profile`, a missing profile is refused rather than
+signing as the ambient identity. Naming a profile pins *which* identity signs; it does not avoid
+`credential_process` (see the writable-`~/.aws` note below).
 
 This build does **not** resolve **AWS SSO** or `aws login` profiles (the SDK's `sso` provider is
 compiled out to keep the dependency surface small). Such a profile, named or default, is refused,
@@ -615,6 +616,12 @@ entry names the identity that signed.
 
 The profile is a file on your machine, so this holds only while the workload can't change the AWS
 configuration files. The note below states that limit.
+
+The shell of `box run` also decides what a held route reads. `AWS_CONFIG_FILE` and
+`AWS_SHARED_CREDENTIALS_FILE` move the configuration files. `AWS_EC2_METADATA_SERVICE_ENDPOINT`,
+`AWS_EC2_METADATA_DISABLED` and the `AWS_CONTAINER_CREDENTIALS_*` variables move or turn off the
+instance and container sources. Box reads these variables from its own environment, and the
+workload can't set them there.
 
 Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sandbox:
 
