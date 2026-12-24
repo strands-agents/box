@@ -739,7 +739,7 @@ fn a_claude_run_names_an_earlier_copy_of_instructions_that_it_now_leaves_out_wit
     assert_eq!(observe(), nothing("will copy"));
 
     point_at(&step);
-    let earlier = "agent/config/CLAUDE.md from an earlier copy, which box no longer copies from";
+    let earlier = "agent/config/CLAUDE.md, which box no longer copies from";
     let advice = "delete it in storage to take it out of the box";
     let kept = (
         format!("keeps {earlier} the host; {advice}"),

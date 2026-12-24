@@ -190,8 +190,8 @@ impl Update {
         }
         if !self.left_out.is_empty() {
             lines.push(format!(
-                "kept {} from an earlier copy, which box no longer copies from {source}; delete it \
-                 in storage to take it out of the box",
+                "kept {}, which box no longer copies from {source}; delete it in storage to take it out \
+                 of the box",
                 self.left_out.join(", ")
             ));
         }
@@ -251,8 +251,8 @@ impl Update {
         }
         if !self.left_out.is_empty() {
             parts.push(format!(
-                "keeps {} from an earlier copy, which box no longer copies from the host; delete it \
-                 in storage to take it out of the box",
+                "keeps {}, which box no longer copies from the host; delete it in storage to take it out \
+                 of the box",
                 self.left_out.join(", ")
             ));
         }
@@ -1892,9 +1892,9 @@ mod tests {
 
         point_at(&step);
         std::fs::remove_file(skills.join("deploy-old")).expect("a host delete");
-        let kept = "kept config/skills/deploy/SKILL.md from an earlier copy, which box no longer \
+        let kept = "kept config/skills/deploy/SKILL.md, which box no longer \
                     copies from ~/.claude/skills; delete it in storage to take it out of the box";
-        let shows = "keeps config/skills/deploy/SKILL.md from an earlier copy, which box no longer \
+        let shows = "keeps config/skills/deploy/SKILL.md, which box no longer \
                      copies from the host; delete it in storage to take it out of the box";
         let gone = "config/skills/deploy-old/SKILL.md, which";
         assert_eq!(
@@ -1941,6 +1941,14 @@ mod tests {
         let (summary, keys) = shown_and_recorded(&fixture, &file);
         assert_eq!(summary, "in sync with the host");
         assert_eq!(keys, ["deploy/SKILL.md", "own/SKILL.md"]);
+        std::fs::create_dir_all(fixture.root.join("config/skills/deploy")).expect("a folder");
+        std::fs::write(fixture.root.join("config/skills/deploy/SKILL.md"), "box").expect("a file");
+        assert_eq!(
+            fixture.run(&file).synced,
+            [kept],
+            "the line also holds for a file that the box made there"
+        );
+        std::fs::remove_dir_all(fixture.root.join("config/skills/deploy")).expect("a delete");
 
         point_at(&shared);
         assert!(fixture.run(&file).synced.is_empty());
@@ -2005,7 +2013,7 @@ mod tests {
             let (summary, keys) = shown_and_recorded(&fixture, &file);
             assert_eq!(
                 summary,
-                "keeps config/CLAUDE.md from an earlier copy, which box no longer copies from the \
+                "keeps config/CLAUDE.md, which box no longer copies from the \
                  host; delete it in storage to take it out of the box"
             );
             assert_eq!(keys, [""]);
@@ -2016,10 +2024,8 @@ mod tests {
             );
             assert_eq!(
                 copied.synced,
-                [
-                    "kept config/CLAUDE.md from an earlier copy, which box no longer copies from \
-                     ~/.claude/CLAUDE.md; delete it in storage to take it out of the box"
-                ]
+                ["kept config/CLAUDE.md, which box no longer copies from \
+                     ~/.claude/CLAUDE.md; delete it in storage to take it out of the box"]
             );
             assert_eq!(fixture.read("config/CLAUDE.md"), "host 1");
             if run == 1 {
@@ -2204,7 +2210,7 @@ mod tests {
         }
 
         let kept = "kept config/skills/hidden/SKILL.md, config/skills/locked/SKILL.md, \
-                    config/skills/socket/SKILL.md from an earlier copy, which box no longer copies from ~/.claude/skills; delete it in \
+                    config/skills/socket/SKILL.md, which box no longer copies from ~/.claude/skills; delete it in \
                     storage to take it out of the box";
         assert_eq!(
             copied.synced,
