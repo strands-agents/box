@@ -323,11 +323,12 @@ when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 Claude Code's folder in the profile's storage, `agent/config`, is the agent's to write, and every
 project you run the profile in shares it. Claude Code keeps a few records there that a later run
 acts on without asking you. In a box, what one run wrote in them would decide what a run in
-another project does, so the box keeps these from the agent, and the agent is Claude Code itself:
+another project does. So the box keeps these paths from the agent. The agent is Claude Code, so
+Claude Code in the box neither reads nor writes them:
 
 | In `agent/config` | What Claude Code does with it | What you lose in a box |
 | --- | --- | --- |
-| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | Applies the saved copy of the settings your organization sets on Anthropic's servers, with its hooks, its `apiKeyHelper`, and its `env`. | Claude Code keeps no saved copy of those settings between runs. |
+| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | Applies the saved copy of the settings your organization sets on Anthropic's servers, with its hooks, its `apiKeyHelper`, and its `env`. | Nothing: server-managed settings [don't reach the box](#your-organizations-claude-code-policy-applies-in-the-box). |
 | `jobs`, `daemon`, `daemon.json` | Restarts a background session from its record, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
 | `session-env` | Runs the variable file a hook wrote, before each command of that session. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
 
@@ -407,8 +408,7 @@ back on, remove
   lists commands must also name each setup command; `box runs history <box-id> --deny --action
   shell:exec` lists the ones a run refused.
 - Background sessions don't work in a box, and a hook's `CLAUDE_ENV_FILE` sets nothing, unless
-  you turn them on. Claude Code keeps no saved copy of your organization's server-managed settings.
-  See [What Claude Code doesn't keep in a box](#what-claude-code-doesnt-keep-in-a-box).
+  you turn them on. See [What Claude Code doesn't keep in a box](#what-claude-code-doesnt-keep-in-a-box).
 - A copy of this pack in `~/.strands/box/packs` stops the run, because `box` copies no file from
   the box home and the pack copies its placeholders from its own folder. Write a pack that extends
   `@box/claude` instead.

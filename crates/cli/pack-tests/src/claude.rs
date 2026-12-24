@@ -820,6 +820,16 @@ fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
                 "the {run} run changes nothing an earlier run left"
             );
         }
+        let in_jobs: Vec<_> = std::fs::read_dir(config.join("jobs"))
+            .expect("the jobs folder")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            in_jobs,
+            ["0a1b2c3d"],
+            "the {run} run adds no placeholder to a folder an earlier run left"
+        );
     }
     let preview = host
         .launcher()
@@ -840,11 +850,15 @@ fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
 }
 
 /// **A link where the pack keeps a path from the agent stops the run**, whether the link is the
-/// folder in storage or one of the paths in it, so a refusal never lands on a folder that the
+/// folder in storage or one of the paths in it, a folder or a file, so a refusal never lands on a folder that the
 /// agent can still write by another name. `box` writes nothing through the link and leaves no run.
 #[test]
 fn a_claude_run_stops_at_a_link_where_the_pack_keeps_a_path_from_the_agent() {
-    for linked in ["agent/config", "agent/config/jobs"] {
+    for linked in [
+        "agent/config",
+        "agent/config/jobs",
+        "agent/config/remote-settings.json",
+    ] {
         let host = FakeHost::new();
         claude_profile(&host, &[], false);
         let storage = storage_root(&host.home().join(".strands/box"), "claude");
@@ -930,9 +944,40 @@ fn a_claude_option_gives_back_only_its_own_records() {
     }
 }
 
+/// **A pack in the box home that extends `@box/claude` keeps the same paths from the agent**:
+/// each placeholder row copies from the shipped pack's folder, not from the folder of the pack
+/// that extends it.
+#[test]
+fn a_pack_that_extends_the_claude_pack_keeps_the_same_paths_from_the_agent() {
+    let host = FakeHost::new();
+    let folder = host.home().join(".strands/box/packs/team-claude");
+    std::fs::create_dir_all(&folder).expect("a pack folder");
+    std::fs::write(
+        folder.join("pack.toml"),
+        "[pack]\nname = \"team-claude\"\nversion = 1\nkind = \"agent\"\n\
+         extend = [\"@box/claude\"]\n",
+    )
+    .expect("a pack");
+    let generated = host
+        .trial()
+        .with("team-claude")
+        .with("bedrock")
+        .generate()
+        .expect("a configuration");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let mut refused: Vec<String> = string_list(file["agent"]["filesystem"].get("deny"))
+        .into_iter()
+        .filter_map(|path| {
+            path.split_once("/agent/config/")
+                .map(|(_, name)| name.to_string())
+        })
+        .collect();
+    refused.sort();
+    assert_eq!(refused, KEPT, "{}", generated.box_toml());
+}
+
 /// **A copy of the pack in the box home stops with the placeholder it cannot copy**, because
-/// `box` copies no file from the box home. A pack that extends `@box/claude` copies from the
-/// shipped pack's folder.
+/// `box` copies no file from the box home.
 #[test]
 fn a_copy_of_the_claude_pack_in_the_box_home_stops_at_its_placeholders() {
     let host = FakeHost::new();
