@@ -956,7 +956,7 @@ impl HostedBox {
         // box raises its limit before the gateway accepts. The agent, each tool, and each stdio MCP
         // server start with the limit the box started with. The raise stays after the secret reads,
         // because the secret-source programs and `op` have no restore hook. A `credential_process`
-        // helper that the AWS SDK starts later has none either, and starts with the raised limit.
+        // helper that a resolve starts later has none either, and starts with the raised limit.
         crate::run::descriptor_limit::raise();
         let proxy = MitmInterceptor::start_with(
             MitmConfig {

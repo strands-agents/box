@@ -290,7 +290,8 @@ env-var-syntax = "{env:NAME}"
 - With `env-var-syntax`, `command`, `args`, and `env` have the role `references`, and `headers` has
   `header-references`, unless the row sets `env-var-locations`.
 - The agent's copy of a server is the entry as you wrote it, as for every agent, so a key written into
-  a header, or an OAuth client secret, is in it. A server on your machine that `box` declares has
+  a header, or an OAuth client secret, is in it. The sign-in of your
+  vault [isn't, with some gaps](limitations.md#mcp-servers-in-the-box). A server on your machine that `box` declares has
   its program without the folder there and no `env`, because that server runs in its own sandbox with
   its `env`.
 - `box` declares no server that has another `type`, that sets `cwd`, or that writes a variable in a
@@ -329,7 +330,7 @@ optional = true
 | `target` | Required. A storage directory, then a path below it, such as `config/CLAUDE.md`. A placeholder can fill one name below the storage directory, such as `config/projects/${{ workspace.dashed }}/memory`, so each project gets its own copy. |
 | `optional` | `true` copies nothing when your machine does not have the source. A row with `set` then writes a new file that holds only the values it sets. Without it, a missing source stops the run. |
 | `when` | Copy only when the condition holds, as in [`when`](profiles-reference.md#when). |
-| `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. Not on a row with `kind`, `keep`, `set`, or `fill`. |
+| `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. Not on a row with `kind`, `keep`, `set`, or `fill`. When the row's `when` stops holding, the copy stays in storage: while a file that `box` copied is still there, each `box run` and `box profile show` name it, with the path in storage to delete and, when the `when` is a `{ variable, equals }` on an input, the option that copies it again. They name nothing when the row's `source` has a placeholder with no value, such as an input that is not set: delete what is at the row's `target` in storage to take that copy out. |
 | `exclude` | Names that a folder copy leaves out, such as `["mcp.json"]`. Each is one file or folder name, with no `/` and no `*`, `?`, or `[`: a name is matched whole, not as a pattern, and without regard to case. The copy leaves out every entry of that name at any depth, on the first copy and on each `sync`. An `exclude` added to a row whose copy is already in storage does not delete what it names from the box: each `box run` and `box profile show` name the file it kept until you delete it in storage. Only on a row with `sync = true`, and not on a row with `kind`, `keep`, `set`, or `fill`. A source that is one file stops the run. |
 | `kind` | `"json"`, `"jsonc"`, or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. `"jsonc"` reads your file as JSON that can hold comments and trailing commas; the copy is plain JSON. |
 | `keep` | The values to copy, as a list of key lists. Without it, the whole file is copied. See [Copy only part of a settings file](#copy-only-part-of-a-settings-file). |

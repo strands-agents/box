@@ -17,8 +17,18 @@ so it uses its own defaults and verifies the real server's certificate. Its tabl
 `HTTPS_PROXY`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO` and the other proxy and CA names, for a company
 proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the program may ask the
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
-On Linux, if the default bundle is a link outside `/etc/ssl`, such as into `/etc/pki`, add a `read`
-entry for it. The startup report shows a `native trust:` line for the program. See
+On Linux, a tool reads these paths where the machine has them, and nothing else under `/etc/ssl`:
+
+- the files `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf`. Where one is a link, the tool also
+  reads the one file it points to.
+- the folders `/etc/ssl/openssl.conf.d`, `/etc/ssl/engines3.d` and `/etc/ssl/engdef3.d`.
+- the folder `/etc/ssl/certs`, only where it is a folder of its own. Where it is a link, as on
+  Fedora, Red Hat Enterprise Linux, Amazon Linux and openSUSE, a tool reads neither the link nor
+  the folder it points to.
+
+If the program reads its certificates from another path, add an entry for it: a `read_file` entry
+for a file such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, or a `read` entry
+for `/etc/ssl/certs` itself where it is a link, which also grants the folder it points to. The startup report shows a `native trust:` line for the program. See
 [a native-egress process keeps its own proxy and trust settings](../design/decisions.md#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).
 
 ## Example
@@ -92,6 +102,144 @@ store the credential as `<key>:` with an empty password when the server accepts 
 not, use `header` placement only if the API accepts the key in a header of its own. The gateway
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
+
+Box warns at open when a `basic_auth` password, the user name when the password is empty, or the
+whole credential when it has no `:` or is `:` alone, is shorter than 16 characters. It counts
+characters, not bytes, and checks nothing else about the value. The route still opens. The line names the
+destination, so a route with two destinations prints two lines. Each line prints once in a
+process, so an application that opens the same route again does not see it twice:
+
+```
+strands-box: warning[B0602]: api.example.com sends a basic_auth password shorter than 16 characters. The route still opens. A random value of at least 16 characters is recommended.
+```
+
+Only `basic_auth` is checked, on an egress route and on a
+[telemetry target](telemetry.md#the-credential). A short secret with `header` or `query_param`
+placement, and a `credsd://` token that has an expiry, get no warning. The gateway replaces a
+route's secret wherever it appears in a response whatever the placement, so use a long random
+value for each.
+
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
+`.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
+every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
+writes it when it puts the URL it received inside another URL. A credential made only of letters,
+digits, `-`, `_`, `.`, and `~` has no encoded form, so the gateway looks for one spelling. For any
+other, it looks for up to four, and keeps back the end of a streamed response, up to five times
+the credential's length instead of its length, until more bytes arrive or the response ends.
+A response that sends a short event and then waits, such as a server-sent event or a long poll,
+delivers the end of that event late, when the next bytes arrive.
+
+These are selected spellings, not every one a server can write. The gateway does not match a
+credential that a server:
+
+- encodes in only some places, or with a different set of bytes left as they are. For example,
+  Java's `URLEncoder` writes `~` as `%7E` and leaves `*` as it is, and JavaScript's
+  `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
+- writes some spaces as `%20` and others as `+`.
+- encodes three or more times, or encodes once more after writing a space as `+`.
+- decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
+  `&amp;`). This applies to every placement.
+
+### A credential in a response header name
+
+The gateway replaces a credential in a response's header values and body. A header name can't hold
+`[REDACTED]`, so a response whose header name holds a credential the response is scanned for is
+refused with `403`. The name matches in any letter case, with or without other text around the
+credential. The body is `response blocked by egress control: a header name holds a credential`,
+and it does not name the header.
+
+The request has already been sent when the response is refused. A `POST` has taken effect on the
+server, and a retry sends it again.
+
+Names are checked for the same credentials as the values and the body of that response, in these
+forms:
+
+| Route | Forms a name is checked for |
+|---|---|
+| `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
+| `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
+| `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
+| `query_param` | The credential as stored and each encoded spelling that [Placement](#placement) lists for the values and the body: percent-encoded, with a space written as `+`, and encoded once more. |
+| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
+| Any other | The credential as stored. |
+
+For a credsd token route with an expiry, names are checked for the tokens the header values of
+that response are replaced for: the token the request carried and each
+[earlier token](#credential-sources) Box kept when the request was sent. Names are also checked
+for each token Box keeps when the response headers arrive, which adds a token Box read after the
+request was sent. Each is checked in the forms the table gives for the route. An earlier token
+whose 30 seconds ended before the request was sent is not checked for.
+
+Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
+or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
+not list, or for a credential the response is not scanned for.
+
+A credential that holds a character a header name can't, such as `:`, `/`, `=`, or a space, matches
+a name only in an encoded form from the table. The whole `user:password` text holds `:`, so a name
+never matches it, and a base64 value that ends in `=` never matches either.
+
+A response that splits a credential across two header names, or across a name and its value, is
+delivered.
+
+A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
+response on its route with such a name is refused. That includes a short key stored as `<key>:`
+or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
+
+## Ranged requests on a credential route
+
+The gateway scans a response on a credential route as one whole body. So on these routes a `GET`
+or `HEAD` asks the server for the whole response, and the gateway refuses a response to any
+request that is only a range of its bytes. The rows below apply to every method, except that the
+gateway removes headers only from a `GET` or `HEAD`. Any other request, such as a `PUT` that
+writes a range of a blob with `x-ms-range`, keeps all four headers.
+
+| Request | What the gateway does |
+|---|---|
+| A route matches it, and it gets a credential or an [optional credential skips it](#a-credential-that-some-requests-skip) | Removes the `Range`, `If-Range`, `Request-Range`, and `x-ms-range` headers from a `GET` or `HEAD` before the request leaves. The server then answers `200` with the whole response. |
+| The same request, when the server still answers with a range of bytes | Refuses the response with `response blocked by egress control`. A response is a range of bytes when a `Content-Range` header gives its range in `bytes`, when its `Content-Type` is `multipart/byteranges`, or when its status is `206` and it has no `Content-Range` header. This applies whether or not the request carried one of the four headers. The request has already reached the server. A response that also has [a credential in a header name](#a-credential-in-a-response-header-name) gets that refusal's text instead. |
+| The same request, when the response has a `Content-Range` in another unit or with no unit, such as `items 0-24/319` or `0-24/*` | Delivers the response, with status `200` or `206`. The gateway takes such a range to count rows of a listing, not bytes, and scans the body as one. |
+| Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
+| An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
+| A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
+| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
+| No route matches it | Changes nothing. |
+
+The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the
+route's host. It names the headers and never a value:
+
+```text
+strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
+```
+
+What this costs on a credential route:
+
+- A resumed download, such as `curl -C -` or `wget -c`, starts again from the first byte: curl
+  stops with exit code 33, and wget downloads the whole file again.
+- A download tool that fetches one file in parallel ranges gets the whole file for each range.
+- A tool that reads part of a remote file with a token, such as fsspec, DuckDB `httpfs`, pyarrow,
+  zarr, or a media or PDF reader, gets the whole file for each read. Some of these tools stop with
+  an error instead.
+- A large download with a token, such as a model file, a container registry layer, or a Git LFS
+  object, can't resume. An interrupted download starts again.
+- On a route with a header credential beside an `aws://` signer, an S3 ranged read gets the whole
+  object.
+- An API that pages a listing with a `Range` header, such as `Range: 0-24` with
+  `Range-Unit: items`, returns the whole listing, up to the server's own limit. Page with the
+  API's query parameters instead, such as `limit` and `offset`.
+
+A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
+that an API redirects a download to.
+
+What this does not cover:
+
+- A request that only an `aws://` route signs. The gateway scans each response to it as it
+  arrives, one part at a time.
+- A server that returns part of a resource chosen by a query or body parameter, by a header
+  other than the four above, or by one of the four on a request other than a `GET` or `HEAD`,
+  and marks the response in none of the three ways above. That includes a response whose
+  `Content-Range` names a unit other than `bytes`, or no unit. The gateway can't tell that
+  response from a whole one.
 
 ## Several credentials on one route
 
@@ -207,10 +355,13 @@ A route decides which requests carry a credential, not which hosts the workload 
 decides that. A policy that permits every host under `amazonaws.com` lets the workload send data to
 a host someone else created, with or without a credential.
 
-The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
-`api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
-[Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) shows rules for these
-paths in policy.
+A path prefix matches by whole segment: `api.example.com/v1` covers `/v1/chat` and not `/v10/chat`.
+It matches a character such as `@` or `:` in the request as itself or as its percent-escape:
+`api.example.com/@team` covers `/%40team/chat`. The server receives the spelling that the workload
+sent.
+When a route names a path, Box refuses a request to that host and port whose path servers split in
+more than one way, such as `/v1//chat` or `/v1%2Fchat`. A route that names only the host covers those
+paths. [Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) lists the forms.
 
 ## Backends
 
@@ -325,6 +476,35 @@ token is refused without asking the daemon. Box counts time on both the system c
 that a clock change can't move, and treats a token as expired when either clock says so. Once a
 route has an expiry, each replacement must include a valid future expiry.
 
+The gateway replaces the token with `[REDACTED]` in a response from the route's destinations. It
+also replaces each earlier token of the route, until 30 seconds past the expiry the daemon gave for
+that token on both clocks. This includes a response to a request that carried no placeholder on a
+route with `secret.required = false`. It also includes a response that was still arriving when Box
+read a new token, even if Box had no token to look for when that response began: the gateway looks
+for the new token in the bytes it still keeps back and in every later one.
+
+The gateway keeps back the end of a streamed response until more bytes arrive or the response ends.
+It keeps back the length of the longest token it looks for, less one byte, or up to five times that
+length with `query_param`. The number of tokens doesn't change that. With `basic_auth`, the gateway
+looks for the pair, its base64 text, and the password one after another, and keeps back the length
+of each of them, less one byte, for every token. A long event stream is delayed by that much.
+
+Box keeps every earlier token for its 30 seconds, with no upper limit on their number, and warns
+once with `B0602` when it keeps more than four for one credential. That happens when the daemon
+gives tokens that live under about 10 seconds, so have it give tokens that live longer. Each kept
+token adds one search to every response of the route. If the daemon gives again a token that Box
+replaced and still keeps, that token is replaced until 30 seconds past the later of its two
+expiries. Box keeps earlier tokens in memory only: a new `box run` looks for the token it reads at
+startup and the ones it reads after that, and not for a token an earlier run held.
+
+A response looks for the token its request carried until the response ends, also after that
+token's 30 seconds. A response that is open when another token passes its 30 seconds stops looking
+for that token when Box next reads one.
+
+The gateway does not look for an earlier token after its 30 seconds. A server whose clock is more
+than 30 seconds behind the daemon's, or one that accepts a token past the expiry the daemon gave,
+can return that token unreplaced.
+
 This route sends a GitHub token from credsd to `github.com` for Git over HTTPS.
 
 ```toml
@@ -390,15 +570,38 @@ Naming a profile with `aws://PROFILE` pins *which* identity signs and does not w
 has no setting that refuses a bare `aws://` outright. It always signs with a warning. So a
 deployment that must pin the identity writes `aws://PROFILE` rather than a bare `aws://`.
 
+Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sandbox:
+
+- The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
+  with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
+  `./bin/helper` or `--config ./helper.toml` is not found.
+- The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
+  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
+  full path.
+- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
+  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
+  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
+  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
+  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
+  folder on that `PATH` either, whatever policy permits.
+- The helper gets your other environment variables. One of them can still name code in the project,
+  such as `PYTHONPATH`, and a helper that reads it loads that code.
+- The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
+  helper runs on. So when a sign-in takes longer, finish it and try again.
+- When the helper fails, the error on stderr holds the last words that the helper wrote to its own
+  stderr, as they are. The shell can also print a part of the `credential_process` line there. So keep
+  secrets out of both.
+
 > **Writable `~/.aws` is a remote-code-execution path.** Both `aws://` forms read the profile files,
-> which include the `credential_process` setting: a program the AWS SDK **executes** to obtain
-> credentials. That program runs inside the box's trusted process, **outside** the sandbox. So if a
+> which include the `credential_process` setting: a program that Box **executes** to obtain
+> credentials. That program runs as a child of the box's trusted process, **outside** the sandbox. So if a
 > filesystem list grants the workload (the agent, a tool, the interpreter, or the Shell) write
 > access to `~/.aws` or any parent of it, the workload can write
 > `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
 > next `aws://` request. This covers a named profile as much as the bare form, since both resolve
-> `credential_process` through the SDK. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. That is the box's only mitigation for either form.
+> `credential_process`. **Grant write access to `~/.aws` only when every process that
+> can write there is trusted**. Box does not check the helper's own file against your write grants, so
+> keep that file, and each file that it links to, where no process of the box can write.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see
@@ -569,6 +772,7 @@ itself was not measured.
 | A destination host or a `backends.url` host ends in a number, such as `10.5` | Write an IPv4 address as four decimal numbers with no leading zero, such as `10.0.0.5`. |
 | A destination host or a `backends.url` host is longer than DNS allows | Write a host whose labels hold at most 63 bytes, and whose name holds at most 253. |
 | A `backends.url` host is a host that another entry re-routes, or a remote MCP server's host | Point the backend at a host that no other entry re-routes and that serves no declared MCP server. |
+| A destination path holds the percent-escape of a character that a URL path can hold as itself, such as `%40` for `@` | Write the character, as in `api.example.com/@team`. The refusal gives the destination to write. |
 | Two routes, or two entries in one route, match the same destination | Narrow one of them, for example by path or port. |
 | A route names an http MCP server's host | Put the credential on the `[mcp.<name>]` table. |
 | An entry declares more than one backend | Keep one backend. Routing across several is not yet available. |
@@ -606,6 +810,7 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |
@@ -623,11 +828,12 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A path that servers split in more than one way, such as one with `//`, `%2F`, or `;`, requires a path-dependent policy or credential decision. See [URL path rules](policy.md#forbid-one-url-path-on-a-host). A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

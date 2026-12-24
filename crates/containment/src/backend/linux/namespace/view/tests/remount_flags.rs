@@ -1,6 +1,6 @@
 use super::*;
 use std::cell::Cell;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 fn value_path(path: &Path, directory: bool) -> PathBuf {
     if directory {
@@ -192,4 +192,80 @@ fn verified_file_remount_retains_explicit_writable_executable_permissions() {
 #[test]
 fn verified_directory_remount_retains_explicit_writable_executable_permissions() {
     retained_permissions(true, true, true);
+}
+
+#[test]
+fn a_connect_socket_and_the_runtime_devices_are_usable_on_read_only_mounts() {
+    if !super::super::super::failure_tests::namespace_test_is_permitted() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let socket = fixture.path().join("broker.sock");
+    let root = fixture.path().join("view");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    // The null device carries the read and write cells every agent sandbox states for it.
+    let config = ContainmentConfig::new()
+        .allow(&socket, Operation::Connect, Scope::File)
+        .unwrap()
+        .allow(Path::new("/dev/null"), Operation::Read, Scope::File)
+        .unwrap()
+        .allow(Path::new("/dev/null"), Operation::Write, Scope::File)
+        .unwrap();
+    let view = MountView::plan(&config).unwrap();
+    let mount_flags = |path: &Path| {
+        let path = path_to_c(path).unwrap();
+        let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: path is a live C string, and status supplies writable storage.
+        assert_eq!(
+            unsafe { libc::statvfs(path.as_ptr(), status.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: statvfs initialized status on success.
+        unsafe { status.assume_init() }.f_flag
+    };
+    nested_grants::with_private_namespace(|| {
+        for entry in view
+            .entries()
+            .iter()
+            .filter(|entry| entry.target != Path::new("/proc"))
+        {
+            view.establish(entry, &root).unwrap();
+        }
+        nested_grants::enter_staged_root(&root);
+        let socket = socket.canonicalize().unwrap();
+        std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        // Setting the mode and times the socket already has changes nothing where it is permitted.
+        let metadata = std::fs::metadata(&socket).unwrap();
+        let mode = std::fs::set_permissions(&socket, metadata.permissions());
+        assert_eq!(mode.unwrap_err().raw_os_error(), Some(libc::EROFS));
+        let time = |seconds, nanoseconds| libc::timespec {
+            tv_sec: seconds,
+            tv_nsec: nanoseconds,
+        };
+        let times = [
+            time(metadata.atime(), metadata.atime_nsec()),
+            time(metadata.mtime(), metadata.mtime_nsec()),
+        ];
+        let socket_c = path_to_c(&socket).unwrap();
+        // SAFETY: socket_c is a live C string, and times holds the two entries the call reads.
+        let outcome =
+            unsafe { libc::utimensat(libc::AT_FDCWD, socket_c.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(outcome, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EROFS)
+        );
+        // The host's device nodes are read and written, and their metadata is left alone: the
+        // read-only mount is what refuses a change to it.
+        for device in DEVICE_NODES {
+            let device = Path::new(device);
+            std::fs::write(device, b"discarded").unwrap();
+            let mut byte = [0_u8; 1];
+            std::io::Read::read(&mut std::fs::File::open(device).unwrap(), &mut byte).unwrap();
+            let flags = mount_flags(device);
+            assert_ne!(flags & libc::ST_RDONLY, 0, "{}", device.display());
+            assert_eq!(flags & libc::ST_NODEV, 0, "{}", device.display());
+        }
+    });
 }

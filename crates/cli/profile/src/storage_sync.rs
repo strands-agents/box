@@ -655,6 +655,44 @@ pub struct Copied {
     pub synced: Vec<String>,
 }
 
+/// Each turned-off row of `storage` with a file that `record` names still in storage, as
+/// `(source, how to copy it again or take it out)`.
+pub fn left_copies(storage: &Storage, record: &Record, home: &Path) -> Vec<(String, String)> {
+    storage
+        .turned_off
+        .iter()
+        .filter(|row| {
+            // Only a file that the record names counts: the agent may have written its own
+            // files to the same place.
+            record.row(&row.relative).is_some_and(|files| {
+                files.keys().any(|key| {
+                    let path = if key.is_empty() {
+                        row.target.clone()
+                    } else {
+                        row.target.join(key)
+                    };
+                    std::fs::symlink_metadata(path).is_ok()
+                })
+            })
+        })
+        .map(|row| {
+            let turn_on = row
+                .turn_on
+                .as_ref()
+                .map(|option| format!("set `{option}` under `[options]` to copy it again, or "))
+                .unwrap_or_default();
+            (
+                tilde(home, &row.source),
+                format!(
+                    "this profile no longer copies it, and the copy an earlier run made stays \
+                     in the box: {turn_on}delete {} to take it out",
+                    tilde(home, &row.target)
+                ),
+            )
+        })
+        .collect()
+}
+
 /// Copy each `[[storage.files]]` row whose target storage lacks, building each copy in the run
 /// directory `run`, bring each `sync = true` copy up to date with the host, and apply each `set`
 /// row to a copy already in storage.
@@ -684,7 +722,7 @@ pub(crate) fn copy_files_waiting(
         ..Copied::default()
     };
     let not_copied = &mut copied.not_copied;
-    let syncs = storage.files.iter().any(|file| file.sync);
+    let syncs = storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty();
     let _lock = if syncs {
         Some(lock(&storage.root, wait)?)
     } else {
@@ -696,6 +734,7 @@ pub(crate) fn copy_files_waiting(
         Record::default()
     };
     let before = record.clone();
+    not_copied.extend(left_copies(storage, &record, home));
     for file in &storage.files {
         clear_tool_link(file, &storage.root)?;
     }
@@ -940,6 +979,7 @@ mod tests {
                 launcher_caches: Vec::new(),
                 files: vec![file.clone()],
                 skipped: Vec::new(),
+                turned_off: Vec::new(),
                 links: Vec::new(),
                 hooks: Vec::new(),
                 hook_scripts: Vec::new(),
@@ -1282,6 +1322,59 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read_to_string(&outside).expect("read"), "secret");
+    }
+
+    #[test]
+    fn a_turned_off_row_is_checked_against_the_record_when_no_other_row_syncs() {
+        let fixture = Fixture::new();
+        fixture.write(".claude/agents/a.md", "host");
+        fixture.write(".claude/agents/b.md", "host");
+        fixture.write(".claude/CLAUDE.md", "host");
+        // A run copies the row, and then the row is off and no row syncs.
+        let left = |source: &str, target: &str| {
+            let file = fixture.row(source, target, true);
+            fixture.run(&file);
+            let mut storage = fixture.storage(&file);
+            storage.files.clear();
+            storage.turned_off = vec![crate::lang::TurnedOff {
+                source: file.source.clone(),
+                target: file.target.clone(),
+                relative: file.relative.clone(),
+                turn_on: None,
+            }];
+            storage
+        };
+        let named = |storage: &Storage| {
+            let run = fixture.home.join(".strands/box/r/r");
+            copy_files(storage, &run, &fixture.home, &fixture.home)
+                .expect("the copies")
+                .not_copied
+        };
+        let line = |source: &str, target: &str| {
+            vec![(
+                format!("~/{source}"),
+                format!(
+                    "this profile no longer copies it, and the copy an earlier run made stays \
+                     in the box: delete ~/.strands/box/storage/p/default/{target} to take it out"
+                ),
+            )]
+        };
+        let folder = left(".claude/agents", "config/agents");
+        assert_eq!(named(&folder), line(".claude/agents", "config/agents"));
+        std::fs::remove_file(fixture.root.join("config/agents/a.md")).expect("delete one");
+        assert_eq!(
+            named(&folder),
+            line(".claude/agents", "config/agents"),
+            "one copied file is still there"
+        );
+        std::fs::remove_file(fixture.root.join("config/agents/b.md")).expect("delete the other");
+        assert!(named(&folder).is_empty(), "no copied file is left");
+        let file = left(".claude/CLAUDE.md", "config/CLAUDE.md");
+        assert_eq!(
+            named(&file),
+            line(".claude/CLAUDE.md", "config/CLAUDE.md"),
+            "a row that copies one file"
+        );
     }
 
     #[test]
