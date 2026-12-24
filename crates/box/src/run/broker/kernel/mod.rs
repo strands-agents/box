@@ -30,8 +30,24 @@ impl GatewayNetwork {
 #[async_trait::async_trait]
 impl box_shell::Network for GatewayNetwork {
     async fn send(&self, mut request: HttpRequest) -> io::Result<HttpResponse> {
+        name_shell_call(&self.correlation, &mut request.headers);
         self.correlation.inject_http(&mut request.headers);
         self.correlation.scope(send(&self.egress, request)).await
+    }
+}
+
+/// Name the shell call a request belongs to, for the gateway to record. A name a command wrote
+/// itself is removed first, so only the one Box minted for this call is sent.
+pub(super) fn name_shell_call(
+    correlation: &telemetry::Correlation,
+    headers: &mut Vec<(String, String)>,
+) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case(egress_gateway::SHELL_CALL_HEADER));
+    if let Some(call) = correlation.shell_call_name() {
+        headers.push((
+            egress_gateway::SHELL_CALL_HEADER.to_string(),
+            call.to_string(),
+        ));
     }
 }
 

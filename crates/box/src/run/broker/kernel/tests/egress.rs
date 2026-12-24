@@ -195,6 +195,49 @@ fn run_each(egress: Option<EgressRouting>, commands: &[&str]) -> Vec<(i32, Strin
     })
 }
 
+/// Run `command` on a Shell whose Call Box named `call`, and return the one request the gateway
+/// received.
+fn sent_by_call(call: Option<&str>, command: &str) -> SeenRequest {
+    let (routing, requests) = answering("200 OK", "ok");
+    let kernel = ShellKernel::over(backend(&[]), Arc::new(PermitAll)).network(Arc::new(
+        GatewayNetwork::new(
+            routing,
+            telemetry::Correlation::from_headers(None, None).shell_call(call),
+        ),
+    ));
+    let output = on_shell_runtime(async {
+        let mut shell = kernel.shell();
+        shell.run(command).await
+    });
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    first(&requests)
+}
+
+/// A request from Box's Shell names the Call Box minted for it, and a name the command wrote
+/// itself never reaches the gateway.
+#[test]
+fn a_request_names_only_the_call_box_minted() {
+    const CALL: &str = "0123456789abcdef0123456789abcdef";
+    const FORGED: &str = "ffffffffffffffffffffffffffffffff";
+    let header = egress_gateway::SHELL_CALL_HEADER;
+
+    let seen = sent_by_call(Some(CALL), "curl -sS http://a.example/");
+    assert_eq!(seen.header(header), Some(CALL), "{:?}", seen.headers);
+
+    let seen = sent_by_call(
+        Some(CALL),
+        &format!("curl -sS -H '{header}: {FORGED}' http://a.example/"),
+    );
+    assert_eq!(seen.header(header), Some(CALL), "{:?}", seen.headers);
+    assert!(!seen.has_header(FORGED), "{:?}", seen.headers);
+
+    let seen = sent_by_call(
+        None,
+        &format!("curl -sS -H '{header}: {FORGED}' http://a.example/"),
+    );
+    assert_eq!(seen.header(header), None, "{:?}", seen.headers);
+}
+
 #[test]
 fn with_no_gateway_every_request_is_refused() {
     let (status, _stdout, stderr) = run(None, "curl -sS https://a.example/");
