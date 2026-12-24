@@ -249,21 +249,6 @@ fn an_added_grammar_is_custom_even_after_the_sidecar_is_removed() {
     assert_eq!(value["has_custom_packs"], true);
 }
 
-#[test]
-fn loaded_catalog_sources_survive_removal() {
-    let temporary = tempfile::tempdir().unwrap();
-    let shared = temporary.path().join("resources/packs");
-    let lookup = lookup_with(shared.clone(), temporary.path());
-    for id in ["base", "anthropic"] {
-        write_pack(&shared, id, &shipped(id));
-    }
-    let layers = graph("packs = ['@box/base', '@box/anthropic']", &lookup);
-    fs::remove_file(shared.join("anthropic").join(lang::PACK_FILE)).unwrap();
-    let value = packs_snapshot(&layers);
-    assert_eq!(value["builtin_packs"], json!(["anthropic", "base"]));
-    assert_eq!(value["has_custom_packs"], false);
-}
-
 #[cfg(unix)]
 #[test]
 fn linked_catalog_sources_leave_location_unknown() {

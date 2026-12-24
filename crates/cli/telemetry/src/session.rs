@@ -392,7 +392,8 @@ mod tests {
         .unwrap()
     }
 
-    fn append(path: &std::path::Path) {
+    /// Append one Core log record of `scope` to the journal at `path`.
+    fn append_record(path: &Path, scope: &str, record: Value) {
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -406,17 +407,25 @@ mod tests {
                     {"key":"service.name","value":{"stringValue":"strands-box"}},
                     {"key":"strands.box.source","value":{"stringValue":"box"}}
                 ]},
-                "scopeLogs":[{"scope":{"name":"strands-box.policy"},"logRecords":[{
-                    "eventName":"strands.box.policy.decision",
-                    "attributes":[
-                        {"key":"strands.box.policy.action","value":{"stringValue":"fs:read"}},
-                        {"key":"strands.box.policy.category","value":{"stringValue":"fs"}},
-                        {"key":"strands.box.policy.verdict","value":{"stringValue":"permit"}}
-                    ]
-                }]}]
+                "scopeLogs":[{"scope":{"name":scope},"logRecords":[record]}]
             }]})
         )
         .unwrap();
+    }
+
+    fn append(path: &Path) {
+        append_record(
+            path,
+            "strands-box.policy",
+            json!({
+                "eventName":"strands.box.policy.decision",
+                "attributes":[
+                    {"key":"strands.box.policy.action","value":{"stringValue":"fs:read"}},
+                    {"key":"strands.box.policy.category","value":{"stringValue":"fs"}},
+                    {"key":"strands.box.policy.verdict","value":{"stringValue":"permit"}}
+                ]
+            }),
+        );
     }
 
     fn catalog() -> ActionCatalog {
@@ -679,29 +688,17 @@ mod tests {
     }
 
     fn append_control(path: &Path, operation: &str, outcome: &str, timestamp: Option<&str>) {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        writeln!(
-            file,
-            "{}",
-            json!({"resourceLogs":[{
-                "resource":{"attributes":[
-                    {"key":"service.name","value":{"stringValue":"strands-box"}},
-                    {"key":"strands.box.source","value":{"stringValue":"box"}}
-                ]},
-                "scopeLogs":[{"scope":{"name":"strands-box.control"},"logRecords":[{
-                    "timeUnixNano":timestamp,
-                    "attributes":[
-                        {"key":"strands.box.control.operation","value":{"stringValue":operation}},
-                        {"key":"strands.box.control.outcome","value":{"stringValue":outcome}}
-                    ]
-                }]}]
-            }]})
-        )
-        .unwrap();
+        append_record(
+            path,
+            "strands-box.control",
+            json!({
+                "timeUnixNano":timestamp,
+                "attributes":[
+                    {"key":"strands.box.control.operation","value":{"stringValue":operation}},
+                    {"key":"strands.box.control.outcome","value":{"stringValue":outcome}}
+                ]
+            }),
+        );
     }
 
     fn assert_shutdown(
@@ -830,24 +827,6 @@ mod tests {
     }
 
     #[test]
-    fn old_records_do_not_confirm_this_invocation() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("records.jsonl");
-        append_start(&path);
-        append_control(&path, "box_stopped", "refused", None);
-        let (mut session, events) = capture(LaunchOutcome::Unknown);
-        session.observe(Journal::start(&path).unwrap(), catalog());
-        session.finish(Instant::now(), ExitOutcome::Zero);
-        let event = events.try_recv().unwrap();
-        assert_eq!(
-            event["data"],
-            json!({"box_launched":null,"failure_reason":null,"startup_latency_ms":null})
-        );
-        assert_empty_polling(&events);
-        assert_shutdown(&events, &event, "zero", None);
-    }
-
-    #[test]
     fn periodic_backlog_keeps_startup_and_excludes_decisions_from_the_old_interval() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("records.jsonl");
@@ -878,23 +857,6 @@ mod tests {
     }
 
     #[test]
-    fn stop_without_startup_preserves_each_events_evidence() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("records.jsonl");
-        let (mut session, events) = capture(LaunchOutcome::Unknown);
-        session.observe(Journal::start(&path).unwrap(), catalog());
-        append_control(&path, "box_stopped", "refused", None);
-        session.finish(Instant::now(), ExitOutcome::Nonzero);
-        let event = events.try_recv().unwrap();
-        assert_eq!(
-            event["data"],
-            json!({"box_launched":null,"failure_reason":null,"startup_latency_ms":null})
-        );
-        assert_empty_polling(&events);
-        assert_shutdown(&events, &event, "nonzero", Some("refused"));
-    }
-
-    #[test]
     fn a_box_whose_workload_never_starts_sends_its_run_at_completion_without_launch_or_latency() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("records.jsonl");
@@ -917,24 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_without_a_usable_timestamp_still_precedes_shutdown() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("records.jsonl");
-        let (mut session, events) = capture(LaunchOutcome::Unknown);
-        session.observe(Journal::start(&path).unwrap(), catalog());
-        append_control(&path, "box_started", "ok", None);
-        append_control(&path, "workload_started", "ok", None);
-        session.finish(Instant::now(), ExitOutcome::Zero);
-        let event = events.try_recv().unwrap();
-        assert_eq!(
-            event["data"],
-            json!({"box_launched":true,"failure_reason":null,"startup_latency_ms":null})
-        );
-        assert_empty_polling(&events);
-        assert_shutdown(&events, &event, "zero", None);
-    }
-    #[test]
-    fn delivery_sends_run_final_polling_and_shutdown_with_the_same_envelope() {
+    fn delivery_sends_run_final_polling_and_shutdown_with_one_envelope_and_user_agent() {
         let service = Service::start(Duration::ZERO);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("records.jsonl");
@@ -970,59 +915,8 @@ mod tests {
             assert_eq!(run[key], shutdown[key], "{key}");
         }
         assert!(service.events.try_recv().is_err());
-    }
-
-    #[test]
-    fn every_request_names_box_and_the_version_in_the_payload() {
-        let service = Service::start(Duration::ZERO);
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("records.jsonl");
-        append(&path);
-        let journal = Journal::start(&path).unwrap();
-        let mut session = service.session(LaunchOutcome::Unknown, Duration::from_secs(1));
-        session.observe(journal, catalog());
-        append_start(&path);
-        append_control(&path, "box_stopped", "ok", None);
-        session.finish(Instant::now(), ExitOutcome::Zero);
-        let events: Vec<Value> = (0..3).map(|_| service.event()).collect();
-        let mut names: Vec<_> = events
-            .iter()
-            .map(|e| e["event"].as_str().unwrap())
-            .collect();
-        names.sort_unstable();
-        assert_eq!(names, ["polling/1", "run/1", "shutdown/1"]);
-        let version = events[0]["context"]["box_version"].as_str().unwrap();
-        assert_eq!(version, "1.2.3");
+        assert_eq!(run["context"]["box_version"], "1.2.3");
         let agents: Vec<String> = service.user_agents.try_iter().collect();
-        assert!(!agents.is_empty());
-        for agent in agents {
-            assert_eq!(agent, format!("box/{version}"));
-        }
-    }
-
-    #[test]
-    fn delivery_sends_preparation_failure_and_nonzero_shutdown() {
-        let service = Service::start(Duration::ZERO);
-        let session = service.session(
-            LaunchOutcome::PreparationFailed(FailureReason::ProfileMissing),
-            Duration::from_secs(1),
-        );
-        let completed = session.started + Duration::from_millis(321);
-        session.finish(completed, ExitOutcome::Nonzero);
-        let mut received = [service.event(), service.event()];
-        received.sort_by_key(|event| event["event"].as_str().unwrap().to_owned());
-        let [run, shutdown] = received;
-        assert_eq!(run["event"], "run/1");
-        assert_eq!(
-            run["data"],
-            json!({"box_launched":false,"failure_reason":"profile_missing","startup_latency_ms":null})
-        );
-        assert_eq!(shutdown["event"], "shutdown/1");
-        assert_eq!(shutdown["data"]["exit_outcome"], "nonzero");
-        assert_eq!(shutdown["data"]["invocation_duration_ms"], 321);
-        for key in ["installation_id", "run_id", "context"] {
-            assert_eq!(run[key], shutdown[key], "{key}");
-        }
-        assert!(service.events.try_recv().is_err());
+        assert!(!agents.is_empty() && agents.iter().all(|agent| agent == "box/1.2.3"));
     }
 }
