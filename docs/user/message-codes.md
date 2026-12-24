@@ -144,6 +144,7 @@ Each of these stops the box, almost always before the workload starts. `strands-
 | `B0122` | error | The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start. | Read the path and reason the text names. Set `HOME`, or give `box_dir` a directory you own that no other user can write. |
 | `B0123` | error | `[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start. | Read the reason in the text. In a login session outside a delegated subtree, as over SSH, the box asks the user's systemd to move it into one, which needs the user's service manager: log in, or run `loginctl enable-linger`. Started by a service or anything else outside one, it doesn't move: start it under `systemd-run --user --scope`. Otherwise remove the key. See [process and memory limits](config.md#process-and-memory-limits). |
 | `B0124` | error | `[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start. | Set the box's cap for that resource at or below the launcher's limit, have the controller delegated, or start the box in a scope that lifts that limit, such as `systemd-run --user --scope -p TasksMax=infinity`. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0125` | error | The box's standard input, output, or error is a directory, so the box did not start. | Redirect the stream from or to a file, a pipe, or `/dev/null`. See [redirected input and output](config.md#redirected-input-and-output). |
 
 <a id="b02"></a>
 
@@ -170,6 +171,7 @@ is what you intended.
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0218` | note | A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output. | No action when the endpoint may hold them. Otherwise leave payloads out of an `otlp` target's `accepts`, leave `trace` out of `include` on a target that takes only spans, or remove the target. `accepts` also leaves out Box's own records of that payload. See [`include`](telemetry.md#include). |
 
 <a id="b03"></a>
 
@@ -250,6 +252,7 @@ These apply only when native filesystem policy is on. See
 | `B1005` | warning | The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start. | Raise `limits.processes` if the work needs more processes, or find what in the workload kept starting them. |
 | `B1006` | warning | The workload reached `limits.cpu`, so Linux paused it for part of each period. | Raise `limits.cpu` if the work needs more CPU time, or find what in the workload is busy. |
 | `B1007` | warning | The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` or `limits.memory_soft` if the run was slow, or find what in the workload holds memory. |
+| `B1008` | error | Copying a standard stream that was redirected to a file failed, so part of the input or output is missing. | Correct the error that the text names, such as a full disk, and run again. See [redirected input and output](config.md#redirected-input-and-output). |
 
 <a id="b11"></a>
 

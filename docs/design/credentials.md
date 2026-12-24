@@ -404,16 +404,18 @@ gateway replaces that signature, so the placeholder keys never reach AWS.
 and the signing path is synchronous. A bare `aws://` resolves the default chain (the host's ambient
 identity). `aws://PROFILE` resolves only the named profile, through a profile-only provider: it
 reads that profile's static keys, `credential_process`, assume-role, or web identity, never the
-ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than falling
-through to the ambient identity. The worker owns a current-thread runtime and a refresh
-cache keyed by profile: it serves a cached credential while valid, resolves again near expiry, and
-on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
-restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
-again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
-by a timeout, so a stuck request cannot wedge the worker. The identity each form
-signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
-[the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
-in [the egress guide](../user/egress.md#credential-sources).
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
+names the environment, the container endpoint or instance metadata as its `credential_source`, and
+a missing profile is refused rather than falling through to the ambient identity. The worker owns a
+current-thread runtime and a refresh cache keyed by profile: it serves a cached credential while
+valid, resolves again near expiry, and on a failed refresh serves a still-valid cached one rather
+than dropping it. When the host was restored from a snapshot or cloned since a resolve, the cache
+drops that credential and resolves again, because the old one belongs to the identity of the
+machine that took the snapshot. Each resolve is bounded by a timeout, so a stuck request cannot
+wedge the worker. The identity each form signs with, the SSO exclusion, and the writable-`~/.aws`
+cost are stated in
+[the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view
+is in [the egress guide](../user/egress.md#credential-sources).
 
 **Box runs each `credential_process` helper itself**, with the runner of a
 [declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find

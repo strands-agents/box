@@ -454,11 +454,13 @@ credentials, and the signed leg strips whatever it signed with before signing ag
 
 **Both `aws://` forms resolve through the AWS SDK.** `aws://PROFILE` resolves only the named
 profile: its static keys, `credential_process`, assume-role, or web identity. It never reads the
-ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than signing as
-the ambient identity. A bare `aws://` resolves the default chain under the host's ambient identity,
-with a warning ([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and
-`aws login` profiles are refused (the `sso` provider is compiled out), and the refusal names the
-missing provider.
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
+names one of them or the container endpoint as its `credential_source`, and a missing profile is
+refused rather than signing as the ambient identity. A bare `aws://` resolves the default chain
+under the host's ambient identity, with a warning
+([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and `aws login`
+profiles are refused (the `sso` provider is compiled out), and the refusal names the missing
+provider.
 
 Because either form reads `credential_process`, which the trusted process runs outside containment,
 an `aws://` route is a remote-code-execution path when the workload can write `~/.aws`; the shipped
@@ -852,7 +854,9 @@ The workload runs in its own process group with the terminal handed to it, so
 job control and Ctrl-C behave as they would outside the box. `SIGINT` is
 forwarded to that group; the group is terminated and the terminal restored when
 the run ends, however it ends. The exit code is the workload's, or `128 + signal`
-when it died from one. A containment setup failure is reported as its stage —
+when it died from one. A run whose agent exited with 0 exits with 1 when Box could
+not copy its [redirected input or output](../../docs/user/config.md#redirected-input-and-output).
+A containment setup failure is reported as its stage —
 config read, config validation, containment apply, target environment, or target
 exec — and is never confused with an authentic workload exit.
 

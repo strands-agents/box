@@ -1830,7 +1830,11 @@ pub(crate) fn answer_warnings(
     request: &Request<'_>,
     mut terminal: Option<&mut Terminal<'_>>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let declarations = merged(packs, request, None)?.declarations;
+    let packs = packs
+        .iter()
+        .map(|entry| full(request, entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let declarations = merged(&packs, request, None)?.declarations;
     let mut options = Vec::new();
     for (name, declaration) in &declarations {
         if declaration.warnings().is_empty()

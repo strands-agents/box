@@ -376,6 +376,13 @@ fn grant_existence_rules(granted: &PathGrant, homes: &[std::path::PathBuf]) -> R
         rules.push(format!(
             "(allow file-test-existence (literal \"{path}\"))\n"
         ));
+        // A link such as `bin/cli -> ../lib/cli` leads the lookup back through its own folder.
+        if let Some(folder) = other.parent() {
+            let folder = escaped(folder)?;
+            rules.push(format!(
+                "(allow file-test-existence (literal \"{folder}\"))\n"
+            ));
+        }
     }
     Ok(rules)
 }
