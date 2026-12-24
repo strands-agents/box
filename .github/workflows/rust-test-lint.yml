@@ -52,7 +52,7 @@ env:
   RUSTFLAGS: "-C debuginfo=0"
   # The box CLI's packages. Their tests run in cli-test.yml, which installs the launchers they
   # need; the lint job below still lints them.
-  EXCLUDE_CLI: "--exclude strands-box-cli --exclude strands-box-cli-pack-tests --exclude strands-box-cli-profile --exclude strands-box-cli-telemetry"
+  EXCLUDE_CLI: "--exclude strands-box-cli --exclude strands-box-cli-feedback --exclude strands-box-cli-pack-tests --exclude strands-box-cli-profile --exclude strands-box-cli-telemetry"
 
 jobs:
   unit-test:
