@@ -20,6 +20,8 @@ pub struct Setting {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
     pub kind: Format,
+    /// The host file and the copy may hold comments and trailing commas, which `box` skips.
+    pub jsonc: bool,
     /// The paths that reach storage, or `None` to keep the whole file.
     pub keep: Option<Vec<KeyPath>>,
     pub set: Vec<Setting>,
@@ -59,13 +61,24 @@ impl Edit {
 
     /// The text of the first copy of `host`: the `keep` paths, then each `set` row.
     pub(crate) fn first_copy(&self, host: &str) -> Result<(String, Kept), Failure> {
-        let mut document = Document::parse(self.kind, host)?;
+        let mut document = self.read(host)?;
         let kept = match &self.keep {
             Some(keep) => document.keep(keep),
             None => Kept::default(),
         };
         document.set(&self.set)?;
         Ok((document.text(), kept))
+    }
+
+    /// The text of the host's file or of the copy, read as the row's `kind` names: a `jsonc` file
+    /// without its comments and trailing commas.
+    fn read(&self, text: &str) -> Result<Document, Failure> {
+        if !self.jsonc {
+            return Document::parse(self.kind, text);
+        }
+        let json = crate::jsonc::to_json(text)
+            .map_err(|error| Failure::Parse(format!("not JSONC: {error}")))?;
+        Document::parse(self.kind, &json)
     }
 
     /// `copy` with each `keep` value of `host` that it lacks, and the paths added, or `None` when
@@ -76,11 +89,11 @@ impl Edit {
         copy: &str,
         host: &str,
     ) -> Result<Option<(String, Vec<KeyPath>)>, Failure> {
-        let mut copied = Document::parse(self.kind, copy)?;
+        let mut copied = self.read(copy)?;
         let Some(keep) = &self.keep else {
             return Ok(None);
         };
-        let mut host = Document::parse(self.kind, host)?;
+        let mut host = self.read(host)?;
         host.keep(keep);
         let mut added = Vec::new();
         for path in keep {
@@ -96,10 +109,12 @@ impl Edit {
 
     /// `copy` with each `set` row applied, or `None` when it already holds each value.
     pub(crate) fn rewrite(&self, copy: &str) -> Result<Option<String>, Failure> {
-        let mut document = Document::parse(self.kind, copy)?;
+        let mut document = self.read(copy)?;
+        // a `jsonc` copy with the same values keeps its comments
+        let before = self.jsonc.then(|| document.text());
         document.set(&self.set)?;
         let text = document.text();
-        Ok((text != copy).then_some(text))
+        Ok((text != before.as_deref().unwrap_or(copy)).then_some(text))
     }
 
     /// A new file that holds only the `set` values, or `None` when the row sets nothing.
@@ -546,6 +561,7 @@ mod tests {
     fn edit(kind: Format, keep: Option<&[&[&str]]>, set: &[(&[&str], &str)]) -> Edit {
         Edit {
             kind,
+            jsonc: false,
             keep: keep.map(|keep| keep.iter().map(|keys| path(keys)).collect()),
             set: set
                 .iter()
@@ -718,6 +734,7 @@ mod tests {
     fn typed(kind: Format, set: &[(&[&str], toml::Value)]) -> Edit {
         Edit {
             kind,
+            jsonc: false,
             keep: None,
             set: set
                 .iter()
@@ -767,6 +784,23 @@ mod tests {
             "dirs = [\"/w\", [1]] # where\nmodel = \"o3\"\nonboarded = true\nretries = 3\nratio = 0.5\n"
         );
         assert_eq!(typed(Format::Toml, &values()).rewrite(&text), Ok(None));
+    }
+
+    /// **A comment in a `jsonc` copy stops no run and stays** until a value changes.
+    #[test]
+    fn a_jsonc_copy_keeps_its_comments_until_a_value_changes() {
+        let mut edit = edit(Format::Json, Some(&[&["model"]]), &[(&["theme"], "dark")]);
+        edit.jsonc = true;
+        let copy = "{\n  // mine\n  \"model\": \"o3\",\n  \"theme\": \"dark\",\n}";
+        assert_eq!(edit.rewrite(copy), Ok(None));
+        let changed = edit.rewrite(&copy.replace("dark", "light"));
+        let text = changed.expect("read").expect("a new text");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).expect("JSON"),
+            serde_json::json!({"model": "o3", "theme": "dark"})
+        );
+        let filled = edit.fill("{ /* mine */ }", r#"{"model": "o4"}"#);
+        assert!(filled.expect("read").is_some());
     }
 
     #[test]
@@ -1020,6 +1054,25 @@ mod tests {
             fill: true,
             ..edit(Format::Json, Some(keep), &[])
         }
+    }
+
+    /// **A `jsonc` row reads comments and trailing commas in the host file**, and writes the copy as
+    /// plain JSON, on the first copy and on each fill.
+    #[test]
+    fn a_jsonc_row_reads_comments_in_the_host_file_and_writes_plain_json() {
+        let host = "{\n  // mine\n  \"model\": \"m\", /* and */ \"theme\": \"dark\",\n}";
+        let mut row = filling(&[&["model"], &["theme"]]);
+        assert!(matches!(row.first_copy(host), Err(Failure::Parse(_))));
+        row.jsonc = true;
+        let (copy, _) = row.first_copy(host).expect("a first copy");
+        assert_eq!(copy, "{\n  \"model\": \"m\",\n  \"theme\": \"dark\"\n}\n");
+        assert_eq!(
+            row.fill("{\"model\": \"box\"}", host).expect("a fill"),
+            Some((
+                "{\n  \"model\": \"box\",\n  \"theme\": \"dark\"\n}\n".to_string(),
+                vec![path(&["theme"])]
+            ))
+        );
     }
 
     #[test]

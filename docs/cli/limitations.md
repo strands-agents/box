@@ -361,8 +361,9 @@ Your servers reach the agent in two ways:
   box: no automatic MCP declaration for tickets (from ~/.claude.json): runs docker, a launcher that fetches the server when it starts, and box ships no pack that runs it in the box
   ```
 
-  A server that isn't declared still comes into the agent's settings as you wrote it, but it gets
-  only what your profile already grants, so it may fail. The line says why, and
+  A server that isn't declared still comes into the agent's settings as you wrote it, but for the
+  sign-in of your vault, as below. It gets only what your profile already grants, so it may fail. The
+  line says why, and
   [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
   has the fixes. How `box` matches a server and fills in its variables is on the
   [design page](../design/cli/profiles.md#mcp-servers), if you want the details.

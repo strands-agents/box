@@ -1304,6 +1304,9 @@ impl Launcher {
                     }
                 }
             }
+            // one file can hold the sections of several imports
+            let mut said = std::collections::BTreeSet::new();
+            mcp_imports.retain(|line| said.insert(line.clone()));
             if let Some(observations) = observations {
                 observations.mcp(&self.host.box_home, &resolved.servers.targets);
             }

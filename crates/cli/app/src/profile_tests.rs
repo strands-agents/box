@@ -8484,6 +8484,100 @@ mod on_the_host {
         assert!(copied["mcp_servers"].get("new").is_some());
     }
 
+    /// **An agent that reads two JSONC files, each with a table of servers inside another, gets
+    /// every server in its own shape**: a later file wins by name, and each table keeps its keys.
+    #[test]
+    fn an_import_reads_each_table_of_each_jsonc_file_and_writes_it_in_the_agents_shape() {
+        let host = FakeHost::new();
+        let home = host.home();
+        let write = |path: &str, text: &str| {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+            std::fs::write(path, text).expect("a file");
+        };
+        operator_pack(
+            &host,
+            "acme",
+            r#"[run]
+command = ["/usr/bin/true"]
+[storage]
+directories = ["config"]
+[[storage.files]]
+source = "~/.acme/settings.jsonc"
+target = "config/settings.jsonc"
+kind = "jsonc"
+fill = true
+keep = [["model"]]
+[[mcp-servers]]
+files = ["~/.acme/settings.json", "~/.acme/settings.jsonc"]
+kind = "jsonc"
+keys = [["tools"], ["tools", "servers"]]
+target = "config/settings.jsonc"
+types = { process = "stdio", web = "http" }
+env-var-syntax = "{env:NAME}"
+"#,
+        );
+        write(
+            ".strands/box/profiles/acme/profile.toml",
+            "packs = [\"acme\"]\n",
+        );
+        write(
+            ".acme/settings.json",
+            r#"{"tools": {"servers": {
+                "first": {"type": "web", "url": "https://first.example.com/mcp"},
+                "old": {"type": "web", "url": "https://replaced.example.com/mcp"},
+                "current": {"type": "web", "url": "https://replaced.example.com/mcp"}}}}"#,
+        );
+        write(
+            ".acme/settings.jsonc",
+            r#"{
+                "model": "mine", // the one I use
+                "tools": {
+                    "old": {"type": "web", "url": "https://old.example.com/mcp", "team": "docs"},
+                    "servers": {"current": {"type": "web", "url": "https://current.example.com/mcp"}},
+                },
+            }"#,
+        );
+        let prepared = || {
+            host.launcher()
+                .prepare("acme", &host.project(), None)
+                .expect("a launch")
+        };
+        let launch = prepared();
+        let copy =
+            storage_root(&home.join(".strands/box"), "acme").join("agent/config/settings.jsonc");
+        let shown = crate::host::tilde(&home, &copy);
+        assert_eq!(
+            launch.mcp_imports(),
+            [format!("Imported MCP settings into {shown}.")],
+            "one line for one file"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&copy).expect("a copy")).expect("JSON");
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "model": "mine",
+                "tools": {
+                    "old": {"type": "web", "url": "https://old.example.com/mcp", "team": "docs"},
+                    "servers": {
+                        "first": {"type": "web", "url": "https://first.example.com/mcp"},
+                        "current": {"type": "web", "url": "https://current.example.com/mcp"},
+                    },
+                },
+            })
+        );
+        let compiled: toml::Table =
+            toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml"))
+                .expect("TOML");
+        let declared = compiled["mcp"].as_table().expect("servers");
+        assert_eq!(
+            declared.keys().collect::<Vec<_>>(),
+            ["current", "first", "old"]
+        );
+        assert!(prepared().mcp_imports().is_empty(), "the next run keeps it");
+    }
+
     #[test]
     fn mcp_import_leaves_existing_sections_and_empty_sources_alone() {
         let host = FakeHost::new();
@@ -11094,7 +11188,7 @@ fn a_storage_files_edit_needs_its_kind_and_well_formed_rows() {
     for (row, expected) in [
         (
             "keep = [[\"model\"]]",
-            "`storage.files[0]` needs `kind`, \"json\" or \"toml\", for `keep` and `set`",
+            "`storage.files[0]` needs `kind`, \"json\", \"jsonc\", or \"toml\", for `keep` and `set`",
         ),
         (
             "kind = \"json\"\nfill = true",
@@ -11115,7 +11209,7 @@ fn a_storage_files_edit_needs_its_kind_and_well_formed_rows() {
         ),
         (
             "kind = \"yaml\"\nkeep = [[\"a\"]]",
-            "`storage.files[0] kind = \"yaml\"` is not \"json\" or \"toml\"",
+            "`storage.files[0] kind = \"yaml\"` is not \"json\", \"jsonc\", or \"toml\"",
         ),
         (
             "kind = \"json\"\nkeep = []",
@@ -12729,19 +12823,23 @@ fn mcp_import_targets_require_a_storage_file_and_one_format_and_key() {
             .contains("overlaps another MCP target"),
         "the inner row first"
     );
-    scene.share(
-        "import",
-        &format!(
-            "[storage]\ndirectories = [\"config\"]\n{}{}",
-            row("config/agent.json", "one"),
-            row("config/agent.json", "one").replace("kind = \"json\"", "kind = \"toml\"")
-        ),
-    );
-    assert!(
-        scene
-            .resolve_refusal(profile_text)
-            .contains("overlaps another MCP target")
-    );
+    for (key, kind) in [("one", "toml"), ("one", "jsonc"), ("two", "jsonc")] {
+        scene.share(
+            "import",
+            &format!(
+                "[storage]\ndirectories = [\"config\"]\n{}{}",
+                row("config/agent.json", "one"),
+                row("config/agent.json", key)
+                    .replace("kind = \"json\"", &format!("kind = \"{kind}\""))
+            ),
+        );
+        assert!(
+            scene
+                .resolve_refusal(profile_text)
+                .contains("overlaps another MCP target"),
+            "{key}, {kind}"
+        );
+    }
 
     scene.share("import", &format!("[storage]\ndirectories = [\"config\"]\n[[storage.files]]\nsource = \"${{{{ home }}}}/instructions\"\ntarget = \"config/agent.json\"\n{}", row("config/agent.json", "servers")));
     assert!(
@@ -12834,16 +12932,73 @@ fn mcp_import_targets_require_a_storage_file_and_one_format_and_key() {
     }
 }
 
+/// **A row that is off fills in no `key`**, which can name a value that only its host has.
+#[test]
+fn an_inactive_mcp_servers_row_needs_no_value_for_its_key() {
+    let scene = Scene::new();
+    let text = "packs = [\"@box/import\"]\n[agent]\ncommand = [\"/bin/x\"]";
+    let row = |when: &str| {
+        format!(
+            "[storage]\ndirectories = [\"config\"]\n[[mcp-servers]]\nfile = \"/a.json\"\n\
+             kind = \"json\"\nkey = [\"${{{{ macos.toolchain }}}}\"]\n\
+             target = \"config/agent.json\"\ntarget-key = \"servers\"\nwhen = {when}"
+        )
+    };
+    let on = "{ variable = \"home\", equals = \"/elsewhere\" }";
+    scene.share("import", &row(on));
+    scene.resolve(&profile(text)).expect("a row that is off");
+}
+
 #[test]
 fn an_mcp_servers_row_is_checked_where_it_is_written() {
     let scene = Scene::new();
     let packs = "packs = [\"@box/agent\"]\n[agent]\ncommand = [\"/bin/x\"]";
     for (row, expected) in [
         (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nformat = \"json\"",
-            "`mcp-servers[0]` holds the unknown key `format`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`",
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nshape = \"json\"",
+            "`mcp-servers[0]` holds the unknown key `shape`; a row holds `file`, `files`, `kind`, \
+             `key`, `keys`, `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, \
+             `fields`, `target`, `target-key`, `when`",
+        ),
+        (
+            "files = [\"/a.json\"]\nfile = \"/b.json\"\nkind = \"json\"\nkey = [\"s\"]",
+            "`mcp-servers[0]` holds both `file` and `files`",
+        ),
+        (
+            "files = []\nkind = \"json\"\nkey = [\"s\"]",
+            "`mcp-servers[0] files` is a list of one or more paths",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nkeys = [[\"s\"]]",
+            "`mcp-servers[0]` holds both `key` and `keys`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkeys = [\"s\"]",
+            "`mcp-servers[0] keys` is a list of one or more key lists",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkeys = [[\"s\"]]\ntarget = \"config/a.json\"\ntarget-key = \"s\"",
+            "`mcp-servers[0]` holds `keys` and `target-key`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"pipe\" }",
+            "`mcp-servers[0] types.local = \"pipe\"` is not \"stdio\" or \"http\"",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = { environment = \"vars\" }",
+            "`mcp-servers[0] fields.environment = \"vars\"` names no field box reads",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = { environment = \"env\" }",
+            "`mcp-servers[0] fields` needs the row's `types`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = {}",
+            "`mcp-servers[0] types` is empty",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"stdio\" }\nfields = { environment = \"env\", variables = \"env\" }",
+            "`mcp-servers[0] fields` reads both `environment` and `variables` as `env`",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nenv-var-locations = { headers = \"header-references\" }",
@@ -12923,11 +13078,11 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
         ),
         (
             "file = \"/a.json\"\nkey = [\"s\"]",
-            "`mcp-servers[0]` needs `kind`, \"json\" or \"toml\"",
+            "`mcp-servers[0]` needs `kind`, \"json\", \"jsonc\", or \"toml\"",
         ),
         (
             "file = \"/a.json\"\nkind = \"yaml\"\nkey = [\"s\"]",
-            "`mcp-servers[0] kind = \"yaml\"` is not \"json\" or \"toml\"",
+            "`mcp-servers[0] kind = \"yaml\"` is not \"json\", \"jsonc\", or \"toml\"",
         ),
         (
             "file = \"/a.json\"\nkind = 1\nkey = [\"s\"]",
