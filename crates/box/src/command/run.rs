@@ -14,6 +14,7 @@ use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
 };
 use crate::record::layout::BoxRoot;
+use crate::run::aws_helpers::AwsHelpers;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
@@ -98,6 +99,7 @@ struct LockedRun {
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
+    aws_helpers: AwsHelpers,
     owned: Lock,
     /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
     #[cfg(target_os = "linux")]
@@ -603,7 +605,9 @@ async fn hosted(
         .clone()
         .ok_or(ConfigError::EmptyWorkload)?;
     let home = agent_home(&agent)?;
-    let commands = Arc::new(ConfiguredCommands::load(&locked.record)?);
+    let mut commands = ConfiguredCommands::load(&locked.record)?;
+    commands.add_aws_helpers(&locked.aws_helpers)?;
+    let commands = Arc::new(commands);
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
         &locked.record,
@@ -816,17 +820,17 @@ struct SettledTools {
     left_out: Result<Vec<crate::run::commands::LeftOut>, BoxError>,
 }
 
-/// The tools that one run of `stored` keeps, and the secret sources that `check` gives for the
-/// record with those tools alone.
-fn settle_tools(
+/// The tools that one run of `stored` keeps, and what `check` gives for the record with those tools
+/// alone.
+fn settle_tools<T>(
     stored: &Record,
-    check: impl FnOnce(&Record) -> Result<SecretSources, BoxError>,
-) -> Result<(SettledTools, SecretSources), BoxError> {
+    check: impl FnOnce(&Record) -> Result<T, BoxError>,
+) -> Result<(SettledTools, T), BoxError> {
     let mut record = stored.clone();
     // A refusal of this choice removes no tool, so the check then judges each table as written.
     let left_out = crate::run::commands::leave_out_absent(&mut record);
-    let secrets = check(&record)?;
-    Ok((SettledTools { record, left_out }, secrets))
+    let checked = check(&record)?;
+    Ok((SettledTools { record, left_out }, checked))
 }
 
 /// Lock the box directory of `contract`, check its secret sources, commit its record, and on its
@@ -860,10 +864,18 @@ fn prepare_contract(
     // refusal stores nothing in a new box directory, as a refusal of the configuration does. The
     // tools that this run leaves out are chosen first, once, so the check judges each table that
     // this run starts and no other. The `left out` lines and a refusal of that choice come after
-    // the record is stored.
-    let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
-        SecretSources::check(record, &request.sources, ::diagnostics::stderr())
-    })?;
+    // the record is stored. The AWS helpers come first, so none starts before its files are judged.
+    let (SettledTools { record, left_out }, (aws_helpers, secrets)) =
+        settle_tools(&request.record, |record| {
+            let aws_helpers = AwsHelpers::read(record, &request.sources)?;
+            let secrets = SecretSources::check(
+                record,
+                &aws_helpers,
+                &request.sources,
+                ::diagnostics::stderr(),
+            )?;
+            Ok((aws_helpers, secrets))
+        })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
     let operator = crate::record::config::policy_operator()?;
@@ -908,6 +920,7 @@ fn prepare_contract(
         policy_identity,
         grammar_programs,
         sources: request.sources,
+        aws_helpers,
         owned,
         #[cfg(target_os = "linux")]
         workload_cgroup: None,
@@ -1630,7 +1643,9 @@ vendor_langsmith_deny = { kind = "langsmith", secret.ref = "env://KEY", include 
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
+        let check = |record: &Record| {
+            SecretSources::check(record, &AwsHelpers::default(), &[], std::io::sink())
+        };
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)

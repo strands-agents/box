@@ -455,7 +455,9 @@ work in this order:
    that does not parse, is not read, and the report names it with the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
-   once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
+   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
+   package, a program, or the `.npmrc` of the project makes unclear is not imported either
+   ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
@@ -527,8 +529,8 @@ work in this order:
    runtime that runs a script or a package (`mcp::RUNTIMES`: `node`, `deno`,
    `bun`, `ruby`, `perl`, `php`, `java`, `uv`, `pipx`, `npm`, `pnpm`, `yarn`). Relative command
    paths and `~` command paths are refused. The program, its real
-   file, and the interpreter its `#!` line names must lie outside the workspace, the run's
-   storage, `~/.strands/box`, and each write grant. So must each full `PATH` directory, because the
+   file, and each full path in the lines of its `#!` chain, with each link on the way, must lie outside the
+   workspace, the run's storage, `~/.strands/box`, and each write grant. So must each full `PATH` directory, because the
    server inherits `PATH`. A relative or empty `PATH` entry finds programs in the workspace, so the
    compile step drops it from the `PATH` of each stdio server that inherits the operator's `PATH`
    (see [What Box Core receives](#what-box-core-receives)). Absolute executable paths also pass
@@ -706,9 +708,10 @@ program search. It also refuses a workspace that holds the run directory or lies
 - A tool or an MCP server writes a folder of the agent's runnable storage.
 
 **Program inputs.** A `program` value lies in the workspace, the run's storage, or `~/.strands/box`.
-`box` compares the path as written and its real path with each root as given and its real path.
-After the resolve, it also refuses a value that lies, as written or real, under a resolved
-`write` or `write_file` entry of the agent, a tool, or a stdio MCP server, or under a storage
+`box` compares the path as written, its real path, and each link on the way with each root as given
+and its real path.
+After the resolve, it also refuses a value that lies, as written, as real, or through a link on the
+way, under a resolved `write` or `write_file` entry of the agent, a tool, or a stdio MCP server, or under a storage
 directory. The [program search](profile-language.md#program-search) refuses when it finds no
 candidate it can run, and lists each candidate it passed over and why.
 

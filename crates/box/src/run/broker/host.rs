@@ -175,6 +175,8 @@ impl BrokerHost {
         let host_programs = commands
             .bare_names(record, &crate::run::contain::executable::host_search_path())
             .programs();
+        let helper_path =
+            crate::run::contain::boundary::places_of(commands.aws_helpers().folders().to_vec());
         // The agent's workspace is the interpreters' working directory, and its `HOME` is what every
         // participant reads, so one directory has one name on both sides of the socket.
         let reach = Arc::new(
@@ -192,7 +194,8 @@ impl BrokerHost {
             .with_upstream_trust(crate::run::contain::boundary::upstream_trust())
             .with_search_path(&crate::run::contain::boundary::search_path(
                 &record.process_tables(),
-            )),
+            ))
+            .with_search_path(&helper_path),
         );
         // The declared MCP servers, from the same record.
         let declared_mcp = Arc::new(record.mcp.clone());

@@ -18,6 +18,7 @@ use strands_box_cli_profile::lang;
 use strands_box_cli_profile::locate;
 use strands_box_cli_profile::mcp;
 use strands_box_cli_profile::mcp_config;
+use strands_box_cli_profile::npx;
 mod output;
 #[cfg(target_os = "macos")]
 mod own_server;

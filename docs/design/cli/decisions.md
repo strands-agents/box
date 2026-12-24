@@ -1034,9 +1034,10 @@ Per-server caches: servers that share a launcher outside the box share its cache
 that sharing.
 
 **Cost.** A server can change code that another server later runs from the shared cache, in any
-project of the profile, with that server's keys. `npx` and `bunx` can select project-local
-packages outside this cache, so agent-planted code can run with the server's keys
-([local server key exposure](#a-local-servers-key-is-in-box-toml)). Under the experimental native
+project of the profile, with that server's keys. `bunx` can select a project-local package outside
+this cache, so agent-planted code can run with the server's keys
+([local server key exposure](#a-local-servers-key-is-in-box-toml)); an `npx` server
+[starts in the cache](profile-language.md#launcher-packs) instead. Under the experimental native
 filesystem policy, the policy decides a server's own writes to its cache. The policy has one
 principal and cannot tell the server from the agent, so the box home's forbid would refuse those
 writes. `box run` therefore starts no launcher server that selects native checks, and names
@@ -1973,24 +1974,19 @@ including a flag prefix. A literal `${VAR}` can reach the server unchanged.
 ([a run refuses write grants over `box`'s trusted directories](#a-run-cannot-write-what-a-later-run-trusts),
 [no file a box can write is an input](#no-file-a-box-can-write-is-an-input)). A host tool that
 later trusts files a box writes gets a warning in `docs/cli/limitations.md`, not a guard in `box`
-for each tool: `git` hooks, `npm`, `.mcp.json`, `direnv`, and Box Core's `strands-box policy
-generate-schema`, which starts stdio servers with concrete arguments from `box.toml` uncontained, in the caller's working
-directory, to list the tools that per-tool policy names. Such a tool reads files in many ways
+for each tool: `git` hooks, `npm`, `.mcp.json`, and `direnv`. Such a tool reads files in many ways
 `box` cannot see, so one review of the project covers them all and a guard for each does not.
 
-**Rejected.** A guard for `generate-schema`, such as a skip of each server whose argument names a
-file a box can write: the command also trusts the working directory, directory arguments, absent
-files, and `HOME`, so the guard covers one path, and it refuses valid servers such as
-`mcp-server-sqlite --db-path ./data.sqlite`. A contained `generate-schema`: it needs the policy it
-helps write, and it is Box Core's to change.
+**Rejected.** A guard for one of these tools: the tool also trusts its working directory, absent
+files, and `HOME`, so the guard covers one path.
 
 **Cost.** A host tool run in the project after a run, before review, runs what the box planted.
 
 <a id="a-write-grant-never-picks-the-program"></a>
 ### A write grant never changes which program runs
 
-When the program that `box` finds lies under a write grant, as written or real, `box` refuses
-it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
+When the program that `box` finds lies under a write grant, as written, as real, or through a link on
+the way, `box` refuses it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
 A grant says what the agent can write, so it never selects the program that runs.
 
 **Rejected.** Trying the next copy, with or without a message: a `write` entry would then decide

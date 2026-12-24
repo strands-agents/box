@@ -159,6 +159,10 @@ per-tool actions and their argument types:
 ./box-core/box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema
 ```
 
+Run it from the folder where you run the box. A stdio server starts in its own sandbox with no
+network, so [it needs its files in its lists, and its package on the
+machine](./mcp.md#generate-the-schema-of-a-server).
+
 `/tmp/schema/actions.cedarschema` holds one `namespace` per server, one `action` per tool, and the
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
