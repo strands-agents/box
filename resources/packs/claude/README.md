@@ -320,17 +320,21 @@ when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 
 ## What Claude Code doesn't keep in a box
 
-Claude Code's folder in the profile's storage, `agent/config`, is the agent's to write, and every
-project you run the profile in shares it. Claude Code keeps a few records there that a later run
-acts on without asking you. In a box, what one run wrote in them would decide what a run in
-another project does. So the box keeps these paths from the agent. The agent is Claude Code, so
-Claude Code in the box neither reads nor writes them:
+A profile is one trust zone, as [Your hooks](#your-hooks) says: the agent can write Claude Code's
+folder in the profile's storage, `agent/config`, and every project you run the profile in shares
+it. A `statusLine` command or a plugin that the agent writes there still runs in later runs. This
+section doesn't change that, and it doesn't keep a profile's projects apart. Use a separate
+profile for projects that must stay apart.
 
-| In `agent/config` | What Claude Code does with it | What you lose in a box |
+What it covers is seven paths in that folder. Claude Code acts on each without asking you, and no
+reset at the start of a run reaches them, as one does for hooks. The box keeps these paths from
+the agent. The agent is Claude Code, so Claude Code in the box neither reads nor writes them:
+
+| In `agent/config` | What keeping it from the agent stops | What you lose in a box |
 | --- | --- | --- |
-| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | Applies the saved copy of the settings your organization sets on Anthropic's servers, with its hooks, its `apiKeyHelper`, and its `env`. | Nothing: server-managed settings [don't reach the box](#your-organizations-claude-code-policy-applies-in-the-box). |
-| `jobs`, `daemon`, `daemon.json` | Restarts a background session from its record, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
-| `session-env` | Runs the variable file a hook wrote, before each command of that session. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
+| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | Nothing: server-managed settings [don't reach the box](#your-organizations-claude-code-policy-applies-in-the-box). |
+| `jobs`, `daemon`, `daemon.json` | A later run restarting a background session from a record that an earlier run wrote, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
+| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
 
 On a run that finds nothing at one of these paths, `box` puts a placeholder there: a file that
 holds `{}`, or a folder with one note. On Linux a path has to be there for the box to refuse it.
