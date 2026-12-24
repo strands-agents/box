@@ -579,7 +579,7 @@ impl Starter {
                  program outside them"
             ),
             Self::Unsandboxed { program } => format!(
-                "this write grant can change {place}, and {program} runs it outside every sandbox. \
+                "this write grant can change {place}, and {program} uses it outside every sandbox. \
                  Keep each path that the command names, each interpreter in a `#!` line, and each \
                  link on the way to one, outside every process's write grants"
             ),

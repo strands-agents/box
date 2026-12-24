@@ -5,8 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Each character that a shell gives a meaning of its own, beside quotes and `\`.
-const SYNTAX: &str = "|&;<>()$`*?[{!#";
+/// Each character that a shell gives a meaning of its own, beside quotes and `\`. A `#` only hides words
+/// from the shell, so [`words`] gives those too.
+const SYNTAX: &str = "|&;<>()$`*?[{!";
 
 /// Each file that `line` can start or open for a helper that starts in `/` with the folders of
 /// `search_path`, or `None` when the line is more than a program with its arguments.
@@ -153,6 +154,11 @@ mod tests {
                 vec![&found, "/role/dev"],
             ),
             ("env KEY=/a/key /a/helper", vec!["/a/helper", "/a/key"]),
+            (
+                "helper --url https://a.test/start#/",
+                vec![&found, "/a.test/start#/"],
+            ),
+            ("/a/helper # not /a/other", vec!["/a/helper", "/a/other"]),
             ("sh -c 'exec /a/helper'", vec!["/a/helper"]),
             (r#"sh -c "sh -c 'exec /a/helper'""#, vec!["/a/helper"]),
             (
@@ -182,7 +188,6 @@ mod tests {
             "/a/helpe?",
             "/a/[h]elper",
             "/a/{helper,other}",
-            "helper # a note",
             "! helper",
             "~root/helper",
             "KEY=/a/key helper",

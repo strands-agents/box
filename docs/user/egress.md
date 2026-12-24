@@ -546,7 +546,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 - Box follows `source_profile` from the profile that `aws://` names to the helper that runs.
 - The line can only be a program with its arguments, such as `"/Users/me/my tools/helper" --user dev`.
   `box run` stops when the line holds shell syntax, also inside quotes: `|`, `;`, `&`, `<`, `>`, `$`, a
-  backquote, `(`, `*`, `?`, `[`, `{`, `!` or `#`. It also stops when the line sets a variable before the
+  backquote, `(`, `*`, `?`, `[`, `{` or `!`. It also stops when the line sets a variable before the
   program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
   of the script in the profile.
 - A write grant that can change a path of the line stops the box. When the path is a folder, a grant on

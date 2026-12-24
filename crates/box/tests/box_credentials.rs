@@ -885,7 +885,7 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         }
         let (box_, output) = request.attempt();
         let expected = format!(
-            "this write grant can change {}, and the `command` of [secret-source.op] runs it outside \
+            "this write grant can change {}, and the `command` of [secret-source.op] uses it outside \
              every sandbox",
             script.display()
         );

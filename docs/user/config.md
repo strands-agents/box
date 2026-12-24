@@ -1603,7 +1603,7 @@ Each of these stops the box before the workload starts:
   program of each secret source outside every process's write grants``. Narrow the grant.
 - A write grant covers a file that a later element of `command` names, the interpreter in a `#!` line of
   the program or of such a file, or a symbolic link on the way to one: ``this write grant can change
-  /Users/me/tools/vault.sh, and the `command` of [secret-source.op] runs it outside every sandbox``. Move the file or narrow the grant. `deny_write` and `deny` don't help here.
+  /Users/me/tools/vault.sh, and the `command` of [secret-source.op] uses it outside every sandbox``. Move the file or narrow the grant. `deny_write` and `deny` don't help here.
 - A `reads` or `deny` entry passes through symbolic links that don't end, or through a folder
   that Box can't search: ``invalid
   `[secret-source.op]` table: `deny` entry "~/.op/socket" cannot be inspected: the path passes
