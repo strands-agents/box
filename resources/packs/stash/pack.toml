@@ -51,8 +51,8 @@ write = ["${{ inputs.stash.control-root }}"]
 # and says so. Without `missing`, the entry would be dropped, and each stash command in the box
 # would stop with the message above.
 read_file = [
-    { path = "${{ inputs.stash.data-root }}/daemon.lock", missing = "Start the Stash daemon on your machine with `stash daemon start`, then run the box again." },
+    { path = "${{ inputs.stash.data-root }}/daemon.lock", missing = "Start the Stash daemon on your machine with `stash daemon start`, with the same STASH_DATA_ROOT as this terminal if you set one, then run the box again." },
 ]
 write_file = [
-    { path = "${{ inputs.stash.data-root }}/daemon.lock", missing = "Start the Stash daemon on your machine with `stash daemon start`, then run the box again." },
+    { path = "${{ inputs.stash.data-root }}/daemon.lock", missing = "Start the Stash daemon on your machine with `stash daemon start`, with the same STASH_DATA_ROOT as this terminal if you set one, then run the box again." },
 ]

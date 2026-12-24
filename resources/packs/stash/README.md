@@ -15,7 +15,8 @@ and `/tmp/stash-control`. It reads your project, as
 [Project access](../../../docs/cli/profiles-reference.md#project-access) allows.
 
 Start the daemon on your machine before `box run`, so that `daemon.lock` and the socket exist when
-the box starts. Without `daemon.lock`, `box run` stops and names the file.
+the box starts. Without `daemon.lock`, `box run` stops and names the file. If you set
+`STASH_DATA_ROOT`, start the daemon and `box run` with the same value.
 
 The daemon runs outside the box, and by default the box lets the agent run any `stash` command. For
 example, the agent can write a config with an MCP source whose `command` is any program, and run
