@@ -351,6 +351,7 @@ pub(crate) struct RunSettings<'a> {
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
     /// The agent's own port of the running box, which a compile during the run keeps.
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
     pub(crate) own_port: Option<u16>,
 }
 
@@ -428,7 +429,12 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
+    // On Linux the box has a loopback of its own, where any port works.
+    #[cfg(not(target_os = "macos"))]
+    let own_port = None;
+    #[cfg(target_os = "macos")]
     let mut own_port = None;
+    #[cfg(target_os = "macos")]
     if let Some(own) = resolved.own_server.clone() {
         let executable = crate::installation::executable()
             .map_err(|source| io_error("find", Path::new("box"), source))?;
@@ -440,12 +446,7 @@ pub(crate) fn compile_run(
                 port
             }
         };
-        crate::own_server::give_the_agent_its_own_server(
-            &mut resolved.agent,
-            &own,
-            &executable,
-            port,
-        )?;
+        crate::own_server::give_the_agent_a_port(&mut resolved.agent, &own, &executable, port)?;
     }
     let declared = plugin::sources(&layers)
         .into_iter()

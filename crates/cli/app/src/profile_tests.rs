@@ -9421,9 +9421,10 @@ mod on_the_host {
         assert_eq!(created.profile().table.get("project"), None);
     }
 
-    /// **No run starts the server of an agent that is a script**, whether its command is a path or a
-    /// name on the agent's `PATH`, which a pack can set. `create` keeps such a profile and names the
-    /// option to set.
+    /// **No run on a Mac starts the server of an agent that is a script**, whether its command is a path
+    /// or a name on the agent's `PATH`, which a pack can set. `create` keeps such a profile and names
+    /// the option to set. Nor does one whose `TMPDIR` the agent may run no file from.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_script_with_its_own_server_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -9444,9 +9445,9 @@ mod on_the_host {
                 "acme",
                 &format!(
                     "[run]\ncommand = [\"{command}\"]\n\
-                     [own-server]\narguments = [\"serve\"]\nport-flag = \"--port\"\n\
-                     ready-key = \"url\"\nclient-flag = \"--server\"\n\
-                     password-variable = \"ACME_PASSWORD\"\n{env}"
+                     [own-server]\nport-flag = \"--port\"\n\
+                     [storage]\ndirectories = [\"tmp\"]\nrunnable = [\"tmp\"]\n\
+                     [env]\nTMPDIR = \"${{{{ storage.tmp }}}}\"\n{env}"
                 ),
             );
             let launcher = host.launcher().search_path(program.with_file_name(""));
@@ -9506,7 +9507,7 @@ mod on_the_host {
             "{started}"
         );
         assert!(!started.contains("linked"), "{started}");
-        let env = format!("[env]\nPATH = \"{}\"\n", other.display());
+        let env = format!("PATH = \"{}\"\n", other.display());
         let refused = start("acme", "a compiled program", &env).expect_err("no program");
         assert!(
             refused.ends_with(": no `acme` that the agent can start"),
@@ -9517,6 +9518,45 @@ mod on_the_host {
         write(&other.join("acme"), "#!/bin/bash\n");
         let refused = start("acme", "a compiled program", &env).expect_err("a script");
         assert!(refused.contains("other/acme (a script"), "{refused}");
+        write(&program, "a compiled program");
+        for env in ["", "[env]\nTMPDIR = \"${{ workspace }}\"\n"] {
+            let pack = format!(
+                "[run]\ncommand = [\"{path}\"]\n[own-server]\nport-flag = \"--port\"\n{env}"
+            );
+            operator_pack(&host, "acme", &pack);
+            let started = host.launcher().prepare("acme", &host.project(), None);
+            let refused = started.map(drop).expect_err("no runnable TMPDIR");
+            let refused = refused.to_string();
+            assert!(
+                refused.contains("the agent's `TMPDIR` is"),
+                "{env}: {refused}"
+            );
+        }
+    }
+
+    /// **On Linux `[own-server]` changes nothing**: a script starts, with no runnable `TMPDIR`, and the
+    /// agent gets no port.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_own_server_changes_no_run_on_linux() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let host = FakeHost::new();
+        let program = host.home().join("bin/acme");
+        std::fs::create_dir_all(program.with_file_name("")).expect("a folder");
+        std::fs::write(&program, "#!/bin/bash\n").expect("the agent's program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("a program");
+        let command = format!("command = [\"{}\"]", program.display());
+        let pack = format!("[run]\n{command}\n[own-server]\nport-flag = \"--port\"\n");
+        operator_pack(&host, "acme", &pack);
+        let profile = host.home().join(".strands/box/profiles/acme/profile.toml");
+        std::fs::create_dir_all(profile.with_file_name("")).expect("a folder");
+        std::fs::write(profile, "packs = [\"acme\"]\n").expect("a profile");
+        let started = host.launcher().prepare("acme", &host.project(), None);
+        let config = started.map(|launch| std::fs::read_to_string(launch.config()));
+        let config = config.expect("it starts").expect("box.toml");
+        assert!(config.contains(&command), "{config}");
+        assert!(!config.contains("loopback_ports"), "{config}");
     }
 }
 
@@ -16252,12 +16292,11 @@ fn an_agent_pack_declares_no_ingress() {
     assert!(error.to_string().contains("ingress"), "{error}");
 }
 
-/// **Only an agent pack holds `[own-server]`**, which starts the agent's own program: a support pack, a
-/// tool pack, and a profile are refused.
+/// **Only an agent pack holds `[own-server]`**, which is about the agent's own program: a support pack,
+/// a tool pack, and a profile are refused.
 #[test]
 fn only_an_agent_pack_holds_an_own_server() {
-    const OWN: &str = "\n[own-server]\narguments = [\"serve\"]\nport-flag = \"--port\"\n\
-         ready-key = \"url\"\nclient-flag = \"--server\"\npassword-variable = \"AGENT_PASSWORD\"\n";
+    const OWN: &str = "\n[own-server]\nport-flag = \"--port\"\n";
     let scene = Scene::new();
     let pack = |name: &str, rest: &str| {
         scene.share_raw(
@@ -16267,14 +16306,16 @@ fn only_an_agent_pack_holds_an_own_server() {
     };
     pack(
         "srv",
-        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n",
+        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n\
+         [storage]\ndirectories = [\"tmp\"]\nrunnable = [\"tmp\"]\n\
+         [env]\nTMPDIR = \"${{ storage.tmp }}\"\n",
     );
     let own = scene
         .resolve(&profile("packs = [\"@box/srv\"]"))
         .expect("an agent pack with its own server")
         .own_server
         .expect("its own server");
-    assert_eq!(own.arguments, ["serve"]);
+    assert_eq!(own.port_flag, "--port");
 
     pack("extra", "kind = \"support\"\n");
     pack(

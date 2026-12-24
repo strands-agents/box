@@ -74,6 +74,7 @@ pull request that changes what an entry says fixes that entry.
   - [Each run gets its own box, unless the operator names an earlier run's box](#each-run-gets-its-own-box)
   - [Box Core uses the box ID that `box` mints](#box-core-uses-the-box-id)
   - [`box run` calls Box Core once](#box-run-replaces-itself-with-box-core)
+  - [An agent starts its own server as it does without a box, and `box` gives it the port](#an-agent-starts-its-own-server)
   - [The telemetry crate owns observation and payload construction](#telemetry-owns-observation-and-payload-construction)
   - [Installation identity survives changes to `BOX_HOME`](#installation-identity-survives-box-home-changes)
   - [Smoke telemetry follows the caller's installation identity](#smoke-telemetry-follows-the-callers-identity)
@@ -1402,6 +1403,35 @@ status.
 
 **Cost.** Box Core applies process-wide hardening and signal handling inside `box`. It permits
 only one run attempt per process, even when that attempt fails.
+
+<a id="an-agent-starts-its-own-server"></a>
+### An agent starts its own server as it does without a box, and `box` gives it the port
+
+Some agents are a client of a server that is the same program, such as OpenCode. The agent starts that
+server, makes its password, and ends it, as it does without a box. `box` changes one thing, on macOS
+alone: where the agent asks for port 0, its server gets the one port that Box Core opened for the agent.
+The port must be known before the box starts, because a grant names it, and every process of a Mac
+shares one loopback. A box on Linux has a loopback of its own, where any port works.
+
+The agent finds its program by the path that it was started under. So from the agent's first
+instruction on, that path holds a script of `box`, which becomes the program with the run's port. The
+server runs in the agent's sandbox with the agent's grants, so it gets no authority that the agent
+lacks.
+
+**Rejected.** `box` starts the server, waits for its address, and starts the agent with it: `box` then
+repeats what the agent already does, needs a list of the commands that take no address, and an agent
+that is given an address treats its server as one on another machine, as OpenCode does with its tabs. A
+grant for port 0 or for every loopback port: the agent then reaches each service of the host's user. The
+agent's background service: it outlives its client and serves the next one, so one run would use the
+grants and the policy of another. A Unix socket: OpenCode takes only a host and a port. A server outside
+the agent's sandbox: it reads and writes files and starts commands without the agent's limits.
+
+**Cost.** Each run starts a server, and a run cannot join the server of another. An agent that starts
+its server by another path, or names its port in another form, needs a change here. The agent must be
+allowed to run a file in its `TMPDIR`, where the script is, and the path of `box` can hold no space and no `#`.
+Another run or another program can have the profile's port, and that run then uses another one.
+When the server dies, an agent that calls the port again sends its password to a program that took the
+port, as it does without a box; `box` can't tell that from an agent that ends its server first.
 
 <a id="telemetry-owns-observation-and-payload-construction"></a>
 ### The telemetry crate owns observation and payload construction

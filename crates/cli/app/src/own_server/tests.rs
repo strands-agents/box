@@ -1,69 +1,47 @@
 use super::*;
 
-/// **The launcher reads back exactly the command that `box run` writes**, whatever the agent's
-/// own arguments hold, and the agent gets the one port the command names and may still run its
-/// program.
+/// **The agent gets the one port and still may run its program**, which `box` becomes.
 #[test]
-fn the_launcher_reads_the_command_that_box_run_writes() {
+fn the_agents_command_goes_through_box_with_its_port() {
     let own = OwnServer {
-        arguments: vec!["serve".into(), "--stdio".into()],
         port_flag: "--port".into(),
-        ready_key: "url".into(),
-        client_flag: "--server".into(),
-        password_variable: "OPENCODE_PASSWORD".into(),
-        direct_commands: vec![vec!["serve".into()], vec!["debug".into(), "paths".into()]],
-        starts_its_own: vec![vec!["acp".into()]],
     };
     let mut agent = Process::default();
-    agent.command = ["/opt/opencode", "run", "--port", "--"]
-        .map(String::from)
-        .to_vec();
-    give_the_agent_its_own_server(&mut agent, &own, Path::new("/opt/box"), 23456).expect("wrapped");
-
-    assert_eq!(agent.command[..2], ["/opt/box", VERB]);
-    assert_eq!(agent.loopback_ports, [23456]);
-    assert_eq!(agent.filesystem.exec, ["/opt/opencode"]);
-    let request = Request::parse(agent.command[2..].iter().map(OsString::from).collect())
-        .expect("the launcher reads its command");
+    agent.command = ["/opt/agent", "run"].map(String::from).to_vec();
+    give_the_agent_a_port(&mut agent, &own, Path::new("/opt/box"), 23456).expect("wrapped");
     assert_eq!(
-        request,
-        Request {
-            port: 23456,
-            port_flag: "--port".into(),
-            ready_key: "url".into(),
-            client_flag: "--server".into(),
-            password_variable: "OPENCODE_PASSWORD".into(),
-            direct_commands: vec![vec!["serve".into()], vec!["debug".into(), "paths".into()]],
-            starts_its_own: vec![vec!["acp".into()]],
-            server_arguments: vec!["serve".into(), "--stdio".into()],
-            client: ["/opt/opencode", "run", "--port", "--"]
-                .map(OsString::from)
-                .to_vec(),
-        }
+        agent.command,
+        ["/opt/box", VERB, "23456", "--port", "/opt/agent", "run"]
     );
+    assert_eq!(agent.loopback_ports, [23456]);
+    assert_eq!(agent.filesystem.exec, ["/opt/agent"]);
 }
 
-/// **A path to `box` with a space or a `#` in it is refused**, because the kernel splits or ends a
-/// script's first line there and would start another program.
+/// **Only a 0 right after the port flag becomes the run's port.**
 #[test]
-fn a_stand_in_needs_a_path_to_box_that_a_script_can_name() {
-    let request = Request {
-        port: 23456,
-        port_flag: "--port".into(),
-        ready_key: "url".into(),
-        client_flag: "--server".into(),
-        password_variable: "P".into(),
-        direct_commands: Vec::new(),
-        starts_its_own: Vec::new(),
-        server_arguments: vec!["serve".into()],
-        client: vec!["/opt/my agent".into()],
-    };
-    assert_eq!(
-        request.stand_in(Path::new("/opt/box")).expect("a script"),
-        "#!/opt/box __own-server\n[\"/opt/my agent\",\"serve\",\"--port\",\"23456\"]\n"
-    );
-    for refused in ["/opt/my box", "/opt/c#/box"] {
-        assert!(request.stand_in(Path::new(refused)).is_err(), "{refused}");
+fn only_port_0_becomes_the_runs_port() {
+    for (given, expected) in [
+        ("serve --stdio --port 0", "serve --stdio --port 23456"),
+        ("--port 0 serve", "--port 23456 serve"),
+        ("serve --port 4096", "serve --port 4096"),
+        ("askpass 0", "askpass 0"),
+        ("serve --port", "serve --port"),
+    ] {
+        let words = given.split(' ').map(OsString::from).collect();
+        let got = with_the_port(words, "--port", "23456");
+        assert_eq!(got.join(std::ffi::OsStr::new(" ")), *expected, "{given}");
+    }
+}
+
+/// **The script starts `box` by one word**, so a path that the kernel would split is refused.
+#[test]
+fn a_path_of_box_that_a_script_cannot_name_is_refused() {
+    let named = ["/opt/my agent", "--port", "23456"].map(OsString::from);
+    let script = again(Path::new("/opt/box"), named.each_ref()).expect("a script");
+    let expected = "#!/opt/box __own-server-again\n[\"/opt/my agent\",\"--port\",\"23456\"]\n";
+    assert_eq!(script, expected);
+    for path in ["/opt/my box", "/opt/#1/box"] {
+        again(Path::new(path), named.each_ref()).expect_err(path);
     }
 }
 
@@ -134,77 +112,5 @@ fn a_port_that_another_socket_uses_is_not_free() {
             "a listener on [::] that takes IPv4 callers too, as Node's default is"
         ),
         Err(error) => println!("skipping the [::] case: no IPv6 on this host: {error}"),
-    }
-}
-
-/// **Only a JSON line whose key names exactly `127.0.0.1:<port>` starts the client.** A port that
-/// the run's port begins with, `localhost`, and `[::1]` are other listeners.
-#[test]
-fn only_the_runs_own_url_starts_the_client() {
-    let url = "http://127.0.0.1:5012";
-    for (line, starts) in [
-        (r#"{"url":"http://127.0.0.1:5012"}"#, true),
-        (r#"{"url":"http://127.0.0.1:5012/","pid":7}"#, true),
-        (r#"{"url":"http://127.0.0.1:50123"}"#, false),
-        (r#"{"url":"http://localhost:5012"}"#, false),
-        (r#"{"url":"http://[::1]:5012"}"#, false),
-        (r#"{"address":"http://127.0.0.1:5012"}"#, false),
-        (r#"{"url":5012}"#, false),
-        ("http://127.0.0.1:5012", false),
-    ] {
-        assert_eq!(names(line, "url", url), starts, "{line}");
-    }
-}
-
-/// **A direct command matches the words after the agent's leading flags, and only all of them**:
-/// `debug paths` runs `debug paths --json` and `--print-logs debug paths` as given, not `debug`,
-/// `debug agents`, `run acp`, or `-- acp`.
-#[test]
-fn a_direct_command_matches_its_own_words_only() {
-    let request = |arguments: &[&str]| {
-        let mut written: Vec<OsString> = [
-            "--port",
-            "5012",
-            "--port-flag",
-            "--port",
-            "--ready-key",
-            "url",
-            "--client-flag",
-            "--server",
-            "--password-variable",
-            "P",
-            "--direct-commands",
-            "acp,debug paths",
-            "--starts-its-own",
-            "",
-            "--server-arguments",
-            "1",
-            "serve",
-            "/opt/opencode",
-        ]
-        .map(OsString::from)
-        .to_vec();
-        written.extend(arguments.iter().map(OsString::from));
-        Request::parse(written).expect("the launcher reads its command")
-    };
-    for (arguments, direct) in [
-        (&["acp"][..], true),
-        (&["debug", "paths"], true),
-        (&["debug", "paths", "--json"], true),
-        (&["debug"], false),
-        (&["debug", "agents"], false),
-        (&["run", "acp"], false),
-        (&["--print-logs", "acp"], true),
-        (&["--print-logs", "debug", "paths"], true),
-        (&["--print-logs", "run", "acp"], false),
-        (&["--", "acp"], false),
-        (&[], false),
-    ] {
-        let request = request(arguments);
-        assert_eq!(
-            request.is_one_of(&request.direct_commands),
-            direct,
-            "{arguments:?}"
-        );
     }
 }

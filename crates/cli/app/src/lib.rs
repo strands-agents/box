@@ -19,6 +19,7 @@ use strands_box_cli_profile::locate;
 use strands_box_cli_profile::mcp;
 use strands_box_cli_profile::mcp_config;
 mod output;
+#[cfg(target_os = "macos")]
 mod own_server;
 use strands_box_cli_profile::plugin;
 mod policy_starter;
@@ -50,7 +51,11 @@ pub use error::{Error, PolicyFinding};
 pub use explain::explain;
 pub use host::check_box_home;
 pub use output::{OutputFormat, json_line};
-pub use own_server::{VERB as OWN_SERVER_VERB, launch as launch_own_server};
+#[cfg(target_os = "macos")]
+pub use own_server::{
+    AGAIN_VERB as OWN_SERVER_AGAIN_VERB, VERB as OWN_SERVER_VERB, launch as launch_own_server,
+    start_again as start_own_server_again,
+};
 pub use profile::{Listed, Profile, Profiles, Project, ProjectAccess, validate_name};
 pub use records::RecordsOptions;
 pub use report::Report;

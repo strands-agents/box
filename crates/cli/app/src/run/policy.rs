@@ -462,7 +462,7 @@ pub(super) mod tests {
             }
         }
 
-        /// A run of a profile whose agent pack starts the agent's own server.
+        /// A run of a profile whose agent starts its own server.
         fn own_server() -> Self {
             let root = tempfile::Builder::new()
                 .prefix("bx")
@@ -487,9 +487,9 @@ pub(super) mod tests {
                 "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
                  [inputs.agent.path]\ntype = \"program\"\nprogram = \"agent\"\n\
                  search = [\"${{ home }}/bin\"]\n[run]\ncommand = [\"${{ inputs.agent.path }}\"]\n\
-                 [own-server]\narguments = [\"serve\"]\nport-flag = \"--port\"\n\
-                 ready-key = \"url\"\nclient-flag = \"--server\"\n\
-                 password-variable = \"AGENT_PASSWORD\"\n",
+                 [own-server]\nport-flag = \"--port\"\n\
+                 [storage]\ndirectories = [\"tmp\"]\nrunnable = [\"tmp\"]\n\
+                 [env]\nTMPDIR = \"${{ storage.tmp }}\"\n",
             )
             .unwrap();
             std::fs::write(
@@ -562,7 +562,11 @@ pub(super) mod tests {
     #[test]
     fn a_policy_edit_in_a_run_with_its_own_server_needs_no_restart() {
         let scene = Scene::own_server();
-        assert!(scene._own_port.is_some(), "the run holds its claim");
+        assert_eq!(
+            scene._own_port.is_some(),
+            cfg!(target_os = "macos"),
+            "the run holds a claim where box picks the port"
+        );
         assert_eq!(
             scene.profile.compile(),
             Ok(None),

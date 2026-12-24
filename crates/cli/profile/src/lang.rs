@@ -1464,7 +1464,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     {
         return Err(Refusal::at(
             format!(
-                "`[{}]` belongs in an agent pack: it starts the agent's own program as its server",
+                "`[{}]` belongs in an agent pack: it names the port flag of the agent's own server",
                 crate::own_server::TABLE
             ),
             &[crate::own_server::TABLE],

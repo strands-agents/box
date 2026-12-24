@@ -629,37 +629,38 @@ names `[agent]` and `[tool.<name>]`
 #### The agent's own server
 
 `lang::check_kind` takes `[own-server]` in an agent pack only, and `OwnServer::of` reads it
-([the keys](../../cli/packs-reference.md#the-agents-own-server)). `compile_run` then picks the port
-and wraps the agent's command in the hidden verb `box __own-server`, which runs in the agent's
-sandbox with the agent's grants. Box Core opens the one port, as `[agent] loopback_ports`. For a
-command's first program, Box Core also opens the `#!` interpreters, on macOS, or names the one that
-has no grant, on Linux. That program is now `box`, so `own_server::compiled_program` puts the real
-path of the agent's program in the command, and the run grants the agent that path in `exec`. A
-script agent would fail with no reason, so it counts as a program that the host lacks:
-`box profile create` saves the profile and names the option to set, and a run stops.
+([the key](../../cli/packs-reference.md#the-agents-own-server)). On Linux a run does nothing with it. On
+macOS `own_server::port_for` picks a port, Box Core opens it as `[agent] loopback_ports`, and the
+agent's command becomes `box __own-server <port> <flag> <command>`, which runs in the agent's sandbox
+with the agent's grants:
 
-`own_server::port_for` draws the port from the profile's path and the workspace, so the pair has the
-same port on each run. The run holds a UDP socket of the same number until it ends. No TCP bind
-conflicts with that socket, and a second run that draws the port finds it taken before the first
-run's server listens. A policy edit compiles the profile again and keeps the run's port, or the edit
-would need a restart.
+1. It makes a folder in `TMPDIR` with a link to the agent's program, and has the kernel load the
+   program by that link, stopped before its first instruction.
+2. It renames a script over the link, and lets the agent run. The script is `#!<box> __own-server-again`,
+   and its second line holds the agent's program, the flag, and the port.
+3. The agent starts its server by the path that it was started by. That is the script now, so `box`
+   becomes the agent's program with the port in the place of `0`. The agent can resolve the path first,
+   as Bun does, because the script is a file and no link.
+4. It ends as the agent ends. The terminal and Box Core send each signal to the whole group, so it only
+   passes on a hangup, which the kernel sends to the leader of the session alone. When `box run` is
+   killed, its parent changes, and it ends the agent.
 
-The launcher ends the client before the server:
+The agent gains no reach: it may already run its program, `box`, and each file in that folder, and the
+port is its own. The sandbox lets a process signal only its children, so the launcher stays as the
+agent's parent.
 
-| What happens | What the launcher does |
-| --- | --- |
-| The client exits | It opens one last connection, waits for the server to close it, and closes the server's standard input. The side of a connection that closes first keeps the port for up to a minute, and macOS delivers a client's last packets after its exit. A server that stopped at once would close first, and the next run would get another port. |
-| `SIGTERM` or `SIGHUP` | The client gets it first, and the server after the client is gone or after half a second; when no client runs, the server gets it at once, or when its last connection closes, at most 0.4 s later. Whatever is left 0.9 s after the first signal is killed, also when the client had already exited: Box Core kills the launcher at one second, and on macOS nothing else ends the server then. A `SIGHUP` that `nohup` turned off stays off. |
-| Ctrl-C while no client runs | Before the client starts and after it exits, it ends the server and the run. While the client runs, the client answers it, and the server doesn't get it. |
-| The server exits | It kills the client at once, before the client sends the password to whatever takes the port next. A client that had already exited keeps its status. |
-| `box run` is killed | It sees that its parent changed, and ends both. A killed box on macOS ends none of its agent's processes. |
+Box Core lets an agent run the first program of its command, which is `box` here. So
+`own_server::compiled_program` puts the real path of the agent's program in the command, and the run
+grants the agent that path in `exec`. A script agent would fail with no reason, so it counts as a
+program that the host lacks: `box profile create` saves the profile and names the option to set, and a
+run stops. A run also stops when `TMPDIR` names no `[storage] runnable` folder, where the script could
+not start.
 
-A command under `starts-its-own` asks the kernel for a port, and no grant on macOS can name a port
-that is not known yet. Such a program finds itself by the path that it was started under, so the
-launcher starts a copy in `TMPDIR` and then renames a script over it. The script is
-`#!<box> __own-server`, and its second line holds the server's command with the run's port. The agent
-gains no reach: it can already write and run files in that folder, and the port is its own. The
-launcher waits for that program only, so the program must end its server itself.
+The port comes from the profile's path and the workspace. The run holds a UDP socket of the same number
+until it ends, which no TCP bind conflicts with, so a second run that draws the port takes the next one
+before the first run's server listens. A run also takes the next one for up to 30 seconds after
+a server that closed a connection itself, because the kernel keeps that port. A policy edit compiles the profile again and keeps the run's
+port, or the edit would need a restart.
 
 ### Tool packs
 
