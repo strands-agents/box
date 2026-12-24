@@ -340,7 +340,7 @@ fn a_host_binary_whose_alias_has_no_stdin_gets_dev_null() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    // `perl -p STDIN` tests the descriptor itself; a path under `/dev/fd` is not granted in a box.
+    // `perl -p STDIN` tests the descriptor itself, not a `/dev/fd` path naming it.
     // A Linux leaf sees only its grants, so the probe is granted the canonical `perl`.
     let perl = std::path::Path::new("/usr/bin/perl")
         .canonicalize()
