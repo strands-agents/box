@@ -529,10 +529,16 @@ the files its tool keeps private, such as a saved login
 covers the tools whose packs you use, and the files those packs name.
 
 A grant you add in your profile is yours. `box` checks it against the places Box Core always
-refuses, such as `~/.ssh` and `~/.aws`, and against the `deny` entries of your packs. It has no
+refuses, such as `~/.ssh` and `~/.aws`
+([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)), and against
+the `deny` entries of your packs. It has no
 list of every program's private files, so a `read` on a folder that another program keeps a token
 in goes through. Before you add a folder, look at what's in it, and grant the subfolder you need
 instead of its parent. `box profile show --full <profile>` prints every grant of a run.
+
+For a tool with no pack, write a pack for it, with a shipped tool pack as the reference, in place
+of grants on the tool's folders in your profile. The author of a pack is responsible for its grants
+and its denials ([Keep a tool's own files from the agent](packs.md#keep-a-tools-own-files-from-the-agent)).
 
 A pack's `deny` entries don't decide the box's shell or Python. Those follow your policy
 ([Where file rules apply](file-rules.md)), so a rule that permits reading a folder also permits

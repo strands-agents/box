@@ -532,7 +532,9 @@ device, which `os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_wr
 `os_paths.rs::only_the_null_device_is_written` pin.
 
 Box refuses a list entry that encloses a credential store, such as `~/.aws`, `~/.ssh`, a keychain, or
-a browser profile, and the box does not start. A read or write entry that names the store itself or
+a browser profile, and the box does not start. The stores are a fixed list, not every sensitive file
+that a program keeps, and a grant on a folder that holds such a file is the operator's to check
+([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)). A read or write entry that names the store itself or
 a path inside it grants access with a disclosure. The named path states deliberate access, while an
 enclosing tree can include the store by accident. **That floor covers the process's own syscalls and
 nothing else.** A read through an interpreter is a policy decision, and no credential floor sits
