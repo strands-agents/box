@@ -932,9 +932,11 @@ fn a_claude_option_gives_back_only_its_own_records() {
         assert_eq!(refused(&used), KEPT, "{option}, off");
         let config = storage_root(&used.home().join(".strands/box"), "claude").join("agent/config");
         for name in KEPT {
+            let path = config.join(name);
+            let folder = ["daemon", "jobs", "session-env"].contains(&name);
             assert_eq!(
-                config.join(name).is_dir(),
-                ["daemon", "jobs", "session-env"].contains(&name),
+                (path.is_dir(), path.is_file()),
+                (folder, !folder),
                 "{option}: the placeholder at {name} is a folder where Claude Code keeps a folder, \
                  and a file where it keeps a file"
             );
