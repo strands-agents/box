@@ -919,6 +919,272 @@ fn a_leaked_secret_is_redacted_out_of_the_response() {
     clear_var("E2E_LEAKBACK_TOKEN");
 }
 
+/// A server can echo on any path a secret it got on one, so the scan follows the host and port:
+/// another path, either port of a route that names none, and a sibling under a wildcard are all
+/// scanned; another port, other hosts, and the host a wildcard is written under are not.
+#[test]
+fn a_fixed_secret_is_redacted_on_every_path_of_its_host_and_port() {
+    set_var("E2E_HOST_ROUTE_PATH", "path_scoped_secret");
+    set_var("E2E_HOST_ROUTE_WILD", "wildcard_scoped_secret");
+    set_var("E2E_HOST_ROUTE_PORT", "port_scoped_secret");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a")
+            .route(RouteSpec::opaque(
+                DestinationPattern::parse("api.echo.example/v1/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_ROUTE_PATH").unwrap(),
+                header("Bearer {}"),
+            ))
+            .route(RouteSpec::opaque(
+                DestinationPattern::parse("api.echo.example:9000/v2/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_ROUTE_PORT").unwrap(),
+                header("Bearer {}"),
+            ))
+            .route(RouteSpec::opaque(
+                DestinationPattern::parse("*.wild.example:8443").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_ROUTE_WILD").unwrap(),
+                header("Bearer {}"),
+            )),
+    )
+    .unwrap();
+    let store = opened.into_vault();
+    let body =
+        br#"{"a":"path_scoped_secret","b":"wildcard_scoped_secret","c":"port_scoped_secret"}"#;
+    let scan = |host, port, path| {
+        store
+            .redact_leaks(credentials::Inbound {
+                destination: dest(host, port, path),
+                headers: &[],
+                body,
+            })
+            .map(|redactions| String::from_utf8(redactions.body().unwrap().to_vec()).unwrap())
+    };
+
+    // A route that names no port is scanned for on ports 443 and 80, on a path it binds or not.
+    let scrubbed = r#"{"a":"[REDACTED]","b":"wildcard_scoped_secret","c":"port_scoped_secret"}"#;
+    for (port, path) in [(443, "/v1/last"), (443, "/headers"), (80, "/")] {
+        assert_eq!(
+            scan("api.echo.example", port, path).as_deref(),
+            Some(scrubbed),
+            "{port}{path}"
+        );
+        assert!(store.scans_host("api.echo.example", port), "{port}");
+    }
+    // A route that names a port is scanned for on that port alone.
+    let scrubbed = r#"{"a":"path_scoped_secret","b":"wildcard_scoped_secret","c":"[REDACTED]"}"#;
+    for path in ["/v2/last", "/other"] {
+        assert_eq!(
+            scan("api.echo.example", 9000, path).as_deref(),
+            Some(scrubbed),
+            "{path}"
+        );
+    }
+    assert!(store.scans_host("API.echo.example", 9000));
+    let scrubbed = r#"{"a":"path_scoped_secret","b":"[REDACTED]","c":"port_scoped_secret"}"#;
+    for host in ["api.wild.example", "sibling.wild.example"] {
+        assert_eq!(scan(host, 8443, "/").as_deref(), Some(scrubbed), "{host}");
+        assert!(store.scans_host(host, 8443), "{host}");
+    }
+    // Another port of a host a route names, the host a wildcard is written under, and hosts no
+    // route names.
+    for (host, port) in [
+        ("api.echo.example", 8443),
+        ("api.echo.example", 8080),
+        ("api.wild.example", 443),
+        ("sibling.wild.example", 80),
+        ("wild.example", 8443),
+        ("echo.example", 443),
+        ("notwild.example", 8443),
+        ("example", 443),
+        ("api.other.example", 443),
+    ] {
+        assert_eq!(scan(host, port, "/"), None, "{host}:{port}");
+        assert!(!store.scans_host(host, port), "{host}:{port}");
+    }
+
+    clear_var("E2E_HOST_ROUTE_PATH");
+    clear_var("E2E_HOST_ROUTE_WILD");
+    clear_var("E2E_HOST_ROUTE_PORT");
+}
+
+/// A credential the box itself attaches is scanned for like any other fixed one: on every path
+/// of the host and port its route names, and not on another port or host.
+#[test]
+fn a_box_owned_secret_is_redacted_on_every_path_of_its_host_and_port() {
+    set_var("E2E_HOST_OWNED_PATH", "owned_path_value");
+    set_var("E2E_HOST_OWNED_PORT", "owned_port_value");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a")
+            .route(RouteSpec::box_owned(
+                DestinationPattern::parse("api.owned.example/v1/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_OWNED_PATH").unwrap(),
+                header("Bearer {}"),
+            ))
+            .route(RouteSpec::box_owned(
+                DestinationPattern::parse("api.owned.example:9000/v2/").unwrap(),
+                Locator::parse_uri("env://E2E_HOST_OWNED_PORT").unwrap(),
+                header("Bearer {}"),
+            )),
+    )
+    .unwrap();
+    let store = opened.into_vault();
+    let body = br#"{"a":"owned_path_value","b":"owned_port_value"}"#;
+    let scan = |host, port, path| {
+        store
+            .redact_leaks(credentials::Inbound {
+                destination: dest(host, port, path),
+                headers: &[],
+                body,
+            })
+            .map(|redactions| String::from_utf8(redactions.body().unwrap().to_vec()).unwrap())
+    };
+
+    for (port, path) in [(443, "/other"), (80, "/")] {
+        assert_eq!(
+            scan("api.owned.example", port, path).as_deref(),
+            Some(r#"{"a":"[REDACTED]","b":"owned_port_value"}"#),
+            "{port}{path}"
+        );
+        assert!(store.scans_host("api.owned.example", port), "{port}");
+    }
+    assert_eq!(
+        scan("api.owned.example", 9000, "/other").as_deref(),
+        Some(r#"{"a":"owned_path_value","b":"[REDACTED]"}"#)
+    );
+    assert_eq!(
+        store
+            .other_route_redactors(dest("api.owned.example", 443, "/other"))
+            .len(),
+        1
+    );
+    for (host, port) in [("api.owned.example", 8443), ("owned.example", 443)] {
+        assert_eq!(scan(host, port, "/"), None, "{host}:{port}");
+        assert!(!store.scans_host(host, port), "{host}:{port}");
+        assert!(
+            store
+                .other_route_redactors(dest(host, port, "/"))
+                .is_empty(),
+            "{host}:{port}"
+        );
+    }
+
+    clear_var("E2E_HOST_OWNED_PATH");
+    clear_var("E2E_HOST_OWNED_PORT");
+}
+
+/// A `query_param` credential echoed on another path of its host and port is replaced in each
+/// spelling the route's own response is scanned for, beside a header credential of another route,
+/// whichever route is listed first, in a response scanned whole and in one scanned in two parts at
+/// every split.
+#[test]
+fn a_query_param_secret_is_redacted_in_its_encoded_spellings_on_every_route_of_its_host() {
+    set_var("E2E_HOST_QUERY_VALUE", "q+s/x=1 y");
+    set_var("E2E_HOST_QUERY_PORT", "port_scoped_value");
+
+    // As written, encoded in uppercase and in mixed case, with the space as `+`, encoded twice,
+    // then the other route's credential.
+    let body = concat!(
+        r#"{"plain":"q+s/x=1 y","upper":"q%2Bs%2Fx%3D1%20y","mixed":"q%2bs%2Fx%3d1%20y","#,
+        r#""form":"q%2Bs%2Fx%3D1+y","twice":"q%252Bs%252fx%253D1%2520y","port":"port_scoped_value"}"#
+    )
+    .as_bytes();
+    let scrubbed = concat!(
+        r#"{"plain":"[REDACTED]","upper":"[REDACTED]","mixed":"[REDACTED]","#,
+        r#""form":"[REDACTED]","twice":"[REDACTED]","port":"[REDACTED]"}"#
+    );
+    let headers = [
+        (
+            "Location".to_string(),
+            "/cb?api_key=q%2bs%2Fx%3D1%20y".to_string(),
+        ),
+        ("X-Echo".to_string(), "Bearer port_scoped_value".to_string()),
+    ];
+
+    // The credentials are scanned for in route order, so each placement is tried first and second.
+    for query_route_first in [true, false] {
+        let query_route = RouteSpec::opaque(
+            DestinationPattern::parse("api.query.example/v1/").unwrap(),
+            Locator::parse_uri("env://E2E_HOST_QUERY_VALUE").unwrap(),
+            InjectMode::query_param("api_key").unwrap(),
+        );
+        let header_route = RouteSpec::opaque(
+            DestinationPattern::parse("api.query.example/v2/").unwrap(),
+            Locator::parse_uri("env://E2E_HOST_QUERY_PORT").unwrap(),
+            header("Bearer {}"),
+        );
+        let config = VaultConfig::new(Backend::local(), "tenant-a");
+        let config = if query_route_first {
+            config.route(query_route).route(header_route)
+        } else {
+            config.route(header_route).route(query_route)
+        };
+        let store = Vault::open(config).unwrap().into_vault();
+
+        for (port, path) in [(443, "/other"), (80, "/other"), (443, "/v2/last")] {
+            let redactions = store
+                .redact_leaks(credentials::Inbound {
+                    destination: dest("api.query.example", port, path),
+                    headers: &headers,
+                    body,
+                })
+                .expect("the response holds both credentials");
+            assert_eq!(
+                String::from_utf8(redactions.body().unwrap().to_vec()).unwrap(),
+                scrubbed,
+                "{port}{path}, query route first {query_route_first}"
+            );
+            let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+            assert_eq!(
+                set,
+                [
+                    ("Location", "/cb?api_key=[REDACTED]"),
+                    ("X-Echo", "Bearer [REDACTED]"),
+                ],
+                "{port}{path}, query route first {query_route_first}"
+            );
+        }
+
+        // A destination no route binds, then one each route binds: the scrubber for the
+        // destination's own route, when it has one, then those for the host's other routes. Each
+        // feeds the next, and the result is the same at every split.
+        for (split, (port, path)) in (0..=body.len()).flat_map(|split| {
+            [(443, "/other"), (443, "/v1/echo"), (443, "/v2/last")].map(|to| (split, to))
+        }) {
+            let destination = dest("api.query.example", port, path);
+            let mut redactors: Vec<_> = store
+                .response_redactor(destination)
+                .into_iter()
+                .chain(store.other_route_redactors(destination))
+                .collect();
+            assert_eq!(redactors.len(), 2, "{port}{path}");
+            let mut delivered = Vec::new();
+            for chunk in [&body[..split], &body[split..]] {
+                let mut data = chunk.to_vec();
+                for redactor in &mut redactors {
+                    data = redactor.push(&data);
+                }
+                delivered.extend(data);
+            }
+            let mut carried = Vec::new();
+            for mut redactor in redactors {
+                let mut data = redactor.push(&carried);
+                data.extend(redactor.finish());
+                carried = data;
+            }
+            delivered.extend(carried);
+            assert_eq!(
+                String::from_utf8(delivered).unwrap(),
+                scrubbed,
+                "{port}{path} split at {split}, query route first {query_route_first}"
+            );
+        }
+    }
+
+    clear_var("E2E_HOST_QUERY_VALUE");
+    clear_var("E2E_HOST_QUERY_PORT");
+}
+
 /// A `cmd://` route is refused at open, naming the destination.
 ///
 /// Registering it was the fail-open: it loaded clean, nothing dispatched it, and the request went

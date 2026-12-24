@@ -245,26 +245,34 @@ flowchart TD
    `http://` request to a bound destination before it adds anything, except for a route that
    names `host.box.internal` exactly. See [credentials
    require TLS](./decisions.md#a-secret-rides-only-tls).
-2. The gateway gives the request to each route whose destination matches it. A request that matches
-   no route goes on with nothing added. A route with [several credentials](#several-credentials-on-one-route)
-   runs each of them.
+2. The gateway gives the request to each route whose destination matches it. A route with
+   [several credentials](#several-credentials-on-one-route) runs each of them. A request that
+   matches no route goes on with no secret added. If an `env://` or credsd token route can send its secret to the
+   request's host and port on some other path, the
+   gateway still sets `Accept-Encoding: identity`, so that the response can be scanned. Whatever
+   the gateway does to a request because its response is scanned, it does to every request to that
+   host and port, not only to a request that matched a route.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
    gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed. Unless the
    request is only signed, the gateway also makes a `GET` or `HEAD` [ask for the whole response](../user/egress.md#ranged-requests-on-a-credential-route).
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
-5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
+5. The gateway refuses a compressed response to a credentialed request, and to any request to a
+   host and port an `env://` or credsd token route can send its secret to, because it can't scan one.
    Unless the request is only signed, it also refuses [a response that is a range of bytes](../user/egress.md#ranged-requests-on-a-credential-route).
-   For an `env://` route, it replaces each copy of the real secret in the header values and the body
-   with `[REDACTED]`. A header name can't hold the marker, so a response whose header name holds a
+   It replaces
+   each copy of every `env://` secret, and of every token a credsd token route keeps, that a route can send to the response's host and port, on any
+   path, in the header values and the body with `[REDACTED]`. A route with no port sends to ports 443
+   and 80. A response from another port of the host is not scanned. The secrets a response is scanned for are one list,
+   and every other check of that response reads the same list. A header name can't hold the marker, so a response whose header name holds a
    credential the response is scanned for, in any letter case, is refused with `403` after the
    request was sent. Names are checked against the same list of scrubbers as the values and the
    body, in the forms
    [the user page lists](../user/egress.md#a-credential-in-a-response-header-name).
    With `basic_auth`, the secret reaches the server in more than one form, so the gateway replaces
    [each form the user page lists](../user/egress.md#placement). With `query_param`, it also
-   replaces [the encoded spellings the user page lists](../user/egress.md#placement). A credsd
-   token route is scanned the same way.
+   replaces [the encoded spellings the user page lists](../user/egress.md#placement). Each token a
+   credsd token route keeps is replaced the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key
    the request was signed with, which it keeps with the request until the response completes. In a
    response with status 400 or above it also replaces their percent-encoded forms and S3's
@@ -272,7 +280,11 @@ flowchart TD
    `SignatureDoesNotMatch` error. A success response is scanned for the text forms only, so that a
    streamed reply waits for a tail of about 1 KB rather than about 10 KB.
    It scans body chunks before delivery, retaining a trailing window bounded by the credential
-   length across chunks.
+   length, or under `query_param` by the length of its longest spelling, across chunks. The window's size doesn't depend on the bytes, so its release can't tell
+   the workload how much of a secret a chunk ended with. Every response from such a host and port, on any
+   path, waits for that window: a stream that sends one short event and then waits, such as a
+   server-sent event or a long poll, holds the event's last bytes until more bytes or the end of
+   the response arrive.
 
 A refusal is an HTTP 403 with the header `x-strands-box-egress: refused`, and a body that says why.
 See [the error table](../user/egress.md#errors-and-exit-codes).
@@ -482,8 +494,8 @@ instead. With `always`, a plain `git ls-remote` works.
 | A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A short secret that also matches other text in a response: every match is replaced. Box warns at open about a short `basic_auth` secret; see [placement](../user/egress.md#placement). A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
-| A copy of a credsd token is redacted from a response of its route while Box holds it, and until 30 seconds past the expiry the daemon gave for it | A token returned later than that: by an issuer whose clock is more than 30 seconds behind the daemon's, or by one that accepts a token past the expiry the daemon gave. A response from a destination outside the token's route. |
+| A copy of an `env://` secret in a response is redacted, on every path of every host name and port its route can send it to | A short secret that also matches other text in a response: every match is replaced. Box warns at open about a short `basic_auth` secret; see [placement](../user/egress.md#placement). A copy in a response from another port of the host. The same server under another name or address, such as `127.0.0.1` for `host.box.internal`, another DNS name, an IP address, or a backend a route re-routes to reached by its own name. A signed route's credentials, echoed on another path of the host than the request that carried them. A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. A copy that arrives in parts, in the partial responses to requests that only a signed route signs, which keep their range fields: each part is scanned on its own. In a response body, when two forms of a `basic_auth` credential, or two secrets one host and port can receive, overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the host and port in the original value and writes one marker over each stretch they cover. |
+| A copy of a credsd token is redacted from a response from its route's host and port, on any path, while Box holds it, and until 30 seconds past the expiry the daemon gave for it | A token returned later than that: by an issuer whose clock is more than 30 seconds behind the daemon's, or by one that accepts a token past the expiry the daemon gave. A response from another port of the host, or from a host the token's route does not name. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
@@ -497,7 +509,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | Each request | An `env://` request with no placeholder, or a different value, under `phantom` | 403, `blocked by egress control`, before policy |
 | Each request | A signed request to a host with no readable service and region, or an AWS profile that doesn't resolve | 403, `blocked by egress control` |
 | Each request | Policy refuses `http:request` | 403 that names the rule |
-| Response | A compressed response to a credentialed request | `response blocked by egress control` |
+| Response | A compressed response to a credentialed request, or to any request to a host and port an `env://` or credsd token route can send its secret to | `response blocked by egress control` |
 | Response | A response header name that holds a credential the response is scanned for | 403, `response blocked by egress control: a header name holds a credential`, after the request was sent |
 
 ## Example: a coding agent with three credentials

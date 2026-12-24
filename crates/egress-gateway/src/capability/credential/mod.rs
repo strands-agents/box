@@ -9,7 +9,7 @@ use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
 /// The `accept-encoding` every credentialed request carries.
-const IDENTITY_ENCODING: &str = "identity";
+pub(super) const IDENTITY_ENCODING: &str = "identity";
 
 /// The request fields that ask for part of a response: `Range` and `If-Range`, Apache httpd's
 /// `Request-Range`, and Azure Blob's `x-ms-range`.
@@ -21,7 +21,7 @@ pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range"
 const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
 
 /// Whether `method` is one of [`READ_METHODS`], in any letter case.
-fn reads(method: &str) -> bool {
+pub(super) fn reads(method: &str) -> bool {
     READ_METHODS
         .iter()
         .any(|read| read.eq_ignore_ascii_case(method))
@@ -125,7 +125,12 @@ impl CredentialCapability {
     /// Whether this capability signs `req` rather than swapping a placeholder, so it runs after
     /// every other credential of its destination has attached.
     pub(super) fn signs(&self, req: &InterceptedRequest) -> bool {
-        self.store.signs(&req.target.compared().as_destination())
+        self.signs_target(&req.target)
+    }
+
+    /// Whether this capability signs a request for `target`.
+    pub(super) fn signs_target(&self, target: &Target) -> bool {
+        self.store.signs(&target.compared().as_destination())
     }
 
     /// Whether `other` registers this capability's vault on this capability's pattern again.
@@ -251,29 +256,42 @@ impl CredentialCapability {
         }
     }
 
-    /// The scrubber for the fixed secret this credential attaches for `target`, when it matches.
-    pub(super) fn response_redactor(&self, target: &Target) -> Option<ResponseRedactor> {
-        let compared = target.compared();
-        let destination = compared.as_destination();
-        if !self.pattern.matches(&destination) {
-            return None;
-        }
-        self.store.response_redactor(destination)
+    /// Whether `other` resolves against the same vault, so its secrets are already scanned for.
+    pub(super) fn shares_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
     }
 
-    /// The body scrub of `res`, the response to a request for `target`, rewritten in place, or why
-    /// it must not reach the workload. The set masks headers across all its credentials at once.
+    /// Whether this credential's vault scans a response from `target`'s host and port for a fixed
+    /// secret or a kept token, on any path, without building a scrubber.
+    pub(super) fn scans_host(&self, target: &Target) -> bool {
+        self.store.scans_host(&target.host, target.port)
+    }
+
+    /// One scrubber per fixed secret or token route this credential's vault scans a response from `target`'s host
+    /// and port for, on any path. The vault's own routes decide which hosts and ports those are. With `attached`, the
+    /// request's own attachment already scans for the secret bound to `target`, so it is left out
+    /// and the stream holds no second tail for it.
+    pub(super) fn host_redactors(&self, target: &Target, attached: bool) -> Vec<ResponseRedactor> {
+        let compared = target.compared();
+        let destination = compared.as_destination();
+        let mut redactors = self.store.other_route_redactors(destination);
+        if !attached {
+            redactors.extend(self.store.response_redactor(destination));
+        }
+        redactors
+    }
+
+    /// The body scrub of `res`, the response from `target`'s host and port, rewritten in place, or
+    /// why it must not reach the workload. The set masks headers across all its credentials at
+    /// once, and calls this only for a credential whose route matched the request or whose vault
+    /// holds a fixed secret or a token route for the host and port: a server can echo on one path a secret it got
+    /// on another.
     pub(super) fn on_response(
         &self,
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        // Off-route → no scrub, so another destination's credential under a shared store cannot
-        // rewrite the governing one's response.
         let compared = target.compared();
-        if !self.pattern.matches(&compared.as_destination()) {
-            return Ok(());
-        }
         if !res.body.is_empty()
             && let Some(encoding) = content_encoding(&res.headers)
         {
@@ -282,15 +300,18 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
-        // A partial response on this route is refused, unless the request was signed. A signed
-        // route's response is scanned below in the parts the server sends.
-        if !self.store.signs(&target.as_destination())
+        // A partial response on this credential's route is refused, unless the request was signed.
+        // A signed route's response is scanned below in the parts the server sends. The set
+        // refuses a partial response from another path of a scanned host and port, where no
+        // route matched.
+        if self.pattern.matches(&compared.as_destination())
+            && !self.store.signs(&compared.as_destination())
             && let Some(what) = partial_response(res.status, &res.headers)
         {
             return Err(partial_response_refusal(what));
         }
-        // The request's destination resolves the same binding whose secret to scan for. Headers are
-        // the set's to mask, so none are copied here.
+        // The vault scans for every fixed secret and kept token it can send to this host and port. Headers are the set's to
+        // mask, so none are copied here.
         let inbound = Inbound {
             destination: compared.as_destination(),
             headers: &[],
@@ -1105,29 +1126,54 @@ pub(super) mod tests {
         );
     }
 
-    /// A matching credential hands the set a scrubber for its secret; an off-route one hands none.
+    /// A credential hands the set a scrubber for its secret on every path of the host and port its
+    /// vault's route names; another port, and a host the vault binds nothing on, get none.
     #[test]
-    fn a_matching_credential_gives_a_header_scrubber() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
+    fn a_credential_gives_a_header_scrubber_for_its_host_and_port() {
+        let (capability, _) = header_capability("api.github.com/v1/", "real-secret");
 
-        let redactor = capability
-            .response_redactor(&Target::new("api.github.com", 443))
-            .expect("the route has a fixed secret");
-
-        assert_eq!(
-            redactor.redact_header("echo real-secret").as_deref(),
-            Some("echo [REDACTED]")
+        assert!(
+            capability
+                .host_redactors(&Target::new("api.github.com", 8443), false)
+                .is_empty()
         );
-        // The vault holds a secret for the target, but the capability's own pattern does not match.
-        let narrower = CredentialCapability::new(
-            DestinationPattern::parse("api.stripe.com").unwrap(),
+        assert!(!capability.scans_host(&Target::new("api.github.com", 8443)));
+        // A route with no port is scanned for on ports 443 and 80.
+        for (host, port) in [
+            ("api.github.com", 443),
+            ("api.github.com", 80),
+            ("API.GitHub.com", 443),
+        ] {
+            let mut target = Target::new(host, port);
+            target.path = "/other".to_string();
+            assert!(capability.scans_host(&target), "{host}:{port}");
+            let redactors = capability.host_redactors(&target, false);
+            assert_eq!(redactors.len(), 1, "{host}:{port}");
+            assert_eq!(
+                redactors[0].redact_header("echo real-secret").as_deref(),
+                Some("echo [REDACTED]")
+            );
+        }
+        // The vault's route decides the host, whatever pattern the capability is registered on.
+        let wider = CredentialCapability::new(
+            DestinationPattern::parse("*.github.com").unwrap(),
             Arc::clone(&capability.store),
         );
         assert!(
-            narrower
-                .response_redactor(&Target::new("api.github.com", 443))
-                .is_none()
+            wider
+                .host_redactors(&Target::new("cdn.github.com", 443), false)
+                .is_empty()
         );
+        assert!(
+            capability
+                .host_redactors(&Target::new("github.com", 443), false)
+                .is_empty()
+        );
+        // On the bound route itself the attachment scans for the secret, so the host adds none.
+        let mut bound = Target::new("api.github.com", 443);
+        bound.path = "/v1/x".to_string();
+        assert!(capability.host_redactors(&bound, true).is_empty());
+        assert_eq!(capability.host_redactors(&bound, false).len(), 1);
     }
 
     /// A clean response is left alone.
