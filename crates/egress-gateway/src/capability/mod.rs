@@ -2085,6 +2085,15 @@ mod tests {
         /// An optional bearer token route to `api.example.com` whose stand-in daemon gives
         /// `first` for five seconds and then `second`, with its vault and the placeholder.
         fn token_route_set(first: &str, second: &str) -> (CapabilitySet, Arc<Vault>, String) {
+            token_route_set_on("api.example.com", first, second)
+        }
+
+        /// [`token_route_set`] with the route on `pattern`.
+        fn token_route_set_on(
+            pattern: &str,
+            first: &str,
+            second: &str,
+        ) -> (CapabilitySet, Arc<Vault>, String) {
             use std::io::{BufRead, BufReader, Write};
             use std::sync::atomic::{AtomicU32, Ordering};
             use std::time::{Duration, SystemTime};
@@ -2133,7 +2142,7 @@ mod tests {
                     .credsd_socket(socket)
                     .route(
                         RouteSpec::opaque(
-                            DestinationPattern::parse("api.example.com").unwrap(),
+                            DestinationPattern::parse(pattern).unwrap(),
                             credentials::Locator::parse_uri("credsd://echo").unwrap(),
                             InjectMode::header("Bearer {}", None).unwrap(),
                         )
@@ -2144,7 +2153,7 @@ mod tests {
             let placeholder = opened.phantoms()[0].token().to_owned();
             let store = Arc::new(opened.into_vault());
             let set = CapabilitySet::new(vec![CredentialCapability::new(
-                DestinationPattern::parse("api.example.com").unwrap(),
+                DestinationPattern::parse(pattern).unwrap(),
                 Arc::clone(&store),
             )]);
             (set, store, placeholder)
@@ -2274,6 +2283,85 @@ mod tests {
                     Some("[REDACTED]"),
                     "{with_placeholder}"
                 );
+            }
+        }
+
+        /// The token a credsd token route holds is scanned for on every path of the route's host
+        /// and port, on both response paths: it is replaced in a header value and in the body,
+        /// a header name that holds it is refused, and the request asks for an unencoded
+        /// response. On another port of the host none of that applies.
+        #[test]
+        fn a_kept_credsd_token_is_scanned_on_every_path_of_its_routes_host_and_port() {
+            let token = "fake-first-token-0123456789";
+            let (set, _store, _placeholder) =
+                token_route_set_on("api.example.com/v1/", token, "fake-second-token-0123456789");
+            for (port, path, scanned) in [
+                (443, "/v1/items", true),
+                (443, "/other", true),
+                (80, "/other", true),
+                (8443, "/other", false),
+                (8443, "/v1/items", false),
+            ] {
+                let case = format!("{port}{path}");
+                let mut target = Target::new("api.example.com", port);
+                target.path = path.to_string();
+                let exchange = || {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Accept-Encoding", "gzip");
+                    let mut req = request("api.example.com", headers);
+                    req.target = target.clone();
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(
+                        req.headers.get("accept-encoding"),
+                        Some(if scanned { "identity" } else { "gzip" }),
+                        "{case}"
+                    );
+                    response
+                };
+                let seen = if scanned { "[REDACTED]" } else { token };
+
+                // A copy in a header value and in the body.
+                let mut headers = HeaderMap::new();
+                headers.append("x-echo", token);
+                let mut whole = InterceptedResponse::http(
+                    200,
+                    headers.clone(),
+                    format!("token {token} end").into_bytes(),
+                );
+                set.apply_to_response(&mut whole, &target).unwrap();
+                assert_eq!(whole.headers.get("x-echo"), Some(seen), "{case}");
+                assert_eq!(
+                    whole.body,
+                    format!("token {seen} end").into_bytes(),
+                    "{case}"
+                );
+                let controls = exchange().controls(200, &mut headers).unwrap();
+                assert_eq!(headers.get("x-echo"), Some(seen), "{case}");
+                // One scrubber for the token, also on the route itself.
+                assert_eq!(controls.redactors.len(), usize::from(scanned), "{case}");
+
+                // A copy in a header name.
+                let mut named = HeaderMap::new();
+                named.append(format!("x-{token}"), "1");
+                let mut whole = InterceptedResponse::http(200, named.clone(), Vec::new());
+                let collected = set.apply_to_response(&mut whole, &target);
+                let streamed = exchange().controls(200, &mut named);
+                if scanned {
+                    assert_eq!(
+                        collected,
+                        Err(
+                            "credential denied: a response header name holds a credential the \
+                             response is scanned for, which cannot be replaced in place; the \
+                             response is refused"
+                                .to_string()
+                        ),
+                        "{case}"
+                    );
+                    assert_eq!(streamed.unwrap_err(), ResponseRefusal::HeaderName, "{case}");
+                } else {
+                    assert_eq!(collected, Ok(()), "{case}");
+                    assert!(streamed.is_ok(), "{case}");
+                }
             }
         }
 

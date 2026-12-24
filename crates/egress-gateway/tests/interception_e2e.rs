@@ -3858,6 +3858,47 @@ mod rotating_credsd {
         daemon.join().unwrap();
     }
 
+    /// A reply on another path of a token route's host and port has each copy of the token Box
+    /// holds replaced, though the request carried no token. The same reply from another port
+    /// of the host is delivered as the server sent it.
+    #[test]
+    fn a_credsd_token_echoed_on_another_path_is_redacted_and_on_another_port_is_not() {
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: test-token-before-refresh\r\nContent-Length: 35\r\nConnection: close\r\n\r\ntoken test-token-before-refresh end";
+        const REPLY_AS_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Echo: test-token-before-refresh\r\nContent-Length: 35\r\n\r\ntoken test-token-before-refresh end";
+        const REPLY_SCRUBBED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Echo: [REDACTED]\r\ntransfer-encoding: chunked\r\n\r\ntoken [REDACTED] end";
+        let host = "api.rotating-path.test";
+        for other_port in [false, true] {
+            let upstream = TlsUpstream::start_with_response(host, REPLY);
+            let port = upstream.port();
+            let pattern = if other_port {
+                format!("{host}:{}/v1/", port.wrapping_add(1))
+            } else {
+                format!("{host}:{port}/v1/")
+            };
+            let pattern = DestinationPattern::parse(&pattern).unwrap();
+            let (store, _phantom, daemon) =
+                token_store(pattern.clone(), vec![(INITIAL, LONG_EXPIRY.into())]);
+            let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+            let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.set_read_timeout(TIMEOUT);
+            client.send_request("GET", "/last", &[("Accept-Encoding", "gzip")], b"");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            assert_eq!(seen.header("authorization"), None, "nothing is attached");
+            if other_port {
+                assert_eq!(seen.header("accept-encoding").as_deref(), Some("gzip"));
+                assert_eq!(response, REPLY_AS_DELIVERED);
+            } else {
+                assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
+                assert_eq!(response, REPLY_SCRUBBED);
+            }
+            daemon.join().unwrap();
+        }
+    }
+
     /// A reply that is still arriving when Box reads the token again is scrubbed for the new
     /// token too, and a later reply is still scrubbed for the token that read replaced.
     #[test]
