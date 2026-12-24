@@ -18,7 +18,7 @@ const MARK_DIGITS: usize = 32;
 
 /// A Mach name that every sandbox of one run may look up and that no program serves.
 ///
-/// A process inherits its sandbox and cannot leave it, so the name tells which run started a process
+/// A process inherits its sandbox, and no profile of Box lets it leave, so the name tells which run started a process
 /// that left its process group. Linux ignores it: a box there ends with its process namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -157,8 +157,10 @@ mod ending {
 
         /// Whether the sandbox of process `pid` carries the mark.
         ///
-        /// It asks for the other name first: a process can enter a sandbox between the two questions and
-        /// can never leave one, so no program outside the run answers both as one inside it.
+        /// It asks for the other name first: with the mark first, a program that enters another sandbox
+        /// between the two questions would answer both as one of the run. With this order, a program that
+        /// leaves another sandbox there does, and only an exec lets it, so [`Self::each`] compares its
+        /// [`Identity`].
         fn marks(&self, pid: libc::pid_t) -> Result<bool, ContainmentError> {
             Ok(self.refuses(pid, &self.other)? && !self.refuses(pid, &self.mark)?)
         }
@@ -186,21 +188,23 @@ mod ending {
             mut found: impl FnMut(&MarkedProcess),
         ) -> Result<Vec<MarkedProcess>, ContainmentError> {
             let mut all = Vec::new();
-            for pid in processes()? {
+            'processes: for pid in processes()? {
                 if seen.others.contains(&pid) {
                     continue;
                 }
-                let Some(unique) = unique_identifier(pid) else {
-                    continue;
+                let (unique, marks, program) = loop {
+                    let Some(asked) = identity(pid) else {
+                        continue 'processes;
+                    };
+                    let marks = self.marks(pid);
+                    // No name is read of a process outside the run.
+                    let program = matches!(marks, Ok(true)).then(|| program_name(pid));
+                    // The answers are about this program only while its PID names the same one, so
+                    // nothing comes between this and `found`.
+                    if identity(pid) == Some(asked) {
+                        break (asked.process, marks, program);
+                    }
                 };
-                let marks = self.marks(pid);
-                // No name is read of a process outside the run.
-                let program = matches!(marks, Ok(true)).then(|| program_name(pid));
-                // The answers are about this process only while its PID names the same one, so nothing
-                // comes between this and `found`.
-                if unique_identifier(pid) != Some(unique) {
-                    continue;
-                }
                 if let Err(error) = marks {
                     seen.unanswered.get_or_insert(error);
                 }
@@ -305,9 +309,11 @@ mod ending {
         /// process that is gone passes.
         pub fn require_on(&self, pid: u32) -> Result<(), ContainmentError> {
             let pid = pid as libc::pid_t;
-            let unique = unique_identifier(pid);
+            // not the version: the helper becomes the agent by an exec meanwhile
+            let process = || identity(pid).map(|asked| asked.process);
+            let before = process();
             let marks = Marked::by(self)?.marks(pid);
-            if unique.is_none() || unique_identifier(pid) != unique || marks? {
+            if before.is_none() || process() != before || marks? {
                 Ok(())
             } else {
                 Err(not_found_on(pid))
@@ -363,15 +369,27 @@ mod ending {
         }
     }
 
-    /// The number that names process `pid` for the life of the host, which a reused PID does not share.
-    fn unique_identifier(pid: libc::pid_t) -> Option<u64> {
+    /// One program in one process, which neither a reused PID nor an exec keeps.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Identity {
+        /// The number of the process for the life of the host.
+        process: u64,
+        /// Another number after each exec.
+        version: i32,
+    }
+
+    /// The identity of process `pid`, or `None` when it is gone.
+    fn identity(pid: libc::pid_t) -> Option<Identity> {
         let mut answer = UniqueIdentifiers::default();
         let size = size_of::<UniqueIdentifiers>() as c_int;
         // SAFETY: `answer` is writable for `size` bytes, the size this flavor writes.
         let written = unsafe {
             libc::proc_pidinfo(pid, UNIQUE_IDENTIFIERS, 0, (&raw mut answer).cast(), size)
         };
-        (written == size).then_some(answer.process)
+        (written == size).then_some(Identity {
+            process: answer.process,
+            version: answer.version,
+        })
     }
 
     /// The name of the program that process `pid` runs, with no path.
@@ -458,6 +476,59 @@ mod ending {
                 other.wait().expect("the program is reaped");
                 assert!(!taken, "it was taken for a program of the run");
             }
+        }
+
+        /// **A program that leaves its own sandbox between the two questions carries no mark**, although
+        /// its first answer came from inside that sandbox and its second from outside every one.
+        #[test]
+        fn a_program_that_leaves_its_sandbox_carries_no_mark() {
+            use std::io::Write as _;
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
+            static LEAVING: AtomicI32 = AtomicI32::new(0);
+            static ITS_INPUT: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
+            /// It answers for the program as its sandbox would: the first question from inside, each
+            /// later one from outside, after the exec that leaves it.
+            unsafe extern "C" fn check(pid: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
+                if pid != LEAVING.load(SeqCst) {
+                    return 1;
+                }
+                let Some(mut input) = ITS_INPUT.lock().unwrap().take() else {
+                    return 0;
+                };
+                input.write_all(b"go\n").expect("the shell reads");
+                while program_name(pid) != "sleep" {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                1
+            }
+
+            let mut leaving = std::process::Command::new("/bin/sh")
+                .args(["-c", "read go; exec /bin/sleep 20"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("the shell starts");
+            *ITS_INPUT.lock().unwrap() = leaving.stdin.take();
+            LEAVING.store(leaving.id() as i32, SeqCst);
+            let mut marked = Marked::by(&RunMark::draw().expect("a mark")).expect("an answer");
+            // SAFETY: the caller's fourth argument is one that this function never reads.
+            marked.check = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C" fn(libc::pid_t, *const c_char, c_int) -> c_int,
+                    SandboxCheck,
+                >(check)
+            };
+            let found = marked.each(&mut Seen::default(), |_| {});
+            leaving.kill().expect("sleep ends");
+            leaving.wait().expect("sleep is reaped");
+            assert!(ITS_INPUT.lock().unwrap().is_none(), "nobody asked about it");
+            let found: Vec<_> = found
+                .expect("an answer")
+                .iter()
+                .map(|one| one.pid)
+                .collect();
+            assert!(!found.contains(&(leaving.id() as i32)), "{found:?}");
         }
 
         /// **A process that gives no answer fails the end of the run, and stops no look at the others**, so

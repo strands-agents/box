@@ -126,7 +126,7 @@ group misses it. On Linux such a program ends with the box's process namespace. 
 process namespace, so without another way to find it, the program would keep its sandbox's grants
 after the run, such as write access to the project.
 
-A process can't leave its Seatbelt profile, and each program it starts inherits the profile. So
+No profile of Box lets a process leave it, and each program that the process starts inherits it. So
 every profile of one run carries the same mark, a rule for a name that Box draws anew for each run:
 
 ```scheme
@@ -144,12 +144,14 @@ the mark?
 | in any other sandbox, another box's included | refused | refused | leaves it |
 | in no sandbox, or in one that allows every name | allowed | allowed | leaves it |
 
-The order matters. A program can enter a sandbox between the two questions, and it can never leave
-one. With the mark first, a program that enters a sandbox of its own at that moment would answer as
-one of this run.
+The order matters. With the mark first, a program that enters a sandbox of its own between the two
+questions would answer as one of this run.
 
-Before it kills a process, Box checks that the PID still names the process it asked about, by a
-number that macOS never gives to a second process. A program can fork while Box looks, so Box
+Before it kills a process, Box checks that the PID still names the program it asked about, by a
+number that macOS never gives to a second process and one that changes at each exec. The second one
+matters for a program of another app whose sandbox lets it start a helper outside: it would answer
+the first question from inside that sandbox and the second one from outside. When a number differs,
+Box asks that process again at once. A program can fork while Box looks, so Box
 looks again until eight looks in a row find nothing. When Box had to end a program this way, it
 names the program in `B1008`. When processes remain after about two seconds, the run ends with
 `B1009`, which names them and their PIDs.
