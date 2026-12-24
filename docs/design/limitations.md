@@ -110,11 +110,8 @@ Box does not provide the following protections:
 - The hosting platform must isolate tenants on a shared machine. See [non-goals](tenets.md#non-goals).
 - Box relies on the kernel to enforce the sandbox. An exploit that defeats the kernel defeats the box. The same tenets exclude kernel exploits.
 - Ingress does not authenticate callers. See [who can reach the agent](ingress.md#who-can-reach-the-agent).
-- Box has no credential reference for one AWS source alone. A bare `aws://` signs with the first
-  source of the AWS default chain that answers: the environment keys, a profile, a web identity, the
-  container role, or the instance role. We keep one scheme, and a named profile holds a route to one
-  source. See [both aws:// forms resolve through the AWS SDK](decisions.md#a-bare-aws-resolves-the-default-credential-chain)
-  and [hold an `aws://` route to one AWS source](../user/egress.md#hold-an-aws-route-to-one-aws-source).
+- Box has no credential reference for one AWS source alone. See
+  [hold an `aws://` route to one AWS source](../user/egress.md#hold-an-aws-route-to-one-aws-source).
 - Box decides the requests it forwards to a remote MCP server. It can't contain the server or
   control what it does with an allowed request.
 - Strands Shell, Monty, the gateway, and Dogwood run outside every sandbox. Their defects have
