@@ -56,6 +56,7 @@ claude.host = "bedrock"        # the provider Claude Code talks to
 bedrock.region = "us-east-1"   # the Bedrock region
 claude.import-mcp = "false"    # leave Claude Code's MCP servers out of the box
 claude.import-hooks = "false"  # leave Claude Code's hooks out of the box
+claude.import-agents = "false" # leave Claude Code's subagents out of the box
 ```
 
 `packs` and `policies` come first, above every `[table]`. Each table you add, such as

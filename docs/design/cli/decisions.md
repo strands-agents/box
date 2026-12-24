@@ -200,8 +200,8 @@ protected macOS validation run.
 
 `box` runs on macOS on Apple silicon, and on Linux on aarch64 and x86_64. Box Core's Linux
 containment runs on both, with no opt-in. A release publishes an x86_64 archive of `box` when
-`publish_linux_x86` is set, which it is by default, and CI runs the engine suite only on macOS. Box
-Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an empty
+`publish_linux_x86` is set, which it is by default. [The engine suite](../../dev/engine-tests.md)
+says where CI runs real boxes. Box Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an empty
 `<workspace>/.box` before the run, and the run denies it as on macOS.
 
 **Rejected.** No deny on Linux when `.box` is absent: the agent could then create it, and a later
@@ -432,7 +432,8 @@ profile file declares `[profile] name`, which selects its storage and box IDs as
 `box` refuses a name that a profile in `~/.strands/box/profiles/` has, and a name that another file owns.
 It records the owning file in `~/.strands/box/storage/<name>/.profile-source`, outside every directory a
 run can write. `box` also refuses a profile file, or a policy file, in the project, outside its
-`.box` folder, because the agent can write the project.
+`.box` folder, because the agent can write the project. It refuses one in `storage/` or `r/` of each
+box home for the same reason: agents and tools write there.
 Later runs trust the file, so it gets the protections of the box home: `box` refuses a write grant
 that reaches the file or a policy file, a file with a second hard link, another owner, or group or
 other write, and a project that holds a recorded profile file outside its own `.box`. The compiled
@@ -924,7 +925,10 @@ entry's filename and arguments, import writes the entry with the bare filename a
 environment fields, so the agent starts the declared server. Import also omits the environment
 fields of a stdio entry whose `env` holds the value of a variable that a secret source's
 `pass-secret-env` entry covers, or sets such a variable, and the `args` of one whose argument,
-as written, holds that value. Otherwise the entry keeps its
+as written, holds that value. It omits each other field of an entry, local or remote, that holds
+that value, and the whole entry when its `url` holds it or when it is no table and holds it. It finds that
+value in the forms that the limitations page lists, and in no other
+([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)). Otherwise the entry keeps its
 environment fields and its arguments, and keys in them are readable by the agent. When a profile table with a `type`
 replaces such an entry, the skip line says so. A saved import keeps the fields that it was written
 with until the operator refreshes it.
@@ -933,9 +937,11 @@ with until the operator refreshes it.
 ### `box` declares a detected server as its configuration states it, and turns only a key in a variable into a placeholder
 
 `box` declares each detected server as the operator's configuration states it, and drops or
-refuses nothing in it to protect a key the host does not protect. A remote server whose key comes
+refuses nothing in it to protect a key the host does not protect, with one exception: the
+operator's value of a variable that a secret source passes as a credential, which the source keeps
+from the agent. A remote server whose key comes
 from one variable gets `secret.ref = "env://<VAR>"`, so the agent holds a placeholder. A plain
-header, a typed-in key included, is the agent's to send from its own configuration. A stdio
+header, a typed-in key other than that value included, is the agent's to send from its own configuration. A stdio
 server declared from host settings gets its credential values as written, typed-in keys included, in its own sandbox
 ([a local server's key is in `box.toml`](#a-local-servers-key-is-in-box-toml)). A server is
 left out of generated declarations when it cannot work in the box or when Box Core would refuse
@@ -943,15 +949,21 @@ the config. Its settings remain in the [import](#mcp-import-does-not-require-gen
 set the runtime and cache environment values needed to run inside the box.
 
 **Rejected.** A skip for a plain header whose name looks like a key, tried first: it refused
-working host configurations, and it guessed from a list of names. A typed-in key put into a
+working host configurations, and it guessed from a list of names. The exception above guesses
+nothing: it compares a value that a declared source names. A typed-in key put into a
 variable that `box` sets for Box Core: it guesses which header holds the key, and the agent's
 configuration must then send the placeholder.
 
 **Cost.** A typed-in remote header key is in the agent's reach, and the agent can send it to any
 host the box permits: its model, each route, each declared server's host, and each tool's registry
-hosts. Local command arguments are also visible to the agent, including keys written there, except
-the operator's value of a variable that a secret source passes as a credential: `box` leaves that
-server out and removes the arguments from the agent's copy.
+hosts. Local command arguments are also visible to the agent, including keys written there. One
+value is the exception to both: the operator's value of a variable that a secret source passes as
+a credential. `box` leaves out a server, local or remote, with that value in a setting, such as an
+argument, a header, its `url`, or a local server's `cwd`, and a remote server whose key variable
+holds it. It removes those settings from the agent's copy, and the whole entry when its `url`
+holds the value. So a host configuration that sends that value to a server on purpose does not
+come in. `box` finds the value in the forms that the limitations page lists, and in no other
+([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 Argument variable references remain for the harness to handle. A local server declared from host
 settings keeps its environment values in its private configuration.
 
