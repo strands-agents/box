@@ -1028,6 +1028,40 @@ mod tests {
         });
     }
 
+    /// A source that gives `left` bytes and then fails every read.
+    struct FailsAfter {
+        left: usize,
+    }
+
+    impl io::Read for FailsAfter {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                return Err(io::Error::other("the device stopped answering"));
+            }
+            let read = buffer.len().min(self.left);
+            buffer[..read].fill(b'x');
+            self.left -= read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_past_the_open_ends_the_stream_after_the_bytes_before_it() {
+        const BEFORE: usize = HOST_READ_CHUNK + HOST_READ_CHUNK / 2;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (tx, mut rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+            fill(FailsAfter { left: BEFORE }, vec![0; HOST_READ_CHUNK], tx).await;
+            let mut received = 0;
+            while let Some(bytes) = rx.recv().await {
+                received += bytes.len();
+            }
+            assert_eq!(received, BEFORE, "the reader sees the end of the file");
+        });
+    }
+
     #[test]
     fn a_path_under_a_mount_maps_to_the_host_path_below_it() {
         let fixture = fixture();

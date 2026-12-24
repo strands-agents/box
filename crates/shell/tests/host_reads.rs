@@ -98,6 +98,43 @@ fn a_file_cut_short_past_what_its_open_read_ends_the_read_with_status_0() {
     assert!(after.iter().all(|byte| *byte == b'b'), "every byte is new");
 }
 
+#[test]
+fn the_timeout_stops_a_read_of_a_host_file_that_is_still_arriving() {
+    const SIZE: u64 = 1024 * 1024 * 1024;
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let folder = support::Folder::standard();
+        std::fs::File::create(folder.ws.join("big"))
+            .and_then(|file| file.set_len(SIZE))
+            .expect("a sparse file too large to read before the timeout");
+        let source = folder.ws.to_str().expect("UTF-8").to_string();
+        let out = support::run(async {
+            let mut shell = support::builder()
+                .bind_direct(source, "/workspace")
+                .build()
+                .expect("shell builds");
+            shell.proc.cwd = std::path::PathBuf::from("/workspace");
+            shell.proc.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+            shell.run("wc -c big").await
+        });
+        let _ = done.send(out);
+    });
+    let out = finished
+        .recv_timeout(STUCK)
+        .expect("the Shell returns from the read");
+    assert_eq!(out.status, 1, "{:?} {}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("execution timeout exceeded"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        !out.stdout.contains(&SIZE.to_string()),
+        "the count stopped short: {:?}",
+        out.stdout
+    );
+}
+
 host_case!(
     a_read_of_a_host_directory_still_fails_at_its_open,
     "cat dir",
