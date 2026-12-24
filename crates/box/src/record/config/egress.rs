@@ -1139,7 +1139,7 @@ impl EgressEntry {
     }
 
     /// Each secret this entry names: its own, and the `auth` of each backend.
-    fn secrets(&self) -> impl Iterator<Item = &EgressSecret> {
+    pub(super) fn secrets(&self) -> impl Iterator<Item = &EgressSecret> {
         self.credentials().map(|(_, secret)| secret).chain(
             self.backends
                 .iter()
