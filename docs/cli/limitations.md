@@ -434,8 +434,8 @@ opens:
   your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box write.
   Under a name that ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of
   the value must be a full path. Under a name that tells `uv` where to get a package, such as
-  `UV_FIND_LINKS` or `UV_INDEX_URL`, every part must be a full path or an `http://` or `https://`
-  URL ([the names](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)).
+  `UV_FIND_LINKS` or `UV_INDEX_URL`, every part must be a full path or an `http`, `https`, or `file`
+  URL ([the names](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)). A `file:` URL counts as the path it names.
 
   `box` can't find every path. These pass, so check them yourself:
 

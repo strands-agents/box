@@ -115,7 +115,7 @@ const PACKAGE_SOURCES: [&str; 6] = [
 const NAMED_SOURCES: [&str; 2] = ["UV_DEFAULT_INDEX", "UV_INDEX"];
 
 /// Whether `name` tells `uv` where to get a package and a part of `value`, between white space or
-/// `,` and after the name of an index, is neither a full path nor an `http://` or `https://` URL.
+/// `,` and after the name of an index, is neither a full path nor an `http`, `https`, or `file` URL.
 fn relative_source(name: &str, value: &str) -> bool {
     if !PACKAGE_SOURCES.contains(&name) || value.is_empty() {
         return false;
@@ -130,7 +130,7 @@ fn relative_source(name: &str, value: &str) -> bool {
                 _ => part,
             };
             let url = name != "UV_CONFIG_FILE"
-                && ["http://", "https://"]
+                && ["http://", "https://", "file:/"]
                     .iter()
                     .any(|scheme| source.starts_with(scheme));
             !url && !Path::new(source).is_absolute()
@@ -143,6 +143,24 @@ fn names_index(text: &str) -> bool {
         && text
             .chars()
             .all(|letter| letter.is_ascii_alphanumeric() || "-_.".contains(letter))
+}
+
+/// The path of each `file:` URL in `value`, in either case: the text after the host, if the URL
+/// names one, with each `%XX` read as its byte.
+fn file_url_paths(value: &str) -> Vec<String> {
+    const SCHEME: &str = "file:";
+    let lower = value.to_ascii_lowercase();
+    lower
+        .match_indices(SCHEME)
+        .filter_map(|(at, _)| {
+            let rest = &value[at + SCHEME.len()..];
+            let path = match rest.strip_prefix("//") {
+                Some(after) => &after[after.find('/')?..],
+                None => rest,
+            };
+            Some(percent_unescaped(path))
+        })
+        .collect()
 }
 
 /// Whether `value` is a number or a word for on or off, which names no path.
@@ -199,10 +217,12 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
              automatically"
         ));
     }
+    let urls = file_url_paths(value);
     let parts = value
         .split(|separator: char| separator.is_whitespace() || PART_SEPARATORS.contains(&separator))
         .chain(listed.iter().copied())
-        .chain([value]);
+        .chain([value])
+        .chain(urls.iter().map(String::as_str));
     for part in parts {
         if ["./", "../", "~/"]
             .iter()
@@ -8781,6 +8801,33 @@ mod tests {
                     &format!(r#"{{"NOTES": "file://{}/lib"}}"#, workspace.display()),
                 ),
                 (
+                    "file-url-host",
+                    &format!(
+                        r#"{{"NOTES": "file://localhost{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-escaped",
+                    &format!(
+                        r#"{{"NOTES": "FILE://{}/lib"}}"#,
+                        workspace
+                            .display()
+                            .to_string()
+                            .replace("project", "pro%6Aect")
+                    ),
+                ),
+                (
+                    "file-url-short",
+                    &format!(
+                        r#"{{"NOTES": "site file:{}/lib"}}"#,
+                        workspace
+                            .display()
+                            .to_string()
+                            .replace("project", "%70roject")
+                    ),
+                ),
+                (
                     "in-options",
                     &format!(r#"{{"NOTES": "-agent:{}/lib"}}"#, workspace.display()),
                 ),
@@ -8851,6 +8898,18 @@ mod tests {
                 ),
                 (
                     "file-url",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-escaped",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-host",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-short",
                     writable("NOTES", "~/project/lib lies in the workspace, ~/project")
                 ),
                 (
@@ -8962,6 +9021,10 @@ mod tests {
                 ("tilde", r#"{"NODE_PATH": "~/lib"}"#),
                 ("system", r#"{"NOTES": "/usr/lib/notes"}"#),
                 (
+                    "file-url",
+                    r#"{"NOTES": "file://localhost/usr/lib/notes%20more"}"#,
+                ),
+                (
                     "list",
                     &format!(r#"{{"PERLLIB": "/usr/lib/perl:{}"}}"#, library.display()),
                 ),
@@ -8977,6 +9040,10 @@ mod tests {
             "a value that opens with `~/` is filled in before the check"
         );
         assert_eq!(env("system", "NOTES"), Some("/usr/lib/notes".to_string()));
+        assert_eq!(
+            env("file-url", "NOTES"),
+            Some("file://localhost/usr/lib/notes%20more".to_string())
+        );
         assert_eq!(
             env("list", "PERLLIB"),
             Some(format!("/usr/lib/perl:{library}"))
@@ -9018,6 +9085,10 @@ mod tests {
                 ("not-a-name", r#"{"UV_INDEX": "a:b=/usr/share/index"}"#),
                 ("other-scheme", r#"{"UV_INDEX_URL": "a://wheels"}"#),
                 (
+                    "file-url-of-a-file",
+                    r#"{"UV_CONFIG_FILE": "file:///etc/uv.toml"}"#,
+                ),
+                (
                     "url-of-a-file",
                     r#"{"UV_CONFIG_FILE": "https://example.com/uv.toml"}"#,
                 ),
@@ -9036,6 +9107,7 @@ mod tests {
                 ("after-a-url", not_full_by_name("UV_EXTRA_INDEX_URL")),
                 ("config-file", not_full_by_name("UV_CONFIG_FILE")),
                 ("default-index", not_full_by_name("UV_DEFAULT_INDEX")),
+                ("file-url-of-a-file", not_full_by_name("UV_CONFIG_FILE")),
                 ("find-links", not_full_by_name("UV_FIND_LINKS")),
                 ("index-url", not_full_by_name("UV_INDEX_URL")),
                 ("no-name-at-all", not_full_by_name("UV_INDEX")),
@@ -9049,7 +9121,7 @@ mod tests {
         assert!(mcp.is_empty(), "{mcp:?}");
     }
 
-    /// **An `https://` URL or a full path that the box cannot write stays the operator's choice** of
+    /// **A URL or a full path that the box cannot write stays the operator's choice** of
     /// where `uv` gets a package, and a variable of any other name keeps a plain word.
     #[test]
     fn a_uv_package_source_that_is_a_url_or_a_full_path_is_copied() {
@@ -9057,6 +9129,7 @@ mod tests {
         let kept = [
             ("url", "UV_INDEX_URL", "https://pypi.example.com/simple"),
             ("folder", "UV_FIND_LINKS", "/usr/share/wheels"),
+            ("file-url", "UV_INDEX_URL", "file:///usr/share/index"),
             (
                 "list",
                 "UV_FIND_LINKS",
