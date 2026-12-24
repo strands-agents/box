@@ -431,7 +431,7 @@ gets placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values, so an A
 request, and the gateway replaces the signature.
 
 Both forms resolve through the AWS SDK: `aws://PROFILE` resolves only the named profile (never the
-ambient env keys or instance metadata unless the profile, or the source profile of its role, names
+ambient env keys or instance metadata unless the profile, or a source profile of its role, names
 the environment, the container endpoint or instance metadata as its `credential_source`, and a
 missing profile is refused), and a bare `aws://` resolves the default chain, the host's ambient
 identity, with a [warning](../user/egress.md#credential-sources). The decision

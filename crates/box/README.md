@@ -453,7 +453,7 @@ credentials, and the signed leg strips whatever it signed with before signing ag
 
 **Both `aws://` forms resolve through the AWS SDK.** `aws://PROFILE` resolves only the named
 profile: its static keys, `credential_process`, assume-role, or web identity. It never reads the
-ambient `AWS_*` keys or instance metadata unless the profile, or the source profile of its role,
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
 names one of them or the container endpoint as its `credential_source`, and a missing profile is
 refused rather than signing as the ambient identity. A bare `aws://` resolves the default chain
 under the host's ambient identity, with a warning
