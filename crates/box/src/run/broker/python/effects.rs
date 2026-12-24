@@ -1098,6 +1098,65 @@ mod tests {
         );
     }
 
+    /// A path with a link in it gets one refusal, whether or not the link's target exists.
+    #[test]
+    fn a_refusal_through_a_link_is_the_same_for_a_missing_target() {
+        let refusals = |target_exists: bool| {
+            let (root, reach) = fixture();
+            let home = home(&root);
+            let outside = root.path().canonicalize().expect("the root resolves");
+            if target_exists {
+                for folder in [home.join("folder"), outside.join("folder")] {
+                    std::fs::create_dir(&folder).expect("a target folder");
+                    std::fs::write(folder.join("file"), "x").expect("a target file");
+                }
+            }
+            for (target, link) in [
+                (PathBuf::from("folder"), "inside"),
+                (home.join("folder"), "absolute"),
+                (outside.join("folder"), "outside"),
+                (PathBuf::from("inside"), "chain"),
+            ] {
+                std::os::unix::fs::symlink(target, home.join(link)).expect("a link");
+            }
+            let policy = permissive();
+            let interceptor = interceptor(&policy);
+            let mut refusals = Vec::new();
+            for link in ["inside", "absolute", "outside", "chain"] {
+                for path in [link.to_string(), format!("{link}/file")] {
+                    let named = || MontyPath::new(path.clone());
+                    for call in [
+                        OsFunctionCall::ReadText(named()),
+                        OsFunctionCall::Iterdir(named()),
+                        OsFunctionCall::Exists(named()),
+                        OsFunctionCall::IsSymlink(named()),
+                        OsFunctionCall::Stat(named()),
+                        OsFunctionCall::Unlink(named()),
+                        OsFunctionCall::WriteText(PathStringDataArgs {
+                            path: named(),
+                            data: "y".to_string(),
+                        }),
+                    ] {
+                        let refusal = admit_and_perform(&interceptor, call, &reach)
+                            .expect_err("a path with a link in it is refused");
+                        assert_eq!(refusal.exc_type(), ExcType::PermissionError);
+                        assert_eq!(
+                            refusal.message().unwrap_or_default(),
+                            format!(
+                                "{path}: resolves to a different path, so it is not the identity \
+                                 policy judged"
+                            ),
+                            "target exists: {target_exists}"
+                        );
+                        refusals.push(refusal.message().map(str::to_string));
+                    }
+                }
+            }
+            refusals
+        };
+        assert_eq!(refusals(true), refusals(false));
+    }
+
     /// **A dangling symlink inside the home cannot be written through.**
     ///
     /// `box/AGENTS.md` names this one of two escapes pinned by a test that must not be deleted.

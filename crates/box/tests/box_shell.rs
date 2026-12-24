@@ -2383,6 +2383,68 @@ else:
     );
 }
 
+/// Python refuses a link in the box home with the same text whether or not its target exists.
+#[test]
+fn a_link_is_refused_alike_for_an_existing_and_a_missing_target() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = format!(
+        "{PERMISSIVE_POLICY}
+forbid(principal, action == Box::Action::\"fs:read\", resource)
+when {{ context.input.path like \"*/private/*\" }};
+"
+    );
+    let box_ = box_under(&policy, "link-targets");
+    let home = box_.box_home();
+    std::fs::create_dir_all(home.join("private/present")).expect("a target folder");
+    std::fs::write(home.join("private/present/a"), "text").expect("a target file");
+    for name in ["present", "missing"] {
+        std::os::unix::fs::symlink(
+            format!("private/{name}"),
+            home.join(format!("{name}-folder")),
+        )
+        .expect("a link to a folder");
+        std::os::unix::fs::symlink(
+            format!("private/{name}/a"),
+            home.join(format!("{name}-file")),
+        )
+        .expect("a link to a file");
+    }
+
+    let cases = [
+        (
+            "python3 -c \"open(\\\"HOME/NAME-file\\\").read()\"",
+            "NAME-file: resolves to a different path",
+        ),
+        (
+            "python3 -c \"import os; os.listdir(\\\"HOME/NAME-folder\\\")\"",
+            "NAME-folder: resolves to a different path",
+        ),
+        (
+            "python3 -c \"from pathlib import Path; Path(\\\"HOME/NAME-file\\\").exists()\"",
+            "NAME-file: resolves to a different path",
+        ),
+    ];
+    let [present, missing] = ["present", "missing"].map(|name| {
+        let script: String = cases
+            .iter()
+            .map(|(script, _)| format!("sh -c '{script}' 2>&1; echo \"status $?\"; echo ----; "))
+            .collect::<String>()
+            .replace("HOME", &home.display().to_string())
+            .replace("NAME", name);
+        let output = box_.bash(&format!("cd \"$BOX_HOME\"; {script}"));
+        stdout(&output).replace(name, "NAME")
+    });
+    assert_eq!(present, missing);
+    let answers: Vec<&str> = missing.split("----\n").collect();
+    assert_eq!(answers.len(), cases.len() + 1, "{missing}");
+    for ((script, refusal), answer) in cases.iter().zip(answers) {
+        assert!(answer.contains(refusal), "{script}: {answer}");
+        assert!(!answer.contains("status 0"), "{script}: {answer}");
+    }
+}
+
 /// A **dangling** symlink cannot be written through, out of the box home.
 ///
 /// **The regression guard for a verified sandbox escape.** `canonicalize` fails with

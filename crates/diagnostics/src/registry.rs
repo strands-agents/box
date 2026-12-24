@@ -135,6 +135,7 @@ codes! {
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
     B0217 => strands_box note, "location disclosures", "Policy rules name these directories as a location, which grants no access.";
+    B0218 => strands_box note, "workload telemetry disclosures", "A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";
