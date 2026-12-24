@@ -938,6 +938,63 @@ fn a_claude_run_declares_the_operators_and_the_projects_mcp_servers() {
     assert!(!preview.box_toml.contains("[mcp."), "{}", preview.box_toml);
 }
 
+/// A server in the project's `disabledMcpServers` is still declared, and the box's `.claude.json`
+/// gets the list, so Claude Code in the box shows the server as off.
+#[test]
+fn a_server_turned_off_for_the_project_is_declared_and_its_copy_lists_it_off() {
+    let host = FakeHost::new();
+    let project = host.project().display().to_string();
+    std::fs::write(
+        host.home().join(".claude.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "on": {"type": "http", "url": "https://on.example.com/mcp"},
+                "off": {"type": "http", "url": "https://off.example.com/mcp"}
+            },
+            "projects": {&project: {
+                "mcpServers": {
+                    "project-off": {"type": "http", "url": "https://project-off.example.com/mcp"}
+                },
+                "disabledMcpServers": ["off", "project-off"]
+            }}
+        })
+        .to_string(),
+    )
+    .expect("a host file");
+    host.profile()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let mut declared: Vec<&str> = launch
+        .mcp_servers()
+        .iter()
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    declared.sort_unstable();
+    assert_eq!(declared, ["off", "on", "project-off"]);
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/.claude.json");
+    let copy: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(copy).expect("generated config"))
+            .expect("JSON");
+    assert_eq!(
+        (
+            copy["mcpServers"]["on"]["type"].as_str(),
+            &copy["projects"][&project]["disabledMcpServers"],
+        ),
+        (Some("http"), &serde_json::json!(["off", "project-off"])),
+        "{copy}"
+    );
+}
+
 #[test]
 fn claude_code_comes_from_its_install_not_the_link_to_it() {
     let host = FakeHost::new();
