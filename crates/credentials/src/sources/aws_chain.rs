@@ -385,12 +385,13 @@ fn real_setup(timeout: Duration) -> Result<ResolveFn> {
             }
             // `aws://PROFILE` resolves only that profile through a `ProfileFileCredentialsProvider`:
             // static keys, `credential_process`, assume-role, or web identity. It never reads the
-            // ambient `AWS_*` keys or instance metadata, unless the profile names one of them as its
-            // `credential_source`, and a missing profile is a hard error, so a named route signs as
-            // the profile it names or refuses, and the audit's `Profile(_)` is true. The region is the profile's own (env first, then the named profile, then the
-            // shared fallback), so an assume-role or web-identity STS call for a GovCloud, China, or
-            // VPC-endpoint profile reaches the right endpoint. Both region providers read only env
-            // and files, so this never reaches IMDS.
+            // ambient `AWS_*` keys or instance metadata, unless the profile, or the source profile
+            // of its role, names one of them or the container endpoint as its `credential_source`,
+            // and a missing profile is a hard error, so a named route signs as the profile it names
+            // or refuses, and the audit's `Profile(_)` is true. The region is the profile's own (env
+            // first, then the named profile, then the shared fallback), so an assume-role or
+            // web-identity STS call for a GovCloud, China, or VPC-endpoint profile reaches the right
+            // endpoint. Both region providers read only env and files, so this never reaches IMDS.
             Some(profile) => {
                 let named_region = runtime
                     .block_on(
@@ -1502,7 +1503,8 @@ mod tests {
     }
 
     /// A named profile that holds only `credential_source` signs with that source while the others
-    /// answer too, and is refused without it.
+    /// answer too, and is refused without it. A profile with a web identity token is refused
+    /// without the token's file, and does not sign with the environment keys.
     #[test]
     fn a_profile_with_one_credential_source_reads_only_that_source() {
         let scene = Scene::new("one-source");
@@ -1540,6 +1542,16 @@ mod tests {
             let said = resolve(source, &others);
             assert!(said.starts_with("refused "), "{source}: {said}");
         }
+        let web = format!(
+            "[profile web]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+             web_identity_token_file = {}/absent-token\n",
+            scene.root.display()
+        );
+        let said = scene.resolve(&web, "web", "/usr/bin:/bin", &every.concat());
+        assert!(
+            said.starts_with("refused ") && said.contains("No such file"),
+            "the absent token file ends the resolve: {said}"
+        );
     }
 
     /// A bare `aws://` whose profile assumes a role asks for it in the operator's region. This region
