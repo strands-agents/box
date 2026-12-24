@@ -569,9 +569,11 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], 
 when { context.input.path == "/dev/null" };
 ```
 
-An earlier `box` also blocked the cloud metadata service for every profile. Today only the Open
-policy blocks its common address. On a cloud machine, whether you recreate the profile or fix it
-by hand, read the **Limitations** of your policy first, which
+An earlier `box` also blocked the cloud metadata service for every profile. Today each policy that
+`box` ships blocks its common address, in a rule whose name ends in `_link_local`. If you fix the
+profile by hand, copy that rule too, such as from
+`~/.strands/box/packages/current/resources/policies/scoped/policy.dw`. On a cloud machine, read the
+**Limitations** of your policy first, which
 [Pick the agent's policy](starters.md#pick-the-agents-policy) links.
 
 ## If nothing here matches

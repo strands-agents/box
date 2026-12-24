@@ -1171,10 +1171,12 @@ the profile's copy shows them. Only the operator's profile lists authored files 
 
 **Rejected.** Authored rules in packs: an imported rule can permit what no table names. Base rules
 in every run: no operator file showed them, and a policy could only narrow them. A cloud metadata
-floor: a list for each provider, when only the operator knows where the box runs. `@box/open`
-forbids the link-local class instead. A refusal of loopback host names on a route or an http MCP
-server: it read the spelling only, so `localhost4`, `2130706433`, or a name that resolves to
-`127.0.0.1` passed it. `@box/open` forbids loopback by the resolved address instead.
+floor: a list for each provider, when only the operator knows where the box runs. Each shipped
+policy starter forbids the link-local class instead. `@box/scoped` and `@box/locked` need it too: a
+route permits a host by its name, and that name can resolve to a link-local address. A refusal of
+loopback host names on a route or an http MCP server: it read the spelling only, so `localhost4`,
+`2130706433`, or a name that resolves to `127.0.0.1` passed it. `@box/open` forbids loopback by the
+resolved address instead.
 
 **Cost.** A copy without the shell rule runs no command. A metadata endpoint outside link-local
 stays reachable until the operator forbids it. A starter fix never reaches an existing copy. Box
