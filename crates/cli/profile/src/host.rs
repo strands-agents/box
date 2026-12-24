@@ -257,20 +257,31 @@ pub fn check_box_home() -> Result<(), Error> {
     box_home(std::env::var_os(BOX_HOME_VARIABLE), Path::new("")).map(|_| ())
 }
 
-/// The real path of `path`, without the folders below which macOS names most files again.
+/// [`canonicalize`] for a caller that needs no reason for a failure.
 pub fn canonical(path: &Path) -> Option<PathBuf> {
-    let real = std::fs::canonicalize(path).ok()?;
-    let below = ["/.nofollow", "/System/Volumes/Data"]
-        .iter()
-        .find_map(|alias| real.strip_prefix(alias).ok());
-    let identity = |path: &Path| {
+    canonicalize(path).ok()
+}
+
+/// The real path of `path`, without the folders below which macOS names most files again.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let file = |path: &Path| {
         let metadata = std::fs::symlink_metadata(path).ok()?;
         Some((metadata.dev(), metadata.ino()))
     };
-    below
-        .map(|rest| Path::new("/").join(rest))
-        .filter(|name| identity(name) == identity(&real))
-        .map_or(Some(real), |name| canonical(&name))
+    let mut real = std::fs::canonicalize(path)?;
+    for alias in ["/.nofollow", "/System/Volumes/Data"] {
+        let Ok(rest) = real.strip_prefix(alias) else {
+            continue;
+        };
+        // a link in `/`, such as `/home`, leads back to the long form
+        let Ok(short) = std::fs::canonicalize(Path::new("/").join(rest)) else {
+            continue;
+        };
+        if file(&short) == file(&real) {
+            real = short;
+        }
+    }
+    Ok(real)
 }
 
 /// `path` with each link in its deepest existing ancestor followed, and the absent rest kept.

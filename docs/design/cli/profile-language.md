@@ -214,7 +214,10 @@ them on. `lang::check_kind_of_bases` checks the kinds of the bases after they lo
 tool or support pack that extends an agent pack, an agent or support pack that extends a tool pack
 (an agent pack names a tool pack in `include` instead), and an agent pack when neither it nor a pack it
 extends holds `[run] command`. A support pack writes `[agent.env]` and the other `[agent]` tables
-by name, as `@box/base` and the provider packs do.
+by name, as `@box/base` and the provider packs do. A tool pack reaches the agent the same way: it
+extends a support pack whose `[agent.filesystem] deny` lists the files its tool keeps private, as
+`@box/cargo` extends `@box/cargo-denials`
+([decision](decisions.md#a-tool-pack-brings-the-agents-denials-for-its-tool)).
 
 A tool pack that extends a tool pack inherits that pack's tool, as an agent pack that extends an
 agent pack adds to the same agent. `lang::merge` records, for each tool a tool pack writes, the
@@ -1065,9 +1068,10 @@ an older Box Core whose policy check overflowed its stack on a condition of abou
 current Box Core refuses such a condition with a parse error instead. A tool's `hosts` join into one
 rule across tools and have no cap of their own. Box Core refuses an expression nested deeper than
 32 levels, and each `||` in a chain adds one level. So `render::any_of` writes every list of terms
-(the hosts of a route, a server, or the tools, and the storage folders that the box home forbids
-leave out) as chains of at most 8 terms, each group in parentheses. Each factor of 8 adds 7
-levels, so Box Core accepts a tool-hosts rule of 1,000 hosts and refuses one of 4,096.
+(the hosts of a route, a server, or the tools, the storage folders that the box home forbids leave
+out, and the workspace with the folders above it) as chains of at most 8 terms, each group in
+parentheses. Each factor of 8 adds 7 levels, so Box Core accepts a tool-hosts rule of 1,000 hosts
+and refuses one of 4,096.
 
 ## Packs that `box` ships
 
@@ -1622,7 +1626,8 @@ The output contains these parts, in order:
    home, and quoted by `render::literal`.
 6. The `project_*` permits for the workspace that `[project] access` declares: `project_read` for
    `"read"`, all four for `"write"`, and none for `"none"` or no `[project]`.
-7. The `forbid` rules for `<workspace>/.box`.
+7. The `forbid` rules for `<workspace>/.box`, and on moving or deleting the workspace and each
+   folder above it, up to but not including the home or `/`, so `.box` stays at its path.
 
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the
