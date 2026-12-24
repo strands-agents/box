@@ -10,6 +10,9 @@ use crate::storage_files::write_beside;
 /// The launcher that npm brings.
 pub(crate) const PROGRAM: &str = "npx";
 
+/// The variable that holds the project's folder.
+const PROJECT: &str = "BOX_NPX_PROJECT";
+
 /// The name of `SCRIPT_SHELL` beside the launcher cache, where no server writes.
 const FILE: &str = "npx-script-shell";
 
@@ -33,8 +36,29 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
     let text = |path| utf8(path).map_err(|error| error.to_string());
     Ok([
         ("npm_config_script_shell".into(), text(script_shell)?),
-        ("BOX_NPX_PROJECT".into(), text(project)?),
+        (PROJECT.into(), text(project)?),
     ])
+}
+
+/// Why `box` doesn't start the server `table` with `npx`: its command names a program that the project
+/// has from another package, and anyone can publish a package of that name.
+pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
+    let project = table.get("env")?.get(PROJECT)?.as_str()?;
+    let words = table.get("command")?.as_array()?.iter().skip(1);
+    let name = words
+        .filter_map(toml::Value::as_str)
+        .find(|word| !word.starts_with('-') || *word == "-p" || word.starts_with("--package"))?;
+    let packages = Path::new(project).join("node_modules");
+    let unclear = !name.starts_with('-')
+        && !name.contains(['/', '@'])
+        && packages.join(".bin").join(name).exists()
+        && !packages.join(name).join("package.json").exists();
+    unclear.then(|| {
+        format!(
+            "runs `npx {name}`, and the project has a program of that name but no package \
+             {name:?}, so npx would download another one; name its package with `-p <package>`"
+        )
+    })
 }
 
 /// Write the script shell of the `npx` cache in `caches`, if it has one.

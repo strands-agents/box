@@ -455,7 +455,9 @@ work in this order:
    that does not parse, is not read, and the report names it with the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
-   once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
+   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
+   program of the project makes unclear is not imported either
+   ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with

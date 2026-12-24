@@ -13,8 +13,10 @@ change its entry:
 - To pin a version, write it in the `args`, such as `["-y", "tickets-mcp@1.4.0"]`. The version in
   your project's `node_modules` isn't used.
 - If the server's program has another name than its package, name both:
-  `["-y", "-p", "@acme/tools", "tickets-mcp"]`. With `["-y", "tickets-mcp"]`, npm downloads the
-  package called `tickets-mcp`, even when your project has a program of that name.
+  `["-y", "-p", "@acme/tools", "tickets-mcp"]`. With `["-y", "tickets-mcp"]`, npm would download the
+  package called `tickets-mcp`, and anyone can publish one. So when your project has a program of
+  that name but no package of that name, `box` skips the server and says so, and your agent doesn't
+  get the entry.
 - A registry in the project's `.npmrc` isn't used. Put it in `~/.npmrc` and
   [let the server read that file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry),
   or set `npm_config_registry` in the entry's `env`.

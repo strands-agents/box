@@ -401,6 +401,9 @@ opens:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
     under a name that doesn't end like the name of a path. A program looks for it in your project.
+    With `BUNDLE_GEMFILE=Gemfile` or `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or
+    make it, and the server runs it with its own keys. `box` can't tell such a value from
+    `NODE_ENV=test` or `TZ=America/New_York`. Write a full path outside your project instead.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
@@ -451,6 +454,13 @@ in with the rest:
 - A repository you don't trust yet, such as one you cloned to try out.
 - Sensitive work, such as a project with credentials or customer data.
 - Work for someone else whose instructions or memory shouldn't reach your other projects.
+
+A separate profile doesn't protect an AWS sign-in helper. A box with an `aws://work` route runs the
+`credential_process` program of your AWS profile `work`, such as `~/tools/aws-login`, outside the box.
+If another profile has `write = ["~/tools"]`, a box of that profile can change the program, and the next
+box with the route runs the changed one. Nothing checks for this: Box looks only at the folders on your
+`PATH`, and only at what the box that starts can write. Keep the helper outside every folder that any
+of your profiles can write.
 
 ## Hosts with your own certificate authority
 

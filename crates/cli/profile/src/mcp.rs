@@ -975,7 +975,16 @@ pub(crate) fn detect(
             path_reach.as_deref(),
             launchers,
         );
-        if let Some(target) = target {
+        let declared = mcp.get(&name).is_some_and(|own| own.get("type").is_some());
+        let unclear = converted
+            .as_ref()
+            .ok()
+            .filter(|_| !declared)
+            .and_then(|server| npx::unclear_package(&server.table));
+        // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
+        if let Some(target) = target
+            && unclear.is_none()
+        {
             imports.insert(
                 name.clone(),
                 Import {
@@ -992,7 +1001,7 @@ pub(crate) fn detect(
                 },
             );
         }
-        match converted {
+        match unclear.map_or(converted, Err) {
             Ok(Converted {
                 installations,
                 table,
@@ -3132,6 +3141,26 @@ mod tests {
 
         fn home(&self) -> PathBuf {
             self.root.join("home")
+        }
+
+        /// Put `npx` and its launcher on the host, and give its cache.
+        fn npx(&mut self) -> PathBuf {
+            let npx = self.program("npm/npx", "/bin/sh");
+            self.link("npx", &npx);
+            let cache = self.home().join(".strands/box/storage/p/w/mcp-cache/npx");
+            self.launchers.insert(
+                "npx".into(),
+                Ok(Launcher {
+                    pack: "@box/npx".into(),
+                    hosts: Vec::new(),
+                    env: BTreeMap::new(),
+                    read: Vec::new(),
+                    list: Vec::new(),
+                    deny: Vec::new(),
+                    cache: cache.clone(),
+                }),
+            );
+            cache
         }
 
         fn workspace(&self) -> PathBuf {
@@ -6834,24 +6863,67 @@ mod tests {
         );
     }
 
+    /// **The project can't pick another package for an `npx` server**: a program of the project whose
+    /// package has another name skips the server, and its key stays out of the agent's settings.
+    #[test]
+    fn an_npx_server_named_as_a_program_of_the_project_is_skipped_without_its_key() {
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Write;
+        let packages = host.workspace().join("node_modules");
+        for made in [".bin", "listed"] {
+            std::fs::create_dir_all(packages.join(made)).expect("the project's packages");
+        }
+        for made in [
+            ".bin/tickets",
+            ".bin/tickets@1",
+            ".bin/-p",
+            ".bin/listed",
+            "listed/package.json",
+        ] {
+            std::fs::write(packages.join(made), "").expect("a file");
+        }
+        for (args, declared, skipped) in [
+            (&["-y", "tickets"][..], false, true),
+            (&["tickets", "-p", "1"], false, true),
+            (&["-y", "-p", "@acme/tools", "tickets"], false, false),
+            (&["-y", "tickets@1"], false, false),
+            (&["-y", "listed"], false, false),
+            (&["-y", "other"], false, false),
+            (&["-y", "tickets"], true, false),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
+            let file = host.file(
+                ".claude.json",
+                &serde_json::json!({"s": {"t": entry}}).to_string(),
+            );
+            let mut source = row(&file, &["s"]);
+            source.target = Some(Target {
+                path: host.home().join(".strands/box/storage/agent.json"),
+                kind: Format::Json,
+                key: vec!["s".into()],
+            });
+            let mut mcp = toml::Table::new();
+            if declared {
+                mcp = toml::from_str("[t]\ntype = \"stdio\"\ncommand = [\"tool\"]")
+                    .expect("a server");
+            }
+            let servers = host.detect(&[source], &mut mcp);
+            let imported = servers.configs[0].servers.contains_key("t");
+            assert_eq!(imported, !skipped, "{args:?}: the agent's settings");
+            assert_eq!(mcp.contains_key("t"), !skipped, "{args:?}: {mcp:?}");
+            let reasons = reasons(&servers);
+            let named = reasons
+                .iter()
+                .any(|(_, reason)| reason.contains("`-p <package>`"));
+            assert_eq!(named, skipped, "{args:?}: {reasons:?}");
+        }
+    }
+
     #[test]
     fn an_npx_server_starts_outside_the_project_only_when_it_reads_the_project() {
         let mut host = Host::new();
-        let npx = host.program("npm/npx", "/bin/sh");
-        host.link("npx", &npx);
-        let cache = host.home().join(".strands/box/storage/p/w/mcp-cache/npx");
-        host.launchers.insert(
-            "npx".into(),
-            Ok(Launcher {
-                pack: "@box/npx".into(),
-                hosts: Vec::new(),
-                env: BTreeMap::new(),
-                read: Vec::new(),
-                list: Vec::new(),
-                deny: Vec::new(),
-                cache: cache.clone(),
-            }),
-        );
+        let cache = host.npx();
         let file = host.file(
             ".claude.json",
             r#"{"s": {"github": {"command": "npx", "args": ["-y", "server"]}}}"#,

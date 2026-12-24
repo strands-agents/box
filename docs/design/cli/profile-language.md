@@ -1581,7 +1581,11 @@ that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes fr
 project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
 process in the box can write. It is not a file in the pack, because the installer removes the
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
-an npm script that the server runs later keeps its own folder. The agent's own `npx` tool starts
+an npm script that the server runs later keeps its own folder. A command with no `-p` and no version
+can name a program that the project has from a package of another name. npm would then download the
+public package of that name, so `box` skips the server when `node_modules/.bin/<name>` exists and
+`node_modules/<name>/package.json` does not. The agent can cause this skip, so the entry, with its
+`env`, also stays out of the agent's settings. The agent's own `npx` tool starts
 where the agent runs it and takes the project's packages, as it does outside the box.
 
 A launcher tool and an MCP server can share a program name. Hosted shell commands select the

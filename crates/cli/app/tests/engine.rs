@@ -3709,12 +3709,14 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
     let project = scene.workspace();
     let programs = project.join("node_modules/.bin");
     std::fs::create_dir_all(&programs).expect("the project's programs");
+    std::fs::create_dir_all(project.join("node_modules/box-fixture-server")).expect("a package");
     std::fs::create_dir_all(project.join("tools")).expect("a folder of the project");
     for (file, text) in [
         (
             "package.json",
             r#"{"name": "box-fixture-server", "version": "1.0.0", "bin": "server.js"}"#,
         ),
+        ("node_modules/box-fixture-server/package.json", "{}"),
         (".npmrc", "@box-fixture:registry=http://127.0.0.1:9/\n"),
         ("tools/package.json", r#"{"scripts": {"where": "pwd"}}"#),
     ] {
