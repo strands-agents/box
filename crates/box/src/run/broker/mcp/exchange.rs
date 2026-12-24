@@ -285,6 +285,9 @@ async fn run_mcp_program(
     };
     let mut client_frames = VecDeque::new();
     let mut client_input_closed = false;
+    // Box ended the connection over what its server sent or did not do in time, or over a tool list
+    // that failed on another connection or that the client cancelled.
+    let mut closed_by_box = false;
 
     let result = if let Err(error) = initial_admission {
         Err(error)
@@ -334,6 +337,8 @@ async fn run_mcp_program(
                                 || (connection.held.is_empty()
                                     && registry.admit_open(running.server()).is_err())
                             {
+                                closed_by_box = changed.is_ok()
+                                    && *completion.borrow() != CompletionOutcome::Closing;
                                 break Err(io::Error::new(
                                     io::ErrorKind::PermissionDenied,
                                     "the MCP server has a terminal discovery failure",
@@ -379,15 +384,27 @@ async fn run_mcp_program(
                     }
                     ProgramEvent::Input(Some(McpInput::Stop) | None) => Ok(ProgramAction::Close),
                     ProgramEvent::Output(Some(Ok(frame))) => {
-                        forward_server_frame(&frame, &mut exchange).await
+                        let outcome = forward_server_frame(&frame, &mut exchange).await;
+                        closed_by_box = match &outcome {
+                            Ok(action) => matches!(action, ProgramAction::Close),
+                            // This kind is a failed write to the client, which takes no answer.
+                            Err(error) => error.kind() != io::ErrorKind::ConnectionAborted,
+                        };
+                        outcome
                     }
-                    ProgramEvent::Output(Some(Err(error))) => Err(error),
+                    ProgramEvent::Output(Some(Err(error))) => {
+                        // An ended stdout is the server's own close, not a message from it.
+                        closed_by_box = error.kind() != io::ErrorKind::UnexpectedEof;
+                        Err(error)
+                    }
                     ProgramEvent::Output(None) => Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the MCP server closed stdout",
                     )),
                     ProgramEvent::ListDeadline => expire_lists(&mut exchange).await,
-                    ProgramEvent::Staged(staged) => release_held_reply(staged, &mut exchange).await,
+                    ProgramEvent::Staged(staged) => release_held_reply(staged, &mut exchange)
+                        .await
+                        .inspect(|action| closed_by_box = matches!(action, ProgramAction::Close)),
                 };
                 match outcome {
                     Ok(ProgramAction::Continue) => {}
@@ -403,6 +420,8 @@ async fn run_mcp_program(
         }
     };
 
+    // The server did not take its input or send a tool list in time.
+    closed_by_box |= matches!(&result, Err(error) if error.kind() == io::ErrorKind::TimedOut);
     let result = match result {
         Err(error) => {
             let mut exchange = Exchange {
@@ -437,6 +456,17 @@ async fn run_mcp_program(
         }
         ok => ok,
     };
+    let server_stopped = matches!(&result, Err(error) if is_server_stop(error));
+    if closed_by_box && !server_stopped {
+        let mut exchange = Exchange {
+            running: &mut running,
+            registry: &registry,
+            frames: &frames,
+            program,
+            connection: &mut connection,
+        };
+        answer_closed_connection(&mut exchange).await;
+    }
     registry.connection_closed(&connection.key);
     reader.abort_and_join().await;
     let cleanup = running.stop_and_wait().await;
@@ -646,7 +676,7 @@ async fn settle_held_replies(
 /// How long a server whose output ended has to exit before Box reports it without a status.
 const SERVER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The JSON-RPC error code for a request whose server stopped before it answered.
+/// The JSON-RPC error code for a request whose server connection ended before it was answered.
 const SERVER_STOPPED_CODE: i32 = -32000;
 
 /// An exchange that ended because its server stopped, which Box already reported.
@@ -748,22 +778,9 @@ async fn answer_stopped_server(
     let stopped = io::Error::other(McpServerStopped {
         message: message.clone(),
     });
-    let pending: Vec<String> = std::mem::take(&mut exchange.connection.in_flight)
-        .into_iter()
-        .filter(|key| !exchange.connection.cancelled.contains_key(key))
-        .collect();
-    let mut answered = false;
-    for key in pending {
-        // Every key is the JSON text of an id this connection accepted.
-        let Ok(id) = serde_json::from_str::<Value>(&key) else {
-            continue;
-        };
-        // A client that stopped reading gets no more answers, so it cannot stall the teardown.
-        if answer_request(exchange, &id, &message).await.is_err() {
-            return stopped;
-        }
-        answered = true;
-    }
+    let Ok(answered) = answer_waiting_requests(exchange, &message).await else {
+        return stopped;
+    };
     // A server that stopped during startup before the client asked anything has nothing to answer
     // yet, so the client's first request waits for this answer instead of a closed connection.
     if answered || exchange.connection.phase != McpConnectionPhase::AwaitingInitialize {
@@ -790,6 +807,41 @@ async fn answer_stopped_server(
         () = wait_for_cancellation(cancellation) => {}
     }
     stopped
+}
+
+/// Answer the requests still waiting on a connection that Box closes while its server runs.
+async fn answer_closed_connection(exchange: &mut Exchange<'_>) {
+    for reply in std::mem::take(&mut exchange.connection.held) {
+        if let Ok(key) = id_key(&reply.id) {
+            exchange.connection.in_flight.insert(key);
+        }
+    }
+    let message = format!(
+        "Box closed the connection to MCP server \"{}\" before this request was answered",
+        exchange.running.server()
+    );
+    // One limit for all the answers, so a client that reads slowly cannot hold the close open.
+    let answers = answer_waiting_requests(exchange, &message);
+    let _ = tokio::time::timeout(MCP_BROKER_IO_TIMEOUT, answers).await;
+}
+
+/// Answer each request in flight with `message`, and return whether there was one to answer.
+async fn answer_waiting_requests(exchange: &mut Exchange<'_>, message: &str) -> io::Result<bool> {
+    let pending: Vec<String> = std::mem::take(&mut exchange.connection.in_flight)
+        .into_iter()
+        .filter(|key| !exchange.connection.cancelled.contains_key(key))
+        .collect();
+    let mut answered = false;
+    for key in pending {
+        // Every key is the JSON text of an id this connection accepted.
+        let Ok(id) = serde_json::from_str::<Value>(&key) else {
+            continue;
+        };
+        // A client that stopped reading gets no more answers, so it cannot stall the teardown.
+        answer_request(exchange, &id, message).await?;
+        answered = true;
+    }
+    Ok(answered)
 }
 
 /// What answering one client frame to a stopped server did.
@@ -4211,6 +4263,453 @@ done"#
                 "{message}"
             );
             assert!(is_server_stop(&result.expect_err("the exchange fails")));
+        }));
+    }
+
+    /// **A server message Box refuses leaves no call without an answer.** Each waiting call gets one
+    /// error, and the exchange still ends with the refusal.
+    #[test]
+    fn a_refused_server_message_answers_each_waiting_call_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            // Each line as `printf` spells it: one that is not JSON, and one that is not UTF-8.
+            for line in ["{not-json", r"\377"] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let script = format!(
+                    r#"while IFS= read -r frame; do
+case "$frame" in
+  *'"method":"initialize"'*) printf '%s\n' '{INITIALIZE_REPLY}' ;;
+  *'"id":3'*) printf '{line}\n' ;;
+esac
+done"#
+                );
+                let (mut program, mut output) = exchange(shell_server(&script), &fixture).await;
+                initialize(&program, &mut output).await;
+                for id in [2, 3] {
+                    send(
+                        &program,
+                        json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+                    )
+                    .await;
+                }
+
+                let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+                    .await
+                    .expect("the exchange ends after the refused message")
+                    .expect_err("the refused message fails the exchange");
+                assert!(
+                    error.to_string().contains("invalid MCP server frame"),
+                    "{line}: {error}"
+                );
+                assert!(!is_server_stop(&error), "{line}: {error}");
+                let frames = remaining_outputs(&mut output);
+                assert_eq!(frames.len(), 2, "{line}: {frames:?}");
+                for id in [2, 3] {
+                    let answers = answers_to(&frames, id);
+                    assert_eq!(answers.len(), 1, "{line}: {frames:?}");
+                    assert_eq!(
+                        answers[0]["error"]["code"], SERVER_STOPPED_CODE,
+                        "{line}: {frames:?}"
+                    );
+                    assert_eq!(
+                        answers[0]["error"]["message"],
+                        "Box closed the connection to MCP server \"issues-mcp\" before this request was answered",
+                        "{line}"
+                    );
+                }
+            }
+        }));
+    }
+
+    /// A server that answers `initialize`, handles later frames with the shell `cases`, and runs
+    /// `after` once its input ends.
+    fn scripted_server(cases: &str, after: &str) -> Vec<String> {
+        shell_server(&format!(
+            r#"while IFS= read -r frame; do
+case "$frame" in
+  *'"method":"initialize"'*) printf '%s\n' '{INITIALIZE_REPLY}' ;;
+{cases}
+esac
+done
+{after}"#
+        ))
+    }
+
+    /// Wait for the exchange to end, and return its result with every frame left in `output`.
+    async fn ended(
+        program: &mut McpProgram,
+        output: &mut tokio::sync::mpsc::Receiver<super::super::super::host::OutboundFrame>,
+    ) -> (io::Result<()>, Vec<Value>) {
+        let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange ends");
+        (result, remaining_outputs(output))
+    }
+
+    /// **A client that stops reading cannot hold a closing connection open.** Answering stops at
+    /// the first answer the client does not take.
+    #[test]
+    fn a_refused_server_message_stops_answering_a_client_that_does_not_read() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let command = scripted_server(r#"  *'"id":5'*) printf '%s\n' '{not-json' ;;"#, "");
+            let (mut program, mut output) =
+                exchange_with_output_capacity(command, &fixture, 1).await;
+            initialize(&program, &mut output).await;
+            for id in 2..=5 {
+                send(
+                    &program,
+                    json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+                )
+                .await;
+            }
+            // Nothing reads `output` from here: one answer fills it, and the next one times out.
+            let started = Instant::now();
+            let (result, frames) = ended(&mut program, &mut output).await;
+            result.expect_err("the refused message fails the exchange");
+            assert!(
+                started.elapsed() < MCP_BROKER_IO_TIMEOUT * 2,
+                "one refused answer ends the teardown: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(
+                frames[0]["error"]["code"], SERVER_STOPPED_CODE,
+                "{frames:?}"
+            );
+        }));
+    }
+
+    /// A server message the client does not take closes the connection without trying an answer.
+    #[test]
+    fn a_client_that_does_not_take_a_server_message_gets_no_answer() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let command = scripted_server(
+                r#"  *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","method":"a"}' '{"jsonrpc":"2.0","method":"b"}' ;;"#,
+                "",
+            );
+            let (mut program, mut output) =
+                exchange_with_output_capacity(command, &fixture, 1).await;
+            initialize(&program, &mut output).await;
+            let started = Instant::now();
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            )
+            .await;
+            // Nothing reads `output`: message `a` fills it, and message `b` times out.
+            let (result, frames) = ended(&mut program, &mut output).await;
+            let error = result.expect_err("the untaken message fails the exchange");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
+            assert!(
+                started.elapsed() < MCP_BROKER_IO_TIMEOUT * 2,
+                "an answer was tried after the failed write: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["method"], "a", "{frames:?}");
+        }));
+    }
+
+    /// **A server that does not take its input in time closes the connection.** The request it did
+    /// not take and the call already waiting each get one error.
+    #[test]
+    fn a_server_that_does_not_take_its_input_answers_each_waiting_call_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let command = scripted_server(r#"  *'"id":2'*) exec sleep 30 ;;"#, "");
+            let (mut program, mut output) = exchange(command, &fixture).await;
+            initialize(&program, &mut output).await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            )
+            .await;
+            let padding = "x".repeat(300 * 1024);
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {"padding": padding}}),
+            )
+            .await;
+
+            let (result, frames) = ended(&mut program, &mut output).await;
+            let error = result.expect_err("the untaken request fails the exchange");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+            assert_eq!(frames.len(), 2, "{frames:?}");
+            for id in [2, 3] {
+                let answers = answers_to(&frames, id);
+                assert_eq!(answers.len(), 1, "{frames:?}");
+                assert_eq!(
+                    answers[0]["error"]["code"], SERVER_STOPPED_CODE,
+                    "{frames:?}"
+                );
+            }
+        }));
+    }
+
+    /// A waiting `tools/list` gets one answer when Box refuses a server message: the list failure
+    /// before a catalog is accepted, and the closed-connection error after.
+    #[test]
+    fn a_refused_server_message_answers_a_waiting_list_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            for (accepted, expected) in [(false, -32002), (true, SERVER_STOPPED_CODE)] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let command = scripted_server(
+                    r#"  *'"id":6'*) printf '%s\n' '{"jsonrpc":"2.0","id":6,"result":{"tools":[]}}' ;;
+  *'"id":7'*) printf '%s\n' '{not-json' ;;"#,
+                    "",
+                );
+                let (mut program, mut output) = exchange(command, &fixture).await;
+                initialize(&program, &mut output).await;
+                if accepted {
+                    send(
+                        &program,
+                        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+                    )
+                    .await;
+                    let list = next_output(&mut output).await;
+                    assert!(list["result"]["tools"].is_array(), "{list}");
+                }
+                send(
+                    &program,
+                    json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+                )
+                .await;
+                let (result, frames) = ended(&mut program, &mut output).await;
+                result.expect_err("the refused message fails the exchange");
+                assert_eq!(frames.len(), 1, "accepted {accepted}: {frames:?}");
+                assert_eq!(frames[0]["id"], 7, "accepted {accepted}: {frames:?}");
+                assert_eq!(
+                    frames[0]["error"]["code"], expected,
+                    "accepted {accepted}: {frames:?}"
+                );
+            }
+        }));
+    }
+
+    /// A list page still staging when Box refuses a server message gets the error at once.
+    #[test]
+    fn a_refused_server_message_answers_a_staging_list_reply_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            fixture.registry.set_staging_hook(Arc::new(|_| {
+                std::thread::sleep(LIST_REPLY_TIMEOUT);
+            }));
+            let command = scripted_server(
+                r#"  *'"id":7'*) printf '%s\n' '{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}' '{not-json' ;;"#,
+                "",
+            );
+            let (mut program, mut output) = exchange(command, &fixture).await;
+            initialize(&program, &mut output).await;
+            let started = Instant::now();
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+            )
+            .await;
+            let (result, frames) = ended(&mut program, &mut output).await;
+            result.expect_err("the refused message fails the exchange");
+            assert!(
+                started.elapsed() < LIST_REPLY_TIMEOUT / 2,
+                "the answer waited on staging: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["id"], 7, "{frames:?}");
+            assert_eq!(
+                frames[0]["error"]["code"], SERVER_STOPPED_CODE,
+                "{frames:?}"
+            );
+        }));
+    }
+
+    /// A server line over the frame limit closes the connection, and the waiting call gets one error.
+    #[test]
+    fn an_oversized_server_line_answers_the_waiting_call_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let command = scripted_server(
+                &format!(
+                    r#"  *'"id":2'*) head -c {} /dev/zero | tr '\0' 'a' ;;"#,
+                    crate::run::broker::protocol::MAX_FRAME_BYTES + 1
+                ),
+                "",
+            );
+            let (mut program, mut output) = exchange(command, &fixture).await;
+            initialize(&program, &mut output).await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            )
+            .await;
+            let (result, frames) = ended(&mut program, &mut output).await;
+            let error = result.expect_err("the oversized line fails the exchange");
+            assert!(error.to_string().contains("exceeded"), "{error}");
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["id"], 2, "{frames:?}");
+            assert_eq!(
+                frames[0]["error"]["code"], SERVER_STOPPED_CODE,
+                "{frames:?}"
+            );
+        }));
+    }
+
+    /// **A tool list that fails discovery also closes the connection.** The list gets the discovery
+    /// failure, and each other waiting call gets one error, whether the page or its schema failed.
+    #[test]
+    fn a_failed_tool_list_answers_each_other_waiting_call_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            for (tools, step) in [
+                ("17", "catalog capture"),
+                (
+                    r#"[{"name":"Search","inputSchema":"not a schema"}]"#,
+                    "schema generation",
+                ),
+            ] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let command = scripted_server(
+                    &format!(
+                        r#"  *'"id":7'*) printf '%s\n' '{{"jsonrpc":"2.0","id":7,"result":{{"tools":{tools}}}}}' ;;"#
+                    ),
+                    "",
+                );
+                let (mut program, mut output) = exchange(command, &fixture).await;
+                initialize(&program, &mut output).await;
+                for (id, method) in [(2, "ping"), (3, "tools/list"), (7, "tools/list")] {
+                    send(
+                        &program,
+                        json!({"jsonrpc": "2.0", "id": id, "method": method}),
+                    )
+                    .await;
+                }
+                let (result, frames) = ended(&mut program, &mut output).await;
+                result.expect("a failed discovery ends the exchange without an error");
+                assert_eq!(frames.len(), 3, "{step}: {frames:?}");
+                for (id, code) in [(2, SERVER_STOPPED_CODE), (3, SERVER_STOPPED_CODE), (7, -32002)] {
+                    let answers = answers_to(&frames, id);
+                    assert_eq!(answers.len(), 1, "{step}: {frames:?}");
+                    assert_eq!(answers[0]["error"]["code"], code, "{step}: {frames:?}");
+                }
+                let failure = answers_to(&frames, 7)[0]["error"]["message"]
+                    .as_str()
+                    .expect("a message");
+                assert!(failure.contains(step), "{failure}");
+                let refusal = fixture.registry.admit_open("issues-mcp");
+                let refusal = refusal.expect_err("the server's discovery failed").to_string();
+                assert!(refusal.contains(step), "the first failure is kept: {refusal}");
+            }
+        }));
+    }
+
+    /// **A tool list that fails on one connection also closes the server's other connections.** Each
+    /// call waiting there gets one error: the discovery failure for a list, and the
+    /// closed-connection error for any other call.
+    #[test]
+    fn a_failed_tool_list_answers_each_call_waiting_on_another_connection_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let command = scripted_server(
+                r#"  *'"id":4'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{}}' ;;
+  *'"id":7'*) printf '%s\n' '{"jsonrpc":"2.0","id":7,"result":{"tools":17}}' ;;"#,
+                "",
+            );
+            let (mut failing, mut failing_output) = exchange(command.clone(), &fixture).await;
+            let (mut waiting, mut waiting_output) = exchange(command, &fixture).await;
+            initialize(&failing, &mut failing_output).await;
+            initialize(&waiting, &mut waiting_output).await;
+            for (id, method) in [(2, "ping"), (3, "tools/list"), (4, "ping")] {
+                send(
+                    &waiting,
+                    json!({"jsonrpc": "2.0", "id": id, "method": method}),
+                )
+                .await;
+            }
+            // The reply to ping 4 shows that this connection already forwarded calls 2 and 3.
+            assert_eq!(next_output(&mut waiting_output).await["id"], 4);
+            send(
+                &failing,
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+            )
+            .await;
+
+            let (result, frames) = ended(&mut waiting, &mut waiting_output).await;
+            let error = result.expect_err("the other connection's failed list ends this one");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            assert_eq!(frames.len(), 2, "{frames:?}");
+            for (id, code) in [(2, SERVER_STOPPED_CODE), (3, -32002)] {
+                let answers = answers_to(&frames, id);
+                assert_eq!(answers.len(), 1, "{frames:?}");
+                assert_eq!(answers[0]["error"]["code"], code, "{frames:?}");
+            }
+            let (_, frames) = ended(&mut failing, &mut failing_output).await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(frames[0]["id"], 7, "{frames:?}");
+        }));
+    }
+
+    /// **A tool list the server never answers closes the connection.** The list gets the discovery
+    /// failure, and the other waiting call gets one error.
+    #[test]
+    fn a_tool_list_past_its_deadline_answers_the_other_waiting_call_once() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let (mut program, mut output) = exchange(scripted_server("", ""), &fixture).await;
+            initialize(&program, &mut output).await;
+            for (id, method) in [(2, "ping"), (7, "tools/list")] {
+                send(
+                    &program,
+                    json!({"jsonrpc": "2.0", "id": id, "method": method}),
+                )
+                .await;
+            }
+            let (result, frames) = ended(&mut program, &mut output).await;
+            let error = result.expect_err("the missed deadline fails the exchange");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+            assert_eq!(frames.len(), 2, "{frames:?}");
+            for (id, code) in [(2, SERVER_STOPPED_CODE), (7, -32002)] {
+                let answers = answers_to(&frames, id);
+                assert_eq!(answers.len(), 1, "{frames:?}");
+                assert_eq!(answers[0]["error"]["code"], code, "{frames:?}");
+            }
+        }));
+    }
+
+    /// After the client closes its input, a refused server message still answers the waiting call,
+    /// and a server that only ends its output leaves the call unanswered.
+    #[test]
+    fn after_client_input_ends_only_a_refused_server_message_answers_the_waiting_call() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            for (after, answered) in [("printf '%s\\n' '{not-json'; sleep 30", true), ("", false)] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let (mut program, mut output) =
+                    exchange(scripted_server("", after), &fixture).await;
+                initialize(&program, &mut output).await;
+                send(
+                    &program,
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+                )
+                .await;
+                program.eof().await.expect("close the client's input");
+                let (result, frames) = ended(&mut program, &mut output).await;
+                result.expect_err("the exchange fails");
+                let codes: Vec<_> = frames.iter().map(|frame| &frame["error"]["code"]).collect();
+                if answered {
+                    assert_eq!(codes, [SERVER_STOPPED_CODE], "{frames:?}");
+                } else {
+                    assert!(codes.is_empty(), "{frames:?}");
+                }
+            }
         }));
     }
 
