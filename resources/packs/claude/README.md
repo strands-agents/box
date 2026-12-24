@@ -141,8 +141,11 @@ The policy applies whole, so a value your organization sets in its `env`, keys i
 the agent in the box, and its hooks run in the box.
 
 A policy that your organization sets only for your user account on a Mac, rather than for the whole
-device, doesn't reach the box. Neither do server-managed settings, which Claude Code fetches from
-Anthropic, or a file in `managed-settings.d` that is a link to somewhere outside the folder.
+device, doesn't reach the box. Neither does a file in `managed-settings.d` that is a link to
+somewhere outside the folder, or the copy of server-managed settings that Claude Code saved on
+your machine after it fetched them from Anthropic. Whether Claude Code fetches server-managed
+settings in a box and applies them to that run hasn't been tested; it
+[can't save them there](#what-claude-code-doesnt-keep-in-a-box).
 
 ## Your MCP servers
 
