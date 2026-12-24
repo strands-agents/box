@@ -267,7 +267,7 @@ impl CredentialCapability {
         self.store.scans_host(&target.host, target.port)
     }
 
-    /// One scrubber per fixed secret this credential's vault scans a response from `target`'s host
+    /// One scrubber per fixed secret or token route this credential's vault scans a response from `target`'s host
     /// and port for, on any path. The vault's own routes decide which hosts and ports those are. With `attached`, the
     /// request's own attachment already scans for the secret bound to `target`, so it is left out
     /// and the stream holds no second tail for it.
@@ -284,7 +284,7 @@ impl CredentialCapability {
     /// The body scrub of `res`, the response from `target`'s host and port, rewritten in place, or
     /// why it must not reach the workload. The set masks headers across all its credentials at
     /// once, and calls this only for a credential whose route matched the request or whose vault
-    /// holds a fixed secret for the host and port: a server can echo on one path a secret it got
+    /// holds a fixed secret or a token route for the host and port: a server can echo on one path a secret it got
     /// on another.
     pub(super) fn on_response(
         &self,
@@ -310,7 +310,7 @@ impl CredentialCapability {
         {
             return Err(partial_response_refusal(what));
         }
-        // The vault scans for every fixed secret it can send to this host and port. Headers are the set's to
+        // The vault scans for every fixed secret and kept token it can send to this host and port. Headers are the set's to
         // mask, so none are copied here.
         let inbound = Inbound {
             destination: compared.as_destination(),

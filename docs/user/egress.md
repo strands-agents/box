@@ -188,8 +188,8 @@ writes a range of a blob with `x-ms-range`, keeps all four headers.
 | Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
 | An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
 | A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
-| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. When another route with an `env://` or declared-scheme credential names the same host and port, the gateway instead removes the four headers from a `GET` or `HEAD` before it signs for the backend, and refuses a partial response. |
-| No route matches it, and it goes to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host) | Removes the four headers from a `GET` or `HEAD` and refuses a partial response, as for a request that a route matches. |
+| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. When another route with an `env://` or declared-scheme credential, or a credsd token, names the same host and port, the gateway instead removes the four headers from a `GET` or `HEAD` before it signs for the backend, and refuses a partial response. |
+| No route matches it, and it goes to [a host and port that a route with an `env://` or declared-scheme credential, or a credsd token, names](#responses-from-a-routes-host) | Removes the four headers from a `GET` or `HEAD` and refuses a partial response, as for a request that a route matches. |
 | No route matches it, and no such route names its host and port | Changes nothing. |
 
 The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the
@@ -535,7 +535,7 @@ of each of them, less one byte, for every token. A long event stream is delayed 
 Box keeps every earlier token for its 30 seconds, with no upper limit on their number, and warns
 once with `B0602` when it keeps more than four for one credential. That happens when the daemon
 gives tokens that live under about 10 seconds, so have it give tokens that live longer. Each kept
-token adds one search to every response of the route. If the daemon gives again a token that Box
+token adds one search to every response from the route's host and port. If the daemon gives again a token that Box
 replaced and still keeps, that token is replaced until 30 seconds past the later of its two
 expiries. Box keeps earlier tokens in memory only: a new `box run` looks for the token it reads at
 startup and the ones it reads after that, and not for a token an earlier run held.
@@ -875,7 +875,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route, or to such a host and port, that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential, or a credsd token, names](#responses-from-a-routes-host), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route, or to such a host and port, that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 | `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The

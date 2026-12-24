@@ -310,7 +310,7 @@ impl CapabilitySet {
     }
 
     /// Apply the request edits and retain the response checks from the matched capabilities, plus
-    /// a scrubber for every fixed secret the response's host and port are scanned for.
+    /// a scrubber for every fixed secret and kept token the response's host and port are scanned for.
     #[cfg(feature = "tls-intercept")]
     pub(crate) fn apply_exchange_request(
         &self,
@@ -322,7 +322,7 @@ impl CapabilitySet {
         if self.prepare_scanned_request(&target, req) {
             response.expect_whole();
         }
-        // A paired attachment comes with the scrubber for its route's own fixed secret. Under
+        // A paired attachment comes with the scrubber for its route's own secret. Under
         // another spelling of the host it may have matched another route, so the host's list
         // then leaves nothing out.
         let scanned = if normalize_host(&target.host) == target.host {
@@ -334,7 +334,7 @@ impl CapabilitySet {
         Ok(response)
     }
 
-    /// Whether a response from `target`'s host and port is scanned for a fixed secret, on any path
+    /// Whether a response from `target`'s host and port is scanned for a fixed secret or a kept token, on any path
     /// and whether or not a route matches `target`; it builds no scrubber.
     fn scans_host(&self, target: &Target) -> bool {
         let host = named_host(target);
@@ -592,7 +592,7 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        // Every path of the host and port is scanned for every fixed secret the set can send there, and
+        // Every path of the host and port is scanned for every fixed secret and kept token the set can send there, and
         // the credentials of the matched route still refuse an encoded response.
         let host = named_host(target);
         let mut scanning: Vec<&CredentialCapability> =

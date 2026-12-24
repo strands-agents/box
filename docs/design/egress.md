@@ -403,7 +403,7 @@ flowchart LR
    the process sent it, and the request goes out only if `http:request` permits it.
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, and on any request to a host and port whose responses are
-   scanned for an `env://` secret, it asks the server for an uncompressed response and refuses a
+   scanned for an `env://` secret or a credsd token, it asks the server for an uncompressed response and refuses a
    compressed one, so that every copy of the secret can be found. For the same reason it
    [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
    except on a request that only a signer edits.

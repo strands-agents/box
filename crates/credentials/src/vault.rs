@@ -2332,6 +2332,168 @@ mod tests {
         );
     }
 
+    /// A token route on `pattern` that reads the credsd credential `name`.
+    fn credsd_route_on(pattern: &str, name: &str) -> RouteSpec {
+        RouteSpec::opaque(
+            DestinationPattern::parse(pattern).unwrap(),
+            Locator::parse_uri(&format!("credsd://{name}")).unwrap(),
+            header_mode(),
+        )
+    }
+
+    /// Pass `body` through each of `redactors` in turn, as a streamed response is.
+    fn scrubbed_by(redactors: Vec<ResponseRedactor>, body: &str) -> String {
+        let mut body = body.as_bytes().to_vec();
+        for redactor in redactors {
+            body = scrubbed(redactor, &body);
+        }
+        String::from_utf8(body).unwrap()
+    }
+
+    /// The body of `text` after the whole-response scan for a response from `destination`.
+    fn leaks_redacted(vault: &Vault, destination: Destination<'_>, text: &str) -> String {
+        vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &[],
+                body: text.as_bytes(),
+            })
+            .and_then(|found| found.body().map(<[u8]>::to_vec))
+            .map_or_else(|| text.to_owned(), |body| String::from_utf8(body).unwrap())
+    }
+
+    /// A fixed secret and a token route of one host are both scanned for on every path of the
+    /// host and port, each route leaves out only its own, and a scrubber built for another path
+    /// follows a token read later and keeps the one it replaced.
+    #[test]
+    fn a_fixed_secret_and_a_kept_token_of_one_host_are_scanned_on_every_path() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let host = "first.example.com";
+        let second = token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token");
+        let first = token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token");
+        let vault = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource("fixed-token"))), "t")
+                .credsd_socket(credsd_answering("host-mixed", [first, second]))
+                .route(opaque_route("first.example.com/a/"))
+                .route(credsd_route_on("first.example.com/b/", "github")),
+        )
+        .unwrap()
+        .into_vault();
+        let text = "fixed-token first-token second-token";
+
+        for port in [443, 80] {
+            assert!(vault.scans_host(host, port), "{port}");
+            assert_eq!(
+                leaks_redacted(&vault, dest(host, port, "/other"), text),
+                "[REDACTED] [REDACTED] second-token",
+                "{port}"
+            );
+        }
+        assert!(!vault.scans_host(host, 8443));
+        assert_eq!(
+            leaks_redacted(&vault, dest(host, 8443, "/other"), text),
+            text
+        );
+
+        // Each route's own secret is left to its own scrubber.
+        let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
+        assert_eq!(others("/other").len(), 2);
+        assert_eq!(others("/a/x").len(), 1);
+        assert_eq!(others("/b/x").len(), 1);
+        assert_eq!(
+            scrubbed_by(others("/a/x"), text),
+            "fixed-token [REDACTED] second-token"
+        );
+        assert_eq!(
+            scrubbed_by(others("/b/x"), text),
+            "[REDACTED] first-token second-token"
+        );
+        assert!(
+            vault
+                .other_route_redactors(dest(host, 8443, "/other"))
+                .is_empty()
+        );
+
+        // Built before the read, used after it.
+        let before = others("/other");
+        let token = match &vault
+            .resolve_opaque(&dest(host, 443, "/b/x"))
+            .unwrap()
+            .unwrap()
+            .secret
+        {
+            BoundSecret::Rotating(token) => Arc::clone(token),
+            BoundSecret::Fixed(_) => panic!("an expiring token rotates"),
+        };
+        read_next(&token, &clock, 85, "first-token", "second-token");
+        let all = "[REDACTED] [REDACTED] [REDACTED]";
+        assert_eq!(scrubbed_by(before, text), all);
+        assert_eq!(scrubbed_by(others("/other"), text), all);
+        assert_eq!(leaks_redacted(&vault, dest(host, 443, "/other"), text), all);
+    }
+
+    /// Two token routes of one host that read different credentials are both scanned for on
+    /// every path, and each route leaves out only its own token.
+    #[test]
+    fn two_token_routes_of_one_host_are_both_scanned_on_every_path() {
+        let _clock = crate::rotating::tests::ManualClock::install();
+        let host = "first.example.com";
+        let expiry = r#""2099-01-01T00:00:00Z""#;
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(credsd_answering(
+                    "host-two-tokens",
+                    [
+                        token_reply_of(expiry, "token-one"),
+                        token_reply_of(expiry, "token-two"),
+                    ],
+                ))
+                .route(credsd_route_on("first.example.com/a/", "one"))
+                .route(credsd_route_on("first.example.com/b/", "two")),
+        )
+        .unwrap()
+        .into_vault();
+        let text = "token-one token-two";
+        let all = "[REDACTED] [REDACTED]";
+
+        assert_eq!(leaks_redacted(&vault, dest(host, 443, "/other"), text), all);
+        let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
+        assert_eq!(others("/other").len(), 2);
+        assert_eq!(scrubbed_by(others("/other"), text), all);
+        assert_eq!(others("/a/x").len(), 1);
+        assert_eq!(scrubbed_by(others("/a/x"), text), "token-one [REDACTED]");
+        assert_eq!(others("/b/x").len(), 1);
+        assert_eq!(scrubbed_by(others("/b/x"), text), "[REDACTED] token-two");
+    }
+
+    /// One credsd credential on two routes of one host is scanned for once on another path, and
+    /// not again on either route.
+    #[test]
+    fn a_token_two_routes_of_one_host_share_is_scanned_for_once() {
+        let _clock = crate::rotating::tests::ManualClock::install();
+        let host = "first.example.com";
+        let expiry = r#""2099-01-01T00:00:00Z""#;
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(credsd_answering(
+                    "host-shared-token",
+                    [
+                        token_reply_of(expiry, "token-one"),
+                        token_reply_of(expiry, "token-one"),
+                    ],
+                ))
+                .route(credsd_route_on("first.example.com/a/", "github"))
+                .route(credsd_route_on("first.example.com/b/", "github")),
+        )
+        .unwrap()
+        .into_vault();
+        let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
+        assert_eq!(others("/other").len(), 1);
+        assert_eq!(scrubbed_by(others("/other"), "x token-one"), "x [REDACTED]");
+        assert!(others("/a/x").is_empty());
+        assert!(others("/b/x").is_empty());
+    }
+
     /// A bearer token route whose daemon answers each of `tokens` in turn, as `(expiry, token)`.
     fn bearer_rotating_vault<const N: usize>(name: &str, tokens: [(&str, &str); N]) -> Vault {
         rotating_vault_of(name, tokens, header_mode())
