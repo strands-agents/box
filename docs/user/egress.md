@@ -304,7 +304,8 @@ of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
 ## Responses from a route's host
 
 The gateway replaces each copy of a credential that Box reads once when it starts, from `env://` or
-a declared scheme, with `[REDACTED]` in the headers and the body of a response. It does this for
+a declared scheme, and of each token it keeps for a [credsd token route](#credential-sources),
+with `[REDACTED]` in the headers and the body of a response. It does this for
 every response from a host and port that a route's `destinations` name, on any path, and not
 only for the response to a request that carried the credential. An entry with no port names ports
 443 and 80, as it does for a request. Under a wildcard entry such as `*.example.com`, that is
@@ -343,8 +344,8 @@ The gateway does not scan for:
 - A copy in a response from another port of the host.
 - The same server under another name or address, such as `127.0.0.1` for `host.box.internal`,
   another DNS name, an IP address, or a [backend](#backends) reached by its own name.
-- A credsd token, or the credentials of a signed request, in a response on another path of the
-  host. The gateway replaces each of these only in the response to the request that carried it.
+- The credentials of a signed request, in a response on another path of the host. The gateway
+  replaces these only in the response to the request that carried them.
 - A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms and the
   `query_param` spellings under [Placement](#placement).
 - A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
@@ -517,7 +518,8 @@ token is refused without asking the daemon. Box counts time on both the system c
 that a clock change can't move, and treats a token as expired when either clock says so. Once a
 route has an expiry, each replacement must include a valid future expiry.
 
-The gateway replaces the token with `[REDACTED]` in a response from the route's destinations. It
+The gateway replaces the token with `[REDACTED]` in a response from
+[the route's host and port, on any path](#responses-from-a-routes-host). It
 also replaces each earlier token of the route, until 30 seconds past the expiry the daemon gave for
 that token on both clocks. This includes a response to a request that carried no placeholder on a
 route with `secret.required = false`. It also includes a response that was still arriving when Box

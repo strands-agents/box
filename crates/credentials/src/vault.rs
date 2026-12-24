@@ -66,9 +66,21 @@ impl BoundSecret {
 }
 
 /// The secret a response to a destination is scanned for.
+#[derive(Clone, Copy)]
 enum Held<'a> {
     Fixed(&'a Secret),
     Rotating(&'a Arc<RotatingToken>),
+}
+
+impl Held<'_> {
+    /// Whether `other` is the same fixed secret, or the same rotating token route.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fixed(one), Self::Fixed(two)) => one.as_str() == two.as_str(),
+            (Self::Rotating(one), Self::Rotating(two)) => Arc::ptr_eq(one, two),
+            _ => false,
+        }
+    }
 }
 
 /// Attach `secret`, with a scrubber for it when the caller keeps one.
@@ -679,96 +691,98 @@ impl Vault {
         }
     }
 
-    /// Scan for every fixed secret this vault can send to the response's host and port, on any
-    /// path, and for every token the route of the response's own destination still redacts.
+    /// Scan for every secret this vault can send to the response's host and port, on any path:
+    /// each fixed secret, and every token a rotating route still redacts.
     ///
     /// The scan follows the host and port the response came from, not the binding of its own path.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
         let Destination { host, port, .. } = res.destination;
-        let mut groups: Vec<_> = self
+        let groups = self
             .host_secrets(host, port)
             .into_iter()
-            .map(|(secret, inject)| {
-                (
+            .map(|(held, inject)| match held {
+                Held::Fixed(secret) => (
                     crate::legs::spellings(inject, secret.as_str()),
                     crate::legs::scans_forms_together(inject),
-                )
-            })
-            .collect();
-        if let Some((Held::Rotating(token), inject)) = self.response_secret(&res.destination) {
-            let forms: Vec<_> = token
-                .redactable()
-                .iter()
-                .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
-                .collect();
-            // One pass, as a streamed body gets, so a token that starts with another is replaced
-            // whole in both.
-            groups.push((forms, crate::legs::scans_tokens_together(inject)));
-        }
+                ),
+                Held::Rotating(token) => {
+                    let forms: Vec<_> = token
+                        .redactable()
+                        .iter()
+                        .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+                        .collect();
+                    // One pass, as a streamed body gets, so a token that starts with another is
+                    // replaced whole in both.
+                    (forms, crate::legs::scans_tokens_together(inject))
+                }
+            });
         Redactions::scan_all(&res, groups)
     }
 
-    /// One scrubber per fixed secret [`Self::redact_leaks`] scans a response from `destination`'s
-    /// host and port for, except the one [`Self::response_redactor`] returns for `destination` itself, which the
-    /// request's own attachment already scans for. A rotating token is not included: only the
-    /// request that carried it knows its value ([`Self::attach_with_redactor`]).
+    /// One scrubber per secret [`Self::redact_leaks`] scans a response from `destination`'s host
+    /// and port for, except the one [`Self::response_redactor`] returns for `destination` itself,
+    /// which the request's own attachment already scans for. The scrubber for a rotating token
+    /// covers each token it still redacts and each one read later.
     pub fn other_route_redactors(&self, destination: Destination<'_>) -> Vec<ResponseRedactor> {
-        let own = match self.response_secret(&destination) {
-            Some((Held::Fixed(secret), inject)) => Some((secret, inject)),
-            _ => None,
-        };
+        let own = self.response_secret(&destination);
         self.host_secrets(destination.host, destination.port)
             .into_iter()
-            .filter(|(secret, inject)| {
-                !own.is_some_and(|(own, placed)| {
-                    own.as_str() == secret.as_str() && placed == *inject
-                })
+            .filter(|(held, inject)| {
+                !own.as_ref()
+                    .is_some_and(|(own, placed)| own.same(held) && placed == inject)
             })
-            .map(|(secret, inject)| ResponseRedactor::new(secret, inject))
+            .map(|(held, inject)| match held {
+                Held::Fixed(secret) => ResponseRedactor::new(secret, inject),
+                Held::Rotating(token) => ResponseRedactor::rotating(token, inject, None),
+            })
             .collect()
     }
 
-    /// Whether [`Self::redact_leaks`] scans a response from `host` on `port` for any fixed secret,
-    /// without building a scrubber.
+    /// Whether [`Self::redact_leaks`] scans a response from `host` on `port` for any secret,
+    /// without building a scrubber or reading a token.
     pub fn scans_host(&self, host: &str, port: u16) -> bool {
-        self.fixed_host_secrets(host, port).next().is_some()
+        self.host_bindings(host, port).next().is_some()
     }
 
-    /// The fixed secret of each binding whose pattern matches `host` and `port`, whatever its
-    /// path. A pattern with no port matches ports 443 and 80, as it does for a request.
-    fn fixed_host_secrets<'a>(
+    /// The secret of each binding whose pattern matches `host` and `port`, whatever its path:
+    /// fixed or rotating. A pattern with no port matches ports 443 and 80, as it does for a
+    /// request.
+    fn host_bindings<'a>(
         &'a self,
         host: &'a str,
         port: u16,
-    ) -> impl Iterator<Item = (&'a Secret, &'a InjectMode)> {
+    ) -> impl Iterator<Item = (Held<'a>, &'a InjectMode)> {
         let box_owned = self
             .box_owned
             .iter()
             .filter(move |(pattern, _)| pattern.host_matches(host, port))
-            .map(|(_, owner)| (&owner.secret, &owner.inject));
+            .map(|(_, owner)| (Held::Fixed(&owner.secret), &owner.inject));
         let opaque = self
             .opaque
             .iter()
             .filter(move |(pattern, _)| pattern.host_matches(host, port))
-            .filter_map(|(_, binding)| match &binding.secret {
-                BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
-                BoundSecret::Rotating(_) => None,
+            .map(|(_, binding)| {
+                let held = match &binding.secret {
+                    BoundSecret::Fixed(secret) => Held::Fixed(secret),
+                    BoundSecret::Rotating(token) => Held::Rotating(token),
+                };
+                (held, &binding.inject)
             });
         box_owned.chain(opaque)
     }
 
-    /// The fixed secrets this vault scans a response from `host` on `port` for: those of every
-    /// binding whose pattern matches that host and port, whatever its path.
+    /// The secrets this vault scans a response from `host` on `port` for: those of every binding
+    /// whose pattern matches that host and port, whatever its path.
     ///
     /// A secret two routes share under one placement is listed once, so it is scanned for once.
-    fn host_secrets<'a>(&'a self, host: &'a str, port: u16) -> Vec<(&'a Secret, &'a InjectMode)> {
-        let mut secrets: Vec<(&Secret, &InjectMode)> = Vec::new();
-        for (secret, inject) in self.fixed_host_secrets(host, port) {
+    fn host_secrets<'a>(&'a self, host: &'a str, port: u16) -> Vec<(Held<'a>, &'a InjectMode)> {
+        let mut secrets: Vec<(Held<'a>, &InjectMode)> = Vec::new();
+        for (held, inject) in self.host_bindings(host, port) {
             if !secrets
                 .iter()
-                .any(|(seen, placed)| seen.as_str() == secret.as_str() && *placed == inject)
+                .any(|(seen, placed)| seen.same(&held) && *placed == inject)
             {
-                secrets.push((secret, inject));
+                secrets.push((held, inject));
             }
         }
         secrets
