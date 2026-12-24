@@ -458,9 +458,9 @@ in with the rest:
 A separate profile doesn't protect an AWS sign-in helper. A box with an `aws://work` route runs the
 `credential_process` program of your AWS profile `work`, such as `~/tools/aws-login`, outside the box.
 If another profile has `write = ["~/tools"]`, a box of that profile can change the program, and the next
-box with the route runs the changed one. Nothing checks for this: Box looks only at the folders on your
-`PATH`, and only at what the box that starts can write. Keep the helper outside every folder that any
-of your profiles can write.
+box with the route runs the changed one. Nothing checks for this across profiles: Box looks
+only at what the box that starts can write. Keep the helper outside every folder that any of your
+profiles can write.
 
 ## Hosts with your own certificate authority
 
