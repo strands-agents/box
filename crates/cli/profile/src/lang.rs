@@ -4774,6 +4774,17 @@ const FILESYSTEM_LISTS: &[&str] = &[
     "deny_write",
 ];
 
+/// The outermost folder below the home folder that holds a profile file outside the box home, whose
+/// files and links can have come with that file.
+pub fn cloned_folder(inputs: &Inputs<'_>) -> Option<PathBuf> {
+    let [home, box_home, profile] = [inputs.home, inputs.box_home, inputs.profile].map(resolved);
+    profile
+        .ancestors()
+        .take_while(|folder| !within(&home, folder) && !within(&profile, &box_home))
+        .last()
+        .map(Path::to_path_buf)
+}
+
 impl<S: Sources> Resolver<'_, S> {
     /// `table` with every placeholder filled in, then each program checked.
     fn fill(&mut self, table: toml::Table) -> Result<toml::Table, String> {
@@ -4866,18 +4877,6 @@ impl<S: Sources> Resolver<'_, S> {
             }
         }
         Ok(())
-    }
-
-    /// The outermost folder below the home folder that holds a profile file outside the box home, whose
-    /// links can have come with the file.
-    fn cloned(&self) -> Option<PathBuf> {
-        let [home, box_home, profile] =
-            [self.inputs.home, self.inputs.box_home, self.inputs.profile].map(resolved);
-        profile
-            .ancestors()
-            .take_while(|folder| !within(&home, folder) && !within(&profile, &box_home))
-            .last()
-            .map(Path::to_path_buf)
     }
 
     /// Refuse a `program` input at `[agent] command` element 0 that is a node script, because
@@ -4996,7 +4995,7 @@ impl<S: Sources> Resolver<'_, S> {
             roots,
             shipped,
             protected: self.credentials.protected(self.inputs.home),
-            cloned: self.cloned(),
+            cloned: cloned_folder(self.inputs),
         }
     }
 

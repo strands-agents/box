@@ -1678,8 +1678,10 @@ are left out, as in [the run's own check](decisions.md#a-detected-servers-argume
 An interpreter after an `env` line with a flag or an assignment, other than `env -S <program>`, is not
 followed. The interpreters before that line still count.
 
-A profile file that runs by its path and its policy files need an
-answer whoever wrote them (`Used::by_path`), and not only when an earlier box could write them.
+A profile file that runs by its path and its policy files need an answer whoever wrote them
+(`Used::by_path`), and not only when an earlier box could write them. So do a hooks file and an MCP
+settings file in the folder of `cloned_folder` (`Used::settings`), because each names scripts or
+programs that the run then allows, and the profile file shows only the name of the settings file.
 
 The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
 profile's box can write: the real path of each file, and the SHA-256 of its contents.
@@ -1717,7 +1719,7 @@ records nothing. A file that an earlier box could write still stops the run, wit
 | A source file changes after the check | A first copy takes a file only when the file it opens has the device, inode, size, and times it planned, and reaches storage only when every file still has them once the copy is made ([copies](#copies)). A `sync` update reads a file only when it has the device and inode it planned. |
 | The box rewrites what a later run trusts | The policy forbids writes, deletes, and moves in `~/.strands/box` except the run's own storage, and `box run` refuses a write grant there ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). |
 | A grant follows a link the box planted | A filesystem entry that resolves through a link stops the run when the link is inside a place a box can write: the workspace, the run's storage, `~/.strands/box`, or a write grant of the agent, a tool, or a stdio MCP server. `box` checks each entry after it fills in the profile, and it compares the real folder that holds the link. So a link above such a place is followed, such as `/tmp` on macOS or a home folder that is a link. |
-| A profile file hides a path behind a link that came with it | A filesystem entry or the `source` of a copy stops the run when it goes through a link that can have come with the file, and a copied folder leaves out such a link when it leads out of that folder (`Refusals::through_cloned_link`). A link can have come with the file when it is in the outermost folder below the home folder that holds the file (`Resolver::cloned`), because nothing on the disk says for sure where its project ends: an archive can bring its own `.git`. The question shows the name of the file, and its text does not show where a link leads. |
+| A profile file hides a path behind a link that came with it | A filesystem entry or the `source` of a copy stops the run when it goes through a link that can have come with the file, and a copied folder leaves out such a link when it leads out of that folder (`Refusals::through_cloned_link`). A link can have come with the file when it is in the outermost folder below the home folder that holds the file (`cloned_folder`), because nothing on the disk says for sure where its project ends: an archive can bring its own `.git`. The question shows the name of the file, and its text does not show where a link leads. |
 | A box plants an MCP configuration for a later run | A `[[mcp-servers]]` `file` that is, holds, or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, is not read ([decisions.md](decisions.md#no-file-a-box-can-write-is-an-input)). |
 | An earlier box of another profile or folder changed a file that this run uses | `box run` compares the file with the write grants in each run folder, and asks ([Files that an earlier box could write](#files-that-an-earlier-box-could-write)). |
 | A detected server runs what a box planted | A stdio server's program, its real file, its `#!` interpreter, and each full `PATH` directory must lie outside those places, or the server is skipped. A `[mcp.<name>]` table with no `type` counts as a write grant holder, so its `write` entries join the places checked. |

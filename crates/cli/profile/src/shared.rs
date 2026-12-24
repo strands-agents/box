@@ -54,8 +54,19 @@ pub struct Used<'t> {
     pub text: Option<&'t str>,
     /// Whether it is an argument that the run's own box can write, which its profile accepts.
     pub own: bool,
-    /// Whether it is the profile file, or a rule file of it, of a run by its path.
+    /// Whether it sets what the box can reach and came with a profile file that runs by its path.
     pub by_path: bool,
+}
+
+impl Used<'_> {
+    /// The settings `file`, which can have come with a profile file in the folder `cloned`.
+    pub fn settings(file: PathBuf, cloned: Option<&Path>) -> Self {
+        let by_path = cloned.is_some_and(|folder| within(&resolved(&file), folder));
+        Self {
+            by_path,
+            ..file.into()
+        }
+    }
 }
 
 impl From<PathBuf> for Used<'_> {

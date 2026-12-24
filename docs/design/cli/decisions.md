@@ -439,8 +439,8 @@ other write, and a project that holds a recorded profile file outside its own `.
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
 
-`box run` asks before it uses a profile file that it runs by its path, with its policy files, and
-asks again after a change. Such a file can come with a project, and it names host files, host variables, credentials, log
+`box run` asks before it uses a profile file that it runs by its path, with its policy files and each
+hooks file or MCP settings file that can have come with it, and asks again after a change. Such a file can come with a project, and it names host files, host variables, credentials, log
 destinations, and hosts. The answer is kept with [those about earlier
 boxes](#a-file-an-earlier-box-could-write-needs-a-yes). Without a terminal the run stops unless an
 earlier yes covers these contents, because no one can answer. A script or a CI job passes

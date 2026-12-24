@@ -268,7 +268,8 @@ Check each file first. Run `my-app` anyway?
 
 You ran a profile file by its path, such as one that came with a project you cloned. The file decides
 which of your files the box can read, which of your keys it can use, and which hosts it can reach. So
-`box` names the file and each of its `policies` files. Read them first, then pick **Run** or **Stop**.
+`box` names the file, each of its `policies` files, and each hooks file or MCP settings file that can have
+come with it. Read them first, then pick **Run** or **Stop**.
 
 `box` remembers what you said yes to, and asks again when a file changes, also when you changed it
 yourself.

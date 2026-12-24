@@ -145,7 +145,7 @@ link that can have come with its project, because its text doesn't show where th
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 
-`box` asks before it runs a profile file by its path, and asks again when the file or one of its `policies` files changes ([A profile file needs your yes](troubleshooting.md#a-profile-file-needs-your-yes)). Without a terminal, such as in CI, a run of a version that you haven't said yes to stops. If you trust the file, add `--no-ask`:
+`box` asks before it runs a profile file by its path, and asks again when the file, one of its `policies` files, or a hooks or MCP settings file that came with it changes ([A profile file needs your yes](troubleshooting.md#a-profile-file-needs-your-yes)). Without a terminal, such as in CI, a run of a version that you haven't said yes to stops. If you trust the file, add `--no-ask`:
 
 ```sh
 box run --no-ask ../box/profile.toml

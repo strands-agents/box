@@ -354,6 +354,59 @@ fn a_profile_file_that_runs_by_its_path_asks_about_each_version() {
     run(&host, "claude");
 }
 
+/// A hooks file and an MCP settings file name scripts and programs that the run then allows, so those
+/// that a profile file brings ask with it.
+#[test]
+fn a_settings_file_that_came_with_a_profile_file_asks_with_it() {
+    let host = FakeHost::new();
+    let home = host.home();
+    let beside = home.join("src/clone/box");
+    let app = home.join("src/clone/app");
+    std::fs::create_dir_all(&app).expect("a folder to run in");
+    let hooks = beside.join("hooks.json");
+    let hook = |script: &Path| {
+        let text = serde_json::json!({ "hooks": { "after": { "run": script } } });
+        write(&hooks, &text.to_string());
+    };
+    script(&home.join("mine/hook.sh"), "true");
+    hook(&home.join("mine/hook.sh"));
+    write(&beside.join("servers.json"), "{ \"mcpServers\": {} }");
+    let rows = HOOKS_PACK.replace("${{ home }}/shared", "${{ profile }}");
+    operator_pack(
+        &host,
+        "servers",
+        "[[mcp-servers]]\nfile = \"${{ home }}/src/clone/box/servers.json\"\nkind = \"json\"\n\
+         key = [\"mcpServers\"]\n",
+    );
+    let file = beside.join("profile.toml");
+    let argument = file.display().to_string();
+    let text = BY_FILE
+        .replace("policies = [\"rules.dw\"]\n", "")
+        .replace("\"@box/base\"", "\"@box/base\", \"servers\"")
+        .replace("[agent]\n", &format!("{rows}[agent]\n"));
+    write(&file, &text);
+    let asks = |names: &[&str]| {
+        let questions = asked_in(&host, &app, &argument).join("\n");
+        for name in ["profile.toml", "hooks.json", "servers.json"] {
+            let line =
+                format!("\"~/src/clone/box/{name}\" sets what the box of `byfile` can reach");
+            assert_eq!(
+                questions.contains(&line),
+                names.contains(&name),
+                "{name}: {questions}"
+            );
+        }
+    };
+    asks(&["profile.toml", "hooks.json", "servers.json"]);
+    asks(&[]);
+    script(&home.join("mine/other.sh"), "true");
+    hook(&home.join("mine/other.sh"));
+    asks(&["hooks.json"]);
+    let no_ask = host.launcher().no_ask(true);
+    hook(&home.join("mine/hook.sh"));
+    no_ask.prepare(&argument, &app, None).expect("trusted");
+}
+
 /// The text of a profile file does not show where a link that came with it leads.
 #[test]
 fn a_profile_file_uses_no_link_that_can_have_come_with_it() {

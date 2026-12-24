@@ -388,6 +388,7 @@ pub(crate) fn compile_run(
         arch: host.arch,
         packs: packs_at.vendored.as_deref(),
     };
+    sources.cloned = lang::cloned_folder(&inputs);
     let layers = source.profile.layers(source.policy, &packs_at)?;
     if source.by_path {
         strands_box_cli_profile::plugin::refuse_path_profile_programs(
@@ -465,16 +466,18 @@ pub(crate) fn compile_run(
                 ..file.into()
             });
         let imported = resolved.storage.hooks.iter().zip(&hooks);
+        let cloned = sources.cloned.as_deref();
         let imported = imported.filter_map(|(row, imported)| {
             Some(Used {
                 text: Some(imported.text.as_deref()?),
-                ..row.source.clone().into()
+                ..Used::settings(row.source.clone(), cloned)
             })
         });
+        let unread = sources.unread.into_iter();
         shared.check(
             read.chain(imported)
                 .chain(used)
-                .chain(sources.unread.into_iter().map(Used::from)),
+                .chain(unread.map(|file| Used::settings(file, cloned))),
         )?;
     }
     Ok(CompiledRun {

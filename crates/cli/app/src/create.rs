@@ -9,6 +9,7 @@ use crate::lang::{self, Lookup};
 use crate::policy_starter::{self, PolicyMenu, PolicyStarter};
 use crate::profile::{PROFILE_FILE, Profile, Profiles, validate_name};
 use crate::reference::Sources;
+use crate::shared::Used;
 use crate::starter;
 use crate::tool::{Found, Tools};
 
@@ -145,6 +146,8 @@ pub(crate) struct HostSources<'a> {
     pub(crate) discovery: Discovery,
     /// What earlier boxes could write, when the run asks about it.
     pub(crate) shared: Option<&'a crate::run::Shared>,
+    /// The folder whose files can have come with the profile file.
+    pub(crate) cloned: Option<PathBuf>,
     /// Each MCP settings file that waits for an answer.
     pub(crate) unread: Vec<PathBuf>,
 }
@@ -163,6 +166,7 @@ impl<'a> HostSources<'a> {
             developer_dir: None,
             discovery: Discovery::default(),
             shared: None,
+            cloned: None,
             unread: Vec::new(),
         }
     }
@@ -225,10 +229,8 @@ impl Sources for HostSources<'_> {
 
     fn check_settings(&mut self, file: &Path) -> Result<(), String> {
         let file = file.to_path_buf();
-        let Some(Err(error)) = self
-            .shared
-            .map(|shared| shared.check([file.clone().into()]))
-        else {
+        let used = Used::settings(file.clone(), self.cloned.as_deref());
+        let Some(Err(error)) = self.shared.map(|shared| shared.check([used])) else {
             return Ok(());
         };
         self.unread.push(file);
