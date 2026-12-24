@@ -210,13 +210,20 @@ fn a_projects_name_above_the_project_is_absent_and_every_other_is_refused() {
         .suffix("rc")
         .tempfile_in(home)
         .expect("a settings file in the home");
-    std::fs::create_dir_all(root.join(".git/deeper")).expect("a repository above the grant");
-    std::fs::write(root.join("package.json"), "{}").expect("a file above the grant");
+    // Each sign that a pattern reads, so the profile loads and matches for any folder's name.
+    let signs = root.join("a.b*c+d?e|f(g)h[i]j{k}l^m$n\\o \"p\"~q@r's&t,u#v%w=x!y;z:<é>`-_");
+    let project = signs.join("project");
+    std::fs::create_dir_all(&project).expect("a project below the folder");
+    for directory in [&root, &signs] {
+        std::fs::create_dir_all(directory.join(".git/deeper"))
+            .expect("a repository above the grant");
+        std::fs::write(directory.join("package.json"), "{}").expect("a file above the grant");
+    }
     let mut probes = vec![format!(
         "expect-deny:exists-stat:{}",
         settings.path().display()
     )];
-    for directory in [home, &root] {
+    for directory in [home, &root, &signs] {
         for name in [
             ".git",
             ".hg",
@@ -252,7 +259,7 @@ fn a_projects_name_above_the_project_is_absent_and_every_other_is_refused() {
             ));
         }
     }
-    let output = probed(&root, &probes);
+    let output = probed_granting(&root, &[(project, Operation::Read, Scope::Root)], &probes);
     assert_eq!(
         output.status.code(),
         Some(0),
