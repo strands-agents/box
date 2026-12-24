@@ -2688,6 +2688,7 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
     let host = FakeHost::new();
     let file = profile_file(&host, "repo/box", Some("weather"));
     host.launcher()
+        .no_ask(true)
         .prepare(&argument(&file), &host.project(), None)
         .expect("a run of the profile file");
     let record = host
@@ -2732,6 +2733,7 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
 
     let boxed = profile_file(&host, "other/.box", Some("other"));
     host.launcher()
+        .no_ask(true)
         .prepare(&argument(&boxed), &host.home().join("other"), None)
         .expect("a profile in the workspace's .box runs");
     host.launcher()
@@ -2925,6 +2927,7 @@ fn a_name_a_profile_file_owns_is_refused_to_a_named_and_a_new_profile() {
     let host = FakeHost::new();
     let file = profile_file(&host, "repo/box", Some("weather"));
     host.launcher()
+        .no_ask(true)
         .prepare(&argument(&file), &host.project(), None)
         .expect("a run of the profile file records its owner");
 
@@ -2962,6 +2965,7 @@ fn a_name_whose_owner_file_is_gone_points_at_its_record() {
     let host = FakeHost::new();
     let first = profile_file(&host, "repo/box", Some("weather"));
     host.launcher()
+        .no_ask(true)
         .prepare(&argument(&first), &host.project(), None)
         .expect("a run of the profile file records its owner");
     std::fs::remove_dir_all(host.home().join("repo")).expect("the repository moves");
@@ -3001,10 +3005,12 @@ fn a_renamed_profile_files_old_name_points_at_its_record() {
     let host = FakeHost::new();
     let file = profile_file(&host, "repo/box", Some("weather"));
     host.launcher()
+        .no_ask(true)
         .prepare(&argument(&file), &host.project(), None)
         .expect("a run of the profile file records its owner");
     profile_file(&host, "repo/box", Some("forecast"));
     host.launcher()
+        .no_ask(true)
         .prepare(&argument(&file), &host.project(), None)
         .expect("the renamed file runs under its new name");
     let record = host

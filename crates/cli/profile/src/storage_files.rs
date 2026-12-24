@@ -15,6 +15,7 @@ use crate::files::{
     remove_if_present, rename_at, unlink_at,
 };
 use crate::host::{canonical, resolved, tilde, within};
+use crate::lang::links;
 use crate::storage_edit::{Edit, Failure, Kept, shown};
 use crate::storage_sync::{Entry, entry};
 
@@ -47,6 +48,8 @@ pub struct Refusals {
     pub shipped: Option<PathBuf>,
     /// Each path that a secret source protects, which no copy or link reads.
     pub protected: Vec<Protected>,
+    /// The real folder whose links can have come with a profile file outside the box home.
+    pub cloned: Option<PathBuf>,
 }
 
 /// A path that a secret source lists in `reads` or `deny`, which Box Core keeps from every
@@ -129,7 +132,21 @@ impl Refusals {
         }
     }
 
-    /// How `path` is, holds, or lies in a refused root, as written or real, if it does.
+    /// Why `path` goes through a link in [`Self::cloned`], if it does.
+    pub(crate) fn through_cloned_link(&self, path: &Path) -> Option<String> {
+        let cloned = self.cloned.as_ref()?;
+        let came = |(link, _): &(PathBuf, PathBuf)| within(link, cloned);
+        links(path).iter().any(came).then(|| {
+            format!(
+                "{} goes through a link that can have come with the profile file, whose text does not \
+                 show where the link leads",
+                self.shown(path)
+            )
+        })
+    }
+
+    /// How `path` is, holds, or lies in a refused root, as written or real, or goes through
+    /// a link as [`Self::through_cloned_link`] says, if it does.
     pub fn reach(&self, path: &Path) -> Option<String> {
         self.refusal(path, true)
     }
@@ -155,7 +172,7 @@ impl Refusals {
             };
             return Some(reason);
         }
-        None
+        self.through_cloned_link(path)
     }
 }
 
@@ -623,7 +640,8 @@ fn add(
             add(&target, child, root, stack, walk, plan);
             continue;
         }
-        if let Err(reason) = refusals.check(&target) {
+        let left = refusals.through_cloned_link(&path);
+        if let Some(reason) = left.or_else(|| refusals.check(&target).err()) {
             plan.skipped.push((child, reason));
             continue;
         }
@@ -1047,6 +1065,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
+                cloned: None,
             }
         }
 

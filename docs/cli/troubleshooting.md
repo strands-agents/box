@@ -274,6 +274,94 @@ has one. Then the message names the setting and ends `box runs no program from t
 stops before it runs the program at all. Set it to a program outside your project and outside every
 `write` folder.
 
+### A profile file needs your yes
+
+```text
+box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, and what it loads: a yes covers only the files above. Run `my-app` anyway?
+```
+
+You ran a profile file by its path, such as one that came with a project you cloned. The file decides
+which of your files the box can read, which of your keys it can use, and which hosts it can reach. So
+`box` names the file, each of its `policies` files, and each hooks file or MCP settings file that can have
+come with it. Read them first, then pick **Run** or **Stop**.
+
+`box` remembers each version that you said yes to, so a switch back to an earlier branch asks nothing.
+It asks again when a file has contents that you haven't said yes to, also when you changed it yourself.
+
+[`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
+cover other files that the profile names, such as a script beside it.
+
+`box` doesn't ask about a profile in `~/.strands/box/profiles/`.
+
+When its input or its error output isn't a terminal, such as in CI, `box` can't ask. It runs a version
+that you already said yes to, and stops for any other:
+
+```text
+box: error: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
+```
+
+In CI, add `--no-ask` when you trust the file: `box run --no-ask .box/profile.toml`. The run still
+stops for [a file that an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses). A pull
+request can change the file, so don't use the flag in a job that has your keys and runs for pull requests from
+people you don't trust.
+
+### An earlier box could write a file this run uses
+
+```text
+box: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, and what it loads: a yes covers only the files above. Run `release` anyway?
+```
+
+Without a terminal, such as in CI, `box` can't ask, so the run stops:
+
+```text
+box: error: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, then run this once at a terminal without `--no-ask`, where box asks and keeps the answer until the file changes
+```
+
+Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
+agent in that box could have changed what `release` is about to run with its own keys. Read the file
+first, such as with `git diff`, then run the command at a terminal without `--no-ask` and pick **Run**.
+For this profile, `box` remembers each version of the file that you said yes to, and asks again when
+the file has other contents, whoever changed it. It doesn't read a file over 256 MiB, so it asks about
+such a file at each run.
+
+If that `claude` box is still running, the question also names it, because its agent can change the
+file again after you read it:
+
+```text
+Still running: b-5b8e3d70c92f14ab. A running box can change a file after you check it, so stop it first.
+```
+
+The question covers the programs that the run starts, the files that their arguments and variables
+name, also after `--`, the files it copies into storage, the hooks files it reads with their scripts,
+the MCP settings files it reads, and the profile file with its rule files. `box` can't tell a script from
+data, so it asks about both. The profile of the earlier
+box can be gone: `box` reads what each earlier box could write from its folder in
+`~/.strands/box/r/`. If that folder doesn't say whose box it was, the question says only `a box`.
+
+A file that an argument or a variable names doesn't ask when only boxes of the same profile could write
+it and the new box can too.
+Your profile already lets its own box change that file.
+
+If the file changes often, such as a database, is over 256 MiB, or each run gets a new one, keep it in a
+folder of its own and close that folder to the other profile:
+
+```toml
+[filesystem]
+deny_write = ["~/src/my-app/scripts"]
+```
+
+That goes in the `profile.toml` of `claude`. Name the folder by its full path, because with
+`${{ workspace }}/scripts` the profile doesn't start in a project that has no such folder. The boxes you
+ran before still count, so read the files one last time, then remove those boxes with
+`box profile clean claude`.
+
+[Limitations](limitations.md#box-run-asks-only-about-the-files-it-can-name) lists the files `box`
+doesn't ask about.
+
 ## A profile has a mistake
 
 When `box` can't use a profile, the message names the file and the line, then what's wrong:

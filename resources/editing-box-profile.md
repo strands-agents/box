@@ -700,7 +700,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
-can change it; name the real path. A missing required path can resolve but
+can change it; name the real path. For a profile file that runs by its path, a path through a link that can
+have come with its project fails too. A missing required path can resolve but
 Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
 with its text. Use an entry table for a path that is optional or
 conditional:
@@ -877,6 +878,14 @@ without `shell_commands` the shell runs no command. Box generates no cloud metad
 metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
+
+When an earlier box could write a program, a file in a command, an MCP settings file, or the profile
+file that a run uses, `box run` asks the operator, and stops without a terminal. Do not answer for the
+operator. To avoid the question in later runs, keep such files outside the writable locations of every
+profile. `box run <path>` also asks about each new version of that profile file, its rule files, and the hooks and MCP
+settings files that can have come with it,
+and stops without a terminal. That answer is the operator's too, so do not add `--no-ask`, which skips
+this question, unless the operator tells you to.
 
 When investigating a runtime denial, use the action and resource in the run's `records.jsonl`:
 `fs:*` may need the relevant filesystem grant and shell rule, network calls need a route, and

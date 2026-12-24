@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -257,30 +257,31 @@ pub fn check_box_home() -> Result<(), Error> {
     box_home(std::env::var_os(BOX_HOME_VARIABLE), Path::new("")).map(|_| ())
 }
 
+/// [`canonicalize`] for a caller that needs no reason for a failure.
 pub fn canonical(path: &Path) -> Option<PathBuf> {
     canonicalize(path).ok()
 }
 
-/// The real path of `path`, in its short form when macOS gives a file of its data volume two real
-/// paths, so a comparison of real paths compares files.
+/// The real path of `path`, without the folders below which macOS names most files again.
 pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
-    let real = std::fs::canonicalize(path)?;
-    let Ok(rest) = real.strip_prefix("/System/Volumes/Data") else {
-        return Ok(real);
-    };
-    let short = Path::new("/").join(rest);
     let file = |path: &Path| {
         let metadata = std::fs::symlink_metadata(path).ok()?;
         Some((metadata.dev(), metadata.ino()))
     };
-    // a link in `/`, such as `/home`, leads back to the long form
-    let is_real = std::fs::canonicalize(&short).is_ok_and(|path| path == short);
-    Ok(if is_real && file(&short) == file(&real) {
-        short
-    } else {
-        real
-    })
+    let mut real = std::fs::canonicalize(path)?;
+    for alias in ["/.nofollow", "/System/Volumes/Data"] {
+        let Ok(rest) = real.strip_prefix(alias) else {
+            continue;
+        };
+        // a link in `/`, such as `/home`, leads back to the long form
+        let Ok(short) = std::fs::canonicalize(Path::new("/").join(rest)) else {
+            continue;
+        };
+        if file(&short) == file(&real) {
+            real = short;
+        }
+    }
+    Ok(real)
 }
 
 /// `path` with each link in its deepest existing ancestor followed, and the absent rest kept.

@@ -578,7 +578,8 @@ done"#,
     assert!(!text.contains("planted"), "{text}");
 }
 
-fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
+fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File) {
+    use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
 
     let size = nix::pty::Winsize {
@@ -603,7 +604,9 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
             Ok(())
         });
     }
-    (command.spawn().unwrap(), std::fs::File::from(pair.master))
+    let mut master = std::fs::File::from(pair.master);
+    master.write_all(typed.as_bytes()).unwrap();
+    (command.spawn().unwrap(), master)
 }
 
 /// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
@@ -614,7 +617,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     use std::sync::mpsc;
 
     let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
-    let (child, mut input) = spawn_at_terminal(command);
+    let (child, mut input) = spawn_at_terminal(command, "");
     let mut output = input.try_clone().unwrap();
     let (send, received) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1267,6 +1270,106 @@ fn a_run_without_a_profile_asks_the_starter_and_without_a_terminal_creates_nothi
     assert!(stderr.contains("--with bedrock"), "{stderr}");
     assert!(!scene.home().join(".strands/box/profiles/claude").exists());
     assert!(scene.runs().is_empty());
+}
+
+/// The run stopped with no terminal to ask on, before it started a box or a program.
+fn stopped_to_ask(output: &Output, question: &str) {
+    let text = stderr(output);
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let message = format!("{question} Check each file first, then run this once at a terminal");
+    assert!(words.contains(&message), "{text}");
+    assert_eq!(stdout(output), "");
+}
+
+/// How a question at a terminal ends.
+const ONLY_THESE: &str = "\n  Check each file first, and what it loads: a yes covers only the files above. \
+                          Run `release` anyway?";
+
+/// A `profile.toml` whose agent prints `ran`.
+const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
+                      [project]\naccess = \"read\"\n";
+
+/// The screen of `command`, whose question about a run of `profile` gets the answer `keys` and which
+/// exits with `code`.
+fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
+    use std::io::{Read as _, Write as _};
+
+    // `box` drops a yes that is typed before its question
+    let (child, mut terminal) = spawn_at_terminal(command, "2\r");
+    let mut screen = Vec::new();
+    let mut bytes = [0; 4096];
+    while !String::from_utf8_lossy(&screen).contains(&format!("Run `{profile}` anyway?")) {
+        let count = terminal.read(&mut bytes).expect("the question");
+        assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
+        screen.extend_from_slice(&bytes[..count]);
+    }
+    terminal.write_all(keys.as_bytes()).expect("an answer");
+    // A closed terminal can end with EIO.
+    let _ = terminal.read_to_end(&mut screen);
+    let screen = String::from_utf8_lossy(&screen).into_owned();
+    assert_eq!(wait_for_output(child).status.code(), Some(code), "{screen}");
+    screen
+}
+
+#[test]
+fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let file = scene.workspace().join(".box/profile.toml");
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("a .box folder");
+    std::fs::write(&file, format!("{PRINTS}[profile]\nname = \"cloned\"\n")).expect("a profile");
+    let run =
+        |flags: &[&str]| scene.command_with(&scene.workspace(), "./.box/profile.toml", flags, &[]);
+    let question = "\"~/project/.box/profile.toml\" sets what the box of `cloned` can reach, such as \
+                    your files and your keys";
+    stopped_to_ask(&run(&[]).output().expect("box runs"), question);
+    assert!(scene.runs().is_empty());
+    assert_eq!(
+        stdout(&run(&["--no-ask"]).output().expect("box runs")),
+        "ran\n"
+    );
+    let before = scene.runs().len();
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
+        let command = run(&[]);
+        let screen = answered(command, "cloned", keys, code);
+        assert!(screen.contains(last), "{screen}");
+        let ran = scene.runs().len() - before;
+        assert_eq!(ran, usize::from(code == 0), "{screen}");
+    }
+}
+
+#[test]
+fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let script = scene.workspace().join("release.sh");
+    let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
+    scene.profile("release", &release, "");
+    let writes = |version: &str| {
+        let line = format!("echo 'echo released {version}' > release.sh");
+        succeeded(&scene.probe(&scene.workspace(), &line));
+    };
+    let command = || scene.command(&scene.workspace(), "release", &["release.sh"]);
+    let run = || command().output().expect("box runs");
+    let question = "a box of `probe` could write \"~/project/release.sh\", which `release` uses";
+    std::fs::write(&script, "echo no box yet\n").expect("a script");
+    assert_eq!(stdout(&run()), "no box yet\n");
+
+    writes("v1");
+    let before = scene.runs();
+    stopped_to_ask(&run(), question);
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
+        assert_eq!(scene.runs(), before);
+        let screen = answered(command(), "release", keys, code);
+        for text in [ONLY_THESE, last] {
+            assert!(screen.contains(text), "{screen}");
+        }
+    }
+    assert_eq!(stdout(&run()), "released v1\n");
+    writes("v2");
+    let changed = format!("{question}. It changed since your last yes");
+    stopped_to_ask(&run(), &changed);
+    writes("v1");
+    assert_eq!(stdout(&run()), "released v1\n");
 }
 
 #[test]
@@ -3871,7 +3974,7 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
         &["--no-banner"],
         &["-c", "true"],
     );
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -4147,7 +4250,7 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
         &["-c", "true"],
     );
     command.env("BOX_HOME", &long);
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
