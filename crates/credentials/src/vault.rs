@@ -614,7 +614,7 @@ impl Vault {
         let forms = crate::legs::wire_forms(inject, secret.as_str());
         if forms
             .iter()
-            .all(|form| form.chars().count() >= SHORT_PASSWORD_CHARS)
+            .all(|form| form.text.chars().count() >= SHORT_PASSWORD_CHARS)
         {
             return;
         }
