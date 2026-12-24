@@ -62,9 +62,6 @@ fn a_read_stops_at_the_length_the_host_file_had_when_opened() {
 /// The bytes an open reads before the command reads any.
 const AT_OPEN: usize = 1024 * 1024;
 
-/// The most a reader holds beyond them: its channel, and one chunk on each side of it.
-const AHEAD: usize = 18 * 16 * 1024;
-
 #[test]
 fn a_command_that_rewrites_the_file_it_reads_keeps_every_byte() {
     // Larger than one chunk and smaller than what the open reads.
@@ -78,21 +75,60 @@ fn a_command_that_rewrites_the_file_it_reads_keeps_every_byte() {
     assert!(after.iter().all(|byte| *byte == b'b'), "every byte is new");
 }
 
-#[test]
-fn a_file_cut_short_past_what_its_open_read_ends_the_read_with_status_0() {
+/// The message for an open that would empty a file a reader still has bytes to come from.
+const STILL_READ: &str = "this file is still being read";
+
+/// Run `script` on a file `f` of `a` bytes too large for its open to read whole, with a second
+/// name `g` for it, and answer with the run and the file's bytes after it.
+fn on_a_larger_file(script: &str) -> (strands_shell::Output, Vec<u8>, usize) {
     const SIZE: usize = 4 * AT_OPEN;
     let folder = support::Folder::standard();
     std::fs::write(folder.ws.join("f"), vec![b'a'; SIZE]).expect("a file");
-    // `> f` empties the file after `< f` opened it, so the reader finds the end early.
-    let ran = folder.run("tr a b < f > f");
-    assert_eq!(ran.out.status, 0, "{}", ran.out.stderr);
+    std::fs::hard_link(folder.ws.join("f"), folder.ws.join("g")).expect("a second name");
+    let out = folder.run(script).out;
     let after = std::fs::read(folder.ws.join("f")).expect("read back");
+    (out, after, SIZE)
+}
+
+/// The run was refused with [`STILL_READ`] and the file is as it was.
+fn assert_refused_and_whole(script: &str) {
+    let (out, after, size) = on_a_larger_file(script);
+    assert_eq!(out.status, 1, "{script}: {:?} {}", out.stdout, out.stderr);
+    assert!(out.stderr.contains(STILL_READ), "{script}: {}", out.stderr);
+    assert_eq!(after.len(), size, "{script}: the file keeps its length");
     assert!(
-        (AT_OPEN..=AT_OPEN + AHEAD).contains(&after.len()),
-        "{} bytes were kept",
-        after.len()
+        after.iter().all(|byte| *byte == b'a'),
+        "{script}: the file keeps its bytes"
     );
-    assert!(after.iter().all(|byte| *byte == b'b'), "every byte is new");
+}
+
+#[test]
+fn a_redirect_that_would_empty_a_larger_file_its_command_still_reads_is_refused() {
+    assert_refused_and_whole("tr a b < f > f");
+}
+
+#[test]
+fn a_copy_of_a_larger_file_onto_itself_is_refused() {
+    assert_refused_and_whole("cp f f");
+}
+
+#[test]
+fn a_larger_file_still_read_under_another_name_is_not_emptied() {
+    assert_refused_and_whole("tr a b < f > g");
+}
+
+#[test]
+fn a_write_without_truncation_to_a_larger_file_still_read_is_refused() {
+    // `1<> f` opens for reading and writing, which cuts the file to what was written at the close.
+    assert_refused_and_whole("tr a b < f 1<> f");
+}
+
+#[test]
+fn a_larger_file_can_be_rewritten_once_its_reader_closed() {
+    let (out, after, _) = on_a_larger_file("head -c 3 f; echo x > f");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, "aaa");
+    assert_eq!(after, b"x\n");
 }
 
 #[test]
