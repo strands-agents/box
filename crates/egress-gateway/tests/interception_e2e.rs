@@ -2395,6 +2395,64 @@ fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route()
     assert_eq!(reply.body, b"part");
 }
 
+/// The library response check on a host and port that a signed route and a header route share:
+/// a partial reply to a request that only the signer matches is delivered, and one on the header
+/// route or on a path no route matches is refused.
+#[test]
+fn the_library_response_check_passes_a_signed_partial_reply_on_a_host_another_route_names() {
+    use egress_gateway::{HeaderMap, InterceptedResponse, Target};
+
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-west-2.amazonaws.com";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signed = DestinationPattern::parse(&format!("{host}:443/bucket/")).unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(signed.clone(), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let other = DestinationPattern::parse(&format!("{host}:443/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
+    let set = CapabilitySet::new(vec![
+        CredentialCapability::new(signed, signer),
+        CredentialCapability::new(other, store),
+    ]);
+
+    for (path, delivered) in [
+        ("/bucket/key", true),
+        ("/v1/items", false),
+        ("/other", false),
+    ] {
+        let mut target = Target::new(host, 443);
+        target.path = path.to_string();
+        let mut reply = InterceptedResponse::http(206, HeaderMap::new(), b"part".to_vec());
+        let checked = set.apply_to_response(&mut reply, &target);
+        if delivered {
+            assert_eq!(checked, Ok(()), "{path}");
+            assert_eq!(reply.body, b"part", "{path}");
+        } else {
+            assert_eq!(
+                checked,
+                Err(
+                    "credential denied: the response to a request on a credential route is \
+                     partial (status 206 with no Content-Range field); it is refused rather than \
+                     delivered in part"
+                        .to_string()
+                ),
+                "{path}"
+            );
+        }
+    }
+}
+
 /// A gateway that re-routes `original` to the upstream at `backend_host`, with `controls`.
 fn start_rerouted(
     original: &str,
