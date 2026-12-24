@@ -9,10 +9,10 @@ mod authority;
 use crate::check::{Finding, PolicyCheck};
 use crate::dogwood::{DogwoodEngine, check_and_expand, validate_staged_source};
 use crate::request::ActionRequest;
-use crate::schema::GovernedBox;
+use crate::schema::{GovernedBox, SchemaBase};
 use crate::{
-    Decision, GrammarBindings, Operator, Outcome, PolicyError, PolicyStagingError, PolicyWarning,
-    Principal, Request, RequestId, ToolGrammars,
+    Decision, EnrichmentNames, GrammarBindings, Operator, Outcome, PolicyError, PolicyStagingError,
+    PolicyWarning, Principal, Request, RequestId, ToolGrammars,
 };
 use authority::Authority;
 
@@ -184,18 +184,21 @@ impl PolicyEngine {
             operator,
             sources,
             ToolGrammars::default(),
+            &EnrichmentNames::default(),
             history,
             label,
         )
     }
 
     /// Open durable history through an already-open file with the schema of each tool grammar in
-    /// `grammars`, and stage runtime MCP schemas over them. The engine owns `grammars`, and
+    /// `grammars` and the `net:connect` input of each entry in `enrichment`, and stage runtime MCP
+    /// schemas over them. The engine owns `grammars`, and
     /// [`grammar_bindings`](Self::grammar_bindings) gives out bindings for exactly those.
     pub fn open_staged_file_with_grammars(
         operator: &Operator,
         sources: Vec<Policy>,
         grammars: ToolGrammars,
+        enrichment: &EnrichmentNames,
         history: File,
         label: PathBuf,
     ) -> Result<Self, PolicyStagingError> {
@@ -203,8 +206,13 @@ impl PolicyEngine {
             engine: ENGINE_ID,
             policy_id: effective_policy_id(&sources),
         };
-        let authority =
-            Authority::open_staged_file(operator, sources, grammars.schemas(), history, label)?;
+        let authority = Authority::open_staged_file(
+            operator,
+            sources,
+            SchemaBase::of_box(&grammars, enrichment),
+            history,
+            label,
+        )?;
         Ok(Self::assemble(authority, grammars, effective))
     }
 
@@ -366,15 +374,17 @@ impl PolicyEngine {
         Self::validate_with_mcp_schemas(operator, sources, &[])
     }
 
-    /// Strict-validate candidate sources against the schema of each tool grammar in `grammars`.
+    /// Strict-validate candidate sources against the schema of each tool grammar in `grammars` and
+    /// the `net:connect` input of each entry in `enrichment`.
     pub fn validate_with_grammars(
         operator: &Operator,
         sources: &[Policy],
         grammars: &ToolGrammars,
+        enrichment: &EnrichmentNames,
     ) -> Result<(), PolicyError> {
         crate::dogwood::validate_with_schemas(
             &authored(sources),
-            &grammars.schemas(),
+            &SchemaBase::of_box(grammars, enrichment),
             &[],
             operator,
         )
@@ -393,17 +403,26 @@ impl PolicyEngine {
 
     /// Return every finding in `sources`, as `open` (`complete`) or `open_staged` would load them.
     pub fn check(operator: &Operator, sources: &[Policy], complete: bool) -> PolicyCheck {
-        Self::check_with_grammars(operator, sources, complete, &ToolGrammars::default())
+        Self::check_with_grammars(
+            operator,
+            sources,
+            complete,
+            &ToolGrammars::default(),
+            &EnrichmentNames::default(),
+        )
     }
 
-    /// Return every finding in `sources`, as the opener with `grammars` would load them.
+    /// Return every finding in `sources`, as the opener with `grammars` and `enrichment` would load
+    /// them.
     pub fn check_with_grammars(
         operator: &Operator,
         sources: &[Policy],
         complete: bool,
         grammars: &ToolGrammars,
+        enrichment: &EnrichmentNames,
     ) -> PolicyCheck {
         let text = authored(sources);
+        let base = SchemaBase::of_box(grammars, enrichment);
         let warning = |warning: PolicyWarning| Finding::new(warning.to_string());
         let placed = |findings: Vec<Finding>| {
             findings
@@ -418,8 +437,13 @@ impl PolicyEngine {
                 .collect::<Vec<_>>()
         };
         if complete {
-            return match check_and_expand(&text, &grammars.schemas(), &[], operator, true, &[]) {
-                Ok((_, _, warnings)) => PolicyCheck::new(
+            let checked = check_and_expand(&text, &base, &[], operator, true, &[]).and_then(
+                |(expanded, _, warnings)| {
+                    crate::enrichment::read_entries(&expanded, &base).map(|_| warnings)
+                },
+            );
+            return match checked {
+                Ok(warnings) => PolicyCheck::new(
                     Vec::new(),
                     warnings.into_iter().map(warning).collect(),
                     Vec::new(),
@@ -427,7 +451,7 @@ impl PolicyEngine {
                 Err(refused) => PolicyCheck::new(placed(refused.findings), Vec::new(), Vec::new()),
             };
         }
-        match authority::check_staged(operator, sources, grammars.schemas()) {
+        match authority::check_staged(operator, sources, base) {
             Ok((warnings, unchecked)) => PolicyCheck::new(
                 Vec::new(),
                 warnings.into_iter().map(warning).collect(),
@@ -444,7 +468,25 @@ impl PolicyEngine {
     /// it loads, and `finish_mcp_discovery` degrades that one server at run rather than blocking
     /// the whole box.
     pub fn validate_staged(sources: &[Policy]) -> Result<(), PolicyError> {
-        validate_staged_source(&authored(sources))
+        Self::validate_staged_with_grammars(
+            sources,
+            &ToolGrammars::default(),
+            &EnrichmentNames::default(),
+        )
+    }
+
+    /// [`Self::validate_staged`] against the schema of each tool grammar in `grammars` and the
+    /// `net:connect` input of each entry in `enrichment`, refusing the enrichment reads that the
+    /// opener with them refuses.
+    pub fn validate_staged_with_grammars(
+        sources: &[Policy],
+        grammars: &ToolGrammars,
+        enrichment: &EnrichmentNames,
+    ) -> Result<(), PolicyError> {
+        validate_staged_source(
+            &authored(sources),
+            &SchemaBase::of_box(grammars, enrichment),
+        )
     }
 
     /// Propose one generated MCP action-schema fragment.
@@ -475,6 +517,8 @@ impl PolicyEngine {
     /// The caller owns the question of *who* may ask for this. Nothing here authenticates a
     /// request: the contained agent must never reach a reload, and the only thing that keeps
     /// it out is where the trigger lives.
+    ///
+    /// A reload whose rules read other enrichment entries than [`Self::read_enrichment`] is refused.
     pub fn reload(&self, sources: &[Policy]) -> Result<(), PolicyStagingError> {
         self.authority.reload(sources)
     }
@@ -619,6 +663,29 @@ impl PolicyEngine {
             .record(governed, principal, request_id, outcome)
     }
 
+    /// Record one `net:connect` or `http:request` outcome with the enrichment facts its decision
+    /// read.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn record_enriched(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        enrichment: &crate::EnrichmentFacts,
+        response: &crate::EnrichmentFacts,
+    ) -> Result<(), PolicyError> {
+        self.authority.record_enriched(
+            governed, principal, request_id, outcome, enrichment, response,
+        )
+    }
+
+    /// The enrichment entries the box declares.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn enrichment_names(&self) -> &crate::EnrichmentNames {
+        self.authority.enrichment_names()
+    }
+
     /// Return the loaded engine and source identity.
     #[must_use]
     pub fn effective(&self) -> &EffectivePolicy {
@@ -629,6 +696,53 @@ impl PolicyEngine {
     #[must_use]
     pub fn warnings(&self) -> &[PolicyWarning] {
         self.authority.warnings()
+    }
+
+    /// The declared enrichment entries that some rule of the opened policy reads, computed once at
+    /// open and kept by every reload.
+    #[must_use]
+    pub fn read_enrichment(&self) -> &std::collections::BTreeSet<String> {
+        self.authority.read_enrichment()
+    }
+
+    /// The declared enrichment entries that a temporal rule of the opened policy reads from the
+    /// output of an earlier response, so Box asks their helpers about each response.
+    #[must_use]
+    pub fn response_enrichment(&self) -> &std::collections::BTreeSet<String> {
+        self.authority.response_enrichment()
+    }
+
+    /// Admit the `net:connect` or `http:request` `request` under one hold of the live authority, or
+    /// `None`, with nothing recorded, when an answer the screen skipped no longer holds under the
+    /// installed rules, so the adapter asks and decides again.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn admit_screened(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+    ) -> Option<Result<RequestId, Decision>> {
+        let (decision, request_id) = self
+            .authority
+            .decide_screened(governed, principal, request)?;
+        let action = ActionRequest::Request(request);
+        Some(
+            match self.conclude(&action.identity(), action.resource(), decision) {
+                Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
+                denied => Err(denied),
+            },
+        )
+    }
+
+    /// Every declared enrichment entry unanswered when the installed rules refuse the `net:connect`
+    /// `request` whatever a read entry answers, and `None` when an answer can change the decision.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn refused_whatever_answered(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+    ) -> Option<crate::EnrichmentFacts> {
+        self.authority.refused_whatever_answered(principal, request)
     }
 
     /// The per-tool refinement for one `tools/call`, and the `::response` an allowed call owes.
@@ -1215,6 +1329,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 body_bytes: 10,
                 intercepted: true,
                 websocket: false,
+                enrichment: crate::EnrichmentFacts::none(),
             },
         ]
     }
@@ -2016,6 +2131,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
                 host: "example.com",
                 ip: None,
                 port: 443,
+                enrichment: &crate::EnrichmentFacts::NONE,
             },
         );
         assert!(
@@ -2077,6 +2193,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
                     body_bytes: 0,
                     intercepted: true,
                     websocket: false,
+                    enrichment: crate::EnrichmentFacts::none(),
                 };
                 let (decision, _) =
                     engine.decide(&GovernedBox::assigned("test-box"), &agent, &request);

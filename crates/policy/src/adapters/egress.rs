@@ -1,23 +1,24 @@
 //! Adapters from the policy facade to egress effect interception.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use egress_gateway::{
     EffectAttempt as EgressEffectAttempt, EffectInterceptor as EgressEffectInterceptor,
     EffectOutcome as EgressEffectOutcome, EffectPermit as EgressEffectPermit, McpFrame,
-    McpListReply, McpSource, ReplyObserver as EgressReplyObserver,
+    McpListReply, McpSource, ReplyObserver as EgressReplyObserver, RequestContent,
 };
 
 use crate::GovernedBox;
 use crate::{
-    CatalogRefusal, CatalogStage, DiscoveryFailure, ListPage, McpServerKind, ToolCatalogs,
+    BodyContent, BodyRequest, Decision, Delivery, DenyReason, EnrichmentFacts, McpReply, Outcome,
+    PendingToolResponse, PolicyEngine, PolicyError, Principal, Request, RequestEnricher, RequestId,
 };
 use crate::{
-    Decision, Delivery, DenyReason, McpReply, Outcome, PendingToolResponse, PolicyEngine,
-    PolicyError, Principal, Request, RequestId,
+    CatalogRefusal, CatalogStage, DiscoveryFailure, ListPage, McpServerKind, ToolCatalogs,
 };
 
 /// Binds one policy and egress principal to outbound effect interception.
@@ -35,6 +36,57 @@ pub struct EgressPolicyInterceptor {
     /// Reports the egress door finished to the box's discovery coordinator
     /// (docs/design/decisions.md#the-box-coordinates-discovery-completion).
     on_remote_finished: Arc<dyn Fn() + Send + Sync>,
+    /// What each declared enrichment entry says about a destination host.
+    enricher: Arc<dyn RequestEnricher>,
+    /// The facts each recent connection's host decision read, which its address decisions read.
+    decided: Mutex<DecidedHosts>,
+}
+
+/// The enricher of a box that declares no enrichment entry.
+struct NoEnrichment;
+
+impl RequestEnricher for NoEnrichment {
+    fn enrich(&self, _host: &str) -> EnrichmentFacts {
+        EnrichmentFacts::NONE
+    }
+}
+
+/// How many host decisions the adapter keeps the facts of, because the workload chooses the hosts.
+const DECIDED_HOSTS: usize = 1024;
+
+/// One connection, by the thread, host, and port of its decisions, since the gateway makes a
+/// connection's host decision and its address decisions on one thread.
+type Connection = (ThreadId, String, u16);
+
+/// The enrichment facts of the latest host decision of each connection, oldest first.
+#[derive(Default)]
+struct DecidedHosts {
+    order: VecDeque<Connection>,
+    facts: HashMap<Connection, EnrichmentFacts>,
+}
+
+impl DecidedHosts {
+    /// Keep `facts` as what this thread's host decision on `host` and `port` read, dropping the
+    /// oldest connection when full.
+    fn keep(&mut self, host: &str, port: u16, facts: EnrichmentFacts) {
+        let key = (std::thread::current().id(), host.to_string(), port);
+        if !self.facts.contains_key(&key) {
+            if self.order.len() >= DECIDED_HOSTS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.facts.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.facts.insert(key, facts);
+    }
+
+    /// What this thread's latest host decision on `host` and `port` read, while it is kept.
+    fn read(&self, host: &str, port: u16) -> Option<EnrichmentFacts> {
+        self.facts
+            .get(&(std::thread::current().id(), host.to_string(), port))
+            .cloned()
+    }
 }
 
 impl EgressPolicyInterceptor {
@@ -52,11 +104,13 @@ impl EgressPolicyInterceptor {
             Vec::new(),
             catalogs,
             Arc::new(|| {}),
+            Arc::new(NoEnrichment),
         )
     }
 
     /// Construct the handle and track lazy remote MCP discovery in `catalogs`, calling
-    /// `on_remote_finished` once every HTTP server there is terminal.
+    /// `on_remote_finished` once every HTTP server there is terminal, and put what `enricher` says
+    /// about each destination host on its `net:connect`.
     pub fn into_handle_with_discovery(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -64,6 +118,7 @@ impl EgressPolicyInterceptor {
         remote_servers: Vec<(String, String)>,
         catalogs: Arc<ToolCatalogs>,
         on_remote_finished: Arc<dyn Fn() + Send + Sync>,
+        enricher: Arc<dyn RequestEnricher>,
     ) -> Arc<dyn EgressEffectInterceptor> {
         let mcp_hosts: BTreeSet<String> = remote_servers
             .iter()
@@ -76,6 +131,8 @@ impl EgressPolicyInterceptor {
             mcp_hosts,
             catalogs,
             on_remote_finished,
+            enricher,
+            decided: Mutex::new(DecidedHosts::default()),
         })
     }
 
@@ -92,6 +149,136 @@ impl EgressPolicyInterceptor {
                 "mcp-catalog (server {:?}): {refusal}",
                 diagnostic_context(server)
             )),
+        }
+    }
+
+    /// What the declared entries say about a `net:connect` attempt's host. The host decision asks,
+    /// and each address decision of its connection reads what it read, asking again only when no
+    /// host decision of that connection is kept.
+    fn enrichment(&self, effect: &EgressEffectAttempt<'_>) -> EnrichmentFacts {
+        if let EgressEffectAttempt::HttpRequest {
+            port,
+            body_bytes,
+            intercepted,
+            ..
+        } = effect
+            && let Some(request) = body_request(effect)
+        {
+            return self.body_enrichment(&request, *port, *body_bytes, *intercepted);
+        }
+        let (host, port, address) = match effect {
+            EgressEffectAttempt::Resolve { host, port } => (*host, *port, None),
+            EgressEffectAttempt::Connect {
+                host,
+                port,
+                address,
+                ..
+            } => (*host, *port, Some(address.ip())),
+            _ => return EnrichmentFacts::NONE,
+        };
+        // With no entry read, no source is asked, so there is nothing to keep or to spare.
+        if self.policy.read_enrichment().is_empty() {
+            return self.enricher.enrich(host);
+        }
+        let Some(ip) = address else {
+            let facts = self.asked(host, None, port);
+            if let Ok(mut decided) = self.decided.lock() {
+                decided.keep(host, port, facts.clone());
+            }
+            return facts;
+        };
+        self.decided
+            .lock()
+            .ok()
+            .and_then(|decided| decided.read(host, port))
+            .unwrap_or_else(|| self.asked(host, Some(ip), port))
+    }
+
+    /// Admit the request `build` makes from `enrichment`, under one hold of the live authority. When
+    /// an answer the screen skipped no longer holds, because a reload landed between the screen and
+    /// the decision, ask the enricher about `effect` and admit with its answer instead, which is
+    /// right under any installed rules; `enrichment` is left holding the facts the decision read.
+    fn admit_screened(
+        &self,
+        effect: &EgressEffectAttempt<'_>,
+        enrichment: &mut EnrichmentFacts,
+        build: impl Fn(&EnrichmentFacts, &dyn Fn(&Request<'_>) -> Option<Admitted>) -> Option<Admitted>,
+    ) -> Result<RequestId, Decision> {
+        let screened = |request: &Request<'_>| {
+            self.policy
+                .admit_screened(&self.governed, &self.principal, request)
+        };
+        if let Some(admitted) = build(enrichment, &screened) {
+            return admitted;
+        }
+        *enrichment = match effect {
+            EgressEffectAttempt::Resolve { host, port }
+            | EgressEffectAttempt::Connect { host, port, .. } => {
+                let facts = self.enricher.enrich(host);
+                if let Ok(mut decided) = self.decided.lock() {
+                    decided.keep(host, *port, facts.clone());
+                }
+                facts
+            }
+            _ => body_request(effect).map_or(EnrichmentFacts::NONE, |request| {
+                self.enricher.enrich_body(&request)
+            }),
+        };
+        let admit = |request: &Request<'_>| {
+            Some(self.policy.admit(&self.governed, &self.principal, request))
+        };
+        *enrichment = std::mem::take(enrichment).declared(self.policy.enrichment_names());
+        build(enrichment, &admit).unwrap_or_else(|| Err(Decision::internal_fault()))
+    }
+
+    /// What the enricher says about `host`, or every entry unanswered with no source asked when the
+    /// installed rules refuse this `net:connect` whatever a source says, so no source learns a
+    /// name that policy refuses anyway.
+    fn asked(&self, host: &str, ip: Option<IpAddr>, port: u16) -> EnrichmentFacts {
+        let request = Request::Connect {
+            host,
+            ip,
+            port,
+            enrichment: &EnrichmentFacts::NONE,
+        };
+        match self
+            .policy
+            .refused_whatever_answered(&self.principal, &request)
+        {
+            Some(skipped) => self.enricher.skipped(skipped),
+            None => self.enricher.enrich(host),
+        }
+    }
+
+    /// What the body entries say about `request`, or every body entry unanswered with no source
+    /// asked when the installed rules decide this `http:request` alike whatever a source says, so
+    /// no source reads a body whose answer cannot matter.
+    fn body_enrichment(
+        &self,
+        request: &BodyRequest<'_>,
+        port: u16,
+        body_bytes: usize,
+        intercepted: bool,
+    ) -> EnrichmentFacts {
+        if self.policy.read_enrichment().is_empty() {
+            return self.enricher.enrich_body(request);
+        }
+        let decided = Request::Http {
+            host: request.host,
+            port,
+            method: request.method,
+            path: request.path,
+            body_bytes,
+            intercepted,
+            websocket: false,
+            enrichment: EnrichmentFacts::none(),
+        };
+        match self
+            .policy
+            .refused_whatever_answered(&self.principal, &decided)
+        {
+            Some(skipped) => self.enricher.skipped(skipped),
+            None => self.enricher.enrich_body(request),
         }
     }
 
@@ -215,6 +402,11 @@ impl EgressPolicyInterceptor {
 }
 
 impl EgressEffectInterceptor for EgressPolicyInterceptor {
+    fn labels_responses(&self, host: &str) -> bool {
+        !self.policy.response_enrichment().is_empty()
+            && self.enricher.response_limit(host).is_some()
+    }
+
     fn check_ambiguous_http_path(
         &self,
         request: egress_gateway::HttpPathContext<'_>,
@@ -227,41 +419,45 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         &self,
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        let mut enrichment = self
+            .enrichment(effect)
+            .declared(self.policy.enrichment_names());
         let decision = match effect {
             // Name resolution records a request, and a response only when the lookup fails; each
             // address has its own connect attempt.
-            EgressEffectAttempt::Resolve { host, port } => match self.policy.admit(
-                &self.governed,
-                &self.principal,
-                &Request::Connect {
-                    host,
-                    ip: None,
-                    port: *port,
-                },
-            ) {
-                Ok(request_id) => Ok((Some(request_id), (None, None))),
-                Err(Decision::Deny {
-                    reason: DenyReason::PolicyPending,
-                    ..
-                }) if self.mcp_hosts.contains(*host) => Ok((None, (None, None))),
-                Err(decision) => Err(decision.to_string()),
-            },
+            EgressEffectAttempt::Resolve { host, port } => {
+                match self.admit_screened(effect, &mut enrichment, |enrichment, admit| {
+                    admit(&Request::Connect {
+                        host,
+                        ip: None,
+                        port: *port,
+                        enrichment,
+                    })
+                }) {
+                    Ok(request_id) => Ok((Some(request_id), (None, None))),
+                    Err(Decision::Deny {
+                        reason: DenyReason::PolicyPending,
+                        ..
+                    }) if self.mcp_hosts.contains(*host) => Ok((None, (None, None))),
+                    Err(decision) => Err(decision.to_string()),
+                }
+            }
             EgressEffectAttempt::Connect {
                 host,
                 port,
                 address,
                 ..
-            } => authorize(
-                &self.policy,
-                &self.governed,
-                &self.principal,
-                &Request::Connect {
-                    host,
-                    ip: Some(address.ip()),
-                    port: *port,
-                },
-            )
-            .map(|request_id| (Some(request_id), (None, None))),
+            } => self
+                .admit_screened(effect, &mut enrichment, |enrichment, admit| {
+                    admit(&Request::Connect {
+                        host,
+                        ip: Some(address.ip()),
+                        port: *port,
+                        enrichment,
+                    })
+                })
+                .map_err(|decision| decision.to_string())
+                .map(|request_id| (Some(request_id), (None, None))),
             EgressEffectAttempt::HttpRequest {
                 host,
                 port,
@@ -272,13 +468,11 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 mcp,
                 mcp_source,
                 websocket,
+                ..
             } => {
                 // HTTP and MCP decisions are separate requests, even in one gateway exchange.
-                authorize(
-                    &self.policy,
-                    &self.governed,
-                    &self.principal,
-                    &Request::Http {
+                self.admit_screened(effect, &mut enrichment, |enrichment, admit| {
+                    admit(&Request::Http {
                         host,
                         port: *port,
                         method,
@@ -286,9 +480,11 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                         body_bytes: *body_bytes,
                         intercepted: *intercepted,
                         websocket: *websocket,
-                    },
-                )
-                .map_err(|reason| {
+                        enrichment,
+                    })
+                })
+                .map_err(|decision| {
+                    let reason = decision.to_string();
                     let action = crate::schema::http_action_id(*websocket);
                     format!("{action} gate: {reason}")
                 })
@@ -302,13 +498,28 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
             _ => Err("policy does not support this egress effect".to_string()),
         };
 
+        // A response entry that a temporal rule reads labels each reply that arrives.
+        let response_limit = match effect {
+            EgressEffectAttempt::HttpRequest {
+                host,
+                websocket: false,
+                ..
+            } if !self.policy.response_enrichment().is_empty() => self
+                .enricher
+                .response_limit(host)
+                .map(|limit| (limit, (*host).to_string())),
+            _ => None,
+        };
         decision
             .map(|(request_id, (mcp_request_id, tool_response))| {
                 Box::new(LocalPolicyEffectPermit {
+                    enricher: response_limit
+                        .map(|(limit, host)| (Arc::clone(&self.enricher), limit, host)),
+                    response: EnrichmentFacts::NONE,
                     policy: Arc::clone(&self.policy),
                     principal: self.principal.clone(),
                     governed: self.governed.clone(),
-                    attempt: AttemptIdentity::capture(effect),
+                    attempt: AttemptIdentity::capture(effect, enrichment),
                     request_id,
                     mcp_request_id,
                     tool_response,
@@ -438,13 +649,19 @@ struct McpCallIdentity {
 }
 
 enum AttemptIdentity {
-    /// The host decision before DNS. It records only a failed lookup; each address's own connect
-    /// records the socket.
-    Resolve { host: String, port: u16 },
+    /// The host decision before DNS. It records only a failed lookup, with the enrichment facts
+    /// the decision read; each address's own connect records the socket.
+    Resolve {
+        host: String,
+        port: u16,
+        enrichment: EnrichmentFacts,
+    },
     Connect {
         host: String,
         port: u16,
         address: SocketAddr,
+        /// The enrichment facts the decision read, which the outcome repeats.
+        enrichment: EnrichmentFacts,
     },
     Http {
         host: String,
@@ -457,6 +674,8 @@ enum AttemptIdentity {
         /// Present when this request carried an `mcp:call`; drives the response-leg recording.
         mcp: Option<McpCallIdentity>,
         websocket: bool,
+        /// The body entries' facts the decision read, which the outcome repeats.
+        enrichment: EnrichmentFacts,
     },
     /// An attempt kind this adapter does not map, and the release of a reply. Each is admitted
     /// only if the authorization arm above allowed it, and it records nothing.
@@ -464,11 +683,13 @@ enum AttemptIdentity {
 }
 
 impl AttemptIdentity {
-    fn capture(effect: &EgressEffectAttempt<'_>) -> Self {
+    /// The identity of `effect`, keeping the `enrichment` facts its decision read.
+    fn capture(effect: &EgressEffectAttempt<'_>, enrichment: EnrichmentFacts) -> Self {
         match effect {
             EgressEffectAttempt::Resolve { host, port } => Self::Resolve {
                 host: (*host).to_string(),
                 port: *port,
+                enrichment,
             },
             EgressEffectAttempt::Connect {
                 host,
@@ -479,6 +700,7 @@ impl AttemptIdentity {
                 host: (*host).to_string(),
                 port: *port,
                 address: *address,
+                enrichment,
             },
             EgressEffectAttempt::HttpRequest {
                 host,
@@ -496,6 +718,7 @@ impl AttemptIdentity {
                 path: (*path).to_string(),
                 intercepted: *intercepted,
                 websocket: *websocket,
+                enrichment,
                 // Record a response leg only for an actual tool/resource/prompt CALL — never for
                 // `List`/enumeration (tools/list, resources/list, prompts/list). Discovery drives
                 // those `List` frames through the gateway at startup; counting them would inflate a
@@ -531,6 +754,11 @@ impl AttemptIdentity {
 }
 
 struct LocalPolicyEffectPermit {
+    /// The enricher that labels this request's response, with the longest body it reads and the
+    /// request's host, or `None` when no response entry asks about it.
+    enricher: Option<(Arc<dyn RequestEnricher>, usize, String)>,
+    /// What the response entries said about this request's response.
+    response: EnrichmentFacts,
     policy: Arc<PolicyEngine>,
     principal: Principal,
     /// Integration metadata for the box this boundary serves.
@@ -810,14 +1038,21 @@ impl LocalPolicyEffectPermit {
         let delivery = delivery_of(outcome);
         let recorded = match (&self.attempt, delivery) {
             // A permitted host that failed to resolve is a connect that did not open.
-            (AttemptIdentity::Resolve { host, port }, _)
-                if matches!(outcome, EgressEffectOutcome::ConnectFailed(_)) =>
-            {
-                self.policy.record(
+            (
+                AttemptIdentity::Resolve {
+                    host,
+                    port,
+                    enrichment,
+                },
+                _,
+            ) if matches!(outcome, EgressEffectOutcome::ConnectFailed(_)) => {
+                self.policy.record_enriched(
                     &self.governed,
                     &self.principal,
                     request_id,
                     &Outcome::Unresolved { host, port: *port },
+                    enrichment,
+                    &EnrichmentFacts::NONE,
                 )
             }
             (
@@ -825,9 +1060,10 @@ impl LocalPolicyEffectPermit {
                     host,
                     port,
                     address,
+                    enrichment,
                 },
                 _,
-            ) => self.policy.record(
+            ) => self.policy.record_enriched(
                 &self.governed,
                 &self.principal,
                 request_id,
@@ -840,6 +1076,8 @@ impl LocalPolicyEffectPermit {
                     // that counts opened sockets still counts it.
                     connected: !matches!(outcome, EgressEffectOutcome::ConnectFailed(_)),
                 },
+                enrichment,
+                &EnrichmentFacts::NONE,
             ),
             (
                 AttemptIdentity::Http {
@@ -850,10 +1088,11 @@ impl LocalPolicyEffectPermit {
                     intercepted,
                     mcp,
                     websocket,
+                    enrichment,
                 },
                 Some(delivery),
             ) => {
-                let http = self.policy.record(
+                let http = self.policy.record_enriched(
                     &self.governed,
                     &self.principal,
                     request_id,
@@ -867,6 +1106,8 @@ impl LocalPolicyEffectPermit {
                         intercepted: *intercepted,
                         websocket: *websocket,
                     },
+                    enrichment,
+                    &self.response,
                 );
                 // Record the `mcp:call::response` leg for a remote (http) MCP call, so temporal caps
                 // over `mcp:call::response` fire for http-transport servers too — the gateway twin of
@@ -942,6 +1183,25 @@ impl EgressEffectPermit for LocalPolicyEffectPermit {
         }));
         self.tool_leg = Some(Arc::clone(&leg));
         Some(Box::new(ToolReplyObserver::new(leg, request_id)))
+    }
+
+    fn response_limit(&self) -> Option<usize> {
+        self.enricher.as_ref().map(|(_, limit, _)| *limit)
+    }
+
+    fn label_response(&mut self, content: RequestContent<'_>) {
+        let Some((enricher, _, host)) = &self.enricher else {
+            return;
+        };
+        let content = match content {
+            RequestContent::Held(bytes) => BodyContent::Held(bytes),
+            RequestContent::Encoded => BodyContent::Encoded,
+            RequestContent::Streamed => BodyContent::Streamed,
+            _ => BodyContent::Unread,
+        };
+        self.response = enricher
+            .enrich_response(host, content)
+            .declared(self.policy.enrichment_names());
     }
 
     fn record_outcome(self: Box<Self>, outcome: EgressEffectOutcome) -> io::Result<()> {
@@ -1027,6 +1287,35 @@ fn mcp_request<'a>(frame: &McpFrame<'a>) -> Request<'a> {
             arguments: None,
         },
     }
+}
+
+/// An admitted request's token, or the decision that refused it.
+type Admitted = Result<RequestId, Decision>;
+
+/// The body question of an `http:request` that is not a WebSocket handshake, including a message
+/// to a remote MCP server.
+fn body_request<'a>(effect: &EgressEffectAttempt<'a>) -> Option<BodyRequest<'a>> {
+    let EgressEffectAttempt::HttpRequest {
+        host,
+        method,
+        path,
+        body,
+        websocket: false,
+        ..
+    } = *effect
+    else {
+        return None;
+    };
+    Some(BodyRequest {
+        host,
+        method,
+        path,
+        content: match body {
+            RequestContent::Held(bytes) => BodyContent::Held(bytes),
+            RequestContent::Encoded => BodyContent::Encoded,
+            _ => BodyContent::Unread,
+        },
+    })
 }
 
 fn authorize(
@@ -1197,6 +1486,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                body: egress_gateway::RequestContent::Held(b""),
                 mcp: None,
                 mcp_source: None,
             })
@@ -1402,6 +1692,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                body: egress_gateway::RequestContent::Held(b""),
                 mcp: None,
                 mcp_source: None,
             });
@@ -1439,6 +1730,7 @@ mod tests {
             body_bytes: 0,
             intercepted: true,
             websocket: false,
+            body: egress_gateway::RequestContent::Held(b""),
             mcp: None,
             mcp_source: None,
         };
@@ -1525,6 +1817,7 @@ mod tests {
             method: "POST",
             path: "/mcp",
             body_bytes: 32,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: false,
             mcp_source: Some(McpSource {
                 endpoint: [1; 32],
@@ -1547,6 +1840,7 @@ mod tests {
             method: "POST",
             path: "/mcp",
             body_bytes: 64,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: false,
             mcp_source: Some(McpSource {
                 endpoint: [1; 32],
@@ -1765,6 +2059,7 @@ mod tests {
             vec![("mcp-fixture.demo".to_string(), "demo".to_string())],
             demo_catalogs(&policy),
             Arc::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+            Arc::new(NoEnrichment),
         );
         assert!(
             interceptor
@@ -1807,6 +2102,7 @@ mod tests {
             vec![("mcp-fixture.demo".to_string(), "demo".to_string())],
             Arc::clone(&catalogs),
             Arc::new(|| {}),
+            Arc::new(NoEnrichment),
         );
         (policy, catalogs, interceptor, history)
     }
@@ -2943,6 +3239,7 @@ mod tests {
                 method: "POST",
                 path: "/v1/messages",
                 body_bytes: 42,
+                body: egress_gateway::RequestContent::Held(b""),
                 intercepted: true,
                 mcp_source: None,
                 websocket: false,
@@ -2974,6 +3271,7 @@ mod tests {
             method: "GET",
             path: "/",
             body_bytes: 0,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3066,6 +3364,7 @@ mod tests {
             method: "GET",
             path: "/",
             body_bytes: 0,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3136,6 +3435,7 @@ mod tests {
             method: "GET",
             path: "/",
             body_bytes: 0,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3264,6 +3564,7 @@ mod tests {
             method: "POST",
             path: "/v1/messages",
             body_bytes,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3297,6 +3598,7 @@ mod tests {
             method: "POST",
             path: "/v1/messages",
             body_bytes: 0,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted,
             mcp_source: None,
             websocket: false,
@@ -3338,6 +3640,7 @@ mod tests {
             method: "POST",
             path: "/v1/messages",
             body_bytes: 0,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted,
             mcp_source: None,
             websocket: false,
@@ -4179,6 +4482,7 @@ mod tests {
             vec![("mcp-fixture.demo".to_string(), "demo".to_string())],
             catalogs,
             Arc::new(|| {}),
+            Arc::new(NoEnrichment),
         );
         let fixture = InterceptorFixture {
             interceptor,

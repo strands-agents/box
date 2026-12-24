@@ -122,6 +122,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                 host: "api.example.com",
                 ip: Some(ip),
                 port: 443,
+                enrichment: policy::EnrichmentFacts::none(),
             },
             Outcome::Connect {
                 host: "api.example.com",
@@ -149,6 +150,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                     body_bytes: 5,
                     intercepted: true,
                     websocket,
+                    enrichment: policy::EnrichmentFacts::none(),
                 },
                 Outcome::Http {
                     host: "api.example.com",
@@ -266,6 +268,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
             body_bytes: 5,
             intercepted: true,
             websocket: false,
+            enrichment: policy::EnrichmentFacts::none(),
         },
     );
     assert!(

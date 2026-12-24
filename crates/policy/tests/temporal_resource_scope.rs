@@ -61,6 +61,7 @@ fn request() -> Request<'static> {
         body_bytes: 60,
         intercepted: true,
         websocket: false,
+        enrichment: policy::EnrichmentFacts::none(),
     }
 }
 

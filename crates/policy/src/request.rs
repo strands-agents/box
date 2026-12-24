@@ -209,6 +209,9 @@ pub enum Request<'a> {
         ip: Option<IpAddr>,
         /// Destination port.
         port: u16,
+        /// What each declared enrichment entry answered about `host`, as
+        /// `context.input.enrichment` carries it; empty when the box declares no entry.
+        enrichment: &'a crate::EnrichmentFacts,
     },
     /// L7 HTTP request (`http:request`) — a cooperating-agent control on top of the L4
     /// floor.
@@ -230,6 +233,10 @@ pub enum Request<'a> {
         intercepted: bool,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// What each declared body entry answered about the request's body, as
+        /// `context.input.enrichment` carries it; empty for a WebSocket handshake and when the box
+        /// declares no body entry.
+        enrichment: &'a crate::EnrichmentFacts,
     },
     /// One MCP request, with per-tool actions for `tools/call` and `mcp:call` for other methods.
     McpCall {
@@ -319,6 +326,69 @@ impl Request<'_> {
             Request::ShellExec { program, .. } => (*program).to_string(),
             // The reported spelling of the decided binary, as `context.input.program_path` reads it.
             Request::ShellSpawn { program_path, .. } => (*program_path).to_string(),
+        }
+    }
+}
+
+impl<'a> Request<'a> {
+    /// The enrichment facts this request carries, on a `net:connect` and an `http:request`.
+    pub(crate) fn enrichment(&self) -> Option<&'a crate::EnrichmentFacts> {
+        match self {
+            Self::Connect { enrichment, .. } | Self::Http { enrichment, .. } => Some(enrichment),
+            _ => None,
+        }
+    }
+
+    /// The subject of the enrichment entries this request carries: a host for `net:connect`, and a
+    /// body for an `http:request` that is not a WebSocket handshake.
+    #[cfg(feature = "egress-adapter")]
+    #[must_use]
+    pub(crate) fn enrichment_subject(&self) -> Option<crate::EnrichmentSubject> {
+        match self {
+            Request::Connect { .. } => Some(crate::EnrichmentSubject::Host),
+            Request::Http {
+                websocket: false, ..
+            } => Some(crate::EnrichmentSubject::Body),
+            _ => None,
+        }
+    }
+
+    /// This `net:connect` or `http:request`, carrying `enrichment` as its entries' answers.
+    #[must_use]
+    pub(crate) fn with_enrichment<'b>(
+        &self,
+        enrichment: &'b crate::EnrichmentFacts,
+    ) -> Option<Request<'b>>
+    where
+        'a: 'b,
+    {
+        match *self {
+            Request::Connect { host, ip, port, .. } => Some(Request::Connect {
+                host,
+                ip,
+                port,
+                enrichment,
+            }),
+            Request::Http {
+                host,
+                port,
+                method,
+                path,
+                body_bytes,
+                intercepted,
+                websocket,
+                ..
+            } => Some(Request::Http {
+                host,
+                port,
+                method,
+                path,
+                body_bytes,
+                intercepted,
+                websocket,
+                enrichment,
+            }),
+            _ => None,
         }
     }
 }
