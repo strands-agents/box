@@ -39,6 +39,8 @@ pub struct Filesystem {
     generation: tokio::sync::Mutex<u64>,
     /// Write descriptors whose outcome is recorded when they close, across every Call's kernel.
     writes: Arc<Writes>,
+    /// Host files that a reader still has bytes to come from, across every Call's kernel.
+    readers: host::Readers,
 }
 
 impl Filesystem {
@@ -60,6 +62,7 @@ impl Filesystem {
             mounts,
             generation: tokio::sync::Mutex::new(0),
             writes: Arc::new(Writes::default()),
+            readers: host::Readers::default(),
         })
     }
 
@@ -316,7 +319,14 @@ impl ShellKernel {
         let result = if self.backend.mounts.serves(&path.path) {
             match self.backend.mounts.resolve_host(&path.path) {
                 Some((host_path, _)) => {
-                    host::open(proc, &host_path, &flags, path.host.as_ref()).await
+                    host::open(
+                        proc,
+                        &host_path,
+                        &flags,
+                        path.host.as_ref(),
+                        &self.backend.readers,
+                    )
+                    .await
                 }
                 None => Err(not_found()),
             }

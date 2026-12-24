@@ -8,8 +8,8 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use strands_shell::os::{
     DirEntry, Fd, FdKind, FileStat, FileTimes, OpenFlags, Process, SystemInfo, TimeChange,
@@ -34,6 +34,51 @@ const HOST_READ_CHUNK: usize = 16 * 1024;
 // A command that reads a file and writes it back, such as `tr a b < f > f`, keeps the bytes read
 // here, and a read that fails within them fails the open.
 const HOST_READ_AT_OPEN: usize = 1024 * 1024;
+
+/// One reader task that still sends a host file, and the file it reads.
+struct Reading {
+    device: u64,
+    inode: u64,
+    sender: tokio::sync::mpsc::WeakSender<bytes::Bytes>,
+}
+
+/// The host files that reader tasks on one Program's filesystem still send, shared by every
+/// Call's kernel.
+#[derive(Default)]
+pub(crate) struct Readers(StdMutex<Vec<Reading>>);
+
+impl Readers {
+    /// Remember that a task sends the file through `sender` until its reader closes.
+    fn track(&self, device: u64, inode: u64, sender: tokio::sync::mpsc::WeakSender<bytes::Bytes>) {
+        let mut reading = self.live();
+        reading.push(Reading {
+            device,
+            inode,
+            sender,
+        });
+    }
+
+    /// Whether a reader still waits for bytes of the file.
+    fn hold(&self, device: u64, inode: u64) -> bool {
+        self.live()
+            .iter()
+            .any(|reading| reading.device == device && reading.inode == inode)
+    }
+
+    /// The tasks whose reader is still open; one that finished or whose reader closed is forgotten.
+    fn live(&self) -> std::sync::MutexGuard<'_, Vec<Reading>> {
+        let mut reading = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reading.retain(|task| {
+            task.sender
+                .upgrade()
+                .is_some_and(|sender| !sender.is_closed())
+        });
+        reading
+    }
+}
 
 /// One host folder the Shell names at `visible`.
 #[derive(Debug, Clone)]
@@ -421,14 +466,27 @@ fn open_file(
 /// Open the pinned file as a descriptor of `proc`.
 ///
 /// A read that fails past the first [`HOST_READ_AT_OPEN`] bytes, or finds the file shorter than
-/// it was at the open, reaches the command as the end of the file. A write reaches the host before
-/// the writer's `write` returns, so a command's status follows its bytes.
+/// it was at the open, reaches the command as the end of the file, so an open that would empty a
+/// file `readers` still holds is refused. A write reaches the host before the writer's `write`
+/// returns, so a command's status follows its bytes.
 pub(super) async fn open(
     proc: &mut Process,
     host_path: &Path,
     flags: &OpenFlags,
     expected: Option<&HostIdentity>,
+    readers: &Readers,
 ) -> io::Result<(Fd, Option<Writer>)> {
+    // A write that is not an append empties the file at the open, or cuts it to what was written
+    // at the close, so it waits until no reader of this filesystem still has bytes of it to come.
+    if (flags.truncate || (flags.write && !flags.append))
+        && let Some(HostIdentity::Present { device, inode, .. }) = expected
+        && readers.hold(*device, *inode)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "this file is still being read",
+        ));
+    }
     let mut file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
         // The first `HOST_READ_AT_OPEN` bytes are read here, so a read that fails within them,
@@ -451,6 +509,7 @@ pub(super) async fn open(
             .read_to_end(&mut start)?;
         let (tx, rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
         if start.len() == HOST_READ_AT_OPEN && reader.limit() > 0 {
+            readers.track(metadata.dev(), metadata.ino(), tx.downgrade());
             tokio::task::spawn_local(fill(reader, vec![0; HOST_READ_CHUNK], tx));
         }
         let fd = proc.alloc_fd(FdKind::ChannelReader {
@@ -1018,9 +1077,16 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async {
             let mut proc = Process::new(PathBuf::from("/"), Default::default());
-            let _fd = open(&mut proc, &path, &OpenFlags::read(), Some(&identity))
-                .await
-                .expect("the open succeeds");
+            let readers = Readers::default();
+            let _fd = open(
+                &mut proc,
+                &path,
+                &OpenFlags::read(),
+                Some(&identity),
+                &readers,
+            )
+            .await
+            .expect("the open succeeds");
             for _ in 0..100 {
                 tokio::task::yield_now().await;
             }
@@ -1102,15 +1168,47 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async {
             let mut proc = Process::new(PathBuf::from("/"), Default::default());
-            let _fd = open(&mut proc, &path, &OpenFlags::read(), Some(&identity))
-                .await
-                .expect("the open succeeds");
+            let readers = Readers::default();
+            let _fd = open(
+                &mut proc,
+                &path,
+                &OpenFlags::read(),
+                Some(&identity),
+                &readers,
+            )
+            .await
+            .expect("the open succeeds");
             assert_eq!(
                 read_offset_of(&path),
                 None,
                 "nothing is left to send, so no task holds the file"
             );
+            let metadata = std::fs::metadata(&path).expect("metadata");
+            assert!(!readers.hold(metadata.dev(), metadata.ino()));
         });
+    }
+
+    #[test]
+    fn a_file_is_held_only_while_a_reader_still_waits_for_its_bytes() {
+        let readers = Readers::default();
+        assert!(!readers.hold(1, 2), "nothing is read yet");
+
+        let (tx, rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+        readers.track(1, 2, tx.downgrade());
+        assert!(readers.hold(1, 2));
+        assert!(!readers.hold(1, 3), "another file on the device is free");
+        assert!(
+            !readers.hold(4, 2),
+            "the same number on another device is free"
+        );
+        drop(rx);
+        assert!(!readers.hold(1, 2), "the reader closed");
+
+        let (tx, _rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+        readers.track(1, 2, tx.downgrade());
+        assert!(readers.hold(1, 2));
+        drop(tx);
+        assert!(!readers.hold(1, 2), "the task sent everything");
     }
 
     #[test]
