@@ -902,9 +902,10 @@ impl BesideHelper {
 }
 
 /// **A `credential_process` helper comes from the first `PATH` folder that no process of the box can
-/// change**, for each request: Box passes over a folder under a write grant, one that `deny_write`
-/// keeps, and one that is missing at the start. The Shell can't change the folder that is left under a
-/// policy that permits every write.
+/// change**, for each request and in the next run: Box passes over a folder under a write grant, one
+/// that `deny_write` keeps, and one that is missing at the start. Under a policy that permits every
+/// write, the Shell can't change the folder that is left, make the missing one, or change a file in the
+/// helper's arguments.
 #[test]
 fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -914,9 +915,10 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
     let policy = permit_egress_to("api.example.test", 443);
     for (name, kept) in [("aws-path", false), ("aws-path-kept", true)] {
         let upstream = RecordingUpstream::start();
-        let profiles = "[default]\ncredential_process = aws-helper\n";
+        let profiles = "[default]\ncredential_process = aws-helper ~/argument\n";
         let it = BesideHelper::new(name, &policy, &signed_route_to(&upstream), profiles);
         let home = it.request.operator_home().to_path_buf();
+        std::fs::write(home.join("argument"), "").expect("a file in the arguments");
         let programs = home.join("programs");
         std::fs::create_dir(&programs).expect("the operator's programs");
         let own = StandInProgram::new(&helper_that_signs_as("OPERATOR"));
@@ -924,10 +926,10 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
         let roots = it.aws.path().join("roots.pem");
         std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
         let path = format!(
-            "{}:{}/caf\u{e9}:{}:/usr/bin:/bin",
+            "{}:{home}/missing:{home}/caf\u{e9}:{}:/usr/bin:/bin",
             it.bin.display(),
-            home.display(),
-            programs.display()
+            programs.display(),
+            home = home.display()
         );
         let mut request = it
             .request
@@ -941,7 +943,10 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
         let planted = format!("{}/cafe\u{301}", home.display());
         let output = box_.bash(&format!(
             "zsh -lc 'mkdir {planted}; cp {bin}/aws-helper {planted}/; chmod 755 {planted}/aws-helper; \
+             mkdir {home}/missing; cp {bin}/aws-helper {home}/missing/; \
+             chmod 755 {home}/missing/aws-helper; \
              printf new > {programs}/another; printf new > {programs}/aws-helper; \
+             printf new > {home}/argument; printf new > {bin}/another; \
              printf new > {home}/beside'; echo READY; \
              zsh -lc 'curl -sS https://api.example.test/'",
             bin = it.bin.display(),
@@ -952,14 +957,23 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
         let mode =
             std::fs::metadata(format!("{planted}/aws-helper")).map(|it| it.permissions().mode());
         assert!(mode.is_ok_and(|mode| mode & 0o111 != 0), "{output:?}");
+        // the Shell doesn't know this folder in its other spelling
+        std::fs::remove_dir_all(&planted).expect("remove the folder");
+        let next = box_.bash("echo READY; zsh -lc 'curl -sS https://api.example.test/'");
+        assert_ran(&next);
         let signed = upstream.authorizations();
         assert!(
-            signed.len() == 1 && signed[0].contains("Credential=OPERATOR/"),
-            "{name}: {signed:?} {output:?}"
+            signed.len() == 2 && signed.iter().all(|by| by.contains("Credential=OPERATOR/")),
+            "{name}: {signed:?} {output:?} {next:?}"
         );
         assert_eq!(it.helper.runs().len(), 0, "{name}: the planted helper runs");
         assert!(!own.runs().is_empty());
+        assert!(!home.join("missing").exists(), "{output:?}");
         assert!(!programs.join("another").exists(), "{output:?}");
+        let argument = std::fs::read_to_string(home.join("argument"));
+        assert_eq!(argument.expect("the file"), "", "{output:?}");
+        // the helper never looks in a folder under a write grant
+        assert!(it.bin.join("another").exists(), "{output:?}");
         assert!(home.join("beside").exists(), "{output:?}");
     }
 }

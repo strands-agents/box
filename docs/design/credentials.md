@@ -409,10 +409,14 @@ project that the workload can write. Box starts `/bin/sh` in `/`, with the opera
 the folders of the operator's `PATH` that no process of the box can write.
 
 Before the first vault opens, the box crate judges each folder of that `PATH` against the write grants of
-every process table (`HelperPath::judge`). It leaves out a folder that one meets, and a folder that is
-missing, because a process could create it. `deny_write` doesn't keep a folder in: it holds for one run,
-and the folder can hold a file that a process of an earlier run left there. A box with an active `.venv`
-in a writable project so starts without a change, and the helper comes from the next folder.
+every process table (`HelperPath::judge`). It leaves out a folder that one meets. `deny_write` doesn't
+keep a folder in: it holds for one run, and the folder can hold a file that a process of an earlier run
+left there. A box with an active `.venv` in a writable project so starts without a change, and the helper
+comes from the next folder. Box also leaves out a folder that is missing. The next run finds it when it
+exists by then, so the Shell and Monty can't make it, as they can't change a folder that is left. They can
+change a folder that a write grant meets, because the next run of the same configuration leaves it out
+again.
+
 `aws_helper_files` then takes the folders that are left, and answers which profile's helper runs for an
 `aws://` reference and which files its line names. The runner starts that helper with the same folders. The
 box crate refuses a write grant over one of those files, as over the program of a declared secret source.

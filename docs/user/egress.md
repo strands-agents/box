@@ -426,8 +426,11 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
     link on the way to it. `deny_write` and `deny` don't change that.
 - So when the project's `.venv` is active and the agent can write the project, the box starts, and the
   helper comes from the next folder that has it. When only a folder that a process can write has it,
-  `box run` stops, and the message names that folder. The Shell and Monty can't change a folder that is
-  left, whatever policy permits.
+  `box run` stops, and the message names that folder.
+- The Shell and Monty can't change a folder that the helper gets, or make one that doesn't exist,
+  whatever policy permits. They can change a folder that a write grant reaches, when policy permits it,
+  because no helper of this configuration looks there. After you make a missing folder yourself, start
+  the box again.
 - No process of the box can write a file that the `credential_process` line names: the helper, and a
   script, a settings file, or another file in its arguments. The same holds for the interpreter in the
   `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a

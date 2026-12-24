@@ -23,7 +23,7 @@ use super::contain::executable::{host_search_path, shebang_interpreter_chain};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AwsHelpers {
     helpers: Vec<AwsHelper>,
-    /// Each folder where a helper finds a program by name.
+    /// Each folder where a helper of this run or of the next one finds a program by name.
     folders: Vec<PathBuf>,
 }
 
@@ -70,17 +70,15 @@ impl AwsHelpers {
                 files,
             });
         }
-        Ok(Self {
-            helpers,
-            folders: path.folders,
-        })
+        let folders = [path.folders, path.missing].concat();
+        Ok(Self { helpers, folders })
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &AwsHelper> {
         self.helpers.iter()
     }
 
-    /// Each folder where a helper of this run finds a program by name.
+    /// Each folder that no process of the box can write, and that must stay so.
     pub(crate) fn folders(&self) -> &[PathBuf] {
         if self.helpers.is_empty() {
             &[]
@@ -91,9 +89,12 @@ impl AwsHelpers {
 }
 
 /// The operator's `PATH`, as a helper gets it.
+#[derive(Default)]
 struct HelperPath {
     folders: Vec<PathBuf>,
-    /// Each folder that a helper does not get, and why.
+    /// Each folder that does not exist, which a helper gets only when a later run finds it.
+    missing: Vec<PathBuf>,
+    /// Each folder that a process of the box can write, which no helper gets, and why.
     left_out: Vec<(PathBuf, String)>,
 }
 
@@ -111,27 +112,20 @@ impl HelperPath {
                     .map(|grant| (&table.name, grant)),
             );
         }
-        let mut path = Self {
-            folders: Vec::new(),
-            left_out: Vec::new(),
-        };
+        let mut path = Self::default();
         let search_path = host_search_path();
         for folder in std::env::split_paths(&search_path).filter(|folder| folder.is_absolute()) {
-            let reason = if folder.is_dir() {
-                let written = writes.iter().find(|(_, grant)| meets(grant, &folder));
-                written.map(|(table, grant)| {
-                    format!(
-                        "the `{}` entry {:?} of {table} meets it",
-                        grant.kind.key(),
-                        grant.authored
-                    )
-                })
+            if let Some((table, grant)) = writes.iter().find(|(_, grant)| meets(grant, &folder)) {
+                let reason = format!(
+                    "the `{}` entry {:?} of {table} meets it",
+                    grant.kind.key(),
+                    grant.authored
+                );
+                path.left_out.push((folder, reason));
+            } else if folder.is_dir() {
+                path.folders.push(folder);
             } else {
-                Some("it doesn't exist".to_string())
-            };
-            match reason {
-                Some(reason) => path.left_out.push((folder, reason)),
-                None => path.folders.push(folder),
+                path.missing.push(folder);
             }
         }
         Ok(path)
