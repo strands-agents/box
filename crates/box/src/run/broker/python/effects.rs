@@ -658,7 +658,7 @@ fn read_within(held: &HeldPath, limit: usize) -> Result<Vec<u8>, MontyException>
         return Err(too_large(size));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(limit));
-    file.take(limit as u64 + 1)
+    file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| io_exception(&error))?;
     if bytes.len() > limit {
@@ -2454,10 +2454,12 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             match result {
                 ExtFunctionResult::Error(exception) => {
                     assert_eq!(exception.exc_type(), ExcType::MemoryError);
-                    let message = exception.message().unwrap_or_default();
-                    assert!(
-                        message.contains(&format!("{size} bytes")),
-                        "the size is checked before the read: {message}"
+                    let limit = super::super::SCRIPT_MAX_ALLOCATION;
+                    let used = usize::try_from(size).expect("the size fits");
+                    assert_eq!(
+                        exception.message(),
+                        Some(ResourceError::Memory { limit, used }.to_string().as_str()),
+                        "the size is checked against one allocation, before the read"
                     );
                 }
                 other => panic!("an oversized read must raise MemoryError: {other:?}"),
