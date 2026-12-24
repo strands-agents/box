@@ -2351,7 +2351,7 @@ mod tests {
     }
 
     /// The body of `text` after the whole-response scan for a response from `destination`.
-    fn leaks_redacted(vault: &Vault, destination: Destination<'_>, text: &str) -> String {
+    fn scanned_body(vault: &Vault, destination: Destination<'_>, text: &str) -> String {
         vault
             .redact_leaks(Inbound {
                 destination,
@@ -2384,16 +2384,13 @@ mod tests {
         for port in [443, 80] {
             assert!(vault.scans_host(host, port), "{port}");
             assert_eq!(
-                leaks_redacted(&vault, dest(host, port, "/other"), text),
+                scanned_body(&vault, dest(host, port, "/other"), text),
                 "[REDACTED] [REDACTED] second-token",
                 "{port}"
             );
         }
         assert!(!vault.scans_host(host, 8443));
-        assert_eq!(
-            leaks_redacted(&vault, dest(host, 8443, "/other"), text),
-            text
-        );
+        assert_eq!(scanned_body(&vault, dest(host, 8443, "/other"), text), text);
 
         // Each route's own secret is left to its own scrubber.
         let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
@@ -2429,7 +2426,7 @@ mod tests {
         let all = "[REDACTED] [REDACTED] [REDACTED]";
         assert_eq!(scrubbed_by(before, text), all);
         assert_eq!(scrubbed_by(others("/other"), text), all);
-        assert_eq!(leaks_redacted(&vault, dest(host, 443, "/other"), text), all);
+        assert_eq!(scanned_body(&vault, dest(host, 443, "/other"), text), all);
     }
 
     /// Two token routes of one host that read different credentials are both scanned for on
@@ -2456,7 +2453,7 @@ mod tests {
         let text = "token-one token-two";
         let all = "[REDACTED] [REDACTED]";
 
-        assert_eq!(leaks_redacted(&vault, dest(host, 443, "/other"), text), all);
+        assert_eq!(scanned_body(&vault, dest(host, 443, "/other"), text), all);
         let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
         assert_eq!(others("/other").len(), 2);
         assert_eq!(scrubbed_by(others("/other"), text), all);
