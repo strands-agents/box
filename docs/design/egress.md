@@ -182,7 +182,15 @@ Policy decides `http:request` for every request except a WebSocket handshake, wh
 [WebSocket](#websocket) describes. It sees the host, the port, the method, the path,
 the body size, and whether the request came inside a `CONNECT`. The gateway puts the path in one
 canonical form first. It decodes percent-escapes only for unreserved characters, leaving `%2F`
-encoded. It removes `.` and `..` segments and omits the query from the policy path.
+encoded. It removes `.` and `..` segments and omits the query from the policy path. The server
+receives this form, and an AWS signature covers it.
+
+Rules, credential routes, history, and records read the path in a second form, because a server
+reads `/%40a` and `/@a` as one name. In that form, each character that RFC 3986 lets a path segment
+hold as itself, such as `@` or `:`, replaces its percent-escape. An escaped `;` keeps its escape,
+because some servers split a path at `;` and not at `%3B`. The server never receives the second
+form, because a server can also hold the two spellings apart, or check a signature that the workload
+made over one of them.
 
 For a canonical path that servers split in more than one way, such as one with `//`, `%2F`, `%5C`,
 or `;`, the gateway checks whether credential selection, access to this destination, or a later
@@ -395,7 +403,9 @@ flowchart LR
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, and on any request to a host and port whose responses are
    scanned for an `env://` secret, it asks the server for an uncompressed response and refuses a
-   compressed one, so that every copy of the secret can be found.
+   compressed one, so that every copy of the secret can be found. For the same reason it
+   [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
+   except on a request that only a signer edits.
    [Credentials](./credentials.md) says which those are. A WebSocket's messages
    after its `101` pass unchanged, as [WebSocket](#websocket) describes.
 

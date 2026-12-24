@@ -246,11 +246,14 @@ flowchart TD
    the gateway does to a request because its response is scanned, it does to every request to that
    host and port, not only to a request that matched a route.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
-   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed.
+   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed. Unless the
+   request is only signed, the gateway also makes a `GET` or `HEAD` [ask for the whole response](../user/egress.md#ranged-requests-on-a-credential-route).
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, and to any request to a
-   host and port an `env://` route can send its secret to, because it can't scan one. It replaces
+   host and port an `env://` route can send its secret to, because it can't scan one.
+   Unless the request is only signed, it also refuses [a response that is a range of bytes](../user/egress.md#ranged-requests-on-a-credential-route).
+   It replaces
    each copy of every `env://` secret a route can send to the response's host and port, on any
    path, in the header values and the body with `[REDACTED]`. A route with no port sends to ports 443
    and 80. A response from another port of the host is not scanned. The secrets a response is scanned for are one list,

@@ -20,7 +20,7 @@ pub use uri::canonicalize_resource_uri;
 pub(crate) use uri::generated_spellings;
 #[cfg(feature = "tls-intercept")]
 pub(crate) use uri::normalize_path;
-pub(crate) use uri::{ambiguous_split, decodes_to_utf8};
+pub(crate) use uri::{ambiguous_split, compared_path, decodes_to_utf8};
 
 /// The methods a stdio server receives undecided, because its connection cannot start without them.
 const STDIO_UNDECIDED_METHODS: [&str; 4] = [
