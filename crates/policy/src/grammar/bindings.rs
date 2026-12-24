@@ -129,20 +129,13 @@ pub(crate) enum GrammarCoverage<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CoverageRefusal {
     #[error(
-        "`{name}` runs `{}`, which a tool grammar covers, but only a stdio `[mcp]` server start calls it `{name}`",
-        .program_path.display()
+        "`{name}` runs a program file that a tool grammar covers, but only a stdio `[mcp]` server start calls it `{name}`"
     )]
-    ServerName { name: String, program_path: PathBuf },
-    #[error(
-        "`{name}` runs `{}`, which a tool grammar bound, but the file at that path is no longer the file it bound",
-        .program_path.display()
-    )]
-    ReplacedFile { name: String, program_path: PathBuf },
-    #[error(
-        "`{name}` cannot start `{}`: its tool grammar requires an approved program file",
-        .program_path.display()
-    )]
-    UnboundServer { name: String, program_path: PathBuf },
+    ServerName { name: String },
+    #[error("`{name}` no longer runs the program file that a tool grammar bound")]
+    ReplacedFile { name: String },
+    #[error("`{name}` cannot start: its tool grammar requires an approved program file")]
+    UnboundServer { name: String },
 }
 
 /// Why Box refuses to declare a tool, or to install bindings.
@@ -295,15 +288,19 @@ impl GrammarBindings {
                 .any(|grammar| grammar.program == called_name(spelling))
     }
 
-    /// The first spelling bound under `name` that no longer leads to the file it was bound to.
-    fn gone_under(&self, name: &str) -> Option<&Path> {
-        self.named.get(name)?.iter().find_map(|(spelling, bound)| {
-            let now = std::fs::metadata(spelling).ok().map(|found| FileIdentity {
-                device: found.dev(),
-                inode: found.ino(),
-            });
-            (now != Some(*bound)).then_some(spelling.as_path())
-        })
+    /// Whether a spelling bound under `name` no longer leads to the file it was bound to.
+    fn gone_under(&self, name: &str) -> bool {
+        self.named
+            .get(name)
+            .into_iter()
+            .flatten()
+            .any(|(spelling, bound)| {
+                let now = std::fs::metadata(spelling).ok().map(|found| FileIdentity {
+                    device: found.dev(),
+                    inode: found.ino(),
+                });
+                now != Some(*bound)
+            })
     }
 
     fn binds_file(&self, identity: FileIdentity) -> bool {
@@ -350,30 +347,27 @@ impl GrammarBindings {
         starter: Starter,
     ) -> Option<GrammarCoverage<'_>> {
         let name = called_name(spelling);
-        let refused = |refusal: fn(String, PathBuf) -> CoverageRefusal, path: &Path| {
-            Some(GrammarCoverage::Refused(refusal(
-                name.to_string(),
-                path.to_path_buf(),
-            )))
+        let replaced = || {
+            Some(GrammarCoverage::Refused(CoverageRefusal::ReplacedFile {
+                name: name.to_string(),
+            }))
         };
-        let replaced = |name, program_path| CoverageRefusal::ReplacedFile { name, program_path };
-        let unbound = |path: &Path| {
+        let unbound = || {
             self.requires_binding(spelling, starter).then(|| {
                 GrammarCoverage::Refused(CoverageRefusal::UnboundServer {
                     name: name.to_string(),
-                    program_path: path.to_path_buf(),
                 })
             })
         };
         let program = match read {
             Ok(program) => program,
             Err(unreadable) if self.spellings.contains_key(&unreadable.path) => {
-                return refused(replaced, &unreadable.path);
+                return replaced();
             }
-            Err(unreadable) => return unbound(&unreadable.path),
+            Err(_) => return unbound(),
         };
         if self.replaced(&program, name) {
-            return refused(replaced, &program.path);
+            return replaced();
         }
         let pair = (program.identity, name.to_string());
         if let Some(&index) = self.bound.get(&pair) {
@@ -382,22 +376,19 @@ impl GrammarBindings {
                 file: program,
             });
         }
-        if !spelling.contains('/')
-            && let Some(gone) = self.gone_under(name)
-        {
-            return refused(replaced, gone);
+        if !spelling.contains('/') && self.gone_under(name) {
+            return replaced();
         }
         if starter == Starter::Agent
             && self.servers.contains(&pair)
             && !self.declared.contains(&pair)
             && self.binds_file(program.identity)
         {
-            return refused(
-                |name, program_path| CoverageRefusal::ServerName { name, program_path },
-                &program.path,
-            );
+            return Some(GrammarCoverage::Refused(CoverageRefusal::ServerName {
+                name: name.to_string(),
+            }));
         }
-        unbound(&program.path)
+        unbound()
     }
 }
 
@@ -712,10 +703,7 @@ mod tests {
         };
         assert_eq!(
             refusal,
-            CoverageRefusal::UnboundServer {
-                name: "git".into(),
-                program_path: missing.clone(),
-            }
+            CoverageRefusal::UnboundServer { name: "git".into() }
         );
         assert!(
             bindings
@@ -741,10 +729,7 @@ mod tests {
         };
         assert_eq!(
             refusal,
-            CoverageRefusal::UnboundServer {
-                name: "git".into(),
-                program_path: late.path.clone(),
-            }
+            CoverageRefusal::UnboundServer { name: "git".into() }
         );
         assert!(
             bindings
@@ -909,7 +894,6 @@ mod tests {
                 }),
             Some(Some(CoverageRefusal::ReplacedFile {
                 name: "git".to_string(),
-                program_path: original.path().to_path_buf(),
             })),
             "the new file at {} called as git",
             replaced.path().display()
@@ -949,23 +933,21 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_the_called_name_and_the_program_file() {
+    fn a_refusal_names_the_called_name_and_no_program_file() {
+        let name = || "git".to_string();
         for (refusal, message) in [
             (
-                CoverageRefusal::ServerName {
-                    name: "mise".to_string(),
-                    program_path: PathBuf::from("/usr/local/bin/mise"),
-                },
-                "`mise` runs `/usr/local/bin/mise`, which a tool grammar covers, but only a stdio \
-                 `[mcp]` server start calls it `mise`",
+                CoverageRefusal::ServerName { name: name() },
+                "`git` runs a program file that a tool grammar covers, but only a stdio `[mcp]` \
+                 server start calls it `git`",
             ),
             (
-                CoverageRefusal::ReplacedFile {
-                    name: "git".to_string(),
-                    program_path: PathBuf::from("/usr/bin/git"),
-                },
-                "`git` runs `/usr/bin/git`, which a tool grammar bound, but the file at that path \
-                 is no longer the file it bound",
+                CoverageRefusal::ReplacedFile { name: name() },
+                "`git` no longer runs the program file that a tool grammar bound",
+            ),
+            (
+                CoverageRefusal::UnboundServer { name: name() },
+                "`git` cannot start: its tool grammar requires an approved program file",
             ),
         ] {
             assert_eq!(refusal.to_string(), message);

@@ -211,6 +211,23 @@ fn refusal(error: &io::Error) -> (i32, String) {
     (status, format!("strands-shell: {label}: {error}\n"))
 }
 
+/// `text` with the whole path `path` written as `word`, where no longer path contains it.
+fn naming(text: &str, path: &str, word: &str) -> String {
+    let in_path = |c: char| c.is_alphanumeric() || "/._-+@~".contains(c);
+    let mut named = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices(path) {
+        let end = at + path.len();
+        if !text[..at].ends_with(in_path) && !text[end..].starts_with(in_path) {
+            named.push_str(&text[copied..at]);
+            named.push_str(word);
+            copied = end;
+        }
+    }
+    named.push_str(&text[copied..]);
+    named
+}
+
 /// The diagnostic for a bare name that no tool and no file on the box's search path answers to.
 fn not_found(program: &str) -> String {
     format!(
@@ -473,7 +490,7 @@ impl CommandFallback for ShellKernel {
             return Ok(Some(permit.finish(context, FAULT_STATUS).await));
         }
         let spawn = HostSpawn {
-            program: resolved.path.into(),
+            program: resolved.path.clone().into(),
             invoked: resolved.spelling.into(),
             args,
             cwd: working_directory,
@@ -521,7 +538,8 @@ impl CommandFallback for ShellKernel {
                 .await
             }
             Err(error) => {
-                write_stderr(context, &format!("strands-shell: {program}: {error}\n")).await;
+                let reason = naming(&error.to_string(), &resolved.path, &program);
+                write_stderr(context, &format!("strands-shell: {program}: {reason}\n")).await;
                 DENIED_STATUS
             }
         };
@@ -642,7 +660,7 @@ impl ShellKernel {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_program_from_stdin;
+    use super::{naming, reads_program_from_stdin};
 
     fn reads(args: &[&str]) -> bool {
         reads_program_from_stdin(
@@ -651,6 +669,20 @@ mod tests {
                 .map(|arg| (*arg).to_string())
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn a_longer_path_that_contains_the_programs_path_is_not_renamed() {
+        let longer = "/usr/bin/sh, ./bin/sh, /bin/sh-5, /bin/sh_5, /bin/sh+5, /bin/sh@5, /bin/sh~, \
+                      /bin/shx, /bin/sh.bak or /bin/sh/x";
+        assert_eq!(
+            naming(
+                &format!("/bin/sh is not {longer}, but is `/bin/sh`, '/bin/sh' or \"/bin/sh\""),
+                "/bin/sh",
+                "./tool",
+            ),
+            format!("./tool is not {longer}, but is `./tool`, './tool' or \"./tool\"")
+        );
     }
 
     /// The forms CPython reads its program from stdin for, and the ones it doesn't.

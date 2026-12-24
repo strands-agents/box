@@ -163,7 +163,7 @@ when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 including `git -C ~/src/project push -f`. The command exits with status `126`:
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [policy: no_force_push]: Force pushes are not allowed.
+strands-shell: effect denied: policy denied this operation on 'git' [policy: no_force_push]: Force pushes are not allowed.
 ```
 
 `git push --dry-run -f` doesn't have the effect, because `--dry-run` removes it, so the forbid
@@ -287,7 +287,7 @@ doesn't declare, such as `--delete` in `git push --delete origin main`, or a val
 doesn't allow it. With no rule that names it, it's denied:
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [default-deny]: No permit policy matched this request.
+strands-shell: effect denied: policy denied this operation on 'git' [default-deny]: No permit policy matched this request.
 ```
 
 To allow commands the grammar doesn't model, permit `unmodeled` by name. That permit allows every

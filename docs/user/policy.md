@@ -67,7 +67,8 @@ the tests passed](#commit-only-after-the-tests-passed) show the two shapes.
 
 ## How a denial reads
 
-A denial names the path, program, or host the rule saw, then the rule, then its description:
+A denial names the path or host the rule saw, or the program as the command spelled it, then the
+rule, then its description:
 
 ```text
 strands-shell: cat: policy denied this operation on '~/project/.env' [policy: no_env]: The .env file holds credentials the agent must not read.
@@ -86,7 +87,8 @@ these shapes:
   the request.
 
 A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
-on the path of the program. The decision log names the grammar action.
+with the program as the command spelled it. The decision log names the grammar action and the
+program's file.
 
 Each caller shows the text in its own form:
 
@@ -298,7 +300,7 @@ unless temporal {
 ```
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [policy: test_before_commit]: Run the tests first.
+strands-shell: effect denied: policy denied this operation on 'git' [policy: test_before_commit]: Run the tests first.
 ```
 
 - The rule needs a `shell:spawn` permit for `git` and one for `cargo`, and a
