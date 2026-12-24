@@ -110,6 +110,7 @@ pub(super) fn admit_tool_call(
     frame: &str,
     recorder: &crate::run::telemetry::DecisionRecorder,
 ) -> io::Result<McpRequestAdmission> {
+    let _admission = crate::run::hosted::policy_admission();
     let correlation = telemetry::Correlation::from_mcp(frame);
     correlation.during(|| {
         let target = McpTarget::of_stdio_request(frame.as_bytes()).inspect_err(|refusal| {
@@ -1709,3 +1710,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reload_tests;
