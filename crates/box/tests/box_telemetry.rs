@@ -1751,7 +1751,7 @@ fn an_otlp_target_receives_the_records_with_the_secret_attached() {
     // Several connections, not one: a box exports its control-plane records and its decisions in
     // separate batches, so serving one would answer whichever raced first and drop the other.
     std::thread::spawn(move || {
-        'connections: for stream in listener.incoming().take(8) {
+        'connections: for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut head = String::new();
