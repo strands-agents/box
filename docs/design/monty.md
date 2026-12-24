@@ -146,6 +146,17 @@ the handle cannot access a path beyond its approved reach.
 `stat` returns the real size and file type. It hides account identity by reporting the user ID and
 group ID as `0` and the link count as `1`.
 
+`os.scandir()`, `os.walk()`, `Path.walk()`, `Path.glob()`, and `Path.rglob()` ask the host for a
+whole subtree in one call. One decision on the root couldn't bound the entries below it, so a
+`forbid` on a path inside the tree would never match. Box walks the tree itself instead, the way
+Strands Shell's `find` does: each directory it lists takes an `enumerate` decision, and each entry
+it describes takes a `read_metadata` decision, through the same floor and history as `os.listdir()`
+and `os.stat()`. A refused listing reads as an empty directory, and an entry Box refuses to
+describe, including every symbolic link, is left out, as Shell `find` skips both. Box charges
+each decision to the script's budget of 10,000 scan decisions before it makes the decision, so
+however many scans a script runs and however many entries a directory holds, scans add at most
+10,000 decisions to the script's 10,000 suspensions.
+
 Box refuses the following calls regardless of policy:
 
 - `Path.resolve()` and `Path.absolute()` return a path to the script. Box asks policy for an

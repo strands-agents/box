@@ -214,7 +214,10 @@ them on. `lang::check_kind_of_bases` checks the kinds of the bases after they lo
 tool or support pack that extends an agent pack, an agent or support pack that extends a tool pack
 (an agent pack names a tool pack in `include` instead), and an agent pack when neither it nor a pack it
 extends holds `[run] command`. A support pack writes `[agent.env]` and the other `[agent]` tables
-by name, as `@box/base` and the provider packs do.
+by name, as `@box/base` and the provider packs do. A tool pack reaches the agent the same way: it
+extends a support pack whose `[agent.filesystem] deny` lists the files its tool keeps private, as
+`@box/cargo` extends `@box/cargo-denials`
+([decision](decisions.md#a-tool-pack-brings-the-agents-denials-for-its-tool)).
 
 A tool pack that extends a tool pack inherits that pack's tool, as an agent pack that extends an
 agent pack adds to the same agent. `lang::merge` records, for each tool a tool pack writes, the
@@ -351,6 +354,10 @@ in before it is used, and an unset or empty `from` variable falls through to the
 does a list that holds no value for `key`. [Inputs](../../cli/packs-reference.md#inputs) says which
 lists and values stop the run.
 
+A `default` table, `{ linux = "...", macos = "..." }`, gives the value for the OS that `box` runs
+on (`lang::per_os_default`), for a folder whose usual place differs by OS. It needs both keys and
+holds no others, so a pack states each OS it runs on.
+
 An input with no value from any source stops the run. `box` then checks the value against
 the declaration, whatever its source: a `bool` is `true` or `false`, the value is in each `values`
 list, and it matches each `pattern`. `box profile show` prints each input that a run reads, its
@@ -481,6 +488,10 @@ read_file = [
   grant on a missing path, so a pack that runs on many hosts needs this. In a tool table that
   names a `program`, every grant entry is optional, and a literal `*` in one path component
   matches each existing name (see [Tools](#tools)). A `deny` entry is kept as written.
+- `missing`: text for a path that does not exist, such as how to create it. `box run` stops with
+  "`<entry>` names `<path>`, which is not there." followed by the text, and `box profile create`
+  saves the profile and lists the same text as a step before running. In a tool table, the entry
+  stops the run instead of being dropped. It cannot go with `optional`.
 - `when`: the entry applies only when the condition holds.
 
 An entry table has no other keys.
@@ -534,11 +545,11 @@ extend = ["@box/base"]
 | Tables | Merge key by key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces the whole inherited table when that table has `program`. The inherited grammar and tool-pack source are removed with it. |
 | Operator commands | A command without `program` in an operator pack (a name without `@box/`) replaces a shipped program-form tool in either order. Each shipped table and grammar for that tool is omitted, including separate additions to it. Other tool tables and other pack settings keep the normal merge rules. |
-| Lists | Filesystem lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
+| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
 | Strings, numbers, booleans | The later file wins. |
 | Inputs | See [One input in two packs](#one-input-in-two-packs). |
 | Copies | Two `[[storage.files]]` rows without a `when`, with one `target` or with one target inside the other, stop the load, and the error names both files. Two rows that both apply, where one has a `when`, stop the run, and the error names both targets and the input that turns the row off. So a profile cannot replace or remove a pack's copy while it applies. A pack that lets an operator turn a copy off gives it a `when` on a `bool` input, and a profile that turns it off can copy to that target itself. |
-| MCP sources | `[[mcp-servers]]` rows join. A later row replaces a server of the same name from an earlier row. An `[mcp.<name>]` table with a `type`, which only the profile holds, wins over a detected server of that name. A table with no `type`, in a pack (grants only) or the profile, merges over it in merge order, so the packs' tables apply first and the profile wins on a key. Its `destinations` join the detected list, and it gives the server no key ([MCP servers](profiles.md#mcp-servers)). A table with no `type` that no detected server takes is dropped and reported, with the pack that holds it as its source, or the profile when the profile holds it too. |
+| MCP sources | `[[mcp-servers]]` rows join. A later row replaces a server of the same name from an earlier row. An `[mcp.<name>]` table with a `type`, which only the profile holds, wins over a detected server of that name. A table with no `type`, in a pack (grants only) or the profile, merges over it in merge order, so the packs' tables apply first and the profile wins on a key. Its `destinations` join the detected list, and it gives the server no key ([MCP servers](profiles.md#mcp-servers)). A table with no `type` that no detected server takes is dropped and reported, with the pack that holds it as its source, or the profile when the profile holds it too. On a remote server, detected or declared with `type = "http"`, the merged `filesystem`, `mach`, and `network` are dropped, because Box Core refuses them on an `http` server and they configure no process. The report names each one, with every file that sets it. |
 | Routes | Two packs that declare one `[egress.<name>]` stop the load, and the error names both packs. Two packs whose routes read one `env://` variable also stop the load, and the error names both routes. One pack can read one variable from several routes. The operator's own profile can change a key of an inherited route, such as `secret.ref`, and can declare a route that reads a pack's variable. |
 | Agents | The profile names one agent pack, and each other agent pack in it is one that this pack extends, directly or not (`lang::refuse_two_agents`, [decision](decisions.md#a-profile-runs-one-agent)). Two packs that declare `[agent] command` where neither extends the other, or two agent packs that no agent pack of the profile extends, stop the merge, and the error names two of them. A pack that extends an agent pack and declares its own `command` replaces it, by the list rule. The profile's own `[agent] command` is not counted. |
 | `pack` | Bound to each file's own real folder before the merge. |
@@ -1057,9 +1068,10 @@ an older Box Core whose policy check overflowed its stack on a condition of abou
 current Box Core refuses such a condition with a parse error instead. A tool's `hosts` join into one
 rule across tools and have no cap of their own. Box Core refuses an expression nested deeper than
 32 levels, and each `||` in a chain adds one level. So `render::any_of` writes every list of terms
-(the hosts of a route, a server, or the tools, and the storage folders that the box home forbids
-leave out) as chains of at most 8 terms, each group in parentheses. Each factor of 8 adds 7
-levels, so Box Core accepts a tool-hosts rule of 1,000 hosts and refuses one of 4,096.
+(the hosts of a route, a server, or the tools, the storage folders that the box home forbids leave
+out, and the workspace with the folders above it) as chains of at most 8 terms, each group in
+parentheses. Each factor of 8 adds 7 levels, so Box Core accepts a tool-hosts rule of 1,000 hosts
+and refuses one of 4,096.
 
 ## Packs that `box` ships
 
@@ -1272,6 +1284,12 @@ record, `copies.json` in the storage root, and compares the host file and the co
 | Yes | No | The host file is copied in |
 | Yes | Yes | The host file is copied in, and the run prints which copy it replaced |
 
+- **A row that its `when` turns off** copies nothing, and box deletes nothing it copied before.
+  Resolving the profile hands the copy step each such row that no other row shares a target with.
+  The copy step checks it against the record it already holds under the lock: when the record
+  names a file of that row that is still in storage, the run lists the source as not copied, with
+  the option that turns the row on again when its `when` names an input, and the path to delete.
+  A file the agent wrote there, which the record does not name, brings no such line.
 - **A folder** is compared file by file. A file the host adds is copied in. A file only the box has
   stays. A file the host no longer has stays as the box left it, the run prints it once, and the
   record drops it.
@@ -1399,7 +1417,7 @@ When `when` holds, the run does this:
 A pack names the host files that hold its agent's MCP servers
 ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)), and declares no
 server itself ([decisions.md](decisions.md#a-pack-makes-an-agent-run-and-never-extends-it)). A
-pack's `[mcp.<name>]` table holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry, because a table's `when` is read after the merge and would drop the profile's keys too. It adds grants to a
+pack's `[mcp.<name>]` table holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of a list, because a table's `when` is read after the merge and would drop the profile's keys too. It adds grants to a
 server that the run finds, as a profile table with no `type` does, and `check_kind` refuses any
 other key:
 
@@ -1481,7 +1499,8 @@ imported command; Core supplies that declaration's environment. This also applie
 without its own generated declaration. A matching name or partial wildcard overlap is
 insufficient. They are also removed from a stdio entry whose `env`, as written, holds the
 operator's value of a variable that a `pass-secret-env` entry covers ([What stays on the host](plugins.md#what-stays-on-the-host)).
-Other entries retain those fields. Each removal reaches only a section that the import writes, so
+Other entries retain those fields. An entry, stdio or not, loses each other field that
+holds such a value, and is left out when its `url` holds it. Each removal reaches only a section that the import writes, so
 a section that the box saved earlier keeps the `env` it holds, and the import reports it as
 different.
 A declared HTTP entry retains its URL, headers, and variable references, so the agent reads Box's runtime
@@ -1614,7 +1633,8 @@ The output contains these parts, in order:
    home, and quoted by `render::literal`.
 6. The `project_*` permits for the workspace that `[project] access` declares: `project_read` for
    `"read"`, all four for `"write"`, and none for `"none"` or no `[project]`.
-7. The `forbid` rules for `<workspace>/.box`.
+7. The `forbid` rules for `<workspace>/.box`, and on moving or deleting the workspace and each
+   folder above it, up to but not including the home or `/`, so `.box` stays at its path.
 
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the
@@ -1667,8 +1687,8 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A box plants an MCP configuration for a later run | A `[[mcp-servers]]` `file` that is, holds, or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, is not read ([decisions.md](decisions.md#no-file-a-box-can-write-is-an-input)). |
 | A detected server runs what a box planted | A stdio server's program, its real file, its `#!` interpreter, and each full `PATH` directory must lie outside those places, or the server is skipped. A `[mcp.<name>]` table with no `type` counts as a write grant holder, so its `write` entries join the places checked. |
 | A stdio server finds a program a box planted through `PATH` | An entry of the operator's `PATH` that is not a full path (`.`, an empty part, or one that starts with `~`) finds programs in the workspace, where each server starts. It reaches no stdio server that inherits that `PATH`, whether `box` detects the server or the profile declares it. A table whose `env.PATH` the profile writes keeps it as written. |
-| A detected server's key reaches the agent | For a server declared from host settings, a remote key reaches `box.toml` only as `secret.ref = "env://<VAR>"`, and a header that holds a variable but is not exactly one, or a variable in its `url` other than a whole query value, prevents that declaration. A field `box` does not read, a plain header included, goes into no `box.toml` table ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). A stdio server's key is a value in its own `[mcp.<name>] env`, which only its own sandbox gets ([decisions.md](decisions.md#a-local-servers-key-is-in-box-toml)). An imported entry that a final stdio declaration matches keeps no environment fields, and neither does an imported stdio entry whose `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or that sets such a variable. An imported stdio entry with that value in an argument, as written, keeps no `args`. Other entries keep their original fields in the agent's settings, including literal keys ([MCP import](decisions.md#mcp-import-does-not-require-generated-policy)). A profile table with no `type` gives a detected server no key ([MCP servers](profiles.md#mcp-servers)). |
-| A detected server carries a vault credential | A detected stdio server whose `references` or `variable-names` field reads a `pass-secret-env` variable of a declared source, a prefix entry included, is skipped, whether the variable is set or not. So is one whose `env` or arguments hold the operator's value of a variable that an entry covers, a prefix entry included, one whose `command`, `env`, or `variable-names` field reads a variable that a `secret.env` names for a key from a source, and a remote server whose key comes from one ([profiles.md](profiles.md#mcp-servers)). |
+| A detected server's key reaches the agent | For a server declared from host settings, a remote key reaches `box.toml` only as `secret.ref = "env://<VAR>"`, and a header that holds a variable but is not exactly one, or a variable in its `url` other than a whole query value, prevents that declaration. A field `box` does not read, a plain header included, goes into no `box.toml` table ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). A stdio server's key is a value in its own `[mcp.<name>] env`, which only its own sandbox gets ([decisions.md](decisions.md#a-local-servers-key-is-in-box-toml)). An imported entry that a final stdio declaration matches keeps no environment fields, and neither does an imported stdio entry whose `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or that sets such a variable. An imported stdio entry with that value in an argument keeps no `args`, and an imported entry, stdio or not, keeps no other field that holds that value, and is not imported when its `url` holds it. Other entries keep their original fields in the agent's settings, including literal keys ([MCP import](decisions.md#mcp-import-does-not-require-generated-policy)). A profile table with no `type` gives a detected server no key ([MCP servers](profiles.md#mcp-servers)). |
+| A detected server carries a vault credential | A detected stdio server whose `references` or `variable-names` field reads a `pass-secret-env` variable of a declared source, a prefix entry included, is skipped, whether the variable is set or not. So is one whose `env` or arguments hold the operator's value of a variable that an entry covers, a prefix entry included, one whose `command`, `env`, or `variable-names` field reads a variable that a `secret.env` names for a key from a source, a remote server whose key comes from one or from a variable with the operator's value of one, and a server with that value in another setting, such as a header, its `url`, or a stdio server's `cwd`. `box` finds the value as written, percent-encoded, or in a base64 word, each also after it fills in a variable of an `env` value, a `command`, or a remote key, and with a `:-default` read as the value, and in no other form ([profiles.md](profiles.md#mcp-servers)). |
 | A detected server's `env` loads code or redirects the box | An `env` name that makes a program load code, or `PATH`, skips the server, and a name the box sets itself is dropped. A relative `HOME` or `TMPDIR` skips the server. A full path is copied, so a home in the workspace is one the agent reads and writes too. Any other `env` value with a path in it skips the server when the path starts with `./`, `../`, or a `~/` that `box` did not fill in, or is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, and so does a path list with a part that is not a full path. A value that opens as options do is no path list, and the report names its variable ([profiles.md](profiles.md#mcp-servers)). |
 | A box plants a settings file that picks a later profile's provider | A starter's `[[source]]` place in the current directory, `~/.strands/box`, or a write grant that detection can fill before the answers is not read, and a value can only pick a starter choice or fill an input that `pattern` or `values` bounds. A pack keeps a settings folder under any other grant read-only with `deny_write` ([detection](detection.md#what-detection-never-reads)). |
 | A host path reads as a template | `box` escapes each tool's real file before it fills in placeholders, so a path that holds `${{` stays literal. |

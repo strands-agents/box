@@ -101,19 +101,8 @@ impl SecretSources {
         protected_sources: &[AuthoritySource],
         disclosure: impl std::io::Write,
     ) -> Result<Self, BoxError> {
-        let enabled = record.experimental_features.secret_sources;
-        let declared = DeclaredSources::check(&record.secret_source, enabled)?;
-        Self::checked_for_record(record, declared, protected_sources, disclosure)
-    }
-
-    /// [`check`](Self::check) of `record`, whose checked declarations are `declared`.
-    fn checked_for_record(
-        record: &Record,
-        declared: DeclaredSources,
-        protected_sources: &[AuthoritySource],
-        disclosure: impl std::io::Write,
-    ) -> Result<Self, BoxError> {
         let entries = &record.secret_source;
+        let declared = DeclaredSources::check(entries)?;
         let tables = record.process_tables();
         Self::checked(entries, declared, &tables, protected_sources, disclosure)
             .map(|sources| sources.reading(record))
@@ -123,7 +112,6 @@ impl SecretSources {
     /// when no reference names a scheme of `entries`, no program runs, so no table is checked.
     pub(crate) fn check_for_references<'a>(
         entries: &BTreeMap<String, SecretSourceEntry>,
-        enabled: bool,
         tables: &ProcessTables,
         references: impl IntoIterator<Item = &'a str>,
         disclosure: impl std::io::Write,
@@ -133,7 +121,7 @@ impl SecretSources {
         });
         let none = BTreeMap::new();
         let entries = if read { entries } else { &none };
-        let declared = DeclaredSources::check(entries, enabled)?;
+        let declared = DeclaredSources::check(entries)?;
         Self::checked(entries, declared, tables, &[], disclosure).map(SchemaSecrets)
     }
 
@@ -231,14 +219,15 @@ impl SecretSources {
 
     /// Refuse each process table in `tables` that lets a workload go around a source, so that
     /// no source program starts in that configuration: a grant that reaches a path that a
-    /// source protects, and a write grant that can change the program of a source.
+    /// source protects, and a write grant that can change the program of a source, or which
+    /// program answers for the `credential_process` of an AWS profile.
     fn refuse_exposure(
         &self,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
     ) -> Result<(), BoxError> {
-        // A configuration that declares no source has nothing to judge a table against.
-        if !self.commands.has_sources() {
+        // Nothing to judge a table against: no source program, and no AWS profile to sign with.
+        if !self.commands.has_sources() && tables.aws_tables.is_empty() {
             return Ok(());
         }
         for table in &tables.tables {
@@ -299,12 +288,14 @@ impl SecretSources {
             entries
                 .iter()
                 .flat_map(move |(name, entry)| {
-                    let own = entry.secret.iter().map(|secret| ("secret.ref", secret));
+                    let own = entry
+                        .credentials()
+                        .map(|(key, secret)| (format!("{key}.ref"), secret));
                     let backends = entry
                         .backends
                         .iter()
                         .filter_map(|backend| backend.auth.as_ref())
-                        .map(|auth| ("backends.auth.ref", auth));
+                        .map(|auth| ("backends.auth.ref".to_string(), auth));
                     own.chain(backends).filter_map(move |(key, secret)| {
                         Some(SecretUse {
                             entry: format!("[{table}.{name}] {key}"),

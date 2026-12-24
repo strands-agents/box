@@ -53,6 +53,21 @@ On Linux, a `deny` entry must name a path that exists when the run starts. Creat
 folder first, or deny an existing folder above it. On a Mac, a `deny` entry works for a path that
 doesn't exist yet.
 
+### A pack's `deny` entry stops a run
+
+```text
+... `agent.filesystem.deny[0]` = /home/you/.team-cli/token is optional, so it can be absent or made again during the run, which a deny does not follow, and `agent.filesystem.read[3]` = /home/you/.team-cli holds it; name a folder for `agent.filesystem.read[3]` that does not hold it
+```
+
+The agent has a grant on a folder, and a `deny` entry refuses the agent one file in it. The
+message names your profile, but the entry usually comes from a pack: a tool pack can keep a file
+its tool saves, such as a login, from the agent. The file doesn't have to exist, because the tool
+can write it during the run.
+
+In place of the folder the message names, grant the subfolder the agent needs. The README of the
+tool's pack says which files it refuses and why
+([Keep a tool's own files from the agent](packs.md#keep-a-tools-own-files-from-the-agent)).
+
 ### A toolchain is skipped
 
 ```text
@@ -121,7 +136,7 @@ The reason after the colon usually says what to change. These reasons need more:
 | `which is not on your PATH outside the project`, `which is not an executable file`, `is a link out of a folder the box can write`, or `its HOME "mcp-home" is not a full path` | Use a real program at a full path, and a full path for `HOME`. The box doesn't look on `PATH` for a replacement. A server writes a `HOME` outside your project only when you grant that folder in its `[mcp.<name>.filesystem]`. |
 | `sets NODE_OPTIONS`, `LD_PRELOAD`, a name that starts with `PYTHON`, `sets PATH`, or `your PATH directory ... lies in the workspace` | Remove the variable from the server's `env`, and keep project folders off your own `PATH`. These make a program load other code. |
 | `sets RUBYLIB to a path that is not a full path`, `sets RUBYLIB, which box reads as a path by its name, to a path that is not a full path`, or `sets RUBYLIB to a place the box can write` | The variable holds a file or a folder, alone or in a list, and the agent could put code there for the server to load. Use a full path to a folder outside your project and outside every folder the box can write. `box` reads a part of a value as a path when it starts with `/`, `./`, `../`, or `~/`. It reads the whole value as a list of paths, with `:` or `;` between them, when the variable's name ends in `PATH`, `PATHS`, `LIB`, `LIBS`, `DIR`, `DIRS`, or `HOME`, unless the value is a number or a word such as `true`. If the value isn't a path at all, declare the server yourself, as described below this table. Until you do, the server's entry stays in the agent's settings with the keys in its `env`. |
-| `reads OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program as a credential`, or `takes its key from ...` for a remote server, `its env T holds the value of ...` or `its argument 2 holds the value of ...` for a copy of the value, or `its env sets ...` for a variable that the server sets itself | A [plugin](plugins.md) in your profile keeps the sign-in of your vault on your machine, so no server in the box gets it. Give the server a token of its own in another variable. |
+| `reads OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program as a credential`, or `takes its key from ...` for a remote server, `its env T holds the value of ...`, `its argument 2 holds the value of ...`, `its headers Authorization holds the value of ...`, `its url holds the value of ...`, `its command holds the value of ...`, `its field name holds the value of ...`, `the name of a variable in its env holds the value of ...`, or `reads a variable whose name holds the value of ...` for a copy of the value, `takes its key from MY_OP, and MY_OP holds the value of ...` or `its header Authorization, with MY_OP filled in, holds the value of ...` for another variable with the value, or `its env sets ...` for a variable that the server sets itself | A [plugin](plugins.md) in your profile keeps the sign-in of your vault on your machine, so no server in the box gets it. Give the server a token of its own in another variable. |
 | ``reads GH_TOKEN, which the route github names in `secret.env` for its op:// key`` | In the box, that variable holds a stand-in, and the box puts the key from your vault on each request to the route's hosts. Your shell's own `GH_TOKEN` is not that key. The route refuses a request to its hosts without the stand-in, so a token of the server's own works only for other hosts. For the route's hosts, declare the server in your profile as an `[mcp.<name>]` table whose `env` doesn't set the variable, so the server gets the stand-in as the agent does. |
 | `runs <program>, which ... runs too`, or `reaches <host>, which ... reaches too` | The box puts one program of each name on `PATH`, and routes a remote server by its host alone. Remove the duplicate entry. |
 | `takes keys from A and B`, or `sends DOCS_TOKEN in more than one place` | The box attaches one key to a remote server, in one place. Give the server one variable, in one header or one query value. |
@@ -188,6 +203,28 @@ You have two ways out:
   without `--box-id`. The new box starts with an empty history, so rules that count over time start
   from zero. For a box that was running, stop the run first, because `box profile clean` refuses a
   box that is still running.
+
+### A cap stops the box from starting
+
+```text
+strands-box: error[B0123]: this host cannot enforce `limits.memory`, so the box did not start: /sys/fs/cgroup is mounted read-only, as a container usually mounts it. ...
+```
+
+The profile sets a [workload cap](profiles-reference.md#workload-caps), and Box names it by its own
+key: `limits.memory` is your `workload.memory`. Box puts a capped box in a cgroup that systemd
+delegates to you. Started outside one in an SSH login, it asks your systemd to move it into one
+over your user bus, so it can't when no user manager or user bus of yours runs. Started by a
+service, it refuses rather than leave the service's cgroup. In most containers the cgroup file
+system is read-only or no service of yours manages it.
+
+- In a container, remove the `workload.*` keys and cap the container instead, such as with
+  Docker's `--pids-limit` and `--memory`, or the memory limit of a Kubernetes pod.
+- For a service, or a remote command with no login session, start the box under
+  `XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --scope -- box run`, and keep your user
+  manager running: `loginctl enable-linger "$USER"`. An SSH login starts one. Or cap the service
+  itself and remove the `workload.*` keys.
+
+Run `box explain B0123` for the other reasons the message can give.
 
 ### The agent could change what a later run trusts
 
@@ -427,7 +464,7 @@ Before the agent starts, the box checks that the
 
 | The message says | What to do |
 | --- | --- |
-| `cannot reach the credsd socket /run/credsd/credsd.sock` | The daemon isn't running, or it listens on another socket. Run `credsd status`. If the daemon is running, set `CREDSD_SOCKET` to its socket in the shell where you run `box run` ([Where the box finds the daemon](credentials.md#where-the-box-finds-the-daemon)). |
+| `cannot reach the credsd socket` | The daemon isn't running, or it listens on another socket. Run `credsd status`. If the daemon is running, set `CREDSD_SOCKET` to its socket in the shell where you run `box run` ([Where the box finds the daemon](credentials.md#where-the-box-finds-the-daemon)). If the message names credsd's per-user socket and says `Connection refused`, no daemon listens on that file: start the daemon again, such as with `credsd serve`, or delete the file. |
 | `credsd has no credential "work", or this box is not authorized for it` | The route names a credential that the daemon doesn't list for you. Run `creds list` to see your credentials, then fix the name in `secret.ref`, or create the credential with `creds bootstrap --credential work`. |
 | `credsd speaks protocol version 2, but this box requires version 1` | The daemon and `box` don't speak the same version. Upgrade the older one. |
 

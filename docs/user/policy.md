@@ -57,6 +57,10 @@ From the top:
 - **`when { … }`** is the condition. It reads the request's `context.input` fields, and `path` is
   one of the fields `fs:read` carries.
 
+`@id` and `@description` are the only annotations a rule may carry, each at most once. [Any other
+annotation](#an-annotation-the-box-does-not-know) and [a repeated
+one](#an-annotation-written-twice-on-one-rule) refuse to load.
+
 A rule with a `when temporal { … }` clause also reads the box's recorded history, so it can count
 earlier events or require one. [A budget over time](#a-budget-over-time) and [commit only after
 the tests passed](#commit-only-after-the-tests-passed) show the two shapes.
@@ -166,11 +170,13 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
 
 - The rule counts `fs:write::response` events with result `completed`, which the box records when a
   content write finishes. A refused write does not count, and a write still in flight does not count
-  yet, so a burst of writes started together can exceed the budget by the size of the burst.
-- In the Shell, a redirect, `tee`, or `cp` records `descriptor_issued` when it opens the file, not
-  `completed`, so this rule doesn't count it. Only a time change from `touch` records `completed`.
-  A Python `open(path, "w")` empties the file and isn't counted either; each write on its handle is.
-  [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has the rule.
+  yet, so a burst of writes started together can exceed the budget by the size of the burst. One
+  command that opens several files at once is such a burst: under a budget of 1,
+  `printf x | tee a b c d e` writes all five files.
+- A Shell write counts when its file is closed, not when it opens. A program the box runs in its
+  sandbox, such as a native `tee` or `cp`, isn't counted. Box sees it open the file but not finish
+  writing. [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has what
+  each surface records.
 - A `touch` changes a file's times as a `write_content` write, so it counts toward the budget. Only
   a plain `touch` that creates a file doesn't count; with `-d`, `-t`, or `-r` it then sets the new
   file's times, and that counts.
@@ -219,7 +225,8 @@ when temporal {
   count. Pending exchanges do not count yet, so several requests can pass before earlier exchanges
   end. Those requests can make the total exceed the limit.
 - The `when` clause scopes the `forbid` to the one host, so a request to any other host is
-  unaffected. The same shape on `net:connect` limits connections rather than requests.
+  unaffected. The same shape on `net:connect` limits connections rather than requests. A
+  connect that failed counts too, so the limit holds against an agent that probes closed ports.
 - The agent receives a `403` whose body names the rule, as `[policy: github_rate_limit]`, and its
   description. [How a denial reads](#how-a-denial-reads) shows the form.
 
@@ -318,66 +325,66 @@ strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [po
 
 ### Forbid one URL path on a host
 
-Every request under `/v1/` on `api.example.com` is permitted, except the endpoints under
-`/v1/admin`.
-
-`context.input.path` is the exact path the gateway forwards. The gateway puts the path in canonical
-form first: it decodes the percent-escapes of unreserved characters, keeps `%2F` encoded with
-uppercase hex digits, and removes `.` and `..` segments. `/v1/./admin`, `/v1/%61dmin`, and
-`/v1/users/../admin` all reach policy as `/v1/admin`, and `/v1/admin%2fexport` reaches it as
-`/v1/admin%2Fexport`.
-
-The gateway keeps repeated slashes and `%2F`, and the server receives them. Servers disagree about
-such a path: some serve `/v1//admin` as `/v1/admin`, and others, such as S3, treat `a//b` and `a/b`
-as two different keys. A `forbid` on `/v1/admin` beside a permit on `/v1/*` therefore leaves
-`/v1//admin` and `/v1/admin%2Fexport` permitted. Add a second `forbid` that refuses both forms
-on that host:
+Use `context.input.path` in an HTTP rule to restrict which pages a workload can reach.
+For example, these rules let the workload read the catalog and its images, and reserve the drafts directory:
 
 ```text
-@id("api_connect")
 permit (principal, action == Box::Action::"net:connect", resource)
-when { context.input.host == "api.example.com" };
+when { context.input.host == "catalog.example.com" };
 
-@id("api_v1")
 permit (principal, action == Box::Action::"http:request", resource)
-when { context.input.host == "api.example.com" && context.input.path like "/v1/*" };
+when { context.input.host == "catalog.example.com" && context.input.path like "/catalog/*" };
 
-@id("no_admin")
 forbid (principal, action == Box::Action::"http:request", resource)
 when {
-  context.input.host == "api.example.com" &&
-  (context.input.path == "/v1/admin" || context.input.path like "/v1/admin/*")
-};
-
-@id("no_ambiguous_slash")
-forbid (principal, action == Box::Action::"http:request", resource)
-when {
-  context.input.host == "api.example.com" &&
-  (context.input.path like "*//*" || context.input.path like "*%2F*")
+  context.input.host == "catalog.example.com" &&
+  (context.input.path == "/catalog/drafts" || context.input.path like "/catalog/drafts/*")
 };
 ```
 
-| Request | Decision | Rule |
-|---|---|---|
-| `/v1/users` | Permitted | `api_v1` |
-| `/v1/administrator` | Permitted | `api_v1` |
-| `/v1/users?next=//login` | Permitted | `api_v1` |
-| `/v1/admin`, `/v1/./admin`, `/v1/%61dmin`, `/v1/users/../admin` | Refused | `no_admin` |
-| `/v1/admin/export` | Refused | `no_admin` |
-| `/v1//admin`, `/v1///admin/export` | Refused | `no_ambiguous_slash` |
-| `/v1/users//42`, `/v1/admin%2Fexport`, `/v1/admin%2fexport` | Refused | `no_ambiguous_slash` |
+Box normalizes the path before checking the rules. `context.input.path` excludes the query string.
+For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`. A forbid on
+`http:request` doesn't refuse a WebSocket handshake, so where a policy permits
+[`websocket:connect`](policy/actions.md#network) on the host, repeat the forbid for that action.
 
-`context.input.path` holds no query, so the `//` in `?next=//login` is outside the path.
+A workload can send a character such as `@` or `:` as itself or as its percent-escape, `%40` or
+`%3A`, and most servers read both as one name. Write the character in the rule, and the rule covers
+both: a forbid on `/@internal` also refuses `/%40internal`. This holds for letters, digits, and
+`-._~!$&'()*+,=:@`, and Box [refuses a rule](#a-literal-that-nothing-can-match) that holds the
+escape of one of them. A character that a URL must escape keeps its escape in the rule, as in
+`/my%20files` and `/Z%C3%BCrich`, and Box refuses the raw character. The server receives the `@` or
+the `%40` that the workload sent. A server can still read the two as different names. For Amazon S3,
+`/bucket/a+b` and `/bucket/a%2Bb` name two objects, and a permit or a credential route on the first
+also covers the second.
 
-```text
-http:request gate: policy denied this operation on 'api.example.com:443/v1//admin' [policy: no_ambiguous_slash].
-```
+Servers split some paths in more than one way. A server can treat a repeated slash (`//`), an
+encoded slash (`%2F`), or an encoded backslash (`%5C`) as a directory separator, and it can drop a
+`;` with the text after it. Box refuses a request with one of these forms, before attaching a
+credential, in three cases:
 
-- `no_ambiguous_slash` refuses every path on the host that holds `//` or `%2F`, including paths the
-  server treats as distinct resources. Scope it to the hosts whose paths your rules forbid.
-- Write the forbid on the path and its children, as `no_admin` does. A pattern on the end of the
-  path, such as `context.input.path like "*/admin"`, refuses `/v1//admin` and also
-  `/v1/users/admin`, and it permits `/v1/admin/` and `/v1/admin/export`.
+- the decision on this request depends on its path;
+- a history rule on any action reads the recorded path of a request like this one;
+- a credential route names a path on this host and port.
+
+In those cases it also refuses an encoded `%`, `;`, `?`, `#`, or control character, a segment that
+starts with `..`, and an escape that isn't UTF-8. Host-wide rules and host-wide credentials still
+support names that include these forms, except on a route whose [backend](egress.md#backends) adds a
+path prefix.
+
+A permit can't name one of these forms. With `context.input.path like "/projects/a%2Fb/*"` as the
+only permit, Box refuses `/projects/a%2Fb/issues`. npm needs such names: it asks the registry for
+`@types/node` as `/@types%2fnode`, so with a path rule on `registry.npmjs.org`, Box refuses each
+package that has a scope. Amazon Bedrock needs them for a model that you name by an ARN with a slash.
+For a server that needs such names, permit the host and the method instead.
+
+Write a forbid on the path and its children, as the example does. A pattern on the end of the path,
+such as `context.input.path like "*/drafts"`, permits `/catalog/drafts/` and
+`/catalog/drafts/export`.
+
+Box compares names exactly, letter case included. A server can be less strict, and serve
+`/catalog/drafts` for `/catalog/Drafts`, for `/catalog/drafts.json`, or for a name with a character
+that only looks like a slash. So permit the paths that the workload needs, rather than forbid the
+ones it doesn't.
 
 ### Bind a credential to one host and one method
 
@@ -444,14 +451,18 @@ when { context.input.host == "host.box.internal" && context.input.port == 4259 }
 ```
 
 The gateway decides `net:connect` on the name, then on the address it dials, `ip4 = "127.0.0.1"`.
-So a forbid on loopback addresses also refuses the name. To keep it, exclude the name:
+So a forbid on loopback addresses also refuses the name. To keep it, exclude the name. `0.0.0.0` and
+`::` reach the loopback too, and `localhost` can resolve to `::1`, so the rule names each address:
 
 ```text
 @id("no_loopback")
 forbid (principal, action == Box::Action::"net:connect", resource)
 when {
-  context.input has ip4 && context.input.ip4 like "127.*" &&
-  context.input.host != "host.box.internal"
+  context.input.host != "host.box.internal" && (
+    (context.input has ip4 && (
+      context.input.ip4 like "127.*" || context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 && (
+      context.input.ip6 == "::1" || context.input.ip6 == "::")))
 };
 ```
 
@@ -498,6 +509,8 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - a policy that isn't installed yet (`policy_pending`);
 - a rule that fails to evaluate (`internal_fault`);
 - an MCP tool whose rule can never validate;
+- an [HTTP path that servers split in more than one way](#forbid-one-url-path-on-a-host), where a
+  credential route names a path or a backend adds a path prefix;
 - the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later
@@ -717,6 +730,18 @@ when temporal { formerly within 1h ( Box::Action::"mcp:call"::error{ input.serve
 policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"mcp:call"::error; Box records every MCP outcome as `::response`, so the predicate cannot match; name `::response` instead
 ```
 
+A connect always records `::response` as well, with `output.connected` set to `false` when the
+connect failed. A predicate on `net:connect::error` can't match:
+
+```text
+forbid (principal, action == Box::Action::"net:connect", resource)
+when temporal { formerly within 1h ( Box::Action::"net:connect"::error{ input.host: _ } ) };
+```
+
+```text
+policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"net:connect"::error; Box records every connect outcome as `::response`, so the predicate cannot match; name `::response{ output.connected: false }` for a connect that failed
+```
+
 ### A literal that nothing can match
 
 A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
@@ -849,6 +874,64 @@ Two other host spellings each get their own refusal:
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
 
+An MCP resource URI reaches policy in its
+[normalized form](../design/mcp.md#policy-levels), so an `mcp:call` rule spells its
+`uri` literal that way:
+
+```text
+@id("no_secret")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when { context.input has uri && context.input.uri == "file:/data/secret.txt" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_secret") compares context.input.uri with "file:/data/secret.txt", and a decision reads a resource uri in its canonical spelling; write "file:///data/secret.txt"
+```
+
+A URI that Box refuses to read, such as a `file:` URI with a query, is refused as a literal too. A
+`like` pattern is judged by its text before the first `*`, up to the last `/`: `"file:/data/*"` is
+refused, and the refusal names `"file:///data/*"`. A pattern that names its scheme before the
+first `*` and holds a space, a control character, or a backslash anywhere is refused too, because
+Box reads no such URI; write a space as `%20`. Nothing else after the first `*` is judged.
+
+The normalized spelling makes the rule match, but an exact `file:///…` literal names one host
+spelling. A `forbid` on a `file:` resource needs the pattern form in
+[the MCP design page](../design/mcp.md#policy-levels), `like "file://*/data/secret.txt"`, to cover a
+server that ignores the host.
+
+The path of an `http:request` or a `websocket:connect` reaches policy with a character such as `@`
+or `:` in place of its percent-escape.
+[Forbid one URL path on a host](#forbid-one-url-path-on-a-host) lists the characters:
+
+```text
+@id("no_internal")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.path like "/%40internal/*" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_internal") compares context.input.path with the pattern "/%40internal/*", and a request path is reported in its canonical spelling; write "/@internal/*"
+```
+
+Box also refuses a request path that:
+
+- doesn't start with `/`, such as `"admin/*"` or `"https://files.example.com/admin/*"`. Name the host
+  in `context.input.host`;
+- holds a query or a fragment, such as `"/export?format=csv"`. The path alone covers every query;
+- holds a `.` or `..` segment, such as `"/api/../admin"`;
+- holds a character that a URL must escape, such as the space in `"/docs/Q3 forecast.xlsx"`. Write it
+  as its UTF-8 escape, `%20`;
+- holds an escape with lowercase digits, such as `%c3`. Write `%C3`.
+
+The path `"*"` loads, because an `OPTIONS *` request reports it. In a `when temporal` clause, the
+check covers a path that stands in the request's own predicate, such as
+`Box::Action::"http:request"::request{ input.path: "/@team" }`. Three shapes load unjudged:
+
+- a path that a `when temporal` clause compares outside that predicate, through a variable or
+  `context.input.path`;
+- a pattern whose `*` stands for the rest of an escape, such as `"/caf%c*"`;
+- a comparison that the check can't read, such as one on the result of an `if`.
+
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
 own `has` guard, so a rule that covers both families gives each one its own clause:
@@ -860,7 +943,8 @@ when {
   (context.input has ip4 && (
     context.input.ip4 like "169.254.*" ||
     context.input.ip4 == "168.63.129.16" ||
-    context.input.ip4 == "100.100.100.200")) ||
+    context.input.ip4 == "100.100.100.200" ||
+    context.input.ip4 == "100.96.0.96")) ||
   (context.input has ip6 && (
     context.input.ip6 == "fd00:ec2::254" ||
     context.input.ip6 like "fe8*" || context.input.ip6 like "fe9*" ||
@@ -882,6 +966,11 @@ below, and you need no clause per encoding.
 wrapped carries both fields, so `ip6 like "64:ff9b::*"` refuses every address routed through the
 well-known NAT64 translator, whatever IPv4 address each one carries. Use `ip6` when the route is
 what you care about and `ip4` when the endpoint is.
+
+**`host` matches one spelling of a destination**: the one that the client wrote, in lowercase and
+without a final dot. An address has many, and a name can resolve to it: `127.0.0.1`, `127.1` and
+`2130706433` are one address. So a `forbid` on `host == "127.0.0.1"` doesn't match the other two. To
+forbid an address, use `ip4` and `ip6`.
 
 **A dual-stack destination needs a clause per family.** A host that resolves to both an IPv4 and an
 IPv6 address raises one `net:connect` per pinned address, and each carries only the fields its own
@@ -951,10 +1040,10 @@ that pattern misses the mapped addresses it looks aimed at. But `::ffff:a9fe:a9f
 address it does match, so the load cannot prove it inert. Check an `ip6` pattern against the table
 above.
 
-A `when temporal` clause is not judged either. History keeps the spelling each event was recorded
-with, so a temporal clause can still need an older one. Earlier shell events can carry an absolute
-`cwd` below the operator's home. A predicate on `~/project` does not match those events, and Box does
-not translate their stored values.
+Apart from that request path, a `when temporal` clause is not judged either. History keeps the spelling
+each event was recorded with, so a temporal clause can still need an older one. Earlier shell events
+can carry an absolute `cwd` below the operator's home. A predicate on `~/project` does not match
+those events, and Box does not translate their stored values.
 
 An absolute `cwd` predicate below the operator home can match older events but misses new
 `shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
@@ -966,6 +1055,10 @@ Plan how to preserve active budgets before upgrading a box with these predicates
 **A box can hold address events that this vocabulary cannot read.** An event recorded by an earlier
 build carries one address field, and a predicate on `ip4` or `ip6` does not match it. There is no
 rewind, so a counting rule that spans such a build starts its count again.
+
+**A box can also hold request paths in an older spelling.** An event that an earlier build recorded
+with an escape, such as `/%40team`, does not match a predicate on `/@team`, so that request does not
+count.
 
 Two spellings load with a warning. The first compares `program` with a path. `program` holds the
 name the first word resolved to; a binary of the surrounding OS is a `shell:spawn`, and its resolved
@@ -1077,6 +1170,48 @@ when { context.input.path like "~/project/*" };
 ```text
 policy gives one @id to more than one rule: @id("project_read") is on rules 1, 2; a denial and a telemetry record name a rule by its @id, so give each rule its own @id
 ```
+
+### An annotation the box does not know
+
+The box reads `@id` and `@description` and no other annotation. A denial message written under
+another name would never reach the agent, so the load refuses the rule and names the annotation to
+write:
+
+```text
+@id("no_new_dependencies")
+@reason("New dependencies need review by the team.")
+forbid (principal, action == Box::Action::"fs:write", resource)
+when { context.input.path == "~/project/package.json" };
+```
+
+```text
+policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id` and `@description`; keep any other note as a `//` comment
+```
+
+The refusal suggests `@id` for `id` written in another case, such as `@ID`, and `@description` for
+every other name. A note that is not the denial message, such as `@owner("team-a")` or a bare
+`@reviewed`, belongs in a `//` comment: renamed to `@description` on a `forbid`, it becomes the text
+the agent reads on a denial.
+
+### An annotation written twice on one rule
+
+A rule carries one `@id` and one `@description`. A rule that writes either twice could keep only one
+of the two values, and the author would not learn which, so the load refuses the rule and lists both
+values:
+
+```text
+@id("no_secrets")
+@description("Secrets stay unread.")
+@description("Ask the team before you read a secret.")
+forbid (principal, action == Box::Action::"fs:read", resource);
+```
+
+```text
+policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries `@id` and `@description` at most once each, so keep one
+```
+
+A rule with two `@id` values is named by its position alone, such as `rule 2`, because neither
+value is its name.
 
 ### A rule that names only the reserved action
 

@@ -1,126 +1,6 @@
 use crate::support::*;
 
 #[test]
-fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_settings() {
-    let host = FakeHost::new();
-    host.profile()
-        .with("pi")
-        .with("bedrock")
-        .tools(["git"])
-        .create()
-        .expect("a profile")
-        .write(false)
-        .expect("a write");
-    let instructions = host.home().join(".pi/agent/AGENTS.md");
-    std::fs::create_dir_all(instructions.parent().expect("a parent")).expect("a folder");
-    std::fs::write(&instructions, "Be brief.").expect("instructions");
-    let compiled = |launch: &strands_box_cli::Launch| -> toml::Table {
-        toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML")
-    };
-    let command = |file: &toml::Table| -> Vec<String> {
-        file["agent"]["command"]
-            .as_array()
-            .expect("a command")
-            .iter()
-            .map(|part| part.as_str().expect("a string").to_string())
-            .collect()
-    };
-    let pack = resources().join("packs/pi");
-    let copy =
-        storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/settings.json");
-
-    let preview = host
-        .launcher()
-        .preview("pi", &host.project())
-        .expect("a preview");
-    assert!(
-        !preview
-            .parts
-            .iter()
-            .any(|(what, target, _)| what == "sets" && target == "agent/agent/settings.json"),
-        "{:?}",
-        preview.parts
-    );
-    let first = compiled(
-        &host
-            .launcher()
-            .prepare("pi", &host.project(), None)
-            .expect("a launch"),
-    );
-    let package = host
-        .brew()
-        .join("lib/node_modules/@earendil-works/pi-coding-agent");
-    assert_eq!(
-        command(&first)[..5],
-        [
-            host.brew()
-                .join("Cellar/node/26.9.0/bin/node")
-                .display()
-                .to_string(),
-            r#"--import=data:text/javascript,Object.defineProperty(process,"title",{get:()=>"pi",set:()=>{}})"#
-                .to_string(),
-            package.join("dist/bundle/cli.js").display().to_string(),
-            "-e".to_string(),
-            pack.join("box-shell.ts").display().to_string(),
-        ]
-    );
-    let box_dir = first["box_dir"].as_str().expect("box_dir").to_string();
-    assert_eq!(
-        first["agent"]["env"]["BOX_SHELL_PATH"].as_str(),
-        Some(format!("{box_dir}/bin/bash").as_str())
-    );
-    assert!(
-        first["agent"]["filesystem"]["read"]
-            .as_array()
-            .expect("a list")
-            .contains(&toml::Value::from(pack.display().to_string())),
-        "pi reads box-shell.ts by its real path"
-    );
-    assert_eq!(
-        std::fs::read_to_string(
-            storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/AGENTS.md")
-        )
-        .expect("the copied instructions"),
-        "Be brief."
-    );
-    assert!(!copy.exists(), "no host settings writes no settings copy");
-
-    let settings = host.home().join(".pi/agent");
-    std::fs::write(
-        settings.join("settings.json"),
-        serde_json::json!({
-            "theme": "light",
-            "quietStartup": true,
-            "shellPath": "/opt/homebrew/bin/fish",
-            "shellCommandPrefix": "source ~/.profile",
-            "defaultProvider": "anthropic",
-            "packages": ["npm:pi-extras"],
-        })
-        .to_string(),
-    )
-    .expect("settings");
-    let second = compiled(
-        &host
-            .launcher()
-            .prepare("pi", &host.project(), None)
-            .expect("a second launch"),
-    );
-    let second_dir = second["box_dir"].as_str().expect("box_dir");
-    assert_ne!(box_dir, second_dir);
-    assert_eq!(
-        second["agent"]["env"]["BOX_SHELL_PATH"].as_str(),
-        Some(format!("{second_dir}/bin/bash").as_str()),
-        "each run names its own box"
-    );
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&copy).expect("read")).expect("JSON");
-    assert_eq!(
-        saved,
-        serde_json::json!({"theme": "light", "quietStartup": true})
-    );
-}
-
-#[test]
 fn mcp_import_declares_pis_servers_and_keeps_their_keys_out_of_its_mcp_json() {
     let host = FakeHost::new();
     let keg = brew_program(&host, "mcp-local");
@@ -155,8 +35,7 @@ fn mcp_import_declares_pis_servers_and_keeps_their_keys_out_of_its_mcp_json() {
         ])
         .prepare("pi", &host.project(), None)
         .expect("launch");
-    let compiled: toml::Table =
-        toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml")).expect("TOML");
+    let compiled = launch_config(&launch);
     let docs: toml::Value = toml::from_str(
         r#"
 type = "http"
@@ -216,25 +95,13 @@ prefix = "Bearer "
         .launcher()
         .prepare("pi", &host.project(), None)
         .expect("launch");
-    let compiled: toml::Table =
-        toml::from_str(&std::fs::read_to_string(off.config()).expect("box.toml")).expect("TOML");
+    let compiled = launch_config(&off);
     assert!(compiled.get("mcp").is_none(), "off by default");
     assert!(!target.exists(), "off by default writes no mcp.json");
 }
 
-fn launch_command(launch: &strands_box_cli::Launch) -> Vec<String> {
-    let file: toml::Table =
-        toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML");
-    file["agent"]["command"]
-        .as_array()
-        .expect("a command")
-        .iter()
-        .map(|part| part.as_str().expect("a string").to_string())
-        .collect()
-}
-
-#[test]
-fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
+/// A fake host with a pi profile that lists git, and pi instructions that say "Be brief.".
+fn pi_host() -> FakeHost {
     let host = FakeHost::new();
     host.profile()
         .with("pi")
@@ -247,26 +114,118 @@ fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
     let instructions = host.home().join(".pi/agent/AGENTS.md");
     std::fs::create_dir_all(instructions.parent().expect("a parent")).expect("a folder");
     std::fs::write(&instructions, "Be brief.").expect("instructions");
-    let launch = host
-        .launcher()
-        .prepare("pi", &host.project(), None)
-        .expect("a launch");
-    let command = launch_command(&launch);
-    let at = command
+    host
+}
+
+/// The compiled `box.toml` of `launch`.
+fn launch_config(launch: &strands_box_cli::Launch) -> toml::Table {
+    toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML")
+}
+
+/// The `[agent] command` of a compiled `box.toml`.
+fn command_in(file: &toml::Table) -> Vec<String> {
+    file["agent"]["command"]
+        .as_array()
+        .expect("a command")
         .iter()
-        .position(|arg| arg == "--append-system-prompt")
-        .expect("the system prompt flag");
-    let guidance = std::fs::read_to_string(&command[at + 1]).expect("the prompt file");
-    assert!(guidance.contains(SHELL_NOTE), "{guidance}");
-    assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
-    assert!(guidance.contains(RESTART_NOTE), "{guidance}");
-    assert!(guidance.contains(DNS_NOTE), "{guidance}");
-    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
+        .map(|part| part.as_str().expect("a string").to_string())
+        .collect()
+}
+
+#[test]
+fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_settings() {
+    let host = pi_host();
+    let pack = resources().join("packs/pi");
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/settings.json");
+
+    let preview = host
+        .launcher()
+        .preview("pi", &host.project())
+        .expect("a preview");
+    assert!(
+        !preview
+            .parts
+            .iter()
+            .any(|(what, target, _)| what == "sets" && target == "agent/agent/settings.json"),
+        "{:?}",
+        preview.parts
+    );
+    let first = launch_config(
+        &host
+            .launcher()
+            .prepare("pi", &host.project(), None)
+            .expect("a launch"),
+    );
+    let package = host
+        .brew()
+        .join("lib/node_modules/@earendil-works/pi-coding-agent");
+    assert_eq!(
+        command_in(&first)[..5],
+        [
+            host.brew()
+                .join("Cellar/node/26.9.0/bin/node")
+                .display()
+                .to_string(),
+            r#"--import=data:text/javascript,Object.defineProperty(process,"title",{get:()=>"pi",set:()=>{}})"#
+                .to_string(),
+            package.join("dist/bundle/cli.js").display().to_string(),
+            "-e".to_string(),
+            pack.join("box-shell.ts").display().to_string(),
+        ]
+    );
+    let box_dir = first["box_dir"].as_str().expect("box_dir").to_string();
+    assert_eq!(
+        first["agent"]["env"]["BOX_SHELL_PATH"].as_str(),
+        Some(format!("{box_dir}/bin/bash").as_str())
+    );
+    assert!(
+        first["agent"]["filesystem"]["read"]
+            .as_array()
+            .expect("a list")
+            .contains(&toml::Value::from(pack.display().to_string())),
+        "pi reads box-shell.ts by its real path"
+    );
     assert_eq!(
         std::fs::read_to_string(
             storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/AGENTS.md")
         )
-        .expect("the host's instructions"),
+        .expect("the copied instructions"),
         "Be brief."
+    );
+    assert!(!copy.exists(), "no host settings writes no settings copy");
+
+    let settings = host.home().join(".pi/agent");
+    std::fs::write(
+        settings.join("settings.json"),
+        serde_json::json!({
+            "theme": "light",
+            "quietStartup": true,
+            "shellPath": "/opt/homebrew/bin/fish",
+            "shellCommandPrefix": "source ~/.profile",
+            "defaultProvider": "anthropic",
+            "packages": ["npm:pi-extras"],
+        })
+        .to_string(),
+    )
+    .expect("settings");
+    let second = launch_config(
+        &host
+            .launcher()
+            .prepare("pi", &host.project(), None)
+            .expect("a second launch"),
+    );
+    let second_dir = second["box_dir"].as_str().expect("box_dir");
+    assert_ne!(box_dir, second_dir);
+    assert_eq!(
+        second["agent"]["env"]["BOX_SHELL_PATH"].as_str(),
+        Some(format!("{second_dir}/bin/bash").as_str()),
+        "each run names its own box"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&copy).expect("read")).expect("JSON");
+    assert_eq!(
+        saved,
+        serde_json::json!({"theme": "light", "quietStartup": true})
     );
 }

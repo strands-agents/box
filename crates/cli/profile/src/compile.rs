@@ -11,7 +11,9 @@ use crate::host::{
 };
 use crate::lang::Storage;
 use crate::mcp::Servers;
-use crate::profile::{PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved};
+use crate::profile::{
+    Filesystem, PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved,
+};
 use crate::render::{Rules, SIGNAL_GROUPS, any_of, literal, pattern_below};
 
 /// The names and directories of one run.
@@ -60,6 +62,46 @@ pub struct Compiled {
     /// Each entry of the operator's `PATH` that is not a full path, which `box` drops from each
     /// stdio server that inherits that `PATH`, as the end of its `dropped` line.
     pub path_dropped: Vec<String>,
+    /// The `[limits.workload]` caps that `box` leaves out of a run off Linux, where Box can't
+    /// enforce them, as the end of an `ignored` line.
+    pub limits_dropped: Option<String>,
+}
+
+/// Drop each `read_file` and `write_file` of `lists` that its own `read` or `write` covers.
+fn drop_covered_files(lists: &mut Filesystem, home: &Path, resolve: &impl Fn(&str) -> PathBuf) {
+    drop_files_in_folders(&mut lists.read_file, &lists.read, home, resolve);
+    drop_files_in_folders(&mut lists.write_file, &lists.write, home, resolve);
+}
+
+/// The profile's limits as Box Core reads them, with each `[limits.workload]` cap under its Box Core
+/// key on Linux. Box Core refuses the caps on any other OS, so there they drop, and the second
+/// value names them for an `ignored` line.
+fn engine_limits(mut limits: toml::Table, linux: bool) -> (toml::Table, Option<String>) {
+    let Some(toml::Value::Table(workload)) = limits.remove("workload") else {
+        return (with_default_shell_timeout(limits), None);
+    };
+    let caps = || {
+        crate::lang::WORKLOAD_LIMITS
+            .iter()
+            .filter_map(|(key, limit)| workload.get(*key).map(|value| (*key, *limit, value)))
+    };
+    let dropped = if linux {
+        for (_, limit, value) in caps() {
+            limits.insert(limit.key().into(), value.clone());
+        }
+        None
+    } else {
+        let keys: Vec<String> = caps()
+            .map(|(key, _, _)| format!("workload.{key}"))
+            .collect();
+        (!keys.is_empty()).then(|| {
+            format!(
+                "[limits] {}: only Linux caps a box's processes, memory, and CPU",
+                keys.join(", ")
+            )
+        })
+    };
+    (with_default_shell_timeout(limits), dropped)
 }
 
 /// The profile's limits with `shell.timeout = false` (no Shell timeout) when the profile leaves it out.
@@ -164,18 +206,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             fresh
         });
     }
-    drop_files_in_folders(
-        &mut filesystem.read_file,
-        &filesystem.read,
-        run.home,
-        &resolve,
-    );
-    drop_files_in_folders(
-        &mut filesystem.write_file,
-        &filesystem.write,
-        run.home,
-        &resolve,
-    );
+    drop_covered_files(filesystem, run.home, &resolve);
     let writes: Vec<PathBuf> = filesystem
         .write
         .iter()
@@ -193,9 +224,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         add(&mut process.filesystem.deny, &deny);
     }
     for (name, tool) in &mut profile.tool {
-        let lists = &mut tool.filesystem;
-        drop_files_in_folders(&mut lists.read_file, &lists.read, run.home, &resolve);
-        drop_files_in_folders(&mut lists.write_file, &lists.write, run.home, &resolve);
+        drop_covered_files(&mut tool.filesystem, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
             &tool.filesystem.deny_write,
@@ -338,7 +367,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     );
     let (generated, unstarted) = generated_policy(&profile, run)?;
     let path_dropped = inherit_path(&mut profile.mcp, &profile.servers, run.search_path);
-    let around = project_rules(&tilde(run.home, run.workspace), access);
+    let around = project_rules(run, access);
     let with_parents = |entry: &String| {
         let folder = resolve(entry);
         let mut parents: Vec<String> = Vec::new();
@@ -384,12 +413,6 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !profile.agent.ingress.is_empty() {
         experimental_features.insert("ingress".into(), true.into());
     }
-    if !profile.secret_source.is_empty()
-        || names_secret_env(&egress)
-        || names_secret_env(&profile.mcp)
-    {
-        experimental_features.insert("secret-sources".into(), true.into());
-    }
     let mut upgrade_http: Vec<toml::Value> = Vec::new();
     for host in profile
         .tools
@@ -405,12 +428,13 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !upgrade_http.is_empty() {
         gateway.insert("upgrade_http".into(), toml::Value::Array(upgrade_http));
     }
+    let (limits, limits_dropped) = engine_limits(profile.limits, cfg!(target_os = "linux"));
     let config = EngineConfig {
         name: &run.instance.name,
         box_dir: utf8(&run.instance.box_directory)?,
         policy: "policy.dw",
         file_attributes: profile.file_attributes.unwrap_or(!run.root),
-        limits: with_default_shell_timeout(profile.limits),
+        limits,
         agent: profile.agent,
         tool: profile.tool,
         egress,
@@ -460,6 +484,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         storage: profile.storage.clone(),
         unstarted,
         path_dropped,
+        limits_dropped,
     })
 }
 
@@ -1072,6 +1097,8 @@ struct Reach {
     /// The table the process comes from, as `agent`, `tool.<name>`, or `mcp.<name>`.
     table: String,
     command: Vec<String>,
+    /// Each element of `command` that a reference completes, with that reference.
+    completed: Vec<(String, String)>,
     arguments: Vec<String>,
     exec: Vec<String>,
     receive_mounts: Vec<String>,
@@ -1088,6 +1115,7 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         .map(|(table, process)| Reach {
             table,
             command: process.command.clone(),
+            completed: Vec::new(),
             arguments: Vec::new(),
             exec: process.filesystem.exec.clone(),
             receive_mounts: process
@@ -1140,6 +1168,7 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         found.push(Reach {
             table: format!("mcp.{name}"),
             command,
+            completed: Vec::new(),
             arguments,
             exec: list("exec"),
             receive_mounts: list("receive_mounts"),
@@ -1166,9 +1195,12 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             .filter_map(|path| path.to_str().map(str::to_string))
             .collect();
         command.extend(interpreters);
+        let completed = completed_by(profile, scheme, source);
+        command.extend(completed.iter().map(|(path, _)| path.clone()));
         found.push(Reach {
             table: format!("secret-source.{scheme}"),
             command,
+            completed,
             arguments: Vec::new(),
             exec: Vec::new(),
             receive_mounts: Vec::new(),
@@ -1194,6 +1226,78 @@ fn with_flag_values(mut command: Vec<String>) -> Vec<String> {
         .collect();
     command.extend(values);
     command
+}
+
+/// Each path that a reference of `references` completes in `command`, the `command` of a secret
+/// source as its table writes it, as `(the path, the reference)`: each element after the program
+/// that holds `{ref}`, with the name of the reference in its place, as Box Core writes it when it
+/// runs the program, and the value of such a `<flag>=<value>` element, when it is a full path or
+/// a path under the home, and each other such element or value as the path that it names from
+/// the folder that Box Core starts the program in. A path with a `..` step is there once more
+/// without it, because the reach check cannot follow that step through a folder that is absent.
+fn completed_paths(command: &[&str], references: &[(String, String)]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for element in command
+        .iter()
+        .skip(1)
+        .filter(|element| element.contains(REF))
+    {
+        for (reference, name) in references {
+            let element = element.replace(REF, name);
+            let value = element.split_once('=').map(|(_, value)| value);
+            for path in [Some(element.as_str()), value].into_iter().flatten() {
+                // Box Core starts the program in `/`, so a relative path is read from there.
+                let path = if names_a_host_path(path) {
+                    path.to_string()
+                } else {
+                    format!("{SOURCE_DIRECTORY}{path}")
+                };
+                let plain = without_parent_steps(&path);
+                found.push((path.clone(), reference.clone()));
+                if plain != path {
+                    found.push((plain, reference.clone()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What Box Core replaces with the name of a reference in the `command` of a secret source. Keep
+/// it equal to Box Core's `SECRET_REFERENCE_TOKEN`, which Box Core does not export.
+const REF: &str = "{ref}";
+
+/// The folder that Box Core starts the program of a secret source in. Keep it equal to Box Core's
+/// `WORKING_DIRECTORY` of a command source, which Box Core does not export.
+const SOURCE_DIRECTORY: &str = "/";
+
+/// `path` with each `<name>/..` pair and each `.` step removed, as text. A leading `~` is the
+/// home, not a name, so `~/..` stays.
+fn without_parent_steps(path: &str) -> String {
+    use std::path::Component;
+    let mut kept: Vec<Component<'_>> = Vec::new();
+    for step in Path::new(path).components() {
+        match step {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(kept.last(), Some(Component::Normal(name))
+                    if kept.len() > 1 || *name != OsStr::new("~")) =>
+            {
+                kept.pop();
+            }
+            step => kept.push(step),
+        }
+    }
+    kept.iter().collect::<PathBuf>().display().to_string()
+}
+
+/// The paths that the references of `profile` complete in the `command` of its secret source
+/// `source`, whose scheme is `scheme` ([`completed_paths`]).
+fn completed_by(profile: &Resolved, scheme: &str, source: &toml::Value) -> Vec<(String, String)> {
+    let references =
+        crate::plugin::reference_names(&profile.egress, &profile.mcp, &profile.telemetry);
+    let command = strings_in(source.get("command"));
+    completed_paths(&command, references.get(scheme).map_or(&[], Vec::as_slice))
 }
 
 /// Whether `element` of a secret source's `command` is a full path, the home, or a path under the
@@ -1422,6 +1526,11 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             {
                 return Err(Error::SourceProgramUnderWrite {
                     holds: !within(&program, grant),
+                    reference: reach
+                        .completed
+                        .iter()
+                        .find(|(path, _)| expand(path) == program)
+                        .map(|(_, reference)| reference.clone()),
                     program,
                     grant: grant.clone(),
                     writer: owner.table.clone(),
@@ -1485,24 +1594,31 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                 reason: format!("its program {reason}; a secret source runs outside every sandbox"),
             })?
             .unwrap_or_default();
-        let files = command
-            .into_iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let what = if index == 0 {
-                    "its program"
-                } else {
-                    "its file"
-                };
-                (what, expand_home(run.home, Path::new(&file)))
-            })
-            .chain(
-                interpreters
-                    .into_iter()
-                    .map(|interpreter| ("its interpreter", interpreter)),
-            )
-            .filter(|(_, file)| file.is_absolute());
-        for (what, file) in files {
+        let files =
+            command
+                .into_iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    let what = if index == 0 {
+                        "its program"
+                    } else {
+                        "its file"
+                    };
+                    (what, expand_home(run.home, Path::new(&file)), None)
+                })
+                .chain(
+                    interpreters
+                        .into_iter()
+                        .map(|interpreter| ("its interpreter", interpreter, None)),
+                )
+                .chain(completed_by(&profile, scheme, source).into_iter().map(
+                    |(file, reference)| {
+                        let file = expand_home(run.home, Path::new(&file));
+                        ("its file", file, Some(reference))
+                    },
+                ))
+                .filter(|(_, file, _)| file.is_absolute());
+        for (what, file, reference) in files {
             let refused = |reason: String| Error::Profile {
                 path: PathBuf::from(crate::plugin::command_name(
                     scheme,
@@ -1513,15 +1629,23 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             };
             if let Some(root) = writable_root(&file, &profile, run) {
                 return Err(refused(format!(
-                    "{what} {} lies in {root}, which a box can write; a secret source runs \
+                    "{what} {}{} lies in {root}, which a box can write; a secret source runs \
                      outside every sandbox",
-                    file.display()
+                    file.display(),
+                    crate::error::completed(reference.as_deref())
                 )));
             }
             let Some(real) = crate::host::canonical(&file) else {
                 continue;
             };
-            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(refused)?;
+            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(|reason| {
+                refused(match &reference {
+                    Some(reference) => {
+                        format!("{reason}; the reference {reference} completes that path")
+                    }
+                    None => reason,
+                })
+            })?;
         }
     }
     Ok(())
@@ -1545,20 +1669,10 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
     .map(|(_, what)| what)
 }
 
-/// Whether a route or an MCP server of `entries` names its placeholder variable in `secret.env`,
-/// which Box Core reads only with the `secret-sources` switch.
-fn names_secret_env(entries: &toml::Table) -> bool {
-    entries.values().any(|entry| {
-        entry
-            .get("secret")
-            .and_then(|secret| secret.get("env"))
-            .is_some()
-    })
-}
-
-/// The permits that `access` gives on the project `workspace`, and the project configuration
-/// forbids.
-fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
+/// The permits that `access` gives on the project folder, and the forbids on changes to its
+/// configuration and on moving or deleting the project folder or a folder above it.
+fn project_rules(run: &Run<'_>, access: ProjectAccess) -> Rules {
+    let workspace = tilde(run.home, run.workspace);
     let within = |path: &str| {
         format!(
             "context.input.path == {} || context.input.path like {}",
@@ -1566,7 +1680,15 @@ fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
             pattern_below(path),
         )
     };
-    let configuration = format!("{workspace}/{PROJECT_CONFIGURATION}");
+    let configuration = within(&format!("{workspace}/{PROJECT_CONFIGURATION}"));
+    let folders = any_of(
+        &run.workspace
+            .ancestors()
+            .take_while(|folder| *folder != run.home && folder.parent().is_some())
+            .map(|folder| tilde(run.home, folder))
+            .map(|folder| format!("context.input.path == {}", literal(&folder)))
+            .collect::<Vec<_>>(),
+    );
     let mut rules = Rules::default();
     let permits: &[(&str, &str)] = match access {
         ProjectAccess::None => &[],
@@ -1583,23 +1705,24 @@ fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
             id,
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
-                within(workspace)
+                within(&workspace)
             ),
         );
     }
     if !permits.is_empty() {
         rules.gap();
     }
-    for (action, id) in [
-        ("fs:write", "project_configuration_write"),
-        ("fs:delete", "project_configuration_delete"),
-        ("fs:move", "project_configuration_move"),
+    for (action, id, paths) in [
+        ("fs:write", "project_configuration_write", &configuration),
+        ("fs:delete", "project_configuration_delete", &configuration),
+        ("fs:move", "project_configuration_move", &configuration),
+        ("fs:move", "project_configuration_folder_move", &folders),
+        ("fs:delete", "project_configuration_folder_delete", &folders),
     ] {
         rules.forbid(
             id,
             &format!(
-                "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
-                within(&configuration)
+                "(principal, action == Box::Action::{action:?}, resource) when {{ {paths} }};"
             ),
         );
     }
@@ -1767,6 +1890,36 @@ fn installation_sources(profile: &Resolved) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_caps_become_box_core_keys_on_linux_and_an_ignored_line_elsewhere() {
+        let limits: toml::Table = "workload.processes = 64\nworkload.memory-soft = \"50%\"\n\
+                                   workload.memory = \"1G\"\n"
+            .parse()
+            .expect("TOML");
+        let (linux, dropped) = engine_limits(limits.clone(), true);
+        assert_eq!(
+            linux,
+            "processes = 64\nmemory = \"1G\"\nmemory_soft = \"50%\"\nshell.timeout = false\n"
+                .parse::<toml::Table>()
+                .expect("TOML")
+        );
+        assert_eq!(dropped, None);
+        let (macos, dropped) = engine_limits(limits, false);
+        assert_eq!(
+            macos,
+            "shell.timeout = false\n"
+                .parse::<toml::Table>()
+                .expect("TOML")
+        );
+        assert_eq!(
+            dropped.as_deref(),
+            Some(
+                "[limits] workload.processes, workload.memory, workload.memory-soft: only Linux \
+                 caps a box's processes, memory, and CPU"
+            )
+        );
+    }
 
     #[test]
     fn a_source_interpreter_through_env_is_found_on_box_cores_search_path() {

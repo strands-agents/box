@@ -104,7 +104,7 @@ jobs:
         # rust-cache keys include the runner OS and architecture, so each
         # matrix leg gets its own cache entry; `key` keeps the two halves' builds apart. Only a
         # push to the default branch writes the cache; same guard as verdict-hermetic.yml.
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.part }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -154,7 +154,7 @@ jobs:
         # the current pack. Long-term fix — widen the `node` pack or
         # resolve Node dynamically — tracked at
         # https://github.com/strands-agents/box/issues/9.
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
 
@@ -196,6 +196,32 @@ jobs:
           set -e
           python3 scripts/check-linux-test-output.py linux-workspace-tests.log | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$test_status"
+
+      - name: Run the cgroup placement tests from a login session and from a service
+        # A capped box moves itself out of a login session and refuses from a service, and the
+        # runner's own cgroup is only one of them. systemd-run starts the test binary in each: with
+        # PAMName=login, logind opens a real session; without it, a system service. Neither may skip.
+        shell: bash
+        if: runner.os == 'Linux' && matrix.part == 'box' && inputs.filter == ''
+        run: |
+          set -euo pipefail
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'box_resource_limits-*' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+          as_runner() {
+            sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" --wait --pipe --collect --quiet \
+              --working-directory="$PWD" -E PATH="$PATH" -E HOME="$HOME" "$@"
+          }
+          as_runner -p PAMName=login "$bin" --exact --nocapture --test-threads=1 \
+            a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope \
+            an_unenforceable_limit_refuses_to_start_and_names_the_fix \
+            the_workload_cannot_reach_the_user_bus 2>&1 | tee placement-session.log
+          as_runner "$bin" --exact --nocapture --test-threads=1 \
+            a_box_a_service_starts_refuses_rather_than_leave_the_services_cgroup 2>&1 | tee placement-service.log
+          if grep -n 'skipping' placement-session.log placement-service.log; then
+            echo "A cgroup placement test skipped where it must run." >&2
+            exit 1
+          fi
+          grep -q 'test result: ok. 3 passed' placement-session.log
+          grep -q 'test result: ok. 1 passed' placement-service.log
 
       - name: Test Linux native filesystem forwarding
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.part == 'others' && inputs.filter == '' }}
@@ -358,7 +384,7 @@ jobs:
       - name: Cache cargo for the deterministic suite
         # A distinct shared-key keeps the release target and the standalone
         # test-integ crate apart from the unit-test cache.
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: containment-deterministic
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -379,7 +405,7 @@ jobs:
 
       - name: Install Node 22
         # See the unit-test job: Homebrew's Node 24 needs a library the node pack does not grant.
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
 
@@ -445,7 +471,7 @@ jobs:
         run: rustup component add rustfmt clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 

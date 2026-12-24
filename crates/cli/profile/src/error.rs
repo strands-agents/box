@@ -235,6 +235,18 @@ pub enum Error {
         workspace: PathBuf,
     },
 
+    /// A profile file, or one of its policy files, is where agents and tools keep their own files.
+    #[error(
+        "{path} is in {folder}, which agents and tools can write; keep the profile and its policy \
+         files outside that folder"
+    )]
+    ProfileInBoxStorage {
+        /// The profile file or policy file.
+        path: PathBuf,
+        /// The storage or run folder.
+        folder: PathBuf,
+    },
+
     /// `box profile create` got neither a name nor a pack.
     #[error(
         "provide a profile name or --with <PACK>\n\n  \
@@ -356,7 +368,8 @@ pub enum Error {
     /// what is in it. The path can be a file, a folder, or absent. A `deny_write` does not keep it,
     /// because the program runs outside every sandbox.
     #[error(
-        "{program} {} the write grant {grant} of `[{writer}]`, so the workload can {}; keep the program of each secret source, its `#!` interpreter, and each path in its `command`, outside every write grant",
+        "{program}{} {} the write grant {grant} of `[{writer}]`, so the workload can {}; keep the program of each secret source, its `#!` interpreter, and each path in its `command`, outside every write grant",
+        completed(.reference.as_deref()),
         if *.holds { "holds" } else { "lies under" },
         if *.holds { "change what is in it" } else { "replace it" }
     )]
@@ -369,6 +382,8 @@ pub enum Error {
         writer: String,
         /// Whether the path is a folder that holds the grant, and does not lie under it.
         holds: bool,
+        /// The reference whose name completes the path, when `command` writes it with `{ref}`.
+        reference: Option<String>,
     },
     /// An incoming selection requires its own exact executable directory entry.
     #[error(
@@ -633,7 +648,8 @@ impl Error {
             | Self::ProfileNameOwned { .. }
             | Self::ProfileNameOwnerGone { .. }
             | Self::ProfileFileShared { .. }
-            | Self::ProfileInWorkspace { .. } => FailureReason::ProfileInvalid,
+            | Self::ProfileInWorkspace { .. }
+            | Self::ProfileInBoxStorage { .. } => FailureReason::ProfileInvalid,
             Self::Policy { .. } => FailureReason::PolicyRejected,
             _ => FailureReason::Unknown,
         }
@@ -682,4 +698,12 @@ fn located(path: &Path, line: Option<usize>) -> String {
         Some(line) => format!("{}:{line}", path.display()),
         None => path.display().to_string(),
     }
+}
+
+/// The clause after a path that `reference` completes in the `command` of a secret source, or
+/// nothing for a path that the `command` writes in full.
+pub(crate) fn completed(reference: Option<&str>) -> String {
+    reference.map_or_else(String::new, |reference| {
+        format!(", which the reference {reference} completes,")
+    })
 }

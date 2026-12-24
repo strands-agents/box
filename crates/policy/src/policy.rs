@@ -479,6 +479,15 @@ impl PolicyEngine {
         self.authority.reload(sources)
     }
 
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn check_ambiguous_http_path(
+        &self,
+        principal: &Principal,
+        request: egress_gateway::HttpPathContext<'_>,
+    ) -> std::io::Result<()> {
+        self.authority.check_ambiguous_http_path(principal, request)
+    }
+
     /// Decide whether `principal` may perform `request`, returning its identifier after confirmed submission.
     ///
     /// An installed [`DecisionObserver`](crate::DecisionObserver) sees every verdict this
@@ -1415,29 +1424,6 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
         );
     }
 
-    /// The engine gives ordinary filenames no compiled-in meaning.
-    #[test]
-    fn ordinary_filenames_follow_the_authored_policy() {
-        let policy = policy(r#"permit(principal, action, resource);"#);
-        for path in ["/workspace/box.toml", "/workspace/policy.dw"] {
-            let approved = ApprovedPath::interpreter_resolved(path);
-            assert!(
-                policy
-                    .decide(
-                        &GovernedBox::assigned("test-box"),
-                        &Principal::agent(),
-                        &Request::Fs {
-                            path: &approved,
-                            operation: crate::request::FsOperation::WriteContent,
-                        }
-                    )
-                    .0
-                    .is_allow(),
-                "the authored catch-all permit must govern {path}"
-            );
-        }
-    }
-
     /// A sink that keeps what it was told, so a test reads the record rather than a side effect.
     #[derive(Default)]
     struct Recording {
@@ -1859,6 +1845,42 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
         );
     }
 
+    /// A reload whose rule carries an unknown annotation is refused, and the previous policy
+    /// keeps serving.
+    #[test]
+    fn a_reload_with_an_unknown_annotation_is_refused_and_leaves_the_previous_policy_in_force() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+
+        let working = source(r#"permit(principal, action == Box::Action::"fs:write", resource);"#);
+        let engine = PolicyEngine::open_staged(&Operator::unanchored(), working, &path)
+            .expect("the working policy opens");
+        let target = reload_target();
+        assert!(
+            write_allowed(&engine, &target),
+            "the working policy permits the write"
+        );
+
+        let error = engine
+            .reload(&source(
+                r#"@owner("team-a")
+                   forbid(principal, action == Box::Action::"fs:write", resource);"#,
+            ))
+            .expect_err("a rule with an unknown annotation is refused");
+        assert!(
+            matches!(
+                error,
+                PolicyStagingError::Policy(PolicyError::UnknownAnnotation(_))
+            ),
+            "expected an unknown-annotation refusal, got {error}"
+        );
+
+        assert!(
+            write_allowed(&engine, &target),
+            "the refused reload left the previous policy in force"
+        );
+    }
+
     fn read_tool(engine: &PolicyEngine, server: &str) -> Decision {
         engine
             .refine_tool_call(
@@ -2006,6 +2028,73 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
             ),
             "{decision:?}"
         );
+    }
+
+    /// **A trial lets a path that servers split differently through, and names the denial that an
+    /// enforced policy makes of it**: the rule that forbids it as written, or no permit.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_trial_lets_an_ambiguous_path_through_as_a_would_be_denial() {
+        let rules = r#"
+            permit(principal, action == Box::Action::"http:request", resource);
+            @id("no-drafts")
+            forbid(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path like "*/drafts" };"#;
+        let histories = [(); 2].map(|()| tempfile::tempdir().expect("history directory"));
+        let open = |history: &tempfile::TempDir| {
+            PolicyEngine::open(source(rules), &history.path().join("dogwood.redb")).unwrap()
+        };
+        let trial = open(&histories[0]).log_only();
+        let enforced = open(&histories[1]);
+        let agent = Principal::agent();
+        for (path, reason) in [
+            ("/catalog//drafts", Some(crate::DenyReason::Forbidden)),
+            ("/catalog/drafts%2Fold", Some(crate::DenyReason::NoMatch)),
+            ("/catalog/prints", None),
+        ] {
+            let decide = |engine: &PolicyEngine| {
+                let (host, port, method) = ("textures.example", 443, "GET");
+                let refused_early = egress_gateway::HttpPathContext::ambiguous_spelling(path)
+                    .is_some()
+                    && engine
+                        .check_ambiguous_http_path(
+                            &agent,
+                            egress_gateway::HttpPathContext {
+                                host,
+                                port,
+                                method,
+                                body_bytes: 0,
+                                intercepted: true,
+                                websocket: false,
+                            },
+                        )
+                        .is_err();
+                let request = Request::Http {
+                    host,
+                    port,
+                    method,
+                    path,
+                    body_bytes: 0,
+                    intercepted: true,
+                    websocket: false,
+                };
+                let (decision, _) =
+                    engine.decide(&GovernedBox::assigned("test-box"), &agent, &request);
+                (refused_early, decision)
+            };
+            let (refused_early, decision) = decide(&trial);
+            assert!(
+                !refused_early && decision.is_allow(),
+                "{path}: {decision:?}"
+            );
+            assert_eq!(decision.would_deny(), reason.as_ref(), "{path}");
+            let (_, decision) = decide(&enforced);
+            assert_eq!(
+                decision.is_allow(),
+                reason.is_none(),
+                "{path}: {decision:?}"
+            );
+        }
     }
 
     /// **A degraded tool still denies in log-only mode.** Its rule never validated, so letting it

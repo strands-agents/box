@@ -17,6 +17,7 @@ pull request that changes what an entry says fixes that entry.
   - [The command is `box`](#the-command-is-box)
   - [The macOS `box` shares Box Core's identifier and signing setup](#box-signs-through-box-core)
   - [`box` supports macOS and Linux](#box-supports-macos-only)
+  - [A profile's caps are left out on macOS, with a warning](#a-profiles-caps-are-left-out-on-macos-with-a-warning)
   - [Packs and profiles are their own crate](#packs-and-profiles-are-their-own-crate)
 - **Profiles and packs**
   - [A profile and its packs make an agent run in a box as it runs on the host, and never extend it](#a-pack-makes-an-agent-run-and-never-extends-it)
@@ -30,6 +31,7 @@ pull request that changes what an entry says fixes that entry.
   - [Installation support is shared without exposing tools](#installation-support-does-not-expose-agent-tools)
   - [Installation layouts are host discovery in code, and a tool names the ones that apply](#an-installation-pack-names-a-layout)
   - [Every pack is trusted like the operator's own profile](#every-profile-in-the-chain-is-trusted)
+  - [A tool pack brings the agent's denials for its tool, and `box` checks an operator's grant only against the lists it is given](#a-tool-pack-brings-the-agents-denials-for-its-tool)
   - [A collection adds names under its own scope, and never replaces a name that another place gives](#a-collection-adds-scoped-names)
   - [Only a profile lists a plugin, and only the profile names a reference that a plugin reads](#only-a-profile-lists-a-plugin)
   - [`box` knows no provider and no agent, so the packs say what the report and the search need](#box-knows-no-provider)
@@ -88,7 +90,8 @@ pull request that changes what an entry says fixes that entry.
   - [Only a profile turns off a tool's network containment](#only-a-profile-turns-off-a-tools-network-containment)
   - [`box` creates no file in the workspace, except an empty `.box` on Linux](#a-profile-can-name-launch-directories)
   - [The profile is the unit of isolation, so the state that a box keeps between runs is one folder per profile](#storage-is-one-directory-per-profile-and-workspace)
-  - [An agent's configuration folder is private to the box, and the host's folder is never granted](#an-agent-gets-a-private-configuration-folder)
+  - [An agent's configuration folder is private to the box, and the host's folder is not granted, except an unpacked runtime](#an-agent-gets-a-private-configuration-folder)
+  - [A pack reads an agent's unpacked runtime from the host, and only that folder](#a-pack-reads-an-agents-unpacked-runtime-from-the-host)
   - [A copy of a host file is made once, and then belongs to the box, unless its row syncs or its pack changes or adds values](#a-copy-belongs-to-the-box)
   - [The packs decide what is copied and what changes in the copy, and a copy never reads a place a box can write or a path that a secret source protects](#the-packs-decide-what-is-copied)
   - [A hook is a command, so each run writes the imported hooks from the host file and permits each script](#imported-hooks-are-rebuilt-on-each-run)
@@ -197,14 +200,35 @@ protected macOS validation run.
 
 `box` runs on macOS on Apple silicon, and on Linux on aarch64 and x86_64. Box Core's Linux
 containment runs on both, with no opt-in. A release publishes an x86_64 archive of `box` when
-`publish_linux_x86` is set, which it is by default, and CI runs the engine suite only on macOS. Box
-Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an empty
+`publish_linux_x86` is set, which it is by default. [The engine suite](../../dev/engine-tests.md)
+says where CI runs real boxes. Box Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an empty
 `<workspace>/.box` before the run, and the run denies it as on macOS.
 
 **Rejected.** No deny on Linux when `.box` is absent: the agent could then create it, and a later
 run would read what the box wrote there.
 
 **Cost.** A Linux run leaves an empty `.box` folder in each workspace.
+
+<a id="a-profiles-caps-are-left-out-on-macos-with-a-warning"></a>
+### A profile's caps are left out on macOS, with a warning
+
+A profile's `[limits] workload.*` caps go to Box Core's `[limits]` keys on Linux. On macOS `box`
+leaves them out of `box.toml`, so the run starts uncapped, and `box run` prints
+`box: warning: ignored [limits] ...` while `box profile show` lists the same line under Access
+notes and as `limits_ignored` in its JSON. This differs from Box Core, which refuses a cap it
+cannot enforce ([One cgroup caps the box's whole workload](../decisions.md#one-cgroup-caps-the-whole-workload)).
+The difference is the file: a `box.toml` is written for one host, while one profile is shared
+across a team's Macs and Linux hosts, and a refusal would make every capped profile fail on macOS.
+A host that a cap can't be enforced on, such as an undelegated Linux session or a container,
+still refuses with `B0123`, because there the operator expects the cap and Box Core can say what
+to fix.
+
+**Rejected.** Refusing on macOS, as Box Core does: a team would then need a separate profile for
+macOS, and no macOS setting could make the cap hold. A per-profile switch to choose between the
+two: it adds a key for a case the warning already names.
+
+**Cost.** On macOS nothing caps the agent's processes, memory, or CPU, and the only sign is the
+warning. An operator who relies on a cap must run the profile on Linux.
 
 <a id="packs-and-profiles-are-their-own-crate"></a>
 ### Packs and profiles are their own crate
@@ -245,11 +269,13 @@ or when the operator's host configuration holds the value.
 `box` then becomes a runner with its own features, not an invisible one. So `box` refuses an
 `[mcp.<name>]` table with a `type` in a `pack.toml`: a pack names where its harness keeps the
 operator's servers, and only the profile declares a server. A pack's `[mcp.<name>]` table adds no
-server: it holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry. It merges over a server that the
-operator configured, and a run that finds no server of that name drops it. So a pack can grant
-what a known server needs to start in a box, as a pack grants what a host tool needs, and it
-cannot change the program, the arguments, the environment, the destinations, or the key of the
-server.
+server: it holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of
+a list. It merges over a server that the operator configured, and a run that finds no server of
+that name drops it. A remote server drops its `filesystem`, `mach`, and `network`, which configure nothing there. So a pack can grant what a known server needs to start in a box, as a pack
+grants what a host tool needs, and it cannot change the program, the arguments, the environment,
+the destinations, or the key of the server. A `mach` grant is one such need: it applies only to
+that server's processes, and a server has none unless a table names it, so a pack can let a
+browser that the server starts hand Mach ports between its own processes.
 
 A copy of the operator's own instructions and skills into storage
 ([copies](#a-copy-belongs-to-the-box)) is not an added capability: it is the configuration the
@@ -264,7 +290,9 @@ host. From the agent's settings file, only the display preferences, the model, t
 variables, and the permission settings that its pack names come into the box. Its other settings, hooks, and sessions stay outside.
 The agent receives the selected MCP entries with their command arguments. Box Core holds
 the environment values of declared local servers
-([MCP import](#mcp-import-does-not-require-generated-policy)).
+([MCP import](#mcp-import-does-not-require-generated-policy)). A pack's `mach` lookup reaches
+whichever process registered that name, on the host too, with no policy decision over its
+messages ([Mach services](../../user/config.md#mach-services)).
 
 <a id="an-agent-pack-tells-its-agent-about-the-box"></a>
 ### An agent pack tells its agent about the box in the agent's command
@@ -293,8 +321,8 @@ placeholder.
 Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. All four texts hold the same `## Your shell` section and the same sentences about when a change
 takes effect. The shell section tells the agent that its shell runs under a policy and is not a full
 bash, and to try a simpler, portable form when a result is unexpected or empty. It names no command
-and no task, and it leaves the refusal advice to "When the box refuses". The pack tests fail when one
-text differs. Shorten or remove the shell section when the Shell gaps that it covers are fixed.
+and no task, and it leaves the refusal advice to "When the box refuses". Shorten or remove the shell
+section when the Shell gaps that it covers are fixed.
 
 **Rejected.** A `[[storage.files]]` copy into `config/rules`, `config/CLAUDE.md`, or Codex's
 `AGENTS.md`: a copy is made once and then belongs to the box
@@ -404,7 +432,8 @@ profile file declares `[profile] name`, which selects its storage and box IDs as
 `box` refuses a name that a profile in `~/.strands/box/profiles/` has, and a name that another file owns.
 It records the owning file in `~/.strands/box/storage/<name>/.profile-source`, outside every directory a
 run can write. `box` also refuses a profile file, or a policy file, in the project, outside its
-`.box` folder, because the agent can write the project.
+`.box` folder, because the agent can write the project. It refuses one in `storage/` or `r/` of each
+box home for the same reason: agents and tools write there.
 Later runs trust the file, so it gets the protections of the box home: `box` refuses a write grant
 that reaches the file or a policy file, a file with a second hard link, another owner, or group or
 other write, and a project that holds a recorded profile file outside its own `.box`. The compiled
@@ -531,6 +560,40 @@ untrusted pack declares, first. [profile-language.md](profile-language.md#not-bu
 `~/.strands/box/external/`, gives it the operator's trust, and `box` does not warn. A change to a
 collection, such as a `git pull` of the team's repository, reaches each profile that lists its
 packs on the next run.
+
+<a id="a-tool-pack-brings-the-agents-denials-for-its-tool"></a>
+### A tool pack brings the agent's denials for its tool, and `box` checks an operator's grant only against the lists it is given
+
+The author of a tool pack knows which files the tool keeps private, such as a saved login. The
+pack extends a support pack that lists them in `[agent.filesystem] deny`, so each profile that
+uses the tool refuses them to the agent, and a run stops on an agent grant over a folder that
+holds one, as for any optional `deny` entry.
+`@box/cargo` extends `@box/cargo-denials`, and a community pack does the same for its own tool.
+A pack lists two kinds of file: one where the tool saves a login or reads one from, and a settings
+file in the user's home where the tool's documentation gives a setting that can hold a login. The
+tool's documentation is the source for each entry, so a path is in the list or out of it by that
+rule.
+`box` and Box Core keep no list of every program's private files. A grant that the operator adds
+in a profile is checked against Box Core's own list and the `deny` entries of the packs in use,
+and beyond those the operator answers for it.
+
+**Rejected.** A row in Box Core's list for each toolchain: the list grows with every tool, no one
+can say when it is complete, and it refuses a folder to an operator who does not use that tool. A
+check of each profile grant against a list of known folders, or a note at startup for a broad
+one: either covers some folders and not others, so a run that passes reads as checked when it is
+not. A new pack table for these paths: `[agent.filesystem] deny` in a support pack already says
+it. A pack entry in the profile-wide `[filesystem] deny`: that list closes a folder to every
+process, the tool that owns the file included, and is the operator's choice
+([profile-wide lists](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)).
+
+**Cost.** A tool with no pack, or a pack that lists nothing, leaves its files to the operator. The
+entries are on the agent and on each detected stdio MCP server, which takes the agent's `deny`
+list, so a broad grant in a `[tool.<name>]` table or an authored `[mcp.<name>]` table passes.
+The workspace grant is not checked, so a project folder that holds a listed file gets no refusal.
+The refusal names the profile and not the pack that brought the entry. A profile whose agent
+already reads a folder that holds a listed file, such as `~/.config/gh` or `~/.local/share`, stops until the operator
+names a narrower folder. The entries do not bind the Shell or Monty: `box` writes no forbid for an
+`[agent.filesystem] deny` entry, so the operator's policy decides those two.
 
 <a id="a-collection-adds-scoped-names"></a>
 ### A collection adds names under its own scope, and never replaces a name that another place gives
@@ -862,7 +925,10 @@ entry's filename and arguments, import writes the entry with the bare filename a
 environment fields, so the agent starts the declared server. Import also omits the environment
 fields of a stdio entry whose `env` holds the value of a variable that a secret source's
 `pass-secret-env` entry covers, or sets such a variable, and the `args` of one whose argument,
-as written, holds that value. Otherwise the entry keeps its
+as written, holds that value. It omits each other field of an entry, local or remote, that holds
+that value, and the whole entry when its `url` holds it or when it is no table and holds it. It finds that
+value in the forms that the limitations page lists, and in no other
+([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)). Otherwise the entry keeps its
 environment fields and its arguments, and keys in them are readable by the agent. When a profile table with a `type`
 replaces such an entry, the skip line says so. A saved import keeps the fields that it was written
 with until the operator refreshes it.
@@ -871,9 +937,11 @@ with until the operator refreshes it.
 ### `box` declares a detected server as its configuration states it, and turns only a key in a variable into a placeholder
 
 `box` declares each detected server as the operator's configuration states it, and drops or
-refuses nothing in it to protect a key the host does not protect. A remote server whose key comes
+refuses nothing in it to protect a key the host does not protect, with one exception: the
+operator's value of a variable that a secret source passes as a credential, which the source keeps
+from the agent. A remote server whose key comes
 from one variable gets `secret.ref = "env://<VAR>"`, so the agent holds a placeholder. A plain
-header, a typed-in key included, is the agent's to send from its own configuration. A stdio
+header, a typed-in key other than that value included, is the agent's to send from its own configuration. A stdio
 server declared from host settings gets its credential values as written, typed-in keys included, in its own sandbox
 ([a local server's key is in `box.toml`](#a-local-servers-key-is-in-box-toml)). A server is
 left out of generated declarations when it cannot work in the box or when Box Core would refuse
@@ -881,15 +949,21 @@ the config. Its settings remain in the [import](#mcp-import-does-not-require-gen
 set the runtime and cache environment values needed to run inside the box.
 
 **Rejected.** A skip for a plain header whose name looks like a key, tried first: it refused
-working host configurations, and it guessed from a list of names. A typed-in key put into a
+working host configurations, and it guessed from a list of names. The exception above guesses
+nothing: it compares a value that a declared source names. A typed-in key put into a
 variable that `box` sets for Box Core: it guesses which header holds the key, and the agent's
 configuration must then send the placeholder.
 
 **Cost.** A typed-in remote header key is in the agent's reach, and the agent can send it to any
 host the box permits: its model, each route, each declared server's host, and each tool's registry
-hosts. Local command arguments are also visible to the agent, including keys written there, except
-the operator's value of a variable that a secret source passes as a credential: `box` leaves that
-server out and removes the arguments from the agent's copy.
+hosts. Local command arguments are also visible to the agent, including keys written there. One
+value is the exception to both: the operator's value of a variable that a secret source passes as
+a credential. `box` leaves out a server, local or remote, with that value in a setting, such as an
+argument, a header, its `url`, or a local server's `cwd`, and a remote server whose key variable
+holds it. It removes those settings from the agent's copy, and the whole entry when its `url`
+holds the value. So a host configuration that sends that value to a server on purpose does not
+come in. `box` finds the value in the forms that the limitations page lists, and in no other
+([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 Argument variable references remain for the harness to handle. A local server declared from host
 settings keeps its environment values in its private configuration.
 
@@ -1620,12 +1694,13 @@ sessions, and cached server code that the profile's boxes use in every other pro
 setup, so an operator who isolates projects keeps each profile's setup apart.
 
 <a id="an-agent-gets-a-private-configuration-folder"></a>
-### An agent's configuration folder is private to the box, and the host's folder is never granted
+### An agent's configuration folder is private to the box, and the host's folder is not granted, except an unpacked runtime
 
 An agent pack points the agent at a folder in storage, such as `CLAUDE_CONFIG_DIR` for Claude Code,
 and copies into it only what the pack names ([copies](#a-copy-belongs-to-the-box)). The agent
 reads and writes all of its state through that one folder, so `box` grants no part of the
-operator's own folder, such as `~/.claude` or `~/.claude.json`.
+operator's own folder, such as `~/.claude` or `~/.claude.json`. The one exception is an agent's
+unpacked runtime, read and run only ([runtime](#a-pack-reads-an-agents-unpacked-runtime-from-the-host)).
 
 **Rejected.** A grant on the host folder. A grant on all of it is too wide: the folder holds the
 login, the transcripts of every project, and settings that later host sessions run, such as hooks,
@@ -1635,6 +1710,39 @@ narrow: the agent writes all of its state through the one folder, so it cannot s
 **Cost.** The box starts from the pack's copies, not from the operator's live folder. A setting
 that the pack does not name stays on the host, and a change the agent makes in the box stays in
 the box.
+
+<a id="a-pack-reads-an-agents-unpacked-runtime-from-the-host"></a>
+### A pack reads an agent's unpacked runtime from the host, and only that folder
+
+Kiro CLI unpacks the programs it runs, such as node and bun, into a runtime folder. The box cannot
+run them from storage ([trusted directories](#a-run-cannot-write-what-a-later-run-trusts)), so the
+Kiro pack reads and runs them from the host's folder. On Linux, that folder is the one Kiro CLI
+fills on the host, `~/.local/share/kiro-cli/runtime`, or the same folder under `XDG_DATA_HOME`.
+It sits in Kiro's own data folder, beside the sign-in, so this is the one part of an agent's folder
+that a pack grants, read and run only.
+
+A planted program in that folder is no new risk. The grant is read and run, so the box cannot
+write the folder, and it does not run a file it can write, which is why Kiro CLI's own unpack into
+storage fails. Only the operator, or a program that runs as the operator, can change the folder,
+and such a program can already replace the agent's own program, which the box runs too. A link in
+the folder to the sign-in would need the same access, and the box opens a link's target only when
+a grant covers that target.
+
+**Rejected.** A folder that only the box reads, such as `~/.kiro-runtime`: the operator fills it
+with an extra command, and again after each Kiro CLI update, or the box runs an old runtime. A copy
+in a folder that `box` keeps: about 230 MB for each Kiro version, and the same files that the grant
+reads. Running `kiro-cli` on the host to fill the folder: `box` would run the agent outside the box.
+
+The pack also denies the sign-in files, as optional entries. Box cannot refuse a file that is
+absent when the run starts, and SQLite removes and makes again its `-wal` and `-shm` files, which
+a running deny does not follow. So an optional deny inside a grant of the same process stops the
+run, and a runtime folder set to Kiro CLI's whole data folder, or a folder above it, is refused
+whether or not the sign-in files are there.
+
+**Cost.** The box reads each runtime version that the host keeps. A folder that holds only an older
+version still sends Kiro CLI to unpack into storage, where the box cannot run it, so the run fails
+instead of running the copy. On macOS, where the folder is not
+confirmed, the pack keeps `~/.kiro-runtime`.
 
 <a id="a-copy-belongs-to-the-box"></a>
 ### A copy of a host file is made once, and then belongs to the box, unless its row syncs or its pack changes or adds values

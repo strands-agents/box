@@ -40,6 +40,7 @@ use crate::run::broker::BrokerHost;
 use crate::run::broker::complete::{DiscoveryCoordinator, DiscoveryDoor};
 use crate::run::broker::mcp::DiscoveryRegistryHost;
 use crate::run::broker::shell::EgressRouting;
+use crate::run::caller::CallerToken;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     ApprovedReach, Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
@@ -63,19 +64,11 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (policy, collector, enforcement) = running.as_ref().ok_or(DaemonError::NotRunning)?;
+    let identity = telemetry::PolicyIdentity::of(sources);
     let result = policy.reload(sources).map_err(BoxError::from);
-    let subject = telemetry::policy_subject(sources);
     collector.control(match &result {
-        Ok(()) => telemetry::ControlRecord::completed(
-            telemetry::ControlOperation::PolicyInstalled,
-            &subject,
-        )
-        .enforcing(enforcement.as_str()),
-        Err(error) => telemetry::ControlRecord::refused(
-            telemetry::ControlOperation::PolicyRefused,
-            &subject,
-            &error.to_string(),
-        ),
+        Ok(()) => identity.installed(enforcement.as_str()),
+        Err(error) => identity.refused(&error.to_string()),
     });
     result
 }
@@ -85,6 +78,9 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
 pub(crate) struct Attachment {
     /// The proxy's loopback port, which becomes the workload's only route out.
     pub(crate) proxy_port: u16,
+
+    /// This run's caller token, which a gateway-routed process presents to the gateway.
+    pub(crate) caller: CallerToken,
 
     /// This box's telemetry port, which the agent's own instrumentation exports to.
     pub(crate) telemetry_port: u16,
@@ -954,15 +950,19 @@ impl HostedBox {
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
         );
+        // Drawn before the limit is raised, so a failed draw leaves the process as it was.
+        let caller = CallerToken::draw()?;
         // The gateway holds descriptors in this process for every connection in flight, so every
         // box raises its limit before the gateway accepts. The agent, each tool, and each stdio MCP
         // server start with the limit the box started with. The raise stays after the secret reads,
         // because the secret-source programs and `op` have no restore hook. A `credential_process`
-        // helper that the AWS SDK starts later has none either, and starts with the raised limit.
+        // helper that a resolve starts later has none either, and starts with the raised limit.
         crate::run::descriptor_limit::raise();
         let proxy = MitmInterceptor::start_with(
             MitmConfig {
                 intercept_ca_dir: Some(trust.clone()),
+                // The gateway serves only a caller that presents this run's token.
+                expected_token: Some(caller.proxy_credentials()),
                 // The servers the gateway frames are the servers the policy door tracks.
                 mcp_servers: remote_mcp_servers,
                 // The destinations that re-route to a backend.
@@ -1025,7 +1025,8 @@ impl HostedBox {
         // certificate. With no interception CA there is nothing to trust, so the Shell's network
         // stays off — a fail-closed refusal, never a direct dial around the gateway.
         let egress = trust_bundle.as_ref().map(|bundle| EgressRouting {
-            proxy_target: format!("http://127.0.0.1:{proxy_port}"),
+            // The target carries this run's caller token, which the gateway requires.
+            proxy_target: caller.proxy_url(proxy_port),
             ca_pem: Arc::clone(&bundle.pem),
         });
 
@@ -1041,6 +1042,7 @@ impl HostedBox {
         // from these exact inputs — the same attachment the agent workload uses.
         let attachment = Attachment {
             proxy_port,
+            caller,
             telemetry_port,
             trust_bundle,
             phantoms: workload_environment,
@@ -1078,7 +1080,8 @@ impl HostedBox {
                 Arc::clone(&policy),
                 Arc::clone(&recorder),
                 root.name(),
-                &crate::record::layout::operator_home_directory()?,
+                root.operator_home()
+                    .expect("the box records its operator home"),
                 coordinator_fatal_sender.clone(),
                 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
                 entry_guard,
@@ -3528,6 +3531,7 @@ while :; do :; done"#
     fn selection_attachment() -> Attachment {
         Attachment {
             proxy_port: 41080,
+            caller: CallerToken::fixed("selection"),
             telemetry_port: 44318,
             trust_bundle: None,
             phantoms: Vec::new(),

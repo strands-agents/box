@@ -128,8 +128,17 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   `~`, or a path under `~`, and such a path after the `=` of a `<flag>=<path>` element, whether
   or not something is there: a folder, or a file that is absent, under a write grant is one that
   the box can fill before a later run. It also refuses such a path that holds a write grant. It
-  reads each element as written, so a path that `{ref}` completes when Box Core runs the program
-  is not checked. For
+  checks each later element that holds `{ref}` once more as Box Core completes it: for each
+  reference that the profile names in the source's scheme, with the name of that reference in
+  place of `{ref}`. It checks that path also without each `..` step, which it cannot follow
+  through a folder that is absent (`compile::completed_paths`). A completed element, or its `=`
+  value, that is no full path and no path under `~` is checked as the path that it names from
+  `/`, where Box Core starts the program (`compile::SOURCE_DIRECTORY`). An element that is
+  written in full with no `{ref}` is checked only when it is a full path, `~`, or a path under
+  `~`. `plugin::reference_names` takes
+  the name as Box Core reads it: the reference of a route or an MCP server as written, and the
+  reference of a telemetry target without the white space at its ends.
+  A message about such a path names the reference. For
   a tool or an MCP server, it checks a later element only when it is an existing file, because
   that program runs in its sandbox. It checks each `#!` interpreter that element 0 starts as it
   checks a later element, a program
@@ -141,7 +150,8 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   because the program runs outside every sandbox (`Error::SourceProgramUnderWrite`). Each of them
   that lies in the workspace, the run's storage, or a box home, as written or real, stops the
   compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
-  An element under `~` is read under the home for this check too.
+  An element under `~` is read under the home for this check too, and so is a path that a
+  reference completes.
   `mcp::check_links` then refuses each of them that reaches its file through a
   link in a write grant, as for an `[mcp.<name>]` command.
 - A source takes no `when`, at any depth. So the declared schemes are the same on every host and
@@ -185,11 +195,7 @@ table holds no `reads`: Box Core gives the two lists one effect (no grant can re
 either, and each sandbox denies it), and `deny` states that effect and no more, where `reads` also
 states that the program reads the path. A source of the profile can hold both lists.
 A route's `secret.env` reaches `box.toml`
-as written. `compile` writes `[experimental-features] secret-sources = true` when `box.toml` holds
-a `[secret-source.<scheme>]` table, from a plugin or the profile, or a `secret.env` key on an
-egress route or an MCP server (`compile::names_secret_env`). Box Core reads both only with that
-switch, and a profile cannot set it: its `[experimental-features]` takes only
-`native-filesystem-policy`. `reference::Credentials` holds the host
+as written. `reference::Credentials` holds the host
 variables that no input and no `env` entry copies into the box
 ([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)): each variable that an
 `env://` reference reads, or the `secret://` alias of a telemetry reference, or a `secret.env`
@@ -213,7 +219,9 @@ that declares it:
   whose `env` sets such a variable, or whose `env` holds the operator's value of a variable that
   an entry covers, a prefix entry included: `Sources::env_with_prefix` lists the variables that
   start with a prefix ([profiles.md](profiles.md#mcp-servers)). Box Core does not look for these
-  values in `box.toml`, so this is the only check. It also skips a stdio server whose
+  values in `box.toml`, so this is the only check. A server with that value in another
+  setting, such as an argument, a header, its `url`, or a stdio server's `cwd`, and a remote
+  server with it in the variable of its key, are skipped too. It also skips a stdio server whose
   `command`, `env`, or `variable-names` field reads a variable that a `secret.env` names for a key
   from a source, because the host's value of that variable is not the key. In `args`, such a
   variable stays for the harness, which passes the stand-in.

@@ -105,6 +105,24 @@ and test without changing what the sandbox permits.
 environment and workloads; removing the gate does not authorize publication or establish security
 acceptance. The release workflow keeps its separate `publish_linux_x86` archive selector.
 
+<a id="a-secret-source-loads-without-an-experimental-switch"></a>
+### A secret source loads without an experimental switch, and the former switch selects nothing
+
+A `[secret-source.<scheme>]` table loads with no entry in `[experimental-features]`, and the
+`secret-sources` key there selects nothing. Released builds required `secret-sources = true` for a
+table, so each `box.toml` and each stored record that holds the key still loads. A stored record
+with a source or a `secret.env` key still holds the key, so those builds can read a record that a
+later build stored. `secret-sources = false` beside a table stays a refusal.
+
+**Rejected.** Removing the key, as `linux-storage-mounts` was removed: no released build accepted
+that key, but an error for `secret-sources` stops each box that set it. Keeping the gate: `box`
+wrote the switch, so the gate stopped only a hand-written `box.toml`. Loading a table beside
+`secret-sources = false`: a file that every build refused would start a host program with no
+message.
+
+**Cost.** `[experimental-features]` keeps a key that selects nothing, and each such stored record
+keeps it too.
+
 <a id="native-filesystem-policy-requires-explicit-selection"></a>
 ### Native filesystem policy requires explicit selection
 
@@ -186,8 +204,9 @@ reaches them all. The caller supplies the absolute `box_dir`, and the `run` proc
 exclusive lock on `private/.lock` inside it for its whole life. The caller ends the process to stop
 a box and removes the directory to delete one, so Box needs no lifecycle verbs.
 
-Two residual risks remain. On both platforms, killing the trusted process leaves the contained
-workload without a parent because Box does not set `PR_SET_PDEATHSIG`. The deny floor also covers
+Two residual risks remain. On macOS, killing the trusted process leaves the contained workload
+without a parent, because macOS has no `PR_SET_PDEATHSIG`; on Linux, Box sets it on each contained
+launch, so the kernel ends that launch's tree with the trusted process. The deny floor also covers
 only this box's directory. A `permit fs:read` can therefore reach a sibling box's stored policy when
 both directories sit under one parent.
 
@@ -672,7 +691,23 @@ through the credentials backend at generation time, not through the runtime vaul
 because generation has no workload to protect and the egress gateway is not running. Generation
 makes a real network call to each remote server. Each server must be reachable and have credentials
 available at generation time. A credential placement that the discovery path does not support
-produces a named error.
+produces a named error. Generation sends a credential only where `box run` would carry it, under
+[a secret rides only TLS](#a-secret-rides-only-tls): over HTTPS, or over plain HTTP to
+[`host.box.internal`](#host-box-internal-names-the-surrounding-oss-loopback) alone, and never on to
+another scheme, host, or port that a redirect names. A request with a credential follows a 307 or
+308 that keeps all three, which `box run` also carries. A server with no credential keeps its
+scheme and its proxy, and follows redirects.
+
+**Rejected.** Following a redirect and dropping the credential on the way: the HTTP client removes
+only its own credential headers on a cross-host redirect, not a custom header such as `x-api-key`,
+and a redirect target is a host the operator did not name. Rewriting a server with a credential at
+`127.0.0.1:<port>` to `host.box.internal:<port>` quietly: the operator would not learn that
+`box run` refuses the entry as written.
+
+**Cost.** A server with a credential that serves plain HTTP on a custom port of another host, or
+that answers `/mcp` with a redirect to another scheme, host, or port, or with a 301, 302, or 303,
+stops generation. A server on this machine written `127.0.0.1:<port>` or `localhost:<port>` on a
+plain-HTTP port must be rewritten `host.box.internal:<port>`.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing
@@ -1026,7 +1061,18 @@ Box owns request correlation because its callers know which admitted effect prod
 A gateway exchange identifier cannot substitute for it because one exchange can require several policy decisions.
 The token uses the durable log offset and belongs to one opened engine; reload preserves it, but reopening requires new tokens.
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
+A Shell write is the one effect that records two results under its token. A write that writes a
+file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append
+that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
+filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
+
+**Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
+fire while its descriptor is still open.
+
+**Cost.** A rule that counts `fs:write::response` without `output.result`, or pairs a request with
+its response by `requestId`, sees a Shell write twice.
 
 <a id="history-is-durable-per-box-and-has-no-rewind"></a>
 <a id="box-batches-history-by-default-and-accepts-loss-before-a-completed-flush"></a>
@@ -1462,7 +1508,76 @@ Every descendant of a process with a successfully applied sandbox inherits at le
 restrictions. Replacing the program preserves them. No call elevates a child. A process that needs
 different reach needs a different configuration and a fresh contained process, and applying twice
 widens nothing. Process creation is granted with no limit, so the sandbox does not bound fork bombs,
-disk fill, or CPU consumption.
+disk fill, or CPU consumption. On Linux, `[limits]` can cap processes and memory; see [one cgroup caps
+the box's whole workload](#one-cgroup-caps-the-whole-workload).
+
+<a id="one-cgroup-caps-the-whole-workload"></a>
+### One cgroup caps the box's whole workload, and a cap the host cannot enforce refuses the run
+
+On Linux, `[limits]` `processes`, `memory`, and `cpu` put the agent, every tool, and every local MCP server
+in one cgroup v2, outside the trusted process. A cap the host cannot enforce refuses the run, as a
+failed apply does, because an operator who wrote a cap relies on it. With none of `processes`,
+`memory`, and `cpu`, Box creates no cgroup. macOS has no per-tree cap, so it refuses all three.
+
+`memory` sets only `memory.max`; the soft limit, `memory.high`, stays `max` unless `memory_soft`
+asks for one. systemd's `MemoryMax=` and Docker's `--memory` don't set a soft limit either, and
+Kubernetes [dropped its 0.9 default](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/2570-memory-qos/README.md)
+for the same reason: a 90% default would throttle a box with `memory = "8G"` at 7.2G, which the
+operator never asked for.
+
+**Rejected.** A cgroup for each sandbox: no measured case shows one sandbox starving another, and
+it adds a cgroup to every tool launch. Running without the cap and saying so: the operator's ceiling
+would silently not exist.
+
+Box creates the cgroup directly under the `user@<uid>.service` cgroup that systemd delegates to the
+user, and it requires its own process to sit below that cgroup. A box started outside it in one of
+its user's login sessions (`user-<uid>.slice/session-<id>.scope`), as over SSH, asks the user's
+systemd once, before anything contained starts, to move its
+trusted process into a delegated transient scope (`StartTransientUnit`, `PIDs` the trusted process,
+`Delegate=yes`), then reads `/proc/self/cgroup` back and writes no cap until it confirms the move.
+It finds the bus at `/run/user/<uid>/bus` from its own user id, never from an inherited variable, so
+whoever starts the box can't point it at another bus. With no user bus, a refused call, a failed
+job, or a placement it can't confirm, it refuses with B0123, which says a user manager is needed.
+
+Box moves only out of a login session. Started anywhere else outside `user@<uid>.service`, such as
+a system service or a CI runner, it refuses with B0123 and names `systemd-run --user --scope`. A
+service's cgroup can carry `IPAddressDeny=`, `DeviceAllow=`, `io.max`, and other controls. Moving
+would take the trusted process, egress gateway included, out of them, so a resource key would widen
+what the box can reach. A session carries none unless an administrator adds them, and controls on
+`user-<uid>.slice` still bound the moved box. The rule names the launchers it moves from, so one it
+doesn't name refuses with the fix instead of moving.
+
+**Rejected.** Leaving the move to the operator, with `systemd-run --user --scope` in front of every
+SSH start: the plain command refused, and the fix lived in the docs, not in Box. Moving out of any
+cgroup the user doesn't own, as rootless Podman does: Podman runs no egress gateway for an untrusted
+workload, and a box moved out of a service with `IPAddressDeny=any` connected where the service
+couldn't. Moving unless the launcher sets network or device controls: those are BPF programs and
+unit properties that Box can't list reliably without privilege, so a control the list missed would
+pass without a word. Moving
+itself without systemd: the move needs write access to a root-owned common ancestor, which the user
+does not have. Re-running itself under `systemd-run`: a second process start, and a dependency on a
+program on `PATH`, for what one D-Bus call does.
+
+**Rejected.** A leaf inside a cgroup that systemd marks as delegated to Box itself, as
+[systemd's delegation rules](https://systemd.io/CGROUP_DELEGATION/) prefer. Released systemd, v252
+through v262, writes the `user.delegate` and `trusted.delegate` marks only from the system manager,
+so a user scope started with `-p Delegate=yes` carries no mark that Box can check. Trusting an
+unmarked scope would let systemd later drop the caps without a word, which breaks refusing a cap the
+host can't enforce. A system service with `Delegate=yes` does carry the mark, but Box looks only for
+a `user@<uid>.service` ancestor, so it refuses that service too. A path that reads the mark can
+follow once a released systemd marks a user manager's delegations, so one rule covers both.
+
+**Cost.** A box with a cap needs the user's service manager: an SSH login starts one. A box with a
+cap started from a system service needs `systemd-run --user --scope` in front of it, and a user
+manager, which runs there only while the user lingers. Box adds a D-Bus
+client (zbus), run once in the trusted process. The leaf sits beside the user manager's own children, so a user
+manager that later turns off a controller would drop the cap; Box checks the controllers at startup
+only. The caps don't bound Strands Shell or Monty, which run in the
+trusted process. A moved box leaves its launcher's cgroup for good, as rootless Podman does when it
+moves itself into `podman-<pid>.scope`: that cgroup's limits no longer bound the trusted process, its
+other controls no longer apply, and a moved box can outlive the session.
+Box keeps one check Podman doesn't: the workload's caps are compared with the limits it leaves, so
+the workload never runs looser than where it started, and a larger cap refuses with `B0124`.
 
 <a id="one-private-backend-enforces-the-whole-configuration"></a>
 ### One private backend enforces the whole configuration
@@ -1860,8 +1975,11 @@ On macOS, `/private/etc/ssl/cert.pem` holds only Apple's shipped roots, and a cl
 administrator added to the keychain, such as a TLS-inspection root, and fails inside the box where it
 works on the host. On Linux, each distribution keeps its bundle in a different place, so one fixed
 path would be wrong on some. A tool pack that knows a client reads only a file sets that file in
-the table's `env`. A distribution whose bundle under `/etc/ssl` is a link into another tree, such as
-`/etc/pki` on Amazon Linux and Fedora, needs a `read` entry for that tree.
+the table's `env`. On Linux, under `/etc/ssl`, a tool reads only the certificate and OpenSSL
+configuration paths that [the user guide lists](../user/egress.md). Where one of the files is a link,
+the tool also reads the file it points to, and where `/etc/ssl/certs` is a link, the tool reads
+neither the link nor its target. A client that reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
+Fedora, needs a `read_file` entry for that path.
 
 On macOS, many clients verify a certificate through Apple's trust check, which asks the
 `com.apple.trustd.agent` and `com.apple.SecurityServer` services. The sandbox denied both, so Go
@@ -1914,16 +2032,16 @@ interpreter.
 ### Box runs a pinned Strands Shell, never the host OS's shell
 
 Box runs every shell command the agent issues through Strands Shell, an open-source interpreter. Box
-builds against a pinned upstream revision, `754a534`, and holds no copy of its source. It never runs
-`bash` or `zsh` from the surrounding OS for the agent's sandbox. A tool's or MCP server's sandbox
-runs programs of the surrounding OS, a shell included, inside that sandbox. A harness runs a real
-shell for its command tool, so Box gives it something with the same exit codes, the same stdout and
-stderr shape, and the same argument conventions. Each filesystem operation is a call on Box's own
-kernel, which Box intercepts before acting. The Shell does not make that operation as a syscall on
-its own authority. Box uses the interpreter instead of writing one, because upstream already holds
-the parser, the pipelines, the control flow, and more than fifty builtins. Box must keep every
-builtin on the interception path. A Shell defect that Box needs fixed is fixed upstream, and Box
-moves its pin to the revision that holds the fix.
+builds against an exact upstream release from crates.io, `=0.8.0`, and holds no copy of its source.
+It never runs `bash` or `zsh` from the surrounding OS for the agent's sandbox. A tool's or MCP
+server's sandbox runs programs of the surrounding OS, a shell included, inside that sandbox. A
+harness runs a real shell for its command tool, so Box gives it something with the same exit codes,
+the same stdout and stderr shape, and the same argument conventions. Each filesystem operation is a
+call on Box's own kernel, which Box intercepts before acting. The Shell does not make that operation
+as a syscall on its own authority. Box uses the interpreter instead of writing one, because upstream
+already holds the parser, the pipelines, the control flow, and more than fifty builtins. Box must
+keep every builtin on the interception path. A Shell defect that Box needs fixed is fixed upstream,
+and Box moves its pin to the release that holds the fix.
 
 <a id="the-interpreters-run-in-the-trusted-process"></a>
 ### Both interpreters run in the box's trusted process, and that is stated residual risk
@@ -2541,8 +2659,8 @@ names. The phantom is a 256-bit random value, unique to one credential across th
 destination the gateway clears the harness's own credential location before it writes the real
 secret, so the request does not send the phantom alongside the real secret. A phantom sent elsewhere
 remains unchanged. It is random and authenticates nothing, so it gives the receiving upstream no
-credential. The box opens one vault per provisioned variable. Every route naming that variable
-shares the vault's one phantom because the variable can hold only one value.
+credential. The box opens one vault per credential, and every route that names one of its
+variables shares the vault's one phantom because a variable can hold only one value.
 `one_variable_for_two_hosts_provisions_one_phantom_accepted_at_both` checks this. We rejected one
 phantom per destination because the variable retained only the last phantom and strict checks
 refused every other host. We also rejected caller-chosen phantoms because the vault must generate
@@ -2673,8 +2791,9 @@ trusted process runs outside the sandbox, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
-the bare form, but it does not gate a named profile that declares `credential_process`. The one
-mitigation that covers both is keeping `~/.aws` unwritable by the workload.
+the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
+operator keeps `~/.aws` and the program that it names unwritable by the workload. Box refuses a write
+grant over a folder on the operator's `PATH`, where a bare name finds that program.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom
@@ -2688,6 +2807,9 @@ stripping at foreign locations remain unchanged. An `always` route drops the one
 request came from the box's own binding, and the only signals are a per-request warning on stderr
 and a journalled allow record. The key names what happens to the secret, not how the phantom is
 checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
+`required = false` relaxes only the absent case, and a request with a mismatched phantom still fails
+closed; see
+[A route attaches several credentials](#a-route-attaches-several-credentials-through-a-named-credential-table).
 
 <a id="a-route-may-set-the-minted-phantoms-prefix"></a>
 ### A route may set the minted phantom's prefix
@@ -2699,6 +2821,31 @@ contain at most 64 characters, and use only the RFC 3986 unreserved set. A custo
 looks like a real key, so a reader of a log or a bug report can no longer recognize it as a
 placeholder.
 
+
+<a id="a-route-attaches-several-credentials-through-a-named-credential-table"></a>
+### A route attaches several credentials through a named `credential` table, and `secret` stays the short form of one
+
+A route whose API takes more than one credential on one request names each in
+`[egress.<name>.credential.<id>]`, and a remote `[mcp.<name>]` server takes the same table. Each
+credential takes the keys of `secret`, opens its own vault on the route's destinations, and attaches
+at a place of its own; at most one signs, and it signs last. `secret` stays the short form of one
+credential, with no deprecation, and `secret.env` also takes a list, so one placeholder can sit in
+several variables. `required` decides what a request without the placeholder gets, and defaults to
+`true`, which refuses it; `false` sends it on without that credential. A `box.toml` in
+the old format stores the record version and content it stored before, so an older build runs the
+box. One that uses the new keys stores a new version, which an older build refuses. The `box` CLI
+keeps writing `secret` for a profile with one credential under one name.
+
+**Rejected.** A list of credentials: a position names nothing that a refusal, a telemetry subject,
+or a later edit can point at, and an id does. A `secret.also_env` list of copies: two keys say what
+one list says. Separate routes on one destination: the overlap rule refuses them, and relaxing it
+gives one request several candidate secrets. `required = false` by default: an absent placeholder
+would stop being refused for every existing route. Deprecating `secret`: every existing `box.toml`
+would change for no gain to a route with one credential.
+
+**Cost.** Two credentials of one route can't share a header or a query parameter, and none can
+attach where a signature writes. A record with the new keys can't go back to an older build. The
+config loader, the gateway, and the CLI guards each learn the second spelling of a credential.
 
 <a id="a-credsd-route-declares-its-credential-type"></a>
 ### A credsd route declares its credential type, because explicit is better than implicit

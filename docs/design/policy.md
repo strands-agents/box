@@ -132,8 +132,9 @@ context](decisions.md#temporal-rules-ride-the-closed-context). For each action, 
 three kinds of event:
 
 - `::request` for every recorded attempt, whether it was allowed or denied.
-- `::response` for an operation that happened, or may have happened.
-- `::error` for an operation that definitely didn't happen.
+- `::response` for an operation that happened, or may have happened, and for every connect,
+  including one that failed.
+- `::error` for any other operation that definitely didn't happen.
 
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
 decided, as that tool's action with the request's `input`, after
@@ -177,7 +178,8 @@ the decision and the check. Strands Shell detects any namespace change; Python d
 link substituted into the path. A cap on attempts uses `::request` because it includes denied
 attempts.
 
-Each recorded request carries a nonempty `requestId`, and its existing response or error carries the same value.
+Each recorded request carries a nonempty `requestId`, and each response or error recorded for it carries the same value.
+A request can record more than one response: a Shell write to a file records `descriptor_issued` when it opens and how it ended when it closes.
 Box allocates the identifier from the next durable log offset while holding the engine lock.
 Offsets distinguish identical concurrent attempts and continue across reopening and pruning.
 The public interface returns an opaque request token with the verdict and requires that token when recording an outcome.
@@ -185,7 +187,7 @@ A token belongs to the opened engine. Reload preserves it; a separately opened e
 
 One gateway exchange can contain separate HTTP and MCP requests, each with its own identifier.
 A filesystem rename also has separate checks for its source, source contents, destination removal, and destination mutation.
-Each recorded outcome uses its own check's token. A check that records no outcome remains request-only.
+Each recorded outcome uses its own check's token, and every outcome of one check uses that check's token. A check that records no outcome remains request-only.
 Existing events without identifiers remain unchanged; their other facts and recovered monitor state remain available.
 Those events cannot satisfy a predicate that requires `requestId`, because the missing association cannot be reconstructed.
 
@@ -211,9 +213,10 @@ Each caller fills in the outcome from what it saw. A filesystem response carries
 `completed`, `descriptor_issued`, or `indeterminate`, so a rule that counts certain completions can
 leave the other two out. A shell response carries the command's exit status as `output.status`, and
 a command that a signal killed records 128 plus the signal number, so a rule can require a passing
-test before it permits a commit. A connect that definitely failed is a `::error`, and one that may
-have opened a socket is a `::response`, so a rule can count failed connects, and a cap on connects
-still counts the uncertain ones.
+test before it permits a commit. A connect response carries `output.connected`, which is false
+only for a connect that definitely failed. A refused connect still tells the workload that the port
+is closed, so it is a `::response` and a cap on connects counts it, and a rule that needs an open
+socket requires `output.connected: true`.
 
 For an HTTP request, the gateway records accepted request bytes and any received status when the
 upstream response completes, fails, or reaches its deadline. HTTP MCP calls record their outcome at
@@ -343,14 +346,18 @@ MCP tool's action or the actions of two servers, whether or not it reads the inp
 of mixed types, so the rule would stay pending until discovery finishes and then be dropped, and its
 other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
-`::response`.
+`::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
+refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no
+other: a denial message written as `@reason` would load and never reach the agent. It also refuses
+a rule that carries `@id` or `@description` twice, because lowering keeps only the last value: the
+rule would be named, or would deny, with a value its author did not choose.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;
 opening or recovering saved history can still prevent startup.
 
 A box with a local MCP server can finish the check only after the server reports its tools. Up
-front, `run` checks syntax, macro expansion, provider use, MCP `::error` predicates, and the action
+front, `run` checks syntax, macro expansion, provider use, annotations, MCP and connect `::error` predicates, and the action
 family of each rule that reads `context.input`. The per-tool actions don't exist until a server
 reports its tools, so `run` stages each server's schema as it arrives and validates the whole policy
 once more when every server has reported. Until then a tool call for that server is denied without
@@ -391,10 +398,15 @@ The inert-rule check sorts each rule into one of three classes:
 
 - Box refuses rules it can prove are inert. These include undeclared actions or fields,
   `context.input.ip` under a network action, and path or host literals that cannot match any
-  reported path or destination host. It also refuses address literals that cannot match a pinned
-  destination or belong to the other address family, and `ip6` patterns with a dotted quad outside
-  the `::ffff:` form. Two rules cannot share an `@id`. A cap written as a `permit` beside an
-  unconditional `permit` for the same action is also refused, because it cannot narrow that permit.
+  reported path or destination host. Under `mcp:call` it refuses a `uri` literal that is not the
+  [normalized resource URI](mcp.md#policy-levels) a decision reads. Under `http:request` and
+  `websocket:connect` it refuses a `path` literal or pattern, and a literal `input.path` in a
+  temporal predicate, that no [path in the form a decision reads](egress.md#tls-and-httprequest)
+  can match. It also refuses
+  address literals that cannot match a pinned destination or belong to the other address family,
+  and `ip6` patterns with a dotted quad outside the `::ffff:` form. Two rules cannot share an
+  `@id`. A cap written as a `permit` beside an unconditional `permit` for the same action is also
+  refused, because it cannot narrow that permit.
   Box also refuses a temporal predicate that names an action group, such as
   `Tool::git::Action::"*"`, because history records individual member actions and never the group.
   A rule waiting for an MCP server's schema goes through the same checks when Box stages the schema.
@@ -407,9 +419,13 @@ The inert-rule check sorts each rule into one of three classes:
   [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
   The check reads a literal through a record or a set around both operands, and through
   `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
-  that reads a `context.input` path, program, or host attribute where it cannot read the
-  comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
-  pattern is not judged, and loads unchanged.
+  that reads a `context.input` path, program, host, or resource `uri` attribute where it cannot read
+  the comparison, so such a read never loads as a rule that decides nothing. Any other literal in a
+  temporal pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its
+  leading text up to the last `/` before the first wildcard, and only when Box can normalize that
+  text, so a pattern that is inert in a later segment loads. The one refusal of text Box cannot
+  normalize is a space, a control character, or a backslash in a pattern whose text before the
+  first wildcard names the scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has

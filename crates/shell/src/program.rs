@@ -96,6 +96,13 @@ pub(super) fn host_program(
     host_program_on(program, cwd, &path_var.to_string_lossy())
 }
 
+/// Whether `name` is a declared bare name whose file is still an executable regular file.
+pub(super) fn declares(declared: &HostPrograms, name: &str) -> bool {
+    declared
+        .get(name)
+        .is_some_and(|declared| is_host_executable(declared))
+}
+
 fn host_program_on(program: &str, cwd: &Path, path_var: &str) -> Option<HostProgram> {
     if program.contains('/') {
         let spelled = Path::new(program);

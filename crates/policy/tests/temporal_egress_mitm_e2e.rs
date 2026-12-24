@@ -488,3 +488,307 @@ fn a_cleartext_cap_counts_plain_http_responses_through_the_real_proxy() {
     assert_eq!(tls_request(), 200, "the cleartext cap does not refuse TLS");
     assert_eq!(upstream.request_count(), 2);
 }
+
+/// Loopback ports that nothing listens on: each was bound, read, and released.
+fn closed_ports<const N: usize>() -> [u16; N] {
+    let listeners: [std::net::TcpListener; N] = std::array::from_fn(|_| {
+        std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port")
+    });
+    listeners.map(|listener| listener.local_addr().expect("its address").port())
+}
+
+/// The status the proxy answers a `CONNECT host:port` with.
+fn connect_status(handle: &MitmHandle, host: &str, port: u16) -> u16 {
+    let reply = WorkloadClient::connect_raw(proxy_port(handle)).raw_connect(host, port);
+    reply
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("the proxy answers the CONNECT with a status: {reply:?}"))
+}
+
+/// Three connects an hour, counted on the `::response` leg.
+const CONNECT_CAP_POLICY: &str = r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource);
+@id("connect-cap")
+forbid(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)
+when temporal {
+  exists (total: Long). (
+    (count for (t: Timepoint). where (
+      formerly within 3600s (
+        Box::Action::"net:connect"::response{ input.host: _ } && tp(t)
+      )
+    )) == total && total >= 3
+  )
+};
+"#;
+
+/// A workload that probes a port nothing listens on spends a connect cap through the real proxy.
+///
+/// Each dial is refused by the peer, so the proxy answers 502 and the workload learns the port is
+/// closed. The fourth probe and every later one is refused with 403 before any dial, because the
+/// three failed dials are in history as `net:connect::response`.
+#[test]
+fn a_connect_cap_refuses_a_workload_that_probes_a_closed_port_through_the_real_proxy() {
+    let host = "probe.closed.test";
+    let [closed_port] = closed_ports();
+
+    let policy = Arc::new(
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("connect-cap.dw"),
+            text: CONNECT_CAP_POLICY.to_string(),
+        }])
+        .expect("the connect cap loads"),
+    );
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::clone(&policy),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(config, CapabilitySet::default(), interceptor)
+        .expect("proxy starts");
+
+    // 24 probes, not 4: the cap is an hour's window, so a long run must stay refused rather than
+    // sawtooth back to a dial.
+    let statuses: Vec<u16> = (0..24)
+        .map(|_| connect_status(&handle, host, closed_port))
+        .collect();
+
+    let mut expected = vec![502, 502, 502];
+    expected.resize(24, 403);
+    assert_eq!(
+        statuses, expected,
+        "three failed dials spend a cap of three, and every later probe is refused before a dial"
+    );
+}
+
+/// The outcome of a dial the proxy makes reaches a rule as `output.connected`.
+///
+/// A probe on one guarded port is refused only after a dial that failed, and a probe on the other
+/// only after a dial that opened, so a rule can tell the two apart on what the gateway recorded.
+#[test]
+fn a_dial_through_the_real_proxy_records_whether_the_socket_opened() {
+    let host = "probe.outcome.test";
+    let upstream = TlsUpstream::start(host);
+    let [closed_port, after_failed, after_opened] = closed_ports();
+
+    let policy = Arc::new(
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("connect-outcome.dw"),
+            text: format!(
+                r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource);
+@id("after-a-failed-connect")
+forbid(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)
+when {{ context.input.port == {after_failed} }}
+when temporal {{
+    formerly within 3600s ( Box::Action::"net:connect"::response{{ output.connected: false }} )
+}};
+@id("after-an-opened-connect")
+forbid(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)
+when {{ context.input.port == {after_opened} }}
+when temporal {{
+    formerly within 3600s ( Box::Action::"net:connect"::response{{ output.connected: true }} )
+}};
+"#
+            ),
+        }])
+        .expect("the outcome probes load"),
+    );
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::clone(&policy),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(config, CapabilitySet::default(), interceptor)
+        .expect("proxy starts");
+
+    assert_eq!(connect_status(&handle, host, closed_port), 502);
+    assert_eq!(
+        connect_status(&handle, host, after_failed),
+        403,
+        "a refused dial must record `output.connected: false`"
+    );
+    assert_eq!(
+        connect_status(&handle, host, after_opened),
+        502,
+        "a refused dial must not record `output.connected: true`"
+    );
+
+    assert_eq!(connect_status(&handle, host, upstream.port()), 200);
+    assert_eq!(
+        connect_status(&handle, host, after_opened),
+        403,
+        "a dial that opened must record `output.connected: true`"
+    );
+}
+
+/// A rule on a request path, and a history rule on it, decide a request alike whether the path
+/// spells a character as it is or as its percent-escape. The server receives the workload's spelling.
+#[test]
+fn a_rule_covers_a_path_whose_characters_are_spelled_as_escapes() {
+    let host = "registry.spelling.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let policy = Arc::new(
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("path-spelling.dw"),
+            text: format!(
+                r#"{TRANSPORT_POLICY}
+permit(principal, action == Box::Action::"http:request", resource);
+@id("reserved")
+forbid(principal, action == Box::Action::"http:request", resource)
+when {{ context.input.path like "/@:=,+!$&'()\*/*" }};
+@id("after-the-notes")
+forbid(principal, action == Box::Action::"http:request", resource)
+when {{ context.input.path == "/after" }}
+when temporal {{
+    formerly within 1h (
+        Box::Action::"http:request"::response{{ input.path: "/notes/v1:0", output.status: 200 }}
+    )
+}};
+"#
+            ),
+        }])
+        .expect("the path rules load"),
+    );
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        policy,
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let records = StubEmitter::new();
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        interceptor,
+        Box::new(records.clone()),
+        None,
+    )
+    .expect("proxy starts");
+    let status = |path: &str| {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", path, &[], b"");
+        client.read_status()
+    };
+
+    let received = |path: &str| {
+        let raw = upstream.last_request().raw;
+        assert!(raw.starts_with(&format!("GET {path} ")), "{raw}");
+    };
+
+    assert_eq!(status("/after"), 200, "no notes are read yet");
+    for path in [
+        "/@:=,+!$&'()*/cards",
+        "/%40%3A%3D%2C%2B%21%24%26%27%28%29%2A/cards",
+        "/%40:%3d,%2b!%24&%27(%29*/cards",
+    ] {
+        assert_eq!(status(path), 403, "{path}");
+    }
+    for path in ["/%40types/my%20cards%C3%A9", "/notes/v1%3a0"] {
+        assert_eq!(status(path), 200, "{path}");
+        received(&path.replace("%3a", "%3A"));
+    }
+    assert_eq!(
+        status("/after"),
+        403,
+        "the recorded path is the one a rule compares"
+    );
+    assert!(
+        records
+            .records()
+            .iter()
+            .any(|record| record.path == "/notes/v1:0"),
+        "the decision record holds the compared path"
+    );
+}
+
+/// A rule on a request path loads exactly when the gateway reports a request sent to that path
+/// under the same spelling.
+#[test]
+fn a_request_path_rule_loads_exactly_when_the_gateway_reports_its_spelling() {
+    let host = "files.spelling.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::new(
+            support::open_policy(vec![Policy {
+                origin: PathBuf::from("transport.dw"),
+                text: format!(
+                    r#"{TRANSPORT_POLICY}
+permit(principal, action == Box::Action::"http:request", resource);"#
+                ),
+            }])
+            .expect("the host-wide policy loads"),
+        ),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let records = StubEmitter::new();
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        interceptor,
+        Box::new(records.clone()),
+        None,
+    )
+    .expect("proxy starts");
+
+    let pieces = [
+        "b", ".", "..", "/", "//", "@", "*", ";c", "%40", "%3b", "%2F", "%2f", "%7E", "%C3%A9",
+        "%c3%a9", "%20", " ", "é", "|", "%", "?q", "#top",
+    ];
+    let paths = pieces
+        .iter()
+        .flat_map(|first| ["", "/.", "/b"].map(|second| format!("/a/{first}{second}")));
+    let (mut reported, mut respelled) = (Vec::new(), Vec::new());
+    for path in paths {
+        let before = records.records().len();
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &path, &[], b"");
+        client.read_status();
+        let same = records.records()[before..]
+            .iter()
+            .any(|record| record.decision == AuditDecision::Allow && record.path == path);
+        if same { &mut reported } else { &mut respelled }.push(path);
+    }
+    assert!(reported.len() > 10 && respelled.len() > 10);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("OPTIONS", "*", &[], b"");
+    assert_eq!(client.read_status(), 200);
+    assert_eq!(records.records().last().unwrap().path, "*");
+    reported.push("*".to_string());
+
+    let open = |paths: &[String]| {
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("paths.dw"),
+            text: format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+when {{ {paths:?}.contains(context.input.path) }};"#
+            ),
+        }])
+    };
+    open(&reported).expect("a path the gateway reports loads");
+    for path in respelled {
+        assert!(open(std::slice::from_ref(&path)).is_err(), "{path} loads");
+    }
+}

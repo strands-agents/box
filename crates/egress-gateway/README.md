@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 38 names, 32 unconditional and 6
+The crate root is the complete public API — 40 names, 34 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -24,8 +24,8 @@ behind the `tls-intercept` feature:
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
-| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
-| Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
+| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `HttpPathContext`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
+| Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `canonicalize_resource_uri`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
@@ -37,10 +37,18 @@ feature.
 
 ## Authorization
 
-Domain authorization is supplied as an `EffectInterceptor`:
+An `EffectInterceptor` decides whether the gateway may forward a request. For a path that
+servers split in more than one way, the gateway first calls `check_ambiguous_http_path` before
+attaching a credential. `HttpPathContext::ambiguous_spelling` names what it looks for.
+The default implementation refuses the request. If your interceptor supports host-wide access,
+override the method to return `Ok(())` when access is independent of the path. The method must not
+claim a permit or record an event. `intercept` records the ordinary decision once.
 
 ```rust
 pub trait EffectInterceptor: Send + Sync {
+    fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
     fn intercept(&self, effect: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>>;
 }
 
@@ -70,14 +78,15 @@ kinds, and the proxy presents each one immediately before its effect:
 
 HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
-edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
-no upfront body length.
+edit. It holds a character such as `@` or `:` as itself where the workload sent its
+percent-escape; the server receives the escape. `HttpRequest::body_bytes` is the complete
+request body length. Response release requires no upfront body length.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
 and the forwarded path and query after credential edits and any backend prefix. Backend routing and
 HTTP-to-HTTPS upgrades determine these upstream values; the logical policy routing fields stay unchanged.
 The source metadata contains an endpoint digest rather than the forwarded path and query. The effect's
-existing `path` field still carries the original path. The source also carries the request's single
+existing `path` field keeps the value described above. The source also carries the request's single
 `Mcp-Session-Id`, when present. Its `Debug` implementation redacts that value.
 
 The corresponding `McpListReply` carries the same endpoint digest and session, the request's
@@ -89,7 +98,8 @@ ambiguous or invalid session headers before forwarding the request.
 Both `EffectPermit` methods consume `self: Box<Self>`, so one permit reaches
 exactly one terminal transition. The proxy reports `EffectOutcome::Connected`,
 `ConnectFailed`, `Replied`, `Completed`, `Failed`, `Partial`, or `Indeterminate`. A dropped
-permit becomes `mark_indeterminate`, so an early return or a panic still reports.
+permit becomes `mark_indeterminate`, so an early return or a panic still reports. A host that
+fails to resolve reports `ConnectFailed` on its `Resolve` permit.
 
 For an MCP `tools/call`, a permit can return a `ReplyObserver` from `reply_observer`, and the
 proxy asks the server for an uncompressed reply. The proxy copies the reply as it passes to the
@@ -118,20 +128,27 @@ list of its own. A metadata or link-local address is refused by a policy `forbid
 
 ## Credential Mutators
 
-`CapabilitySet::new` takes one `CredentialCapability` per destination pattern.
+`CapabilitySet::new` takes one `CredentialCapability` per credential. Several capabilities on one
+destination pattern are one route's credentials: each attaches its own, and a signing credential
+signs last, over the request the others edited. `validate` refuses one vault registered twice on
+one pattern, and attachments from overlapping patterns still collide and fail closed.
 A capability returns either its mutations — empty when it does not apply to the
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
-The intercepting gateway keeps the scrubber for a rotating token with the request through
-response delivery. The separate `apply_to_request` and `apply_to_response` calls cannot carry
-that state. `apply_to_request` refuses rotating credentials before applying any edits.
+The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
+signed AWS request carried, with the request through response delivery. The separate
+`apply_to_request` and `apply_to_response` calls cannot carry that state.
+`apply_to_request` refuses rotating credentials before applying any edits. It still signs an AWS
+request, but `apply_to_response` does not scan its response for the signing credentials.
 
 Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no
 capability faults. Two set-like mutations on one header, path, or query
 parameter fail closed as a mutation collision; one capability's own
-strip-then-set swap is not a collision.
+strip-then-set swap is not a collision. A response header is scrubbed by every matching
+capability at once, with `ResponseRedactor::redact_header_all` over its original value, so one
+route's credentials write one edit per header value and do not collide.
 
 `CapabilitySet::validate` enforces one capability per destination pattern, and
 nothing else. A duplicate is a `ProxyError::Config` before the adapter starts.
@@ -147,8 +164,9 @@ enter `ResponseRelease` before workload delivery.
 ## Destination Matching
 
 A capability governs the requests its `credentials::DestinationPattern` matches.
-This crate adds no matcher of its own: `Target::as_destination()` borrows a
-`Target` as a `credentials::Destination` (`host`, `port`, `path`), and a
+This crate adds no matcher of its own. `Target::as_destination()` borrows a `Target` as a
+`credentials::Destination` (`host`, `port`, `path`), with the path the server receives. The
+adapter matches the path that `EffectAttempt::HttpRequest` reports instead, and a
 capability whose pattern does not match returns no mutations on either leg. On
 the response leg the caller passes the request's target to `apply_to_response`,
 because a response has no target of its own.
@@ -170,7 +188,8 @@ because a response has no target of its own.
 A wildcard host does not widen the port: `*` alone still refuses port `8080`. Host
 matching is case-insensitive; path matching is case-sensitive. `parse` rejects an
 empty host, a bare `*.`, a second `*`, a `*` outside the leading `*.` form, and a
-port that is not a `u16`.
+port that is not a `u16`. A pattern whose path holds the percent-escape of a character that a
+path can hold as itself, such as `%40` for `@`, matches no request.
 
 ## Default Adapter
 
@@ -272,7 +291,9 @@ Responses stream through bounded buffers, including credentialed responses and o
 results. Credential controls scrub headers before release and body chunks before delivery, including
 matches across chunk boundaries. A nonempty encoded response to a credentialed request is refused.
 `ResponseLimits::max_body_bytes` bounds collected requests and HTTP MCP `tools/list` responses;
-its default remains 16 MiB. Catalog pages retain the existing capture and schema-staging order.
+its default remains 16 MiB. A request body over it with a `Content-Length` streams to the upstream
+instead of being collected, unless a credential route, a backend, or an MCP server needs the whole
+body; a chunked body over it is refused. Catalog pages retain the existing capture and schema-staging order.
 
 The request outcome is recorded when the upstream response completes, fails, or reaches its deadline.
 After a workload disconnect or a response refusal, the connection discards the remaining upstream
@@ -298,13 +319,16 @@ except to `host.box.internal` when
 `dns_overrides` maps it to loopback, no backend re-routes it, and every matching pattern names it
 exactly. The gateway refuses, before policy, any dial to its own TCP listening address.
 
+`expected_token` is the caller check. When it is `Some`, a `CONNECT` and a plain request must carry those credentials in `Proxy-Authorization`, bare or after a `Basic` or `Bearer` scheme. Set it to the credentials alone. The adapter refuses to start, with `ProxyError::Config`, on a value that is empty, that has whitespace at either end, that holds a character other than visible ASCII, a space, or a tab, or that starts with a `Basic` or `Bearer` scheme. An empty value would match an empty header. No caller can present a value of the second or the third kind. A value that holds the scheme, such as `Basic dG9r`, matches only a header that states a scheme twice, such as `Basic Basic dG9r`, and no client sends that. The gateway compares the credentials byte for byte and decodes nothing. A caller without them gets `407` with `Proxy-Authenticate: Basic realm="strands-box"`. A caller that sent no `Proxy-Authorization` leaves no record, because a client such as `git` sends the header only after that challenge. A caller that sent one with other credentials, or with a value that is not text, makes the gateway emit one deny decision for the destination the caller named. The record holds no trace field that the caller sent. The challenge comes before every policy decision and before the gateway reads a request body, so the request raises no effect. `None` makes no caller check.
+
 `MitmHandle` exposes `port()`, `unix_socket_path()`, `intercept_ca_path()`,
 `env_vars()`, `upstream_host_roots()`, and `shutdown()`. `upstream_host_roots()` returns a
 `#[non_exhaustive]` `HostRoots`, with the roots added from the host, the certificates skipped, and
 the errors the store reported, when the gateway read the host's trust.
 `env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings on the TCP
 transport and no proxy variable on AF_UNIX. It adds `SSL_CERT_FILE` on both
-transports when a CA directory is configured. `Drop` shuts the adapter down and
+transports when a CA directory is configured. It adds no credentials to those
+URLs, so the code that sets `expected_token` writes them itself. `Drop` shuts the adapter down and
 joins the accept thread. A successful wakeup connection stays open until the
 accept thread exits. A failed wakeup connection or an exhausted connection limit
 can still block shutdown.
@@ -315,8 +339,7 @@ can still block shutdown.
 
 | Status | Variants |
 |---|---|
-| `403` | `HostDenied`, `IpDenied`, `ControlDenied`, `Credential`, `NotAuthorized` |
-| `407` | `InvalidToken` |
+| `403` | `ControlDenied` |
 | `502` | `UpstreamConnect`, `Intercept`, `ResponseLimit`, `Io` |
 | `503` | `Config`, `Bind` |
 

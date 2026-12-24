@@ -135,7 +135,9 @@ name = "weather-agent"
 ```
 
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
-run in, or in the project's `.box` folder, and outside every write grant.
+run in, or in the project's `.box` folder, and outside every write grant. `box` also refuses a file
+in `~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own.
+With `BOX_HOME` set, it checks those two folders in both places.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 
@@ -275,6 +277,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `inputs` | `name`, `value`, and `source` of each option and variable. |
 | `skipped` | `tool` (the toolchain and its pack) and `reason` of each `skipped tool` line. |
 | `dropped` | `tool` and `path` of each folder or helper program that a toolchain's pack names and this machine lacks. |
+| `limits_ignored` | The text after `ignored` on the line for the `[limits] workload.*` caps that this platform leaves out, such as `[limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. It's `null` on Linux, or when the profile sets no cap. |
 | `open_routes` | `route` and `destinations` (a list of its hosts) of each `route` line. |
 | `copies` | `source`, `target`, and `action` (such as `will copy`) of each `copy` line. |
 | `links` | `link` and `action` of each `link` line. |

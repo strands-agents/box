@@ -186,13 +186,22 @@ pub(crate) fn find_on(search_path: &OsStr, name: &str) -> Option<PathBuf> {
     crate::program::candidates(folders, name).find(|candidate| is_executable_file(candidate))
 }
 
-/// `path` with a leading `~` component read as `home`.
-pub(crate) fn expand_home(home: &Path, path: &Path) -> PathBuf {
+/// `path` with a leading `~` component read as `home`; `~//x`, which names no path under the
+/// home, stays as written.
+pub fn expand_home(home: &Path, path: &Path) -> PathBuf {
+    if is_double_slash_home(path.as_os_str()) {
+        return path.to_path_buf();
+    }
     match path.strip_prefix("~") {
         Ok(rest) if rest.as_os_str().is_empty() => home.to_path_buf(),
         Ok(rest) => home.join(rest),
         Err(_) => path.to_path_buf(),
     }
+}
+
+/// Whether `text` starts with `~//`, a second `/` after `~`.
+pub fn is_double_slash_home(text: &OsStr) -> bool {
+    text.as_encoded_bytes().starts_with(b"~//")
 }
 
 /// `path` as a policy decision reports it: `~/...` under `home`.
@@ -249,7 +258,29 @@ pub fn check_box_home() -> Result<(), Error> {
 }
 
 pub fn canonical(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok()
+    canonicalize(path).ok()
+}
+
+/// The real path of `path`, in its short form when macOS gives a file of its data volume two real
+/// paths, so a comparison of real paths compares files.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let real = std::fs::canonicalize(path)?;
+    let Ok(rest) = real.strip_prefix("/System/Volumes/Data") else {
+        return Ok(real);
+    };
+    let short = Path::new("/").join(rest);
+    let file = |path: &Path| {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    // a link in `/`, such as `/home`, leads back to the long form
+    let is_real = std::fs::canonicalize(&short).is_ok_and(|path| path == short);
+    Ok(if is_real && file(&short) == file(&real) {
+        short
+    } else {
+        real
+    })
 }
 
 /// `path` with each link in its deepest existing ancestor followed, and the absent rest kept.
@@ -373,5 +404,38 @@ mod box_home_tests {
             box_homes(home, Path::new("/t/home")),
             [PathBuf::from("/t/home"), PathBuf::from("/h/.strands/box")]
         );
+    }
+}
+
+#[cfg(test)]
+mod expand_home_tests {
+    use super::*;
+
+    /// **`expand_home` reads only a leading `~` component as the home**: `~` and `~/x` land
+    /// under it, `~//x` stays as written so the profile check refuses it, and every other
+    /// spelling, such as `~user`, `$HOME`, or a `~` later in the path, is left alone.
+    #[test]
+    fn only_a_leading_tilde_component_names_the_home() {
+        let home = Path::new("/home/dir");
+        for (input, expected) in [
+            ("~", "/home/dir"),
+            ("~/", "/home/dir"),
+            ("~/path", "/home/dir/path"),
+            ("~/a/b", "/home/dir/a/b"),
+            ("~//etc", "~//etc"),
+            ("~///etc", "~///etc"),
+            ("~something/path", "~something/path"),
+            ("~something", "~something"),
+            ("whatever/~/path", "whatever/~/path"),
+            ("$HOME/path", "$HOME/path"),
+            ("/abs", "/abs"),
+            ("rel", "rel"),
+        ] {
+            assert_eq!(
+                expand_home(home, Path::new(input)),
+                PathBuf::from(expected),
+                "{input}"
+            );
+        }
     }
 }

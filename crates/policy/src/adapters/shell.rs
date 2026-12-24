@@ -142,6 +142,7 @@ impl ShellPolicyInterceptor {
             governed: self.governed.clone(),
             admitted,
             home: self.home.clone(),
+            opened: false,
         })
     }
 }
@@ -594,6 +595,10 @@ struct LocatePermit;
 
 #[async_trait]
 impl EffectPermit for LocatePermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
         Ok(())
     }
@@ -613,6 +618,8 @@ struct PolicyEffectPermit {
     /// engine keeps the two in separate bags, so a mismatch is an unmatched temporal predicate
     /// rather than an error — silent, and in the direction that weakens a rule.
     home: Option<std::path::PathBuf>,
+    /// Whether the write's open already recorded `descriptor_issued`.
+    opened: bool,
 }
 
 impl PolicyEffectPermit {
@@ -749,7 +756,28 @@ impl PolicyEffectPermit {
 
 #[async_trait]
 impl EffectPermit for PolicyEffectPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        if let Admitted::Filesystem {
+            request_id,
+            path,
+            operation,
+        } = &self.admitted
+        {
+            if self
+                .record_fs_outcome(request_id, path, *operation, FsResult::DescriptorIssued)
+                .is_err()
+            {
+                diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
+            }
+            self.opened = true;
+        }
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
+        if self.opened && outcome == EffectOutcome::Kernel(EffectResult::DescriptorIssued) {
+            return Ok(());
+        }
         match outcome {
             EffectOutcome::ShellCommand { reported_status } => {
                 (*self).submit(FsResult::Completed, Some(reported_status))

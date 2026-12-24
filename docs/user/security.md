@@ -100,13 +100,17 @@ when {
   (context.input has ip4 && (
     context.input.ip4 like "169.254.*" ||
     context.input.ip4 == "168.63.129.16" ||
-    context.input.ip4 == "100.100.100.200")) ||
+    context.input.ip4 == "100.100.100.200" ||
+    context.input.ip4 == "100.96.0.96")) ||
   (context.input has ip6 && (
     context.input.ip6 == "fd00:ec2::254" ||
     context.input.ip6 like "fe8*" || context.input.ip6 like "fe9*" ||
     context.input.ip6 like "fea*" || context.input.ip6 like "feb*"))
 };
 ```
+
+The address list in `metadata_addresses` is not complete, so add your cloud's metadata address if
+it is missing.
 
 [Cloud instance metadata](../design/egress.md#cloud-instance-metadata) in the design guide states
 that these two rules are the only check on the metadata endpoints.
@@ -138,10 +142,11 @@ records why, the item links it.
   before the call changes**, even a comment. A rule that writes its `when temporal` clause inline
   keeps its count until that clause changes. Every rule in this guide is written inline. See
   [residual risk](../design/policy.md#residual-risk).
-- **Monty judges a path as the script spelled it.** When a path the script names goes through a
-  symlink, policy decides on the link's spelling, and the decision log records that spelling. The
-  operation is then refused, because Monty acts on the canonical path only. Name the target
-  directly. See
+- **Monty resolves the agent's home before it checks file rules.** When a script names a file
+  under a linked agent home, policy sees the home directory Box resolved at startup.
+  To use the target name directly, the script needs a [hosted filesystem root](config.md#hosted-filesystem-roots) that covers it.
+  For any other symlink in the path, policy and the decision log use the name the script supplied.
+  Monty then refuses the file operation. Use that link's target directly. See
   [how Box decides a file operation](../design/monty.md#how-box-decides-a-file-operation).
 - **The decision log records the rule and the path, and not the operation.** A `cat` and an `ls`
   of one file produce the same entry.
