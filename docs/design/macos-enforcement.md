@@ -69,13 +69,7 @@ File access has several separate parts. Knowing that a file exists, listing its 
 | List directories | Enumerate directory entries without granting file-content reads. | `list` names a directory tree. |
 | Inspect file information | Query metadata, such as existence and attributes, without reading file contents. | The agent's `metadata` list names a directory tree. |
 
-A refused path under the operator's home answers `EPERM`, whether it exists or not. Many tools look for a file in each folder above their project, though, and stop at any error but `ENOENT`. So in the home, and in each folder between it and a granted tree, a few names answer `ENOENT` instead, also whether they exist or not:
-
-- the version-control folders `.git`, `.hg`, `.svn`, and `.jj`;
-- a file such as `package.json`, `pnpm-workspace.yaml`, `Cargo.toml`, `yarn.lock`, `go.mod`, or `AGENTS.md`, by its extension, and one such as `vite.config.ts`;
-- a dot file that ends in `rc`, `config`, `ignore`, or `version`, such as `.prettierrc`, `.eslintrc.js`, or `.editorconfig`.
-
-A name in a `deny` entry and a credential store keep `EPERM`, and so do every other name and every deeper path. The list holds no name that a program gives a new folder: Node's recursive `mkdir` never returns when `~/.npm` answers that it is not there and `~` answers that it is. On Linux every ungranted path is absent.
+A refused path under the operator's home answers `EPERM`, whether it exists or not. The folders that mark a repository, `.git`, `.hg`, `.svn`, and `.jj`, are the exception: in the home, and in each folder between it and a granted tree, they answer `ENOENT`, also whether they exist or not. A program that looks for its repository asks for them in each folder above the project, and many stop at any error but `ENOENT`. No other name can answer so: Node's recursive `mkdir` never returns when `~/.npm` answers that it is not there and `~` answers that it is. On Linux every ungranted path is absent.
 
 Setting `workspace` chooses the program's initial working directory. Setting `HOME` chooses its home directory. Neither setting grants access to the contents of that directory.
 
