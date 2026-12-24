@@ -851,9 +851,11 @@ Before it fills in placeholders, `box` does this for each tool table:
    and `#!/usr/bin/env -u NODE_OPTIONS node` name `node`, as for an MCP server. A line with `-P`
    names no table, because `env -P` finds the program outside `PATH`. An absolute line names the tool table whose real file is the line's real
    file. A tool whose line names no such table is skipped. The kernel follows the line each time the
-   tool starts, so each path that the line names, and each path that the line of a script behind it
-   names, passes both checks of step 2. A relative path counts as one in the workspace. The line of
-   a helper gets these checks too, and needs no tool table.
+   tool starts, so each full path in the line passes both checks of step 2, however a word holds it:
+   alone, after an option as in `-S/bin/rt`, after `=`, in a list such as `PATH=/a:/b`, or in quotes.
+   So does each full path in the line of a program there. A relative interpreter counts as a path in
+   the workspace. `box` does not judge a path that `env -S` builds from a variable, or any other
+   relative path. The line of a helper gets these checks too, and needs no tool table.
 5. Binds `tool.<name>.root` to the folder that holds the real file.
 6. Skips the tool, with a reason, when its program is absent, refused, or its interpreter's table
    is skipped. A skipped tool's table and its `dependency` entries leave the run.
@@ -1668,7 +1670,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A pack lets a tool bypass the gateway | Only a profile writes `[tool.<name>.network]`, which holds only `contain_egress`, and `box` passes it to Box Core as written. The load refuses `[network]` and `[tool.<name>.network]` in every pack ([decisions.md](decisions.md#only-a-profile-turns-off-a-tools-network-containment)). Box Core records `egress:native` each time the tool runs. |
 | Two packs disagree on an input | The value must satisfy each declaration, and a different default or source stops the run. |
 | A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The one host program `box` runs for a pack is the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
-| A box plants a tool for a later run | A tool is skipped when its program, a helper, or a path that a `#!` line of them names lies in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written, as real, or through a link on the way. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
+| A box plants a tool for a later run | A tool is skipped when its program, a helper, or a full path in a `#!` line of them lies in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written, as real, or through a link on the way. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
 | A script runs an interpreter with no grants | A `#!` line must name a tool table of the run, or the script is skipped. |
 | A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |
 | A path escapes its root | The rules under [Values](#values). |

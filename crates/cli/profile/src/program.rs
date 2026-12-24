@@ -132,7 +132,8 @@ pub(crate) fn shebang(path: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut first = Vec::new();
-    let _ = file.take(256).read_to_end(&mut first);
+    // macOS runs a line of up to 512 bytes, and Linux one of 256
+    let _ = file.take(512).read_to_end(&mut first);
     let line = first
         .split(|byte| *byte == b'\n')
         .next()
@@ -197,6 +198,44 @@ pub(crate) fn interpreter(path: &Path) -> Result<Option<Interpreter>, Vec<String
         return Err(words);
     }
     Ok(Some(Interpreter::Path(PathBuf::from(first))))
+}
+
+/// Each path that the `#!` line of `script` holds, and the line of each program there, as written: its
+/// first word, the path that `env` runs, and each full path in any word.
+pub(crate) fn line_paths(script: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut scripts = vec![script.to_path_buf()];
+    while let Some(script) = scripts.pop() {
+        let words = shebang(&script);
+        let quotes = ['\'', '"'];
+        let after_env = match interpreter(&script) {
+            Ok(Some(Interpreter::Named(_, program))) if program.contains('/') => {
+                Some(program.trim_matches(quotes).to_string())
+            }
+            _ => None,
+        };
+        // `-S/bin/rt`, `RT=/bin/rt`, `PATH=/one:/two`, and `'/bin/rt'`
+        let full = words
+            .iter()
+            .flat_map(|word| word.split([':', quotes[0], quotes[1]]))
+            .filter_map(|part| part.find('/').map(|at| part[at..].to_string()));
+        for path in words
+            .first()
+            .cloned()
+            .into_iter()
+            .chain(after_env)
+            .chain(full)
+        {
+            let path = PathBuf::from(path);
+            if !found.contains(&path) {
+                if is_executable_file(&path) {
+                    scripts.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// What an `env` word does to the words after it.

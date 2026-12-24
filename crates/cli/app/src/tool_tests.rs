@@ -1200,9 +1200,9 @@ fn a_script_whose_interpreter_lies_under_a_write_grant_is_skipped() {
     );
 }
 
-/// **`box` runs no program through a `#!` path that a box can write**, as the line writes the path,
-/// through a link on the way, or as the real file, for a tool's own script and for a helper. Any
-/// other line of a helper keeps the tool.
+/// **`box` runs no program whose `#!` line holds a path that a box can write**, as the line writes the
+/// path, through a link on the way, or as the real file, for a tool's own script and for a helper. Each
+/// full path counts, however a word holds it. Any other line of a helper keeps the tool.
 #[test]
 fn a_tool_whose_script_or_helper_runs_through_a_place_a_box_writes_is_skipped() {
     let host = FakeHost::new();
@@ -1248,6 +1248,20 @@ fn a_tool_whose_script_or_helper_runs_through_a_place_a_box_writes_is_skipped() 
         for (scripts, line) in [
             (&["app", "helper"][..], format!("{at}/rt")),
             (&["app", "helper"], format!("{at}/env rt")),
+            (&["app", "helper"], format!("/usr/bin/env -S{at}/own rt")),
+            (
+                &["app", "helper"],
+                format!("/usr/bin/env PATH=/usr/bin:{at} rt"),
+            ),
+            (
+                &["app", "helper"],
+                format!("/usr/bin/env -S A='{}' rt", text(&linked)),
+            ),
+            (&["app", "helper"], format!("{} {at}/own", text(&rt))),
+            (&["helper"], format!("/usr/bin/env -S '{}'", text(&linked))),
+            (&["helper"], format!("/usr/bin/env -P {at} rt")),
+            (&["helper"], format!("/bin/sh {at}/own")),
+            (&["helper"], format!("/bin/sh {:256}{at}/own", "")),
             (&["app", "helper"], text(&linked)),
             (&["helper"], text(&nested)),
             (&["helper"], format!("{at}/own")),
@@ -1259,19 +1273,25 @@ fn a_tool_whose_script_or_helper_runs_through_a_place_a_box_writes_is_skipped() 
             }
         }
     }
+    let data = trees.path("data");
+    std::fs::write(&data, format!("#!{}/own\n", text(&writable))).expect("a data file");
     for script in ["app", "helper"] {
-        let why = skipped(script, "rt");
-        assert!(
-            why.contains("lies in the workspace"),
-            "a relative path of {script}: {why}"
-        );
+        for line in ["rt", "/usr/bin/env bin/rt"] {
+            let why = skipped(script, line);
+            assert!(
+                why.contains("lies in the workspace"),
+                "{script} {line}: {why}"
+            );
+        }
     }
     for line in [
         &text(&rt),
         "/bin/sh",
         "/usr/bin/env other",
         "/usr/bin/env -S",
+        "/usr/bin/env -S PATH=/absent:/usr/bin -u A other --at=/absent/own",
         "/absent/rt",
+        &format!("/bin/sh {}", text(&data)),
     ] {
         assert_eq!(skipped("helper", line), "kept", "{line}");
     }

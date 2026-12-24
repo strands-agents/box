@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use strands_box::ReservedEnv;
 
 use crate::compile::authority;
-use crate::host::{canonical, is_executable_file, resolved, tilde, unique, utf8};
+use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
@@ -2627,9 +2627,20 @@ fn stdio(
         }
     }
     let chain = interpreters(&real, sources)?;
-    for path in chain.envs {
-        let env = resolved(&path);
-        stays(&path, &env, "its interpreter", context)?;
+    for path in std::iter::once(&real)
+        .chain(&chain.interpreters)
+        .flat_map(|script| crate::program::line_paths(script))
+    {
+        let path = context.workspace.join(path);
+        let mut roots = context.refusals.roots.iter();
+        if let Some((_, what)) = roots.find(|(root, _)| lang::lies_under(&path, root)) {
+            return Err(format!(
+                "its `#!` line names {}, which lies in {what}; box runs no program from there",
+                tilde(context.home, &path)
+            ));
+        }
+    }
+    for env in chain.envs {
         if let Some(reason) = refuse("its interpreter", &env) {
             return Err(reason);
         }
@@ -3001,9 +3012,8 @@ fn destination(url: &str) -> Result<String, String> {
     })
 }
 
-/// The `#!` chain of `program`: the `env` of each line that runs through it, as its line names it, and
-/// the real file of the interpreter, of its interpreter, and so on, with each interpreter as its line
-/// names it.
+/// The `#!` chain of `program`: the real `env` file of each line that runs through it, and the real
+/// file of the interpreter, of its interpreter, and so on, with each interpreter as its line names it.
 #[derive(Debug, Default, PartialEq)]
 struct Chain {
     envs: Vec<PathBuf>,
@@ -3030,8 +3040,8 @@ fn interpreters(program: &Path, sources: &mut impl Sources) -> Result<Chain, Str
     Ok(chain)
 }
 
-/// The `env` file, when the `#!` line of `program` runs through it, and the interpreter that the line
-/// names, as named and as its real file, if it has one.
+/// The real `env` file, when the `#!` line of `program` runs through it, and the interpreter that
+/// the line names, as named and as its real file, if it has one.
 fn interpreter(
     program: &Path,
     sources: &mut impl Sources,
@@ -3046,6 +3056,7 @@ fn interpreter(
         }
         Ok(Some(crate::program::Interpreter::Named(env, name))) => {
             let env = file(env.clone())
+                .map(real)
                 .ok_or_else(|| format!("starts with {}, which box cannot find", env.display()))?;
             let found = if name.contains('/') {
                 file(PathBuf::from(&name))
@@ -4709,6 +4720,8 @@ mod tests {
         symlink(&real, shared.join("linked")).expect("a link");
         symlink("/usr/bin/env", shared.join("env")).expect("a link");
         host.link("outside", &shared.join("linked"));
+        let argument = format!("{} {}/interp", real.display(), shared.display());
+        host.program("bin/argument", &argument);
         let shared = shared.display();
         let outside = host.root.join("bin/outside");
         for line in [
@@ -4716,6 +4729,11 @@ mod tests {
             format!("{shared}/linked"),
             format!("{shared}/env real"),
             outside.display().to_string(),
+            "/usr/bin/env outside".to_string(),
+            format!("/usr/bin/env -S{shared}/interp real"),
+            format!("/usr/bin/env PATH=/usr/bin:{shared} real"),
+            argument,
+            "/usr/bin/env argument".to_string(),
         ] {
             let mid = host.program("bin/mid", &line);
             host.program("bin/server", &mid.display().to_string());
@@ -4727,10 +4745,10 @@ mod tests {
             let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
             assert!(!mcp.contains_key("server"), "{line}: {mcp:?}");
             let skipped = reasons(&servers);
+            let of_line = ["its interpreter", "its `#!` line names"];
             assert!(
-                skipped
-                    .iter()
-                    .any(|(name, reason)| *name == "server" && reason.contains("its interpreter")),
+                skipped.iter().any(|(name, reason)| *name == "server"
+                    && of_line.iter().any(|part| reason.contains(part))),
                 "{line}: {skipped:?}"
             );
         }

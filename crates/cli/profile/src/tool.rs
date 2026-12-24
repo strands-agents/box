@@ -536,30 +536,19 @@ fn checked(spelling: &Path, writable: &Writable<'_>) -> Result<(PathBuf, PathBuf
     Ok((checked.spelling, checked.real))
 }
 
-/// Each path that the `#!` line of `script` names, and the line of each script that it starts, as
-/// written, or why box runs nothing from one of them.
+/// Each path that the `#!` line of `script` holds, or why box runs nothing from one of them.
 fn line_paths(script: &Path, writable: &Writable<'_>) -> Result<Vec<PathBuf>, String> {
-    let mut found: Vec<PathBuf> = Vec::new();
-    let mut scripts = vec![script.to_path_buf()];
-    while let Some(script) = scripts.pop() {
-        let after_env = match program::interpreter(&script) {
-            Ok(Some(Interpreter::Named(_, program))) if program.contains('/') => Some(program),
-            _ => None,
-        };
-        let first = program::shebang(&script).into_iter().next();
-        for path in first.into_iter().chain(after_env) {
+    program::line_paths(script)
+        .into_iter()
+        .map(|path| {
             // the kernel reads a relative path from the tool's folder, in the workspace
             let path = writable.workspace.join(path);
-            if let Some(what) = writable.root(&path) {
-                return Err(planted(&path, what));
+            match writable.root(&path) {
+                Some(what) => Err(planted(&path, what)),
+                None => Ok(path),
             }
-            if !found.contains(&path) {
-                found.push(path.clone());
-                scripts.push(path);
-            }
-        }
-    }
-    Ok(found)
+        })
+        .collect()
 }
 
 /// The tool interpreter of `identity`: a `program` name, or the real file of a `#!` path.

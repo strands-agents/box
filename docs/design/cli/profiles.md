@@ -515,7 +515,7 @@ work in this order:
    runtime that runs a script or a package (`mcp::RUNTIMES`: `node`, `deno`,
    `bun`, `ruby`, `perl`, `php`, `java`, `uv`, `pipx`, `npm`, `pnpm`, `yarn`). Relative command
    paths and `~` command paths are refused. The program, its real
-   file, and each path that its `#!` chain names, with each link on the way, must lie outside the
+   file, and each full path in the lines of its `#!` chain, with each link on the way, must lie outside the
    workspace, the run's storage, `~/.strands/box`, and each write grant. So must each full `PATH` directory, because the
    server inherits `PATH`. A relative or empty `PATH` entry finds programs in the workspace, so the
    compile step drops it from the `PATH` of each stdio server that inherits the operator's `PATH`
