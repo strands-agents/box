@@ -524,7 +524,10 @@ impl OnDemand {
                 Some(below) => home.join(below.trim_start_matches('/')),
                 None => Path::new("/").join(path),
             };
-            let paths = elements.flat_map(|element| paths_in(element));
+            let paths = elements.flat_map(|element| match full(element).exists() {
+                true => vec![element.clone()],
+                false => paths_in(element),
+            });
             let mut files: Vec<PathBuf> = paths.map(|path| full(&path)).collect();
             let run = program.iter().chain(&files);
             let run =
@@ -574,13 +577,17 @@ fn paths_in(element: &str) -> Vec<String> {
     // a shell reads `"$HOME"/tools` as one word
     let bare = text.replace(['"', '\''], "");
     let words = bare.split(|next: char| next.is_whitespace() || "`=:;,|&<>()$".contains(next));
-    let words = words.map(|word| word.trim_matches(['[', ']', '{', '}', '@']));
+    let words = words.map(|word| {
+        word.trim_matches(|next| "[]@".contains(next) || next == '}' && !word.contains('{'))
+    });
     // each quoted part, such as `"/a/R&D tools"`, or the whole element when it has no quote
     let quoted = ['"', '\''].into_iter().flat_map(|quote| text.split(quote));
-    let after_equals = text.split_once('=').map(|(_, value)| value);
+    let after_equals = text.split_once('=').map(|(_, list)| list.split(':'));
     // a refusal names the first match, so the shortest readings come first
-    let readings = words.chain(quoted).chain(after_equals);
-    let paths = readings.map(|reading| match reading.find(['~', '/']) {
+    let readings = words
+        .chain(quoted)
+        .chain(after_equals.into_iter().flatten());
+    let paths = readings.map(|reading| match reading.find(['~', '/', '=']) {
         Some(start) if reading.starts_with('-') => &reading[start..],
         _ => reading,
     });
@@ -1041,12 +1048,12 @@ mod tests {
     #[test]
     fn a_script_of_a_secret_source_is_kept_from_the_interpreters() {
         let directory = tempfile::tempdir().expect("directory");
-        let script = directory.path().join("vault.sh");
+        let directory = directory.path().canonicalize().expect("a real path");
+        let script = directory.join("my vault.sh");
         std::fs::write(&script, "").expect("a script");
-        let script = script.canonicalize().expect("a real path");
         let mut record = source_record(Path::new("/bin/sh"));
         let source = record.secret_source.get_mut("op").expect("the source");
-        let missing = script.with_file_name("missing.sh");
+        let missing = directory.join("missing.sh");
         for file in [&script, &missing] {
             source.command.push(file.display().to_string());
         }
@@ -1055,9 +1062,11 @@ mod tests {
         let home = operator_home_directory().expect("a home");
         let home = home.canonicalize().expect("a real path");
         let commands = ConfiguredCommands::load(&record).expect("the program loads");
-        for file in [script, missing, home.join("absent/key")] {
-            assert!(commands.on_demand_places().contains(&file), "{file:?}");
+        let places = commands.on_demand_places();
+        for file in [&script, &missing, &home.join("absent/key")] {
+            assert!(places.contains(file), "{file:?}");
         }
+        assert!(!places.contains(&directory.join("my")), "a part of a path");
         // every user of the host writes `/tmp`, so no box can keep what is in it
         let folders = commands.on_demand_folders();
         assert_eq!(folders, Vec::<PathBuf>::new());
@@ -1069,12 +1078,15 @@ mod tests {
         for (element, path, named) in [
             ("exec \"$HOME\"/run \"$1\" --log=/dev/null", "~/run", true),
             ("exec \"${RUN:-/a/run}\"", "/a/run", true),
+            ("${HOME}/run", "~/run", true),
             ("exec '/a/R&D tools/run'", "/a/R&D tools/run", true),
+            ("exec \"/a/My Tools/run\"", "/a/My Tools/run", true),
             ("/a/x=y/run", "/a/x=y/run", true),
-            ("RUN=/a/My Tools/run", "/a/My Tools/run", true),
+            ("PATH=/a/My Tools:/bin", "/a/My Tools", true),
             ("-I/a/My Tools", "/a/My Tools", true),
             ("@/a/options", "/a/options", true),
             ("kv/app/key", "/app/key", false),
+            ("--id=kv/app/key", "/app/key", false),
         ] {
             let paths = paths_in(element);
             assert_eq!(paths.contains(&path.into()), named, "{element}: {paths:?}");
