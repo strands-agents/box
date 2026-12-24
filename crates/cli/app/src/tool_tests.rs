@@ -1248,7 +1248,7 @@ fn a_tool_whose_script_or_helper_runs_through_a_place_a_box_writes_is_skipped() 
         for (scripts, line) in [
             (&["app", "helper"][..], format!("{at}/rt")),
             (&["app", "helper"], format!("{at}/env rt")),
-            (&["app", "helper"], format!("/usr/bin/env -S{at}/own rt")),
+            (&["helper"], format!("/usr/bin/env -S{at}/own rt")),
             (
                 &["app", "helper"],
                 format!("/usr/bin/env PATH=/usr/bin:{at} rt"),

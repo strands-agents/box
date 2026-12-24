@@ -182,7 +182,11 @@ pub(crate) fn interpreter(path: &Path) -> Result<Option<Interpreter>, Vec<String
         .file_name()
         .is_some_and(|name| name == "env")
     {
-        let mut rest = words[1..].iter();
+        // `-Snode` is `-S node`
+        let mut rest = words[1..].iter().map(|word| match word.strip_prefix("-S") {
+            Some(glued) if !glued.is_empty() => glued,
+            _ => word,
+        });
         while let Some(word) = rest.next() {
             match flag(word) {
                 Flag::Path => break,
@@ -190,7 +194,7 @@ pub(crate) fn interpreter(path: &Path) -> Result<Option<Interpreter>, Vec<String
                     rest.next();
                 }
                 Flag::Alone if !word.starts_with('-') && !word.contains('=') => {
-                    return Ok(Some(Interpreter::Named(PathBuf::from(first), word.clone())));
+                    return Ok(Some(Interpreter::Named(PathBuf::from(first), word.into())));
                 }
                 Flag::Alone => {}
             }
@@ -436,6 +440,13 @@ mod tests {
                 Ok(Some(Interpreter::Named(
                     "/usr/bin/env".into(),
                     "node".into(),
+                ))),
+            ),
+            (
+                "#!/usr/bin/env -S/opt/P/rt node\n",
+                Ok(Some(Interpreter::Named(
+                    "/usr/bin/env".into(),
+                    "/opt/P/rt".into(),
                 ))),
             ),
             (

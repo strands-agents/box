@@ -4750,20 +4750,21 @@ mod tests {
         ] {
             let mid = host.program("bin/mid", &line);
             host.program("bin/server", &mid.display().to_string());
+            host.program("bin/direct", &line);
             let file = host.file(
                 ".claude.json",
-                r#"{"s": {"server": {"command": "server"}}}"#,
+                r#"{"s": {"server": {"command": "server"}, "direct": {"command": "direct"}}}"#,
             );
             let mut mcp = toml::Table::new();
             let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
-            assert!(!mcp.contains_key("server"), "{line}: {mcp:?}");
-            let skipped = reasons(&servers);
+            assert!(mcp.is_empty(), "{line}: {mcp:?}");
             let of_line = ["its interpreter", "its `#!` line names"];
-            assert!(
-                skipped.iter().any(|(name, reason)| *name == "server"
-                    && of_line.iter().any(|part| reason.contains(part))),
-                "{line}: {skipped:?}"
-            );
+            for (name, reason) in reasons(&servers) {
+                assert!(
+                    of_line.iter().any(|part| reason.contains(part)),
+                    "{name} {line}: {reason}"
+                );
+            }
         }
     }
 
