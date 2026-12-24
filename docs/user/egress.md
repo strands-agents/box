@@ -544,8 +544,9 @@ default credential provider chain, in order: the `AWS_*` environment variables, 
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance
 metadata: the host's **ambient** identity. `aws://PROFILE` resolves **only** the named profile: its
 static keys, `credential_process`, assume-role, or web identity. It never reads the ambient `AWS_*`
-keys or instance metadata. Like the AWS CLI's `--profile`, a missing profile is refused rather than
-signing as the ambient identity. Naming a profile pins *which* identity signs; it does not
+keys or instance metadata, unless the profile itself names one of them as its `credential_source`.
+Like the AWS CLI's `--profile`, a missing profile is refused rather than signing as the ambient
+identity. Naming a profile pins *which* identity signs; it does not
 avoid `credential_process` (see the writable-`~/.aws` note below).
 
 This build does **not** resolve **AWS SSO** or `aws login` profiles (the SDK's `sso` provider is
@@ -569,6 +570,43 @@ profile with `aws://PROFILE`, and grant the workload no write access to `~/.aws`
 Naming a profile with `aws://PROFILE` pins *which* identity signs and does not warn. The shipped box
 has no setting that refuses a bare `aws://` outright. It always signs with a warning. So a
 deployment that must pin the identity writes `aws://PROFILE` rather than a bare `aws://`.
+
+### Hold an `aws://` route to one AWS source
+
+Box has the two `aws://` forms above and no other. No reference names one source of the default
+chain alone, such as the instance role without the environment keys. A bare `aws://` signs with the
+first source in the chain that answers, and the warning doesn't say which source that was. So a
+change outside `box.toml` can change who signs: an `AWS_ACCESS_KEY_ID` in the shell of `box run`, a
+new `[default]` profile, or a move to a machine that has a role.
+
+To hold a route to one source, write a profile that states only that source, and name it with
+`aws://PROFILE`:
+
+| To sign only with | The profile holds |
+|---|---|
+| Static keys | `aws_access_key_id` and `aws_secret_access_key` |
+| A helper program | `credential_process` |
+| The EC2 instance role | `credential_source = Ec2InstanceMetadata` |
+| The ECS or EKS container role | `credential_source = EcsContainer` |
+| The `AWS_*` keys in the shell of `box run` | `credential_source = Environment` |
+
+```ini
+# ~/.aws/config
+[profile instance-only]
+credential_source = Ec2InstanceMetadata
+```
+
+```toml
+[egress.model]
+destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
+secret.ref   = "aws://instance-only"
+```
+
+When that source gives no credentials, the request fails. Box doesn't try another source for a
+named profile.
+
+The profile is a file on your machine, so this holds only while the workload can't change the AWS
+configuration files. The note below states that limit.
 
 Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sandbox:
 
