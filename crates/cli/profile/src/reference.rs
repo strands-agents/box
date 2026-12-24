@@ -397,7 +397,18 @@ fn resolve_tools(
     }
     resolved.storage = expanded.storage;
     resolved.inputs = expanded.inputs;
-    resolved.own_server = expanded.own_server;
+    if let Some(own) = expanded.own_server {
+        // `box run` sets it on macOS alone, so a pack that loads on Linux must load there too.
+        if resolved.agent.env.contains_key(&own.port_variable) {
+            return Err(invalid(format!(
+                "`[agent.env]` sets `{0}`, but `{0}` is the `port-variable` of `[{1}]`, which \
+                 `box run` sets; name another variable",
+                own.port_variable,
+                crate::own_server::TABLE
+            )));
+        }
+        resolved.own_server = Some(own);
+    }
     resolved.policy = policy;
     resolved.source_owners = owners;
     tools.dropped.extend(expanded.dropped);

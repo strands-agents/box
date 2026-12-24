@@ -16155,7 +16155,7 @@ fn an_agent_pack_declares_no_ingress() {
 }
 
 /// **Only an agent pack holds `[own-server]`**, which is about the agent's own program: a support pack,
-/// a tool pack, and a profile are refused.
+/// a tool pack, and a profile are refused. No `env` sets its variable too.
 #[test]
 fn only_an_agent_pack_holds_an_own_server() {
     const OWN: &str = "\n[own-server]\nport-variable = \"ACME_PORT\"\n";
@@ -16183,8 +16183,20 @@ fn only_an_agent_pack_holds_an_own_server() {
         "kind = \"tool\"\n[inputs.t.path]\ntype = \"program\"\nprogram = \"t\"\n\
          search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.t.path }}\"]\n",
     );
+    pack(
+        "twice",
+        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n[env]\nACME_PORT = \"8080\"\n",
+    );
     let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
     for (text, said) in [
+        (
+            "packs = [\"@box/twice\"]\n".to_string(),
+            "`[agent.env]` sets `ACME_PORT`",
+        ),
+        (
+            "packs = [\"@box/srv\"]\n[agent.env]\nACME_PORT = \"8080\"\n".to_string(),
+            "`[agent.env]` sets `ACME_PORT`",
+        ),
         (
             format!("packs = [\"@box/extra\"]\n{agent}"),
             "`[own-server]` belongs in an agent pack",

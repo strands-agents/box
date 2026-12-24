@@ -83,7 +83,7 @@ port-variable = "ACME_PORT"
 
 | Key | What it does |
 | --- | --- |
-| `port-variable` | The variable of the agent that holds the run's port on a Mac. On Linux `box` doesn't set it, and the server can take any port. |
+| `port-variable` | The variable of the agent that holds the run's port on a Mac. On Linux `box` doesn't set it, and the server can take any port. An `env` that sets it too is an error. |
 
 Each run gets a free port of its own. The pack has to get it to the server: when the agent reads its
 port from a variable, name that one. Otherwise the pack can bring a small script that the agent's
