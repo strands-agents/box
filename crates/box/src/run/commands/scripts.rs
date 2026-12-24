@@ -13,11 +13,13 @@ pub(super) fn named_files(arguments: &[String], home: &Path, folder: &Path) -> V
         std::iter::once(argument.as_str()).chain(value)
     });
     named
-        .map(|name| match name.strip_prefix("~/") {
-            Some(below) => home.join(below),
-            None => folder.join(name),
+        .filter_map(|name| {
+            let below_home = name.strip_prefix("~/").map(|below| home.join(below));
+            // a missing file can appear later
+            let can_appear = below_home.is_some() || name.starts_with('/');
+            let file = below_home.unwrap_or_else(|| folder.join(name));
+            (file.is_file() || can_appear && !file.exists()).then_some(file)
         })
-        .filter(|file| file.is_file())
         .collect()
 }
 

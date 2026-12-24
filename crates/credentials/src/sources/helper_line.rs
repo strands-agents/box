@@ -25,8 +25,9 @@ pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<Pat
             files.extend(found.filter(|file| file.symlink_metadata().is_ok()));
         }
     }
-    // a missing file can appear later; a folder is no program
-    files.retain(|file| file.is_file() || !file.exists());
+    // a missing file can appear later, and so can one in place of a folder that has the program's name
+    let program = words(line)?.into_iter().next().unwrap_or_default();
+    files.retain(|file| !file.is_dir() || file.ends_with(program.trim_start_matches(['~', '/'])));
     files.sort();
     files.dedup();
     Some(files)
@@ -149,6 +150,7 @@ mod tests {
             ("/a/helper --config=/a/c", vec!["/a/c", "/a/helper"]),
             ("/a=b/helper", vec!["/a", "/a=b/helper", "/b/helper"]),
             ("/a/helper --cache /tmp", vec!["/a/helper"]),
+            ("/tmp --json", vec!["/tmp"]),
             ("helper file:///a/b:/a/c", vec![&found, "/a/b", "/a/c"]),
             (
                 "helper --role-arn arn:aws:iam::1:role/dev",

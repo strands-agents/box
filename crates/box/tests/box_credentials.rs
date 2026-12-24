@@ -841,14 +841,19 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
 }
 
 /// **No process of a box can write a script that the program of a secret source runs**, or the
-/// interpreter in the `#!` line of one, also where `deny_write` keeps it: the box stops before the
-/// program starts.
+/// interpreter in the `#!` line of one, also where `deny_write` keeps it and where it is missing: the box
+/// stops before the program starts.
 #[test]
 fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    for name in ["source-script", "source-script-kept", "source-interpreter"] {
+    for name in [
+        "source-script",
+        "source-script-kept",
+        "source-script-missing",
+        "source-interpreter",
+    ] {
         let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
         let folder = program
             .directory
@@ -867,6 +872,9 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         } else {
             script.clone()
         };
+        if name == "source-script-missing" {
+            std::fs::remove_file(&script).expect("no script");
+        }
         let route = declared_route("api.example.test", "op://Personal/GitHub/token");
         let config = declared_source("/bin/sh", &route)
             .replace("\"read\"", &format!("{:?}", named.display().to_string()));

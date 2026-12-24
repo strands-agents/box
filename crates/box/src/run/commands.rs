@@ -1001,7 +1001,7 @@ mod tests {
         assert!(commands.mutation_refusal(&output.join("file")).is_none());
     }
 
-    /// A script that a secret source names is a place that no interpreter changes.
+    /// A script that a secret source names is a place that no interpreter changes, there or missing.
     #[test]
     fn a_script_of_a_secret_source_is_kept_from_the_interpreters() {
         let directory = tempfile::tempdir().expect("directory");
@@ -1010,9 +1010,12 @@ mod tests {
         let script = script.canonicalize().expect("a real path");
         let mut record = source_record(Path::new("/bin/sh"));
         let source = record.secret_source.get_mut("op").expect("the source");
-        source.command.push(script.display().to_string());
+        let missing = script.with_file_name("missing.sh");
+        for file in [&script, &missing] {
+            source.command.push(file.display().to_string());
+        }
         let commands = ConfiguredCommands::load(&record).expect("the program loads");
-        assert_eq!(commands.on_demand_places(), [script]);
+        assert_eq!(commands.on_demand_places(), [script, missing]);
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.
