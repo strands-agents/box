@@ -572,6 +572,15 @@ mod tests {
         );
     }
 
+    /// A call that already failed keeps its own status, and still names the file.
+    #[test]
+    fn a_failed_call_that_read_a_file_cut_short_keeps_its_status() {
+        let (status, stderr) =
+            call_on_a_file_cut_short("{ touch {dir}/t; wc -c; } < {dir}/f; (exit 7)");
+        assert_eq!(status, 7, "{stderr}");
+        assert!(stderr.contains("error[B1204]: {dir}/f: "), "{stderr}");
+    }
+
     /// A command that stopped reading before the early end keeps its status.
     #[test]
     fn a_call_that_stopped_reading_before_the_file_was_cut_short_keeps_status_0() {
