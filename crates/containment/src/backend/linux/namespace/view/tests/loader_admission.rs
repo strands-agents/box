@@ -676,6 +676,47 @@ fn an_explicitly_denied_dependency_is_not_offered_as_a_read_grant() {
     );
 }
 
+/// **A library found beneath a large string table meets the admission of every other library**,
+/// so a writable one needs an explicit execution grant.
+#[test]
+fn a_writable_library_beneath_a_large_string_table_requires_an_explicit_execution_grant() {
+    let (_directory, program, note, config) = fixture();
+    let home = note.parent().unwrap().parent().unwrap();
+    let writable = planted_image(
+        program.parent().unwrap(),
+        "libwritable.so",
+        &synthetic_elf(None, &[], None),
+    );
+    let large = planted_image(
+        home,
+        "installed/liblarge.so",
+        &synthetic_elf_after_names(
+            None,
+            &[writable.to_str().unwrap()],
+            None,
+            None,
+            4 * 1024 * 1024 + 1,
+        ),
+    );
+    let launcher = planted_image(
+        home,
+        "installed/launcher",
+        &synthetic_elf(None, &[large.to_str().unwrap()], None),
+    );
+    let config = config
+        .allow(&launcher, Operation::Exec, Scope::File)
+        .unwrap();
+    let error = MountView::plan(&config).unwrap_err().to_string();
+    assert!(
+        error.contains("writable dependency") && error.contains("libwritable.so"),
+        "{error}"
+    );
+    let allowed = config
+        .allow(&writable, Operation::Exec, Scope::File)
+        .unwrap();
+    assert!(MountView::plan(&allowed).is_ok());
+}
+
 fn read_only_library_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
 
