@@ -391,16 +391,19 @@ opens:
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
   keys. So `box` looks for paths in each value of a server's `env`, whatever the variable is
-  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with `./`, `../`, or a `~/` that the
-  agent's settings don't fill in, or lies in
-  your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box write.
+  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with `./`,
+  `../`, or a `~/` that the agent's settings don't fill in, names a file in your project, or
+  lies in your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box
+  write.
   Under a name that ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of
   the value must be a full path.
 
   `box` can't find every path. These pass, so check them yourself:
 
-  - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
-    under a name that doesn't end like the name of a path. A program looks for it in your project.
+  - A plain word that is the name of a folder in your project, such as `lib`, under a name that doesn't
+    end like the name of a path. It can also be a mode, such as `test`.
+  - A plain word or a path with no `./` in front, such as `lib/ruby`, that isn't in your project when
+    the box starts. A program looks for it there later.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
