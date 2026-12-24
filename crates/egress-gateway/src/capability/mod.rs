@@ -1529,6 +1529,201 @@ mod tests {
             assert_eq!(headers, expected);
         }
 
+        /// An optional bearer token route to `api.example.com` whose stand-in daemon gives
+        /// `first` for five seconds and then `second`, with its vault and the placeholder.
+        fn token_route_set(first: &str, second: &str) -> (CapabilitySet, Arc<Vault>, String) {
+            use std::io::{BufRead, BufReader, Write};
+            use std::sync::atomic::{AtomicU32, Ordering};
+            use std::time::{Duration, SystemTime};
+
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let socket = std::env::temp_dir().join(format!(
+                "box-test-names-{}-{}.sock",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_file(&socket);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let tokens = [first.to_owned(), second.to_owned()];
+            std::thread::spawn(move || {
+                for (index, token) in tokens.into_iter().enumerate() {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    let _ =
+                        BufReader::new(stream.try_clone().unwrap()).read_until(b'\n', &mut request);
+                    let expires_at = if index == 0 {
+                        let since_epoch = SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .unwrap();
+                        let utc = rcgen::date_time_ymd(1970, 1, 1)
+                            + Duration::from_secs(since_epoch.as_secs() + 5);
+                        format!(
+                            "{}T{:02}:{:02}:{:02}Z",
+                            utc.date(),
+                            utc.hour(),
+                            utc.minute(),
+                            utc.second()
+                        )
+                    } else {
+                        "2099-01-01T00:00:00Z".to_owned()
+                    };
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"echo\",\
+                         \"material\":{{\"type\":\"access_token\",\"token\":\"{token}\",\
+                         \"token_type\":\"Bearer\"}},\"expires_at\":\"{expires_at}\"}}}}\n"
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            let opened = Vault::open(
+                VaultConfig::new(Backend::local(), "tenant")
+                    .credsd_socket(socket)
+                    .route(
+                        RouteSpec::opaque(
+                            DestinationPattern::parse("api.example.com").unwrap(),
+                            credentials::Locator::parse_uri("credsd://echo").unwrap(),
+                            InjectMode::header("Bearer {}", None).unwrap(),
+                        )
+                        .phantom_check(PhantomCheck::Optional),
+                    ),
+            )
+            .unwrap();
+            let placeholder = opened.phantoms()[0].token().to_owned();
+            let store = Arc::new(opened.into_vault());
+            let set = CapabilitySet::new(vec![CredentialCapability::new(
+                DestinationPattern::parse("api.example.com").unwrap(),
+                Arc::clone(&store),
+            )]);
+            (set, store, placeholder)
+        }
+
+        /// The token `store` attaches to a request to `api.example.com` that holds `placeholder`.
+        fn attached_token(store: &Vault, placeholder: &str) -> Option<String> {
+            let headers = [("authorization".to_owned(), format!("Bearer {placeholder}"))];
+            let outbound = credentials::Outbound {
+                destination: credentials::Destination {
+                    host: "api.example.com",
+                    port: 443,
+                    path: "/",
+                },
+                method: "GET",
+                url: "https://api.example.com/",
+                query: "",
+                headers: &headers,
+                body: &[],
+            };
+            let (attachment, _) = store.attach_with_redactor(outbound).ok()??;
+            let (_, value) = attachment.set_headers().next()?;
+            Some(value.as_str().trim_start_matches("Bearer ").to_owned())
+        }
+
+        /// Whether a reply with a header named `name` is refused by the whole-response path and
+        /// by a streamed response whose request was sent now.
+        fn name_is_refused(set: &CapabilitySet, target: &Target, name: &str) -> [bool; 2] {
+            let mut headers = HeaderMap::new();
+            headers.append("content-type", "text/plain");
+            headers.append(name, "1");
+            let mut whole = InterceptedResponse::http(200, headers.clone(), Vec::new());
+            let whole = set.apply_to_response(&mut whole, target)
+                == Err(
+                    "credential denied: a response header name holds a credential the response \
+                     is scanned for, which cannot be replaced in place; the response is refused"
+                        .to_string(),
+                );
+            let streamed = matches!(
+                overlapping_response(set, target).controls(200, &mut headers),
+                Err(ResponseRefusal::HeaderName)
+            );
+            [whole, streamed]
+        }
+
+        /// A reply whose header name holds a token that a credsd token route keeps is refused on
+        /// both paths: the held token, a token read after the request was sent, and an earlier
+        /// token within its 30 seconds.
+        #[test]
+        fn a_kept_credsd_token_in_a_header_name_is_refused_on_both_paths() {
+            let (first, second) = (
+                "fake-first-token-0123456789",
+                "fake-second-token-0123456789",
+            );
+            let (set, store, placeholder) = token_route_set(first, second);
+            let target = Target::new("api.example.com", 443);
+            let (first_name, second_name) = (format!("x-{first}"), format!("X-{second}-Echo"));
+            assert_eq!(name_is_refused(&set, &target, &first_name), [true; 2]);
+            assert_eq!(name_is_refused(&set, &target, &second_name), [false; 2]);
+            // This request is sent while the first token is the only one Box holds.
+            let sent_before = overlapping_response(&set, &target);
+
+            // The first token expires within five seconds, and a request then reads the second.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while attached_token(&store, &placeholder).as_deref() != Some(second) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the second token is read"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(name_is_refused(&set, &target, &second_name), [true; 2]);
+            // The first token is an earlier one now, kept for 30 seconds past its expiry.
+            assert_eq!(name_is_refused(&set, &target, &first_name), [true; 2]);
+            assert_eq!(
+                name_is_refused(&set, &target, "x-fake-first-token-012345678"),
+                [false; 2],
+                "part of a token"
+            );
+            // The headers of the earlier request arrive after the read.
+            let mut headers = HeaderMap::new();
+            headers.append(second_name, "1");
+            assert_eq!(
+                sent_before.controls(200, &mut headers).unwrap_err(),
+                ResponseRefusal::HeaderName
+            );
+        }
+
+        /// A credsd token route asks for the whole response like any credential route, with and
+        /// without the placeholder in the request: the range field is removed, a partial reply
+        /// is refused, and a partial reply whose header name holds the token reports the name.
+        #[test]
+        fn a_partial_response_on_a_credsd_token_route_is_refused() {
+            let first = "fake-first-token-0123456789";
+            let (set, _store, placeholder) = token_route_set(first, "fake-second-token-0123456789");
+            for with_placeholder in [true, false] {
+                let exchange = || {
+                    let mut headers = HeaderMap::new();
+                    if with_placeholder {
+                        headers.append("Authorization", format!("Bearer {placeholder}"));
+                    }
+                    headers.append("Range", "bytes=0-9");
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None, "{with_placeholder}");
+                    response
+                };
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                assert_eq!(
+                    exchange().controls(206, &mut reply).unwrap_err(),
+                    ResponseRefusal::Partial(partial_refusal("a Content-Range field in bytes")),
+                    "with the placeholder: {with_placeholder}"
+                );
+                reply.append(format!("x-{first}"), "1");
+                assert_eq!(
+                    exchange().controls(206, &mut reply).unwrap_err(),
+                    ResponseRefusal::HeaderName,
+                    "with the placeholder: {with_placeholder}"
+                );
+                // A whole reply that holds the token in a value is delivered with it replaced.
+                let mut whole = HeaderMap::new();
+                whole.append("x-echo", first);
+                assert!(exchange().controls(200, &mut whole).is_ok());
+                assert_eq!(
+                    whole.get("x-echo"),
+                    Some("[REDACTED]"),
+                    "{with_placeholder}"
+                );
+            }
+        }
+
         /// A `basic_auth` route to `api.example.com` whose stored `user:password` text is `pair`.
         fn basic_auth_set(pair: &str) -> CapabilitySet {
             opaque_set(pair, InjectMode::basic_auth())
