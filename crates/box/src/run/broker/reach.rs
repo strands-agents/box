@@ -606,8 +606,9 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
 const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path where this box finds the \
      program of an MCP server or of an AWS `credential_process`, which no policy may change";
 
-const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server or a file that an AWS \
-     `credential_process` names, or a link on the way to one, which no policy may change";
+const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server, a file that an AWS \
+     `credential_process` or the `command` of a secret source runs, or a link on the way to one, which \
+     no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";

@@ -73,11 +73,11 @@ the table, and gives your values of the `pass-secret-env` variables to that prog
 [What Box protects](../user/config.md#what-box-protects) lists each check. These limits remain:
 
 - Strands Shell and Monty don't refuse a read or a change of a `reads` or `deny` path, or a change of a symbolic link on the way to one. They run in Box's trusted process, outside every sandbox, and policy alone decides a read or a change there. A filesystem permit that covers one of those paths lets the workload read the vault's files through an interpreter, or change them, as it does for a credential store. A workload that changes a vault's settings can change what the program of the source runs outside the sandbox: an AWS `config` file can name a `credential_process`. See [no credential floor sits beneath the interpreters](decisions.md#no-credential-floor-sits-beneath-the-interpreters). No floor beneath policy covers these paths. So give each `fs:*` permit a path condition and write a `forbid` rule for the paths of the vault, as [what Box protects](../user/config.md#what-box-protects) shows. A `forbid` rule compares each letter exactly and doesn't match another case of a name, so the narrow permits are the protection and the rule is a second check.
-- Box protects the program file, which is element 0 of `command`, and no other file that the
-  program uses. It doesn't protect a file that an argument names, such as a script after an
-  interpreter, the interpreter in the program's `#!` line, or a library, a module, or a settings
-  file that the program finds by itself. A workload that can write one of those changes what runs
-  outside the sandbox. Make a script the program, and list each other file in `reads`.
+- Box protects the program file, each file that a later element of `command` names, and each
+  interpreter in a `#!` line. It doesn't protect a library, a module, or a settings file that the
+  program finds by itself, a file that isn't there when the box starts, or another hard link of a
+  script. A workload that can write one of those changes what runs outside the sandbox. List each of
+  them in `reads`.
 - Each check covers one box, and the stored record holds no identity of the program. A workload
   in a second box that can write the program's folder can replace the program, and the next run
   of the first box starts that file. Keep each program outside every folder that any box can

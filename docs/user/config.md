@@ -1601,6 +1601,10 @@ Each of these stops the box before the workload starts:
   one of them: ``this write grant can change
   [secret-source.op] command /opt/homebrew/Caskroom/1password-cli/2.42.0/op or its path. Keep the
   program of each secret source outside every process's write grants``. Narrow the grant.
+- A write grant covers a file that a later element of `command` names, the interpreter in a `#!` line of
+  the program or of such a file, or a symbolic link on the way to one: ``this write grant can change a
+  file that the `command` of [secret-source.op] runs, at /Users/me/tools/vault.sh, outside every
+  sandbox``. Move the file or narrow the grant. `deny_write` and `deny` don't help here.
 - A `reads` or `deny` entry passes through symbolic links that don't end, or through a folder
   that Box can't search: ``invalid
   `[secret-source.op]` table: `deny` entry "~/.op/socket" cannot be inspected: the path passes
@@ -1636,7 +1640,7 @@ out, so it checks each `[tool.<name>]` table.
 `command`. A write grant can't cover that path, the file that it resolves to, a symbolic link on
 the way, or a folder that holds one of them. The Shell and Monty can't change them.
 
-**The arguments.** The program file is the one file of `command` that Box protects. Box doesn't protect a file that a later element names, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. A workload that can write that script changes what runs outside the sandbox. So make a script the program: give it a `#!` line and the execute bit, and write `command = ["/Users/me/tools/vault.sh", "{ref}"]`. Box also doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file. Keep each of those outside every write grant yourself, or list it in `reads`.
+**The arguments.** Box keeps each file that a later element of `command` names from the workload too, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. It counts a full path, a path under `~/`, and such a path after an `=`, when the file exists as the box starts. The interpreter in a `#!` line of the program or of such a file counts, and so does each link on the way. `deny_write` and `deny` don't lift the refusal, because the program runs outside every sandbox. Box doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file, a file that an element holding `{ref}` names, or another hard link of a script. Keep each of those outside every write grant yourself, or list it in `reads`.
 
 **The `reads` and `deny` paths.** No grant can reach one of these paths. Box refuses a
 filesystem entry in any list except `deny` and `deny_write` that names the path, a path inside

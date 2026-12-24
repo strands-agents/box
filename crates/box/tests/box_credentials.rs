@@ -840,6 +840,59 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
     }
 }
 
+/// **No process of a box can write a script that the program of a secret source runs**, or the
+/// interpreter in the `#!` line of one, also where `deny_write` keeps it: the box stops before the
+/// program starts.
+#[test]
+fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    for name in ["source-script", "source-script-kept", "source-interpreter"] {
+        let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+        let folder = program
+            .directory
+            .path()
+            .canonicalize()
+            .expect("a real path");
+        let kept = folder.join("bin");
+        std::fs::create_dir(&kept).expect("a folder for the script");
+        let script = kept.join("vault.sh");
+        std::fs::rename(folder.join("vault-stand-in"), &script).expect("the script");
+        let outside = fixture::short_temporary_home();
+        let named = if name == "source-interpreter" {
+            let named = outside.path().join("vault");
+            std::fs::write(&named, format!("#!{}\n", script.display())).expect("a script");
+            named
+        } else {
+            script.clone()
+        };
+        let route = declared_route("api.example.test", "op://Personal/GitHub/token");
+        let config = declared_source("/bin/sh", &route)
+            .replace("\"read\"", &format!("{:?}", named.display().to_string()));
+        let mut request = with_vault(name, &permit_egress_to("api.example.test", 443), &config)
+            .agent_read(&[&folder])
+            .agent_write(&[&folder]);
+        if name == "source-script-kept" {
+            request = request.agent_list("deny_write", &[&kept.display().to_string()]);
+        }
+        let (box_, output) = request.attempt();
+        let expected = format!(
+            "this write grant can change a file that the `command` of [secret-source.op] runs, at \
+             {}, outside every sandbox",
+            script.display()
+        );
+        assert_refused(&box_, &output, &[&expected]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("deny_write"), "{name}: {stderr}");
+        assert_eq!(
+            program.runs(),
+            Vec::<String>::new(),
+            "{name}: the script runs"
+        );
+    }
+}
+
 /// A route that signs with the identity `secret` names.
 fn signed_route(secret: &str) -> String {
     format!(

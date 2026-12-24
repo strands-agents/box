@@ -1,5 +1,6 @@
 //! The configured programs that no workload may change during one run: of each tool, of each secret
-//! source, of each stdio MCP server, and of each AWS `credential_process` helper.
+//! source, of each stdio MCP server, and of each AWS `credential_process` helper, and the scripts that
+//! the program of a secret source runs.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -15,21 +16,25 @@ use crate::record::config::grammar::called_name;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::secret_source::SecretSourceEntry;
 use crate::record::layout::{
-    disk_identity, end_and_way, lies_within, open_without_following, resolved_through_links,
+    disk_identity, end_and_way, lies_within, open_without_following, operator_home_directory,
+    resolved_through_links,
 };
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
 use super::contain::executable::{candidates, resolve};
+use scripts::{interpreters, named_files};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
+mod scripts;
 
 #[derive(Debug, Default)]
 pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
-    /// The program of each stdio `[mcp.<name>]` table, and the files of each AWS helper.
+    /// The program of each stdio `[mcp.<name>]` table, the files of each AWS helper, and the files that
+    /// the program of a secret source runs.
     on_demand: Vec<OnDemand>,
     aws_helpers: AwsHelpers,
     /// Each file of an AWS helper that has more than one name.
@@ -51,6 +56,8 @@ enum Starter {
     Server { table: String, program: String },
     /// The `credential_process` helper of an AWS profile that `table` uses.
     AwsHelper { table: String, profile: String },
+    /// The program of a secret source, with the files that it runs.
+    SecretSource { table: String },
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -178,6 +185,7 @@ impl ConfiguredCommands {
             .iter()
             .filter(|(_, server)| !grammar_refuses_a_late_program(record, &server.spec))
             .map(|(name, server)| OnDemand::server(format!("[mcp.{name}]"), &server.spec))
+            .chain(OnDemand::secret_sources(&record.secret_source)?)
             .collect();
         Ok(Self {
             tools,
@@ -219,6 +227,7 @@ impl ConfiguredCommands {
     ) -> Result<Self, BoxError> {
         Ok(Self {
             sources: Self::source_programs(entries)?,
+            on_demand: OnDemand::secret_sources(entries)?,
             ..Self::default()
         })
     }
@@ -422,7 +431,7 @@ impl ConfiguredCommands {
                 // `deny_write` and `deny` keep only what runs in a sandbox
                 let kept = match started.starter {
                     Starter::Server { .. } => kept.as_slice(),
-                    Starter::AwsHelper { .. } => &[],
+                    Starter::AwsHelper { .. } | Starter::SecretSource { .. } => &[],
                 };
                 let changes = |place: &&PathBuf| match grant.scope {
                     // by identity, because the file can be a second name of the program
@@ -494,6 +503,28 @@ impl OnDemand {
         Self::of(Starter::Server { table, program }, &files)
     }
 
+    /// The files that the program of each secret source runs, as it starts: in `/`, with a fixed `PATH`.
+    fn secret_sources(
+        entries: &BTreeMap<String, SecretSourceEntry>,
+    ) -> Result<Vec<Self>, BoxError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let home = operator_home_directory()?;
+        let started = entries.iter().map(|(scheme, entry)| {
+            let arguments = entry.command.get(1..).unwrap_or_default();
+            let program = entry.command.first().map(PathBuf::from);
+            let mut files = named_files(arguments, &home, Path::new("/"));
+            files.extend(interpreters(
+                program.iter().chain(&files),
+                "/usr/bin:/bin".as_ref(),
+            ));
+            let table = format!("[secret-source.{scheme}]");
+            Self::of(Starter::SecretSource { table }, &files)
+        });
+        Ok(started.collect())
+    }
+
     fn aws_helper(helper: &AwsHelper) -> Self {
         let starter = Starter::AwsHelper {
             table: helper.table.clone(),
@@ -531,6 +562,11 @@ impl Starter {
                  profile {profile:?} names, at {place}, and {table} runs that helper outside every \
                  sandbox. Keep each file that the helper names, each interpreter in a `#!` line, \
                  and each link on the way to one, outside every process's write grants"
+            ),
+            Self::SecretSource { table } => format!(
+                "this write grant can change a file that the `command` of {table} runs, at {place}, \
+                 outside every sandbox. Keep each file that `command` names, each interpreter in a \
+                 `#!` line, and each link on the way to one, outside every process's write grants"
             ),
         }
     }
@@ -963,6 +999,20 @@ mod tests {
             .validate_reach("[agent]", &reach(&home, &output))
             .expect("an unrelated folder stays writable");
         assert!(commands.mutation_refusal(&output.join("file")).is_none());
+    }
+
+    /// A script that a secret source names is a place that no interpreter changes.
+    #[test]
+    fn a_script_of_a_secret_source_is_kept_from_the_interpreters() {
+        let directory = tempfile::tempdir().expect("directory");
+        let script = directory.path().join("vault.sh");
+        std::fs::write(&script, "").expect("a script");
+        let script = script.canonicalize().expect("a real path");
+        let mut record = source_record(Path::new("/bin/sh"));
+        let source = record.secret_source.get_mut("op").expect("the source");
+        source.command.push(script.display().to_string());
+        let commands = ConfiguredCommands::load(&record).expect("the program loads");
+        assert_eq!(commands.on_demand_places(), [script]);
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.
