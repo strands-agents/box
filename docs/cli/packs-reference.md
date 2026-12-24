@@ -485,7 +485,7 @@ stay out of the tool table, and every other table, such as `[env]`, `[filesystem
 | --- | --- |
 | `command` | Required. One element: the pack's `program` input, such as `["${{ inputs.git.path }}"]`. |
 | `installation` | The installation types the program can have, from the table below. `box` adds the runtime files each one needs. Each value is a literal name. |
-| `helpers` | Other programs the tool starts, such as `cc` for cargo. `box` finds each one on your `PATH`, lets the tool read it and its runtime files, and puts its folder on the tool's `PATH`. A helper that is not on your machine is dropped. |
+| `helpers` | Other programs the tool starts, such as `cc` for cargo. `box` finds each one on your `PATH`, lets the tool read it and its runtime files, and puts its folder on the tool's `PATH`. A helper that is not on your machine is dropped. A tool's package scripts run in its sandbox, so a script that runs `mkdir -p coverage` needs `mkdir` in this list. |
 | `hosts` | Package hostnames, such as `["registry.npmjs.org"]`. The whole box can connect to them on port 443 and send them HTTP requests. Another port needs a permit in a file that the profile's `policies` lists. |
 | `upgrade_http` | Hosts from `hosts` that the tool asks over plain `http://`, such as `["static.rust-lang.org"]`. The box's gateway makes the `https://` call itself. Use it for a tool that cannot trust the box's certificate, such as rustup on macOS, and only for a host that needs no login. It applies to the whole box. |
 | `file-watching` | See [`file-watching`](profiles-reference.md#file-watching). |

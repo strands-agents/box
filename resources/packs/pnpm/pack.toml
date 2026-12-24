@@ -14,8 +14,8 @@ search = [{ env = "PATH" }]
 
 [run]
 command = ["${{ inputs.pnpm.path }}"]
-# A package's .bin shim runs dirname, sed, and uname.
-helpers = ["node", "dirname", "sed", "uname"]
+# Some package .bin shims run dirname, sed, and uname. Package scripts use the file helpers.
+helpers = ["node", "dirname", "sed", "uname", "mkdir", "rm", "cp", "mv", "touch"]
 hosts = ["registry.npmjs.org"]
 
 [env]

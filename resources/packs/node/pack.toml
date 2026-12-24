@@ -14,6 +14,8 @@ search = [{ env = "PATH" }]
 [run]
 command = ["${{ inputs.node.path }}"]
 installation = ["node", "homebrew"]
+# Scripts started with node --run use these programs to manage project files.
+helpers = ["mkdir", "rm", "cp", "mv", "touch"]
 
 [env]
 npm_config_cache = "${{ workspace }}/.npm"

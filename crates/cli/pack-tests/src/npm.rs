@@ -141,6 +141,56 @@ fn npms_cache_is_in_its_own_storage_outside_the_project() {
 }
 
 #[test]
+fn node_npm_and_pnpm_can_find_and_read_package_script_file_programs() {
+    let host = FakeHost::new();
+    let trees = Trees::new();
+    let bin = trees.dnf();
+    script_with(&bin.join("pnpm"), "#!/usr/bin/env node\n");
+    let file_programs = ["mkdir", "rm", "cp", "mv", "touch"];
+    let shim_programs = ["dirname", "sed", "uname"];
+    let helpers = trees.folder("helpers");
+    let helper_folders: Vec<_> = file_programs
+        .into_iter()
+        .chain(shim_programs)
+        .map(|program| {
+            let folder = helpers.join(program);
+            binary(&folder.join(program));
+            folder
+        })
+        .collect();
+    let search: Vec<_> = std::iter::once(bin.as_path())
+        .chain(helper_folders.iter().map(PathBuf::as_path))
+        .collect();
+    let generated = trial(&host, &search)
+        .os("linux")
+        .tools(["node", "npm", "pnpm"])
+        .generate()
+        .expect("a configuration");
+
+    for name in ["node", "npm", "pnpm"] {
+        let tool = tool(&generated, name);
+        let path = tool["env"]["PATH"].as_str().expect("a PATH");
+        let read = strings(&tool["filesystem"]["read"]);
+        let mut expected_programs = file_programs.to_vec();
+        if name == "pnpm" {
+            expected_programs.extend(shim_programs);
+        }
+        for program in expected_programs {
+            let folder = helpers.join(program);
+            assert!(
+                std::env::split_paths(path).any(|entry| entry == folder),
+                "{name} cannot find {program} on PATH: {path}"
+            );
+            let executable = folder.join(program);
+            assert!(
+                read.iter().any(|grant| executable.starts_with(grant)),
+                "{name} cannot read {program}: {read:?}"
+            );
+        }
+    }
+}
+
+#[test]
 /// Each pack that extends `@box/node` gets the grant to read its script shell once.
 fn every_node_pack_reads_sh_once_as_a_tool_and_npx_as_an_mcp_launcher() {
     let host = FakeHost::new();
