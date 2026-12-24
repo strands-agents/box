@@ -364,6 +364,7 @@ fn write_log_only_disclosure(
 fn write_enrichment_disclosures(
     record: &Record,
     read: &std::collections::BTreeSet<String>,
+    responses: &std::collections::BTreeSet<String>,
     mut output: impl std::io::Write,
 ) -> std::io::Result<()> {
     for (name, entry) in &record.enrichment {
@@ -395,7 +396,14 @@ fn write_enrichment_disclosures(
                     entry.body_limit()
                 )?;
             }
-            if entry.asks(Subject::Response) {
+            if entry.asks(Subject::Response) && !responses.contains(name) {
+                ::diagnostics::diag!(
+                    into output,
+                    B0217,
+                    "[enrichment.{name}] reads no response: no `when temporal` rule reads it from \
+                     a response, so Box holds no response for it and sends it none."
+                )?;
+            } else if entry.asks(Subject::Response) {
                 ::diagnostics::diag!(
                     into output,
                     B0217,
@@ -683,6 +691,7 @@ async fn hosted(
     write_enrichment_disclosures(
         &locked.record,
         policy.read_enrichment(),
+        policy.response_enrichment(),
         ::diagnostics::stderr().lock(),
     )
     .map_err(|source| ConfigError::Disclosure { source })?;
@@ -1276,12 +1285,15 @@ mod tests {
         record.enrichment = BTreeMap::from([
             ("threat".to_string(), entry.clone()),
             ("unused".to_string(), entry),
-            ("pii".to_string(), body),
+            ("pii".to_string(), body.clone()),
+            ("requests".to_string(), body),
         ]);
         let mut output = Vec::new();
+        let read = ["threat", "pii", "requests"].map(str::to_string);
         write_enrichment_disclosures(
             &record,
-            &std::collections::BTreeSet::from(["threat".to_string(), "pii".to_string()]),
+            &std::collections::BTreeSet::from(read),
+            &std::collections::BTreeSet::from(["pii".to_string()]),
             &mut output,
         )
         .expect("writes");
@@ -1318,6 +1330,17 @@ mod tests {
                  outside every sandbox."
             ),
             "{text}"
+        );
+        assert!(
+            text.contains(
+                "note[B0217]: [enrichment.requests] reads no response: no `when temporal` rule \
+                 reads it from a response, so Box holds no response for it and sends it none."
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("[enrichment.requests] sends /bin/cat the body of each HTTP response"),
+            "an entry no history rule reads is not said to receive responses: {text}"
         );
         assert!(
             !text.contains("/secret/blocklist"),

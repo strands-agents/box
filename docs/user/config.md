@@ -1953,13 +1953,19 @@ For a body table that a rule reads:
 strands-box: note[B0217]: [enrichment.pii] sends /usr/local/bin/pii-helper the body of each HTTP request the workload sends, of at most 65536 bytes, before policy decides the request; the helper runs outside every sandbox.
 ```
 
-For a response table that a rule reads:
+For a response table that a `when temporal` rule reads from a response:
 
 ```text
 strands-box: note[B0217]: [enrichment.pii] sends /usr/local/bin/pii-helper the body of each HTTP response of at most 65536 bytes, before the workload receives it, holding the response until the helper answers; the helper runs outside every sandbox.
 ```
 
-A table with `subject = ["body", "response"]` prints both lines. A table with `skip-hosts` names
+For a response table that only a rule on the request reads, Box holds no response:
+
+```text
+strands-box: note[B0217]: [enrichment.pii] reads no response: no `when temporal` rule reads it from a response, so Box holds no response for it and sends it none.
+```
+
+A table with `subject = ["body", "response"]` prints a line for each subject. A table with `skip-hosts` names
 its hosts in each line, such as `sends /usr/local/bin/pii-helper the body of each HTTP request the
 workload sends except to model.example, of at most 65536 bytes`.
 
