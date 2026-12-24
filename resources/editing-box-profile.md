@@ -380,7 +380,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
 | Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
-| Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
+| Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. A plugin with `kind = "enrichment"` has `entry`, `subject` of `"host"`, `"body"`, `"response"`, or `["body", "response"]`, `output = "labels"`, `labels`, optional `min_confidence`, and, only with a `subject` of `"body"` or `"response"`, optional `max_body_bytes` and `skip_hosts`, a list of host names, in `[plugin]` instead of `scheme`; `[run]` with `command` and optional `timeout`, `start-timeout`, and `max-age`; and `[protect]` with only `paths`. |
 
 A profile has no `[pack]`, `[inputs]`, `extend`, `include`, `[run]`, or `[[mcp-servers]]`. Packs have no `packs`,
 `plugins`, `policies`, `[profile]`, `[options]`, `agent-args`, `file-attributes`, `[limits]`, `[project]`,
@@ -395,6 +395,9 @@ profile lists a plugin, in `plugins`: `@box/<name>` is a shipped plugin, a plain
 `~/.strands/box/plugins/<name>/plugin.toml`, and `@<scope>/<name>` is
 `~/.strands/box/external/<scope>/plugins/<name>/plugin.toml`. A shipped plugin is a folder in
 `resources/plugins/` beside the installed `box` program, or in `$BOX_RESOURCES/plugins/`.
+A plugin of kind `"enrichment"` names a helper that labels each host the agent connects to; a
+rule reads its answer as `context.input.enrichment.<entry>`, and only a plugin declares an entry.
+`box profile create --with <agent>,<plugin>` lists a plugin in `plugins`.
 `packs`, `extend`, and `include` refuse a plugin. One scheme has one
 declaration, from a plugin or the profile. Only the profile writes a reference in a declared
 scheme. Put it on the route in the profile, and name the agent's variable in `secret.env`, such as

@@ -990,6 +990,54 @@ fn a_part_of_a_source_in_a_place_that_a_box_can_write_is_refused() {
         .expect("a program outside every place that a box can write");
 }
 
+/// An enrichment helper runs outside every sandbox, so a helper whose interpreter a box can write
+/// is refused, and one outside every such place compiles.
+#[test]
+fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
+    let (scene, mut host) = plugins_scene();
+    plugin(
+        &scene,
+        "blocklist",
+        "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    let in_workspace = scene.workspace().join("interpreter");
+    binary(&in_workspace);
+    let script = scene.root.join("tools/blocklist");
+    crate::fixtures::write(&script, &format!("#!{}\nexit 0\n", in_workspace.display()));
+    crate::fixtures::executable(&script);
+    let outside = scene.root.join("tools/blocklist-native");
+    binary(&outside);
+    let text = |program: &Path| {
+        format!(
+            "plugins = [\"@box/blocklist\"]\n[project]\naccess = \"none\"\n\
+             [agent]\ncommand = [\"/usr/bin/true\"]\n[options]\nblocklist.path = {:?}\n",
+            program.display().to_string()
+        )
+    };
+    match scene.compile_using(&profile(&text(&script)), &mut host, "/usr/bin:/bin") {
+        Err(Error::Profile {
+            path: at, reason, ..
+        }) => assert_eq!(
+            (at.display().to_string(), reason),
+            (
+                "[run] command of the plugin @box/blocklist".to_string(),
+                format!(
+                    "its interpreter {} lies in the workspace, which a box can write; an \
+                     enrichment helper runs outside every sandbox",
+                    in_workspace.display()
+                )
+            )
+        ),
+        other => panic!("a helper whose interpreter a box can plant, not {other:?}"),
+    }
+    scene
+        .compile_using(&profile(&text(&outside)), &mut host, "/usr/bin:/bin")
+        .expect("a helper outside every place that a box can write");
+}
+
 #[test]
 fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
     let (scene, mut host) = plugins_scene();

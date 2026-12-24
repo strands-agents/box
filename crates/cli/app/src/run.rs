@@ -339,6 +339,8 @@ pub(crate) struct CompiledRun {
     /// Each declared secret source, as `(scheme, program, the plugin that declares it)`, with no
     /// plugin for a source of the profile.
     pub(crate) sources: Vec<(String, String, Option<String>)>,
+    /// Each enrichment entry, as `(entry, the helper's program, the plugin that declares it)`.
+    pub(crate) helpers: Vec<(String, String, String)>,
 }
 
 pub(crate) struct RunSettings<'a> {
@@ -439,6 +441,21 @@ pub(crate) fn compile_run(
             (scheme, program, plugin)
         })
         .collect();
+    let helpers = plugin::enrichment_entries(&layers)
+        .into_iter()
+        .map(|(entry, plugin)| {
+            let program = resolved
+                .enrichment
+                .get(&entry)
+                .and_then(|table| table.get("command"))
+                .and_then(toml::Value::as_array)
+                .and_then(|command| command.first())
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            (entry, program, plugin)
+        })
+        .collect();
     let rules = tool_rules(&resolved.tools.found, host);
     let resources = settings.resources.map(Path::to_path_buf);
     let mut protected = protected(host, settings.install, extra_protected);
@@ -468,6 +485,7 @@ pub(crate) fn compile_run(
         packs,
         plugins,
         sources: declared,
+        helpers,
     })
 }
 
@@ -1639,6 +1657,8 @@ pub struct Preview {
     /// Each declared secret source, as `(scheme, program, the plugin that declares it)`, with no
     /// plugin for a source of the profile.
     pub sources: Vec<(String, String, Option<String>)>,
+    /// Each enrichment entry, as `(entry, the helper's program, the plugin that declares it)`.
+    pub helpers: Vec<(String, String, String)>,
     /// The policy files the profile names in `policies`.
     pub policies: Vec<String>,
     /// The storage directory of this profile.
@@ -1736,6 +1756,9 @@ impl Preview {
             "sources": rows(&self.sources, |(scheme, program, plugin)| {
                 json!({"scheme": scheme, "program": program, "plugin": plugin})
             }),
+            "helpers": rows(&self.helpers, |(entry, program, plugin)| {
+                json!({"entry": entry, "program": program, "plugin": plugin})
+            }),
             "policies": self.policies,
             "storage": self.storage.display().to_string(),
             "project": self.project,
@@ -1790,8 +1813,8 @@ impl Preview {
     }
 
     /// The lines that `box profile show` prints first, as `(label, text)`: the packs, the
-    /// plugins, each declared secret source and the program it runs, the policies, storage, and
-    /// project access.
+    /// plugins, each declared secret source and the program it runs, each enrichment entry and
+    /// the helper Box asks, the policies, storage, and project access.
     pub fn overview(&self) -> Vec<(&'static str, String)> {
         let mut lines = vec![("packs", self.pack_list())];
         if !self.plugins.is_empty() {
@@ -1800,6 +1823,12 @@ impl Preview {
         for (scheme, program, plugin) in &self.sources {
             let owner = plugin.as_deref().unwrap_or("your profile");
             lines.push(("source", format!("{scheme}:// runs {program} ({owner})")));
+        }
+        for (entry, program, plugin) in &self.helpers {
+            lines.push((
+                "helper",
+                format!("enrichment.{entry} asks {program} ({plugin})"),
+            ));
         }
         if !self.policies.is_empty() {
             lines.push(("policies", self.policies.join(", ")));
@@ -1885,6 +1914,7 @@ impl Launcher {
             packs,
             plugins,
             sources,
+            helpers,
             ..
         } = compile_run(
             Loaded {
@@ -1920,6 +1950,7 @@ impl Launcher {
             packs,
             plugins,
             sources,
+            helpers,
             policies: profile.policies(),
             copies,
             links,
@@ -3018,6 +3049,27 @@ mod tests {
         assert_eq!(direct.policy, banner.policy);
     }
 
+    /// `box profile show` names each declared secret source and each enrichment entry with the
+    /// program Box runs for it and the plugin that declares it.
+    #[test]
+    fn the_overview_names_each_source_and_helper_with_its_program() {
+        let overview = preview("").overview();
+        for wanted in [
+            ("source", "op:// runs /usr/local/bin/op (@box/1password)"),
+            (
+                "helper",
+                "enrichment.threat asks /usr/local/bin/blocklist (blocklist)",
+            ),
+        ] {
+            assert!(
+                overview
+                    .iter()
+                    .any(|(label, text)| *label == wanted.0 && text == wanted.1),
+                "{wanted:?} in {overview:?}"
+            );
+        }
+    }
+
     /// A preview with one distinct row in each list, and `box_toml` as its `box.toml`.
     fn preview(box_toml: &str) -> Preview {
         let text = |text: &str| text.to_string();
@@ -3035,6 +3087,11 @@ mod tests {
                 ),
                 (text("vault"), text("/opt/vault/bin/read"), None),
             ],
+            helpers: vec![(
+                text("threat"),
+                text("/usr/local/bin/blocklist"),
+                text("blocklist"),
+            )],
             policies: vec![text("policy.dw")],
             storage: PathBuf::from("/home/.strands/box/storage/probe/default"),
             project: Some(Project {
@@ -3113,6 +3170,9 @@ mod tests {
             "sources": [
                 {"scheme": "op", "program": "/usr/local/bin/op", "plugin": "@box/1password"},
                 {"scheme": "vault", "program": "/opt/vault/bin/read", "plugin": null},
+            ],
+            "helpers": [
+                {"entry": "threat", "program": "/usr/local/bin/blocklist", "plugin": "blocklist"},
             ],
             "policies": ["policy.dw"],
             "storage": "/home/.strands/box/storage/probe/default",

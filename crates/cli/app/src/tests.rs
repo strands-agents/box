@@ -3068,3 +3068,172 @@ fn a_profile_argument_is_a_path_when_it_holds_a_slash_or_ends_in_toml() {
         assert!(!crate::is_profile_path(name), "{name}");
     }
 }
+
+/// Writes an operator plugin of kind "enrichment" named `blocklist`, whose helper is the program
+/// `blocklist` on the host's search path, and returns that program.
+fn blocklist_plugin(host: &FakeHost) -> PathBuf {
+    let program = host.brew().join("bin/blocklist");
+    crate::fixtures::binary(&program);
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/plugins/blocklist/plugin.toml"),
+        "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    program
+}
+
+/// `--with` names a starter and a collection's plugin, so the plugin reaches `plugins` through
+/// the starter's answer, which lists full names.
+#[test]
+fn with_names_a_starter_and_a_collection_plugin() {
+    let host = FakeHost::new();
+    let program = host.brew().join("bin/blocklist");
+    crate::fixtures::binary(&program);
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/external/team/plugins/blocklist/plugin.toml"),
+        "[plugin]\nname = \"@team/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    crate::test_support::write(
+        &host.home().join(".strands/box/config.toml"),
+        "[starters]\nadd = [\"acme\"]\n",
+    );
+    operator_starter(
+        &host,
+        "acme",
+        "[starter]\nlabel = \"Acme\"\npacks = [\"@box/claude\", \"@box/bedrock\"]\n",
+    );
+    let created = host
+        .profile()
+        .name("work")
+        .with("acme")
+        .with("@team/blocklist")
+        .policy("open")
+        .answer(None)
+        .and_then(|profile| profile.create())
+        .expect("a profile from a starter and a plugin");
+    assert!(
+        created.text().contains("plugins = [\"@team/blocklist\"]\n"),
+        "{}",
+        created.text()
+    );
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/external/team/collection.toml"),
+        "[starters]\nremove = [\"@box/claude\"]\n",
+    );
+    let shipped = host
+        .profile()
+        .name("shipped")
+        .with("@box/claude")
+        .with("@box/bedrock")
+        .with("@team/blocklist")
+        .policy("open")
+        .answer(None)
+        .and_then(|profile| profile.create())
+        .expect("a profile from a shipped starter and a plugin");
+    assert!(
+        shipped.text().contains("plugins = [\"@team/blocklist\"]\n"),
+        "{}",
+        shipped.text()
+    );
+    assert!(
+        !created
+            .profile()
+            .packs()
+            .iter()
+            .any(|pack| pack.contains("blocklist")),
+        "the plugin is not a pack: {:?}",
+        created.profile().packs()
+    );
+}
+
+/// `--with` names a plugin beside the packs, so `box profile create` lists it in `plugins`, and
+/// `box run` gives Box Core the enrichment table it declares.
+#[test]
+fn with_names_an_enrichment_plugin_and_the_run_reads_its_table() {
+    let host = FakeHost::new();
+    let program = blocklist_plugin(&host);
+    let created = host
+        .profile()
+        .with("claude")
+        .with("bedrock")
+        .with("blocklist")
+        .tools(Vec::<String>::new())
+        .create()
+        .expect("a profile");
+    assert!(
+        created.text().contains("plugins = [\"blocklist\"]\n"),
+        "{}",
+        created.text()
+    );
+    assert!(
+        !created
+            .profile()
+            .packs()
+            .iter()
+            .any(|pack| pack.contains("blocklist")),
+        "the plugin is not a pack: {:?}",
+        created.profile().packs()
+    );
+    let summary = created.summary(false);
+    assert!(
+        summary.contains("Enrichment\n")
+            && summary.contains("the helper of blocklist")
+            && summary.contains("`context.input.enrichment.dns`")
+            && summary.contains("outside every sandbox"),
+        "{summary}"
+    );
+
+    let generated = host
+        .trial()
+        .with("claude")
+        .with("bedrock")
+        .with("blocklist")
+        .generate()
+        .expect("a configuration");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let dns = &file["enrichment"]["dns"];
+    assert_eq!(
+        dns["command"][0].as_str(),
+        Some(program.display().to_string().as_str()),
+        "{dns}"
+    );
+    assert_eq!(dns["subject"].as_str(), Some("host"), "{dns}");
+    assert_eq!(
+        generated.helpers(),
+        [(
+            "dns".to_string(),
+            program.display().to_string(),
+            "blocklist".to_string()
+        )],
+        "the overview names the helper that the run asks"
+    );
+}
+
+/// A `--with` entry that names neither a pack nor a plugin is refused as a missing pack.
+#[test]
+fn with_refuses_a_name_that_is_neither_a_pack_nor_a_plugin() {
+    let host = FakeHost::new();
+    let error = host
+        .profile()
+        .with("claude")
+        .with("no-such-thing")
+        .create()
+        .expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("\"no-such-thing\" does not exist"),
+        "{error}"
+    );
+}

@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
-use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
+use crate::plugin::{self, ENRICHMENT, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
 use crate::storage_files::{Refusals, StorageFile};
@@ -1337,6 +1337,19 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
         };
         return Err(Refusal::at(reason, &[key]));
     }
+    if layer.table.contains_key(ENRICHMENT) {
+        let what = match layer.shared {
+            true => format!("{} is a pack, and a pack", layer.name),
+            false => "a profile".to_string(),
+        };
+        return Err(Refusal::at(
+            format!(
+                "{what} declares no enrichment entry; a plugin of kind \"enrichment\" declares \
+                 one, and a profile lists the plugin in `{PLUGINS}`"
+            ),
+            &[ENRICHMENT],
+        ));
+    }
     if layer.shared && layer.table.contains_key(SECRET_SOURCE) {
         return Err(Refusal::at(
             format!(
@@ -2299,6 +2312,8 @@ pub struct Merged {
     pub(crate) mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>>,
     /// The plugin, or `the profile`, that declares each `[secret-source.<scheme>]`, by scheme.
     pub sources: BTreeMap<String, String>,
+    /// The plugin that declares each `[enrichment.<entry>]`, by entry.
+    pub entries: BTreeMap<String, String>,
 }
 
 /// Operator command tools that replace shipped program tools.
@@ -2360,6 +2375,11 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         reason,
     })?;
     let declared = plugin::declared(layers).map_err(|reason| Error::Profile {
+        path: root.clone(),
+        line: None,
+        reason,
+    })?;
+    let entries = plugin::entries(layers).map_err(|reason| Error::Profile {
         path: root.clone(),
         line: None,
         reason,
@@ -2595,6 +2615,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         mcp_packs,
         mcp_grant_sources,
         sources: declared,
+        entries,
     })
 }
 
@@ -7317,7 +7338,10 @@ fn is_command(at: &[String]) -> bool {
         [args, _] if args == AGENT_ARGS => true,
         [process, command, _] if process == "agent" => command == "command",
         [section, _, command, _]
-            if section == "tool" || section == "mcp" || section == SECRET_SOURCE =>
+            if section == "tool"
+                || section == "mcp"
+                || section == SECRET_SOURCE
+                || section == ENRICHMENT =>
         {
             command == "command"
         }
