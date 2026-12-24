@@ -12,6 +12,7 @@ use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
+use crate::npx;
 use crate::reference::{Credentials, Sources};
 use crate::storage_files::Refusals;
 
@@ -2795,11 +2796,18 @@ fn stdio(
         .collect();
     names.extend(env.keys().cloned());
     let mut env = env;
+    let mut start = None;
     if let Some(launcher) = &launcher {
-        writes.push(toml::Value::from(
-            utf8(&launcher.cache).map_err(|error| error.to_string())?,
-        ));
+        let cache = utf8(&launcher.cache).map_err(|error| error.to_string())?;
+        writes.push(toml::Value::from(cache.clone()));
         env.extend(launcher.env.clone());
+        // npm takes a package, `node`, and its settings from the folder it starts in before its own.
+        if name == npx::PROGRAM && context.project.reads() {
+            let script_shell = npx::script_shell(&launcher.cache);
+            env.extend(npx::env(&script_shell, context.workspace)?);
+            helper_files.push(script_shell);
+            start = Some(cache);
+        }
     }
     let mut filesystem = toml::Table::from_iter(
         [("read", entries), ("write", writes)]
@@ -2854,6 +2862,9 @@ fn stdio(
     ]);
     if argument_wildcards {
         table.insert("argument_wildcards".to_string(), toml::Value::Boolean(true));
+    }
+    if let Some(start) = start {
+        table.insert("workspace".to_string(), toml::Value::from(start));
     }
     let names: Vec<String> = names.into_iter().collect();
     if !env.is_empty() {
@@ -3089,6 +3100,7 @@ mod tests {
         credentials: Credentials,
         read_grants: BTreeMap<PathBuf, (strands_box::GrantRefusal, String)>,
         launchers: BTreeMap<String, Result<Launcher, String>>,
+        project: crate::profile::ProjectAccess,
     }
 
     impl Host {
@@ -3106,6 +3118,7 @@ mod tests {
                 credentials: Credentials::default(),
                 read_grants: BTreeMap::new(),
                 launchers: BTreeMap::new(),
+                project: crate::profile::ProjectAccess::Write,
                 root,
             }
         }
@@ -3171,7 +3184,7 @@ mod tests {
                     os: std::env::consts::OS,
                     home: &home,
                     workspace: &workspace,
-                    project: crate::profile::ProjectAccess::Write,
+                    project: self.project,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
                     grant_sources: &BTreeMap::new(),
@@ -6810,6 +6823,46 @@ mod tests {
         assert!(
             !read_file.contains(&shell.as_str()),
             "Box Core refuses a link and its target granted together: {read_file:?}"
+        );
+    }
+
+    #[test]
+    fn an_npx_server_starts_outside_the_project_only_when_it_reads_the_project() {
+        let mut host = Host::new();
+        let npx = host.program("npm/npx", "/bin/sh");
+        host.link("npx", &npx);
+        let cache = host.home().join(".strands/box/storage/p/w/mcp-cache/npx");
+        host.launchers.insert(
+            "npx".into(),
+            Ok(Launcher {
+                pack: "@box/npx".into(),
+                hosts: Vec::new(),
+                env: BTreeMap::new(),
+                read: Vec::new(),
+                list: Vec::new(),
+                deny: Vec::new(),
+                cache: cache.clone(),
+            }),
+        );
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {"github": {"command": "npx", "args": ["-y", "server"]}}}"#,
+        );
+        let mut start = |project| {
+            host.project = project;
+            let mut mcp = toml::Table::new();
+            host.detect(&[row(&file, &["s"])], &mut mcp);
+            let folder = mcp["github"].get("workspace")?;
+            Some(folder.as_str().expect("a path").to_string())
+        };
+        use crate::profile::ProjectAccess::{None as Closed, Read, Write};
+        for project in [Read, Write] {
+            assert_eq!(start(project), Some(cache.display().to_string()));
+        }
+        assert_eq!(
+            start(Closed),
+            None,
+            "no grant lets it go back to the project"
         );
     }
 

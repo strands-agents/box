@@ -1029,9 +1029,10 @@ Per-server caches: servers that share a launcher outside the box share its cache
 that sharing.
 
 **Cost.** A server can change code that another server later runs from the shared cache, in any
-project of the profile, with that server's keys. `npx` and `bunx` can select project-local
-packages outside this cache, so agent-planted code can run with the server's keys
-([local server key exposure](#a-local-servers-key-is-in-box-toml)). Under the experimental native
+project of the profile, with that server's keys. `bunx` can select a project-local package outside
+this cache, so agent-planted code can run with the server's keys
+([local server key exposure](#a-local-servers-key-is-in-box-toml)); an `npx` server
+[starts in the cache](profile-language.md#launcher-packs) instead. Under the experimental native
 filesystem policy, the policy decides a server's own writes to its cache. The policy has one
 principal and cannot tell the server from the agent, so the box home's forbid would refuse those
 writes. `box run` therefore starts no launcher server that selects native checks, and names

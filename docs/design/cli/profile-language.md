@@ -1573,6 +1573,17 @@ every workspace ([isolation.md](isolation.md)). Each server receives cache read 
 ([decisions.md](decisions.md#launcher-caches-are-separate-from-agent-tool-caches)). Ordinary tool imports use
 `<workspace>/.cache/<tool>`. Run preparation creates MCP caches. The tools create their own workspace caches.
 
+npm takes a package, `node`, and its settings from the folder it starts in, and from the folders
+above it, before its own cache. The agent can write the project, so a detected `npx` server with
+access to the project gets `workspace = "<storage>/mcp-cache/npx"`. The server itself still runs in
+the project. npm starts a package's program through its `script-shell` setting, and `box` points
+that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes from the cache to the
+project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
+process in the box can write. It is not a file in the pack, because the installer removes the
+execute bit from each resource. The script changes the folder only when it starts in the cache, so
+an npm script that the server runs later keeps its own folder. The agent's own `npx` tool starts
+where the agent runs it and takes the project's packages, as it does outside the box.
+
 A launcher tool and an MCP server can share a program name. Hosted shell commands select the
 ordinary tool by its resolved executable. Native MCP calls use the alias and exact server
 command. A call that matches no server runs the next ordinary program on the agent's `PATH` with

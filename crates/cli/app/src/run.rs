@@ -25,6 +25,7 @@ use crate::host::{
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
+use crate::npx;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
@@ -1409,7 +1410,7 @@ pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Erro
     {
         create_real_directory(directory, home)?;
     }
-    Ok(())
+    npx::write_script_shell(&storage.launcher_caches, home)
 }
 
 /// Bring each link row of a tool's `[[storage.files]]` up to date with its source: make a missing

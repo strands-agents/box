@@ -380,10 +380,13 @@ opens:
   only over HTTPS: the agent holds a placeholder key, and the box adds your key on the way to the
   server. Use `https://` for every remote server, because a key written into an `http://` server's
   settings goes out unencrypted. A local server holds your key as it does on your machine.
-- **Project code can run with a local server's keys.** A server can load code from your project,
-  such as a package that `npx` or `bunx` picks from it. If the agent replaces that package, its
-  code runs with the server's keys. A server whose `HOME` is in your project keeps what it writes
-  there, such as a cached token, where the agent can read it.
+- **Project code can run with a local server's keys.** A server can load code from your project. If
+  the agent replaces that code, it runs with the server's keys. `bunx` takes a package that your
+  project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
+  finds in your agent's settings takes neither. One that your profile declares itself does, until
+  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. A
+  server whose `HOME` is in your project keeps what it writes there, such as a cached token, where
+  the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
