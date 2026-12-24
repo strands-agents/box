@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
-use crate::files::{holds, io_error, open_real_directory, read_regular};
+use crate::files::{holds, io_error, open_real_directory, read_small};
 use crate::host::{expand_home, utf8};
 use crate::storage_files::write_beside;
 
@@ -75,7 +75,7 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
         let (_, value) = set.find(|(own, _)| own.eq_ignore_ascii_case(name))?;
         value.as_str().filter(|value| !value.is_empty())
     };
-    let project = read_regular(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
+    let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
     let command: Option<Vec<&str>> = table
         .get("command")?
         .as_array()?
@@ -97,7 +97,7 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
         .filter_map(toml::Value::as_str);
     let user = readable
         .any(|entry| user.starts_with(expand_home(home, Path::new(entry))))
-        .then(|| read_regular(&user).ok())
+        .then(|| read_small(&user).ok())
         .flatten()
         .unwrap_or_default();
     packages.into_iter().find_map(|package| {
@@ -141,10 +141,8 @@ fn options_and_packages<'a>(command: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>)
 fn registry_of<'a>(text: &'a str, package: &str) -> Option<(String, &'a str)> {
     let quotes = ['"', '\''];
     let value = |key: &str| {
-        let lines = text.lines().filter_map(|line| line.split_once('='));
-        let (_, value) = lines
-            .filter(|(own, _)| own.trim().trim_matches(quotes) == key)
-            .last()?;
+        let mut lines = text.lines().filter_map(|line| line.split_once('='));
+        let (_, value) = lines.rfind(|(own, _)| own.trim().trim_matches(quotes) == key)?;
         let value = value.split([';', '#']).next()?.trim().trim_matches(quotes);
         (!value.is_empty()).then_some(value)
     };

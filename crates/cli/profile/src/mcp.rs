@@ -3109,6 +3109,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+    use crate::fixtures::pipe;
 
     /// A home, a workspace below it, and programs on a search path outside both.
     struct Host {
@@ -6945,6 +6946,7 @@ mod tests {
         let public = format!("registry={PUBLIC} # npm\n");
         let both = format!("@acme:registry={PUBLIC}\n{all}");
         let comment = format!("#@acme:registry={PRIVATE}\n;registry={PRIVATE}\n");
+        let large = format!("{scope}#{}", "x".repeat(1 << 20));
         let set = |name: &str, value: &str| serde_json::json!({"KEY": "k", name: value});
         let key = serde_json::json!({"KEY": "k"});
         let named = ["-y", "@acme/server@1"];
@@ -6959,6 +6961,8 @@ mod tests {
             (&both, "", &named, &key, "", false),
             (&comment, "", &named, &key, "", false),
             ("", "", &named, &key, "", false),
+            ("a pipe", "", &named, &key, "", false),
+            (&large, "", &named, &key, "", false),
             (
                 &scope,
                 "",
@@ -7005,15 +7009,18 @@ mod tests {
         ] {
             for (folder, text) in [(host.workspace(), project), (host.home(), user)] {
                 let file = folder.join(".npmrc");
+                let _ = std::fs::remove_file(&file);
                 match text {
-                    "" => drop(std::fs::remove_file(file)),
+                    "" => {}
+                    "a pipe" => pipe(&file),
                     text => std::fs::write(file, text).expect("npm's settings"),
                 }
             }
             let entry = serde_json::json!({"command": "npx", "args": args, "env": env});
             let reason = host.unclear(&entry, own);
             let named = reason.map(|reason| reason.contains("only the project's .npmrc sets"));
-            let case = format!("{project:?}, {user:?}, {entry}, {own:?}");
+            let start = &project[..project.len().min(80)];
+            let case = format!("{start:?}, {user:?}, {entry}, {own:?}");
             assert_eq!(named, skipped.then_some(true), "{case}");
         }
     }

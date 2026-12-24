@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::fixtures::link;
+use crate::fixtures::{link, pipe};
 use crate::report::NAME_COLUMN;
 use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, pack, resolution, script};
 use crate::{Error, FakeHost};
@@ -2879,6 +2879,7 @@ fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
 #[test]
 fn each_link_and_absent_policy_file_of_a_recorded_profile_is_closed() {
     let linux = cfg!(target_os = "linux");
+    let large = format!("#{}", "x".repeat(1 << 20));
     for (policies, header, write, deny, deny_write) in [
         (
             r#""rules/team.dw""#,
@@ -2937,6 +2938,14 @@ fn each_link_and_absent_policy_file_of_a_recorded_profile_is_closed() {
             &[],
         ),
         ("[", "", "~/work", &["profile.toml"], &[]),
+        ("a pipe", "", "~/work", &["profile.toml"], &[]),
+        (
+            r#""real/team.dw""#,
+            &large,
+            "~/work",
+            &["profile.toml"],
+            &[],
+        ),
     ] {
         let host = FakeHost::new();
         let folder = host.home().join("work/agent");
@@ -2958,7 +2967,11 @@ fn each_link_and_absent_policy_file_of_a_recorded_profile_is_closed() {
             continue; // this disk tells `Sub` from `sub`
         }
         let text = format!("policies = [{policies}]\n{header}\n");
-        std::fs::write(folder.join("profile.toml"), text).expect("a profile file");
+        let file = folder.join("profile.toml");
+        match policies {
+            "a pipe" => pipe(&file),
+            _ => std::fs::write(&file, text).expect("a profile file"),
+        }
         let storage = host.home().join(".strands/box/storage/recorded");
         std::fs::create_dir_all(&storage).expect("a storage folder");
         let source = argument(&folder.join("profile.toml"));

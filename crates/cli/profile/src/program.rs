@@ -128,7 +128,7 @@ fn names_node(word: &str) -> bool {
 
 /// The words of the `#!` line of `path`, without the `#!`, or none when it has no such line.
 pub(crate) fn shebang(path: &Path) -> Vec<String> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::files::open_regular(path) else {
         return Vec::new();
     };
     let mut first = Vec::new();

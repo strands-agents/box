@@ -159,8 +159,8 @@ The box doesn't protect these:
   `box run` with the link's path then loads that file.
 - On Linux, a profile file outside a `.box` folder that your editor saves by a rename while the box
   runs. The new file isn't protected until the box's next start.
-- The `policies` files of a profile file that isn't valid TOML, and a path there that leaves the
-  profile's folder.
+- The `policies` files of a profile file that isn't valid TOML or is larger than 1 MiB, and a path
+  there that leaves the profile's folder.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 

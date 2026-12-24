@@ -881,8 +881,8 @@ fn trusted_closures(run: &Run<'_>, writes: &[PathBuf]) -> Result<Closures, Error
     for path in run.trusted {
         let linux = cfg!(target_os = "linux");
         let link = path.is_symlink();
-        // on Linux, Box Core denies no link and no absent path
-        let deniable = !linux || path.exists() && !link;
+        // on Linux, Box Core denies no link, no pipe, and no absent path
+        let deniable = !linux || path.is_file() && !link;
         let configuration = path
             .ancestors()
             .find(|folder| folder.ends_with(PROJECT_CONFIGURATION));

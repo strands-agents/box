@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::files::remove_if_present;
+use crate::files::{read_small, remove_if_present};
 use crate::host::resolved;
 use crate::lang::{self, Input, Inputs, Layer, Lookup, Refusal, Storage};
 use crate::reference::{self, Sources};
@@ -467,7 +467,7 @@ impl Profile {
 /// file, existing or not, and each link on the way to it.
 pub fn policy_paths(file: &Path) -> Vec<PathBuf> {
     let folder = file.parent().unwrap_or_else(|| Path::new(""));
-    let table: toml::Table = std::fs::read_to_string(file)
+    let table: toml::Table = read_small(file)
         .ok()
         .and_then(|text| toml::from_str(&text).ok())
         .unwrap_or_default();
