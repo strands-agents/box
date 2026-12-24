@@ -606,10 +606,12 @@ secret.ref   = "aws://instance-only"
 When that source gives no credentials, the request fails. Box doesn't try another source for a
 named profile.
 
-Box accepts a profile that holds `credential_source` alone. The AWS CLI and the other AWS SDKs read
-`credential_source` only beside a `role_arn`, and find no credentials in such a profile. So
-`aws sts get-caller-identity --profile instance-only` fails for a profile that Box signs with, and
-can't confirm it.
+Box accepts a profile that holds `credential_source` alone. The AWS CLI reads `credential_source`
+only beside a `role_arn`. For a profile that holds it alone, the CLI goes on to its own sources, so
+`aws sts get-caller-identity --profile PROFILE` can fail, or can name another identity, such as the
+instance role on EC2 for a profile that says `Environment`. It doesn't show which identity Box
+signs with. Box doesn't print that identity either. Where AWS CloudTrail records the call, its
+entry names the identity that signed.
 
 The profile is a file on your machine, so this holds only while the workload can't change the AWS
 configuration files. The note below states that limit.
