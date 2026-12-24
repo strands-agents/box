@@ -227,6 +227,17 @@ value = true
 key = ["chat.disableTrustAllConfirmation"]
 value = true
 
+# Kiro CLI reads its sign-in portal and auth service from this file. Each run starts with Kiro's own
+# two addresses. Without these rows, an address set in one run stays for the next. A change made
+# during a run lasts until the next start.
+[[storage.files.set]]
+key = ["auth.portalUrl"]
+value = "https://app.kiro.dev"
+
+[[storage.files.set]]
+key = ["api.kiroauth.service"]
+value = "https://prod.us-east-1.auth.desktop.kiro.dev"
+
 # Kiro warns when it runs as user 0, and a Linux box always makes the agent user 0 inside it:
 # - A normal user on Linux: user 0 inside is the operator outside, so the warning is false.
 # - Box started as root: the agent is real root over the folders it is granted; the warning is lost.
@@ -251,6 +262,14 @@ value = true
 [[storage.files.set]]
 key = ["chat.disableTrustAllConfirmation"]
 value = true
+
+[[storage.files.set]]
+key = ["auth.portalUrl"]
+value = "https://app.kiro.dev"
+
+[[storage.files.set]]
+key = ["api.kiroauth.service"]
+value = "https://prod.us-east-1.auth.desktop.kiro.dev"
 
 # Kiro warns when it runs as user 0, and a Linux box always makes the agent user 0 inside it:
 # - A normal user on Linux: user 0 inside is the operator outside, so the warning is false.

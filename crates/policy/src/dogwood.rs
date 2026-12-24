@@ -86,6 +86,7 @@ pub(crate) struct DogwoodEngine {
 /// The validated request gate and tool input/output types for one schema selection.
 #[derive(Debug)]
 pub(crate) struct RequestSchema {
+    pub(super) http_paths: crate::http_path::HttpPathRules,
     cedar: cedar_policy::Schema,
     tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
     tool_inputs: Arc<crate::mcp_input::ToolInputs>,
@@ -94,6 +95,7 @@ pub(crate) struct RequestSchema {
 impl From<ActionSchema> for RequestSchema {
     fn from(schema: ActionSchema) -> Self {
         Self {
+            http_paths: schema.http_paths,
             cedar: schema.cedar,
             tool_actions: schema.tool_actions,
             tool_inputs: Arc::new(schema.tool_inputs),
@@ -1067,6 +1069,7 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
     refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
+    refuse_inert_request_paths(&parsed, &[])?;
     Ok(parsed
         .policies()
         .map(|policy| ExpandedPolicy {
@@ -1530,6 +1533,7 @@ pub(crate) fn check_against(
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
     refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
+    refuse_inert_request_paths(&parsed, positions)?;
     let canonical_policies = parsed
         .policies()
         .map(|policy| policy.expanded_source())
@@ -1587,6 +1591,8 @@ pub(crate) fn check_against(
         .chain(cap_warnings)
         .collect();
 
+    let mut effective_schema = effective_schema;
+    effective_schema.http_paths = crate::http_path::HttpPathRules::from_lowered(&lowered)?;
     Ok((canonical_policies, effective_schema, warnings))
 }
 
@@ -1823,9 +1829,14 @@ fn refuse_unrecorded_errors(
         }
         let mut named: Vec<String> = predicates
             .into_iter()
-            .filter(|(namespace, action, kind)| kind == KIND_ERROR && unrecorded(namespace, action))
-            .map(|(namespace, action, kind)| {
-                format!("{}::{action:?}::{kind}", namespace.join("::"))
+            .filter(|event| event.kind == KIND_ERROR && unrecorded(&event.namespace, &event.action))
+            .map(|event| {
+                format!(
+                    "{}::{:?}::{}",
+                    event.namespace.join("::"),
+                    event.action,
+                    event.kind
+                )
             })
             .collect();
         named.dedup();
@@ -1970,6 +1981,46 @@ fn reply_literals(condition: &dogwood_language::temporal_ast::Condition, out: &m
     }
 }
 
+/// Refuse a temporal predicate whose `input.path` is a literal that no request path equals.
+fn refuse_inert_request_paths(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    use dogwood_language::temporal_ast::Term;
+    for policy in parsed.policies() {
+        let mut predicates = Vec::new();
+        for condition in policy.temporal_conditions() {
+            predicate_events(condition, &mut predicates);
+        }
+        let inert = predicates
+            .into_iter()
+            .filter(|predicate| is_request_event(&predicate.namespace, &predicate.action))
+            .flat_map(|predicate| &predicate.args)
+            .find_map(|argument| match &argument.value {
+                Term::String(literal) if argument.field_path() == ["input", "path"] => {
+                    Some((literal, crate::spelling::request_path_fault(literal)?))
+                }
+                _ => None,
+            });
+        let Some((literal, fault)) = inert else {
+            continue;
+        };
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let id = annotated_id(&source);
+        let text = format!(
+            "{} (rule {}): a temporal clause compares `input.path` with {literal:?}, {fault}",
+            parsed_rule_name(&source, id.as_deref()),
+            index.saturating_add(1),
+        );
+        return Err(Refused::new(
+            PolicyError::Spelling(text.clone()),
+            vec![Finding::new(text).with_rules(vec![RuleRef::new(index, id)])],
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a predicate's action is `mcp:call` or a per-tool MCP action.
 fn is_mcp_event(namespace: &[String], action: &str) -> bool {
     match namespace {
@@ -1986,13 +2037,24 @@ fn is_connect_event(namespace: &[String], action: &str) -> bool {
     namespace == FIXED_ACTION_NAMESPACE && action == crate::schema::action::NET_CONNECT
 }
 
-/// Collect the namespace, action, and kind of every predicate in a temporal condition.
-fn predicate_events(
-    condition: &dogwood_language::temporal_ast::Condition,
-    out: &mut Vec<(Vec<String>, String, String)>,
+/// Whether a predicate's action is a request, whose `input.path` is a URL path.
+fn is_request_event(namespace: &[String], action: &str) -> bool {
+    namespace == FIXED_ACTION_NAMESPACE
+        && [false, true]
+            .map(crate::schema::http_action_id)
+            .contains(&action)
+}
+
+/// Collect every predicate in a temporal condition.
+fn predicate_events<'a>(
+    condition: &'a dogwood_language::temporal_ast::Condition,
+    out: &mut Vec<&'a dogwood_language::temporal_ast::Predicate>,
 ) {
     use dogwood_language::temporal_ast::{AggExprKind, ConditionKind, Term};
-    fn term_events(term: &Term, out: &mut Vec<(Vec<String>, String, String)>) {
+    fn term_events<'a>(
+        term: &'a Term,
+        out: &mut Vec<&'a dogwood_language::temporal_ast::Predicate>,
+    ) {
         match term {
             Term::Agg(aggregate) => match &aggregate.kind {
                 AggExprKind::Sum { body, .. } | AggExprKind::Count { body, .. } => {
@@ -2017,11 +2079,7 @@ fn predicate_events(
         | ConditionKind::Exists { body, .. }
         | ConditionKind::Refine { base: body, .. } => predicate_events(body, out),
         ConditionKind::Predicate(predicate) => {
-            out.push((
-                predicate.namespace.clone(),
-                predicate.action.clone(),
-                predicate.kind.clone(),
-            ));
+            out.push(predicate);
             for argument in &predicate.args {
                 term_events(&argument.value, out);
             }

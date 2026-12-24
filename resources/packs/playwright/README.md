@@ -13,15 +13,23 @@ need `box` set up for Claude Code
 
 ## Set it up
 
-1. Download the browsers on your machine, outside the box. The server in the box can read them
-   but not download them:
+1. Download the browsers on your machine, outside the box, into a folder of their own. The server
+   in the box can read them but not download them:
 
    ```sh
-   npx -y @playwright/mcp@0.0.86 install-browser chromium
+   PLAYWRIGHT_BROWSERS_PATH="$HOME/.box-playwright-browsers" npx -y @playwright/mcp@0.0.86 install-browser chromium
    ```
 
-   This puts Chromium and its headless shell in `~/.cache/ms-playwright` on Linux, or in
-   `~/Library/Caches/ms-playwright` on macOS.
+   This puts Chromium and its headless shell in `~/.box-playwright-browsers`, on Linux and on
+   macOS. The pack lets the server read that folder and nothing else of Playwright's. Playwright's
+   own cache folder, `~/.cache/ms-playwright` on Linux or `~/Library/Caches/ms-playwright` on
+   macOS, also holds browser profiles, which can keep saved logins, so the pack doesn't grant it.
+   A server that you also run outside the box with `--browser chromium` still looks for its
+   browser in that cache folder, so for it, run the command once more without the variable.
+
+   Set the variable for this one command, as shown, and don't `export` it. Older versions of the
+   Playwright MCP server, such as 0.0.75, keep their browser profile in the folder that the
+   variable names, where the server in the box could read it.
 
 2. Make a folder for the server's settings, temporary files, and sockets. Name it after the
    profile you'll make in step 4, so each profile gets its own. The server writes there, and the
@@ -70,15 +78,15 @@ need `box` set up for Claude Code
    PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS = "true"
    HOME = "${{ home }}/.box-playwright/playwright"
    TMPDIR = "${{ home }}/.box-playwright/playwright"
-   PLAYWRIGHT_BROWSERS_PATH = "${{ home }}/.cache/ms-playwright"
+   PLAYWRIGHT_BROWSERS_PATH = "${{ home }}/.box-playwright-browsers"
 
    [mcp.playwright.filesystem]
    read = ["${{ home }}/.box-playwright/playwright"]
    write = ["${{ home }}/.box-playwright/playwright"]
    ```
 
-   On macOS, the browsers are in another folder, and the server needs the path to Chromium's
-   headless shell, because the full Chromium stops at launch in a box:
+   On macOS, the server also needs the path to Chromium's headless shell, because the full
+   Chromium stops at launch in a box:
 
    ```toml
    [agent.env]
@@ -92,15 +100,15 @@ need `box` set up for Claude Code
    PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS = "true"
    HOME = "${{ home }}/.box-playwright/playwright"
    TMPDIR = "${{ home }}/.box-playwright/playwright"
-   PLAYWRIGHT_BROWSERS_PATH = "${{ home }}/Library/Caches/ms-playwright"
-   PLAYWRIGHT_MCP_EXECUTABLE_PATH = "${{ home }}/Library/Caches/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+   PLAYWRIGHT_BROWSERS_PATH = "${{ home }}/.box-playwright-browsers"
+   PLAYWRIGHT_MCP_EXECUTABLE_PATH = "${{ home }}/.box-playwright-browsers/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell"
 
    [mcp.playwright.filesystem]
    read = ["${{ home }}/.box-playwright/playwright"]
    write = ["${{ home }}/.box-playwright/playwright"]
    ```
 
-   Check that the file exists with `ls ~/Library/Caches/ms-playwright`. If its
+   Check that the file exists with `ls ~/.box-playwright-browsers`. If its
    `chromium_headless_shell-<number>` folder has another number, use that one. On an Intel Mac,
    the folder ends in `mac-x64` instead of `mac-arm64`.
 
@@ -126,26 +134,50 @@ need `box` set up for Claude Code
 | `HOME` | Chromium writes its settings and crash reports under `HOME`, and the box gives the server no home of its own. |
 | `TMPDIR` | Chromium and Playwright put their sockets under `TMPDIR`. The folder the box would give the server otherwise has a path too long for a socket. |
 | `[mcp.playwright.filesystem]` | The server's own folder, one per profile, so one profile's server can't reach another's browser. |
-| `PLAYWRIGHT_BROWSERS_PATH` | Playwright looks for the browsers under `HOME`, which now points somewhere else. |
+| `PLAYWRIGHT_BROWSERS_PATH` | The browsers are in the folder from step 1. Without it, Playwright looks for them in its cache folder under `HOME`. |
 
 ## Update Playwright
 
 When you move to a newer `@playwright/mcp`:
 
-1. Run `install-browser` again with the new version, as in step 1.
+1. Run step 1's command again with the new version.
 2. Replace the server entry: run `claude mcp remove --scope user playwright`, then run step 3
    with the new version.
 3. The box keeps the server entry it saved on the first run, so follow the
    [refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it)
    to bring in the new one.
 4. On macOS, update the number in `PLAYWRIGHT_MCP_EXECUTABLE_PATH`. Run
-   `ls ~/Library/Caches/ms-playwright` and use the highest `chromium_headless_shell-<number>`.
+   `ls ~/.box-playwright-browsers` and use the highest `chromium_headless_shell-<number>`.
+
+## Switch from Playwright's cache folder
+
+If you set the server up when the pack read the browsers from Playwright's own cache folder,
+`ms-playwright`, `box run` stops until `~/.box-playwright-browsers` is there, and its message
+names the command to run. Do these once:
+
+1. Run step 1's command, with the version in your server entry. It downloads the browsers again,
+   into the new folder, and leaves Playwright's cache folder as it is. Don't copy, move, or link
+   the old folder instead, because its browser profiles would come along.
+2. In `~/.strands/box/profiles/playwright/profile.toml`, change `PLAYWRIGHT_BROWSERS_PATH` to
+   `"${{ home }}/.box-playwright-browsers"`. On macOS, also change the folder at the start of
+   `PLAYWRIGHT_MCP_EXECUTABLE_PATH`, as in step 5. With the old value, the server can't read the
+   browsers: on Linux the browser reports `is not installed`, and on macOS that the
+   `executable doesn't exist`.
+3. If you added `~/.cache/ms-playwright` or `~/Library/Caches/ms-playwright` to a `read` list in
+   your profile, take it out. The pack refuses that folder to the server, so the run stops until
+   the line is gone. With `XDG_CACHE_HOME` set, Playwright's cache folder is
+   `$XDG_CACHE_HOME/ms-playwright`. Take a line for it out too: the pack doesn't name that
+   folder, so the run doesn't stop to remind you.
+
+Do steps 2 and 3 in each profile that uses the pack. With another profile name, put it in place
+of `playwright` in the folder's path.
 
 ## Limitations
 
 - Chromium's own sandbox is off, so the box's sandbox is all that holds its renderers. A page
   that breaks out of a renderer gets what the server has: your project, its folder in
-  `~/.box-playwright`, and the sites your policy allows.
+  `~/.box-playwright`, the browsers in `~/.box-playwright-browsers` to read, and the sites your
+  policy allows.
 - Chromium accepts any certificate, so it can't warn you about a bad one. The box still checks
   each site's certificate against your machine's trusted certificates before it passes the page
   on, and the request fails when that check does.
@@ -162,7 +194,14 @@ When you move to a newer `@playwright/mcp`:
   token that user's programs can send requests through the box.
 - The pack's grants are for a server that runs in the box. A server that you start yourself and
   reach at a URL, such as `npx @playwright/mcp --port 8931`, runs outside the box, so `box` leaves
-  the pack's grants out of it, and `box profile show` lists each one it leaves out.
+  the pack's grants out of it, and `box profile show` lists each one it leaves out. With such a
+  server, and in a profile that uses the pack with no Playwright server at all, `box run` and
+  `box profile show` still stop until `~/.box-playwright-browsers` exists, so make it with
+  `mkdir -p ~/.box-playwright-browsers`. It can stay empty.
+- On Linux, the pack refuses Playwright's cache folder at `~/.cache/ms-playwright`. With
+  `XDG_CACHE_HOME` set, Playwright keeps that folder at `$XDG_CACHE_HOME/ms-playwright`, which
+  the pack doesn't name. Nothing the pack grants reaches it, so don't add it to a `read` list
+  or link to it.
 - On macOS, the server may register and look up Chromium's
   `org.chromium.Chromium.MachPortRendezvousServer.<pid>` services. A lookup reaches whichever
   process registered that name, on your machine too, and the box's policy doesn't see the
@@ -184,8 +223,8 @@ The run stops with:
 strands-box: error[B0102]: `[mcp.playwright]` filesystem entry "/home/you/.box-playwright/playwright" is refused: /home/you/.box-playwright/playwright is not there
 ```
 
-Make the folder as in step 2, with the same profile name as in step 5. When the message names `ms-playwright`, download the
-browsers as in step 1.
+Make the folder as in step 2, with the same profile name as in step 5. A message that names
+`.box-playwright-browsers` says how to fill it, which is step 1.
 
 ### The server never connects
 
@@ -231,18 +270,24 @@ grants it to a server named `playwright`, so check that `box profile show <profi
 an `[mcp.playwright.mach]` table. If it doesn't, the profile doesn't use `@box/playwright`, or
 your agent's entry gives the server another name.
 
-### `is not installed` or `icudtl.dat not found in bundle`
+### `is not installed`, `executable doesn't exist`, or `icudtl.dat not found in bundle`
 
 The server can't read the browsers. Run step 1, and check that `PLAYWRIGHT_BROWSERS_PATH` is the
-folder that step 1 names. If you keep the browsers in another folder, give the server
-that folder in your profile:
+folder that step 1 names, not Playwright's cache folder
+([Switch from Playwright's cache folder](#switch-from-playwrights-cache-folder)). If you keep the
+browsers in another folder, give the server that folder in your profile:
 
 ```toml
 [mcp.playwright.filesystem]
-read = ["/opt/ms-playwright"]
+read = ["/opt/playwright-browsers"]
 ```
 
-On macOS, also check the number in `PLAYWRIGHT_MCP_EXECUTABLE_PATH`
+Use a folder that holds only browsers. Don't give the server `~/.cache/ms-playwright` or
+`~/Library/Caches/ms-playwright`, because Playwright keeps browser profiles there too, and they
+can hold saved logins. The pack's own folder still has to exist, so keep
+`~/.box-playwright-browsers`, even empty.
+
+On macOS, also check the folder and the number in `PLAYWRIGHT_MCP_EXECUTABLE_PATH`
 ([Update Playwright](#update-playwright)).
 
 ### Pages have no text on Linux

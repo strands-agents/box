@@ -5,6 +5,9 @@ use std::sync::mpsc::Receiver;
 use cedar_policy::{PolicySet, Schema, ValidationMode, Validator};
 use serde_json::{Value, json};
 
+#[path = "support/namespace_launcher.rs"]
+mod namespace_launcher;
+
 const CANONICAL_SCHEMA: &str = include_str!("../../policy/schema/actions.cedarschema");
 const EVENT_SCHEMA: &[u8] = include_bytes!("../../policy/schema/events.dwschema");
 
@@ -192,6 +195,30 @@ fn install_failing_server(bin: &Path, program: &str) {
     );
 }
 
+/// The lists that a server needs to run a script of `bin` and to write in `directory`, which Linux grants
+/// only together with a read.
+fn script_grants(server: &str, bin: &Path, directory: &Path) -> String {
+    // `/bin/sh` and `/bin/bash` are one file on some Linux systems
+    let shells: std::collections::BTreeSet<_> = ["/bin/sh", "/bin/bash"]
+        .map(|path| Path::new(path).canonicalize().expect("a host shell"))
+        .into();
+    let shells = Vec::from_iter(shells);
+    format!(
+        "[mcp.{server}.filesystem]\nread = [{bin:?}, {directory:?}]\nread_file = {shells:?}\nwrite = [{directory:?}]\n"
+    )
+}
+
+/// Let each of `servers` in `config` run a script of `bin` and write in `directory`.
+fn grant_scripts(config: &Path, servers: &[&str], bin: &Path, directory: &Path) {
+    let mut tables = std::fs::read_to_string(config).expect("read the configuration");
+    let resolved = |path: &Path| path.canonicalize().expect("the folder resolves");
+    for server in servers {
+        tables.push('\n');
+        tables.push_str(&script_grants(server, &resolved(bin), &resolved(directory)));
+    }
+    std::fs::write(config, tables).expect("write the configuration");
+}
+
 fn trace(workspace: &Path, program: &str) -> Vec<Value> {
     std::fs::read_to_string(workspace.join(format!("{program}.trace")))
         .expect("the server recorded its requests")
@@ -331,6 +358,13 @@ fn remote_mcp_server(tools: Value) -> (String, Receiver<Vec<Value>>) {
     (destination.to_string(), receiver)
 }
 
+/// `destination`, a `127.0.0.1:<port>` server, as `host.box.internal:<port>`: a key goes over plain
+/// HTTP only to that name, which discovery resolves to `127.0.0.1`.
+fn host_loopback(destination: &str) -> String {
+    let port = destination.rsplit_once(':').expect("a port").1;
+    format!("host.box.internal:{port}")
+}
+
 fn failing_remote_mcp_server() -> (String, Receiver<Value>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the remote MCP server");
     let destination = listener.local_addr().expect("read the MCP address");
@@ -425,6 +459,9 @@ fn generate_schema_refuses_a_positional_output_directory() {
 
 #[test]
 fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let root = tempfile::tempdir().expect("an external configuration tree");
     let working = root.path().join("caller/deep");
@@ -446,6 +483,7 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
     )
     .expect("write the selected config");
     install_server(&bin, "chosen-mcp", "selected_tool", "value");
+    grant_scripts(&config, &["selected"], &bin, &working);
 
     let output = Command::new(box_binary())
         .args([
@@ -487,10 +525,16 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
 
 #[test]
 fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let root = tempfile::tempdir().expect("a configuration tree");
     let bin = root.path().join("bin");
-    std::fs::create_dir(&bin).expect("create the server directory");
+    let working = root.path().join("work");
+    for directory in [&bin, &working] {
+        std::fs::create_dir(directory).expect("create a fixture directory");
+    }
     let config = root.path().join("box.toml");
     std::fs::write(
         &config,
@@ -511,31 +555,37 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
         }
     });
     install_server_response(&bin, "repro-mcp", &tools);
+    grant_scripts(&config, &["repro"], &bin, &working);
 
     let output = Command::new(box_binary())
         .args([
             "policy",
             "generate-schema",
             "--config",
-            "box.toml",
+            "../box.toml",
             "--output-dir",
             "schemas",
         ])
         .env("HOME", home.path())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .current_dir(root.path())
+        .current_dir(&working)
         .output()
         .expect("run the schema command");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+    // after the grants of the server
+    let (grants, left_out) = stderr
+        .split_once("strands-box: warning")
+        .expect("a warning");
+    assert!(grants.contains("[mcp.repro] runs "), "{stderr}");
     assert_eq!(
-        stderr.trim(),
-        "strands-box: warning[B0403]: MCP server \"repro\" tool \"create_account\" is left out, \
-         and its calls are refused: unexpected token `-`"
+        left_out.trim(),
+        "[B0403]: MCP server \"repro\" tool \"create_account\" is left out, and its calls are \
+         refused: unexpected token `-`"
     );
-    let actions = std::fs::read_to_string(root.path().join("schemas/actions.cedarschema"))
-        .expect("read actions");
+    let actions =
+        std::fs::read_to_string(working.join("schemas/actions.cedarschema")).expect("read actions");
     assert!(
         actions.contains(r#"action "get_zone" appliesTo"#),
         "{actions}"
@@ -545,6 +595,9 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
 
 #[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("workspace");
     let selected = home.path().join("selected tools");
@@ -564,6 +617,7 @@ fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
         ),
     )
     .expect("write the selected executable");
+    grant_scripts(&config, &["selected"], &selected, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -723,6 +777,9 @@ fn generate_schema_refuses_a_file_as_the_output_directory() {
 
 #[test]
 fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let nested = workspace.join("src/deep");
@@ -758,6 +815,12 @@ fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(
+        &config.join("box.toml"),
+        &["issues-mcp", "aws-mcp"],
+        &bin,
+        &nested,
+    );
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -924,6 +987,804 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
     }
 }
 
+/// A `secret` that reads `MCP_TOKEN` into an `x-api-key` header.
+const SECRET_KEY: &str =
+    "secret = { ref = \"env://MCP_TOKEN\", placement = \"header\", header = \"x-api-key\" }\n";
+
+/// The same key as a `credential` table, as a server with several keys writes each one.
+const CREDENTIAL_KEY: &str = "[mcp.remote.credential.api]\nref = \"env://MCP_TOKEN\"\n\
+                              placement = \"header\"\nheader = \"x-api-key\"\n";
+
+/// Run `policy generate-schema` on one remote MCP server at `destination` whose key is
+/// `MCP_TOKEN`, and return its exit status and stderr.
+fn generate_schema_with_a_keyed_remote(destination: &str) -> (bool, String) {
+    generate_schema_with_a_remote_keyed_by(destination, SECRET_KEY)
+}
+
+/// As [`generate_schema_with_a_keyed_remote`], with the key written as `key`.
+fn generate_schema_with_a_remote_keyed_by(destination: &str, key: &str) -> (bool, String) {
+    let home = tempfile::tempdir().expect("an operator home");
+    generate_schema_in(
+        home.path(),
+        &format!("[mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n{key}"),
+    )
+}
+
+/// Run `policy generate-schema` in `home` on a `box.toml` that holds `tables`, with `MCP_TOKEN`
+/// set, and return its exit status and stderr.
+fn generate_schema_in(home: &Path, tables: &str) -> (bool, String) {
+    let home_path = home.canonicalize().expect("the home resolves");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!("name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n{tables}"),
+    )
+    .expect("write box.toml");
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(home_path.join("schemas"))
+        .env("HOME", &home_path)
+        .env("MCP_TOKEN", "fake-discovery-key")
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// **A remote MCP server's key follows no redirect to another scheme, host or port**: for each
+/// redirect status, discovery stops at the redirect, the error names the status and the host it
+/// points at and holds no key, though the redirect's query repeats it, and the server and the
+/// redirect target get no further connection.
+#[test]
+fn generate_schema_sends_a_remote_mcp_key_to_no_redirect_target() {
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for status in [
+        "300 Multiple Choices",
+        "301 Moved Permanently",
+        "302 Found",
+        "303 See Other",
+        "305 Use Proxy",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+    ] {
+        // Each redirect leaves `http://host.box.internal:<server port>`: by its host and port, its
+        // port, its host, or its scheme.
+        for (scheme, host, other_port) in [
+            ("http", "127.0.0.1", true),
+            ("http", "host.box.internal", true),
+            ("http", "127.0.0.1", false),
+            ("http", "localhost", false),
+            ("https", "host.box.internal", false),
+        ] {
+            let target =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
+            target.set_nonblocking(true).expect("a non-blocking target");
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+            let destination = origin.local_addr().expect("an address").to_string();
+            let port = if other_port { &target } else { &origin }
+                .local_addr()
+                .expect("an address")
+                .port();
+            let location = format!("{scheme}://{host}:{port}/mcp?session=1&key=fake-discovery-key");
+            let case = format!("{status} to {scheme}://{host}:{port}");
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&connections);
+            std::thread::spawn(move || {
+                for stream in origin.incoming() {
+                    let mut stream = stream.expect("accept a request");
+                    if accepted.fetch_add(1, Ordering::SeqCst) > 0 {
+                        // A second connection fails the test below; it gets no answer.
+                        continue;
+                    }
+                    read_http_json(&stream);
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nLocation: {location}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream
+                        .write_all(head.as_bytes())
+                        .expect("write the redirect");
+                }
+            });
+
+            let (success, stderr) =
+                generate_schema_with_a_keyed_remote(&host_loopback(&destination));
+            assert!(!success, "{case}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "cannot discover MCP server \"remote\": MCP server returned HTTP {status} to \
+                     host {host}:"
+                )),
+                "{case}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("fake-discovery-key"),
+                "{case}: the error holds the key: {stderr}"
+            );
+            assert!(!stderr.contains("session=1"), "{case}: {stderr}");
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                1,
+                "{case}: the server got a connection after its redirect"
+            );
+            assert!(
+                matches!(target.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "{case}: the redirect target got a connection"
+            );
+        }
+    }
+}
+
+/// One request a [`redirecting_mcp_server`] read: its request line, its `x-api-key` header, and its
+/// JSON-RPC method, which is empty for a request with no body.
+#[derive(Debug, PartialEq)]
+struct Redirected {
+    line: String,
+    key: Option<String>,
+    method: String,
+}
+
+/// The path of hop `hop` of a [`redirecting_mcp_server`]: `/mcp`, then `/mcp/`, then `/mcp/2` on.
+fn hop_path(hop: usize) -> String {
+    match hop {
+        0 => "/mcp".to_string(),
+        1 => "/mcp/".to_string(),
+        hop => format!("/mcp/{hop}"),
+    }
+}
+
+/// An MCP server on `127.0.0.1` that answers `/mcp` and each of the next `hops - 1` paths with
+/// `status` and a `Location` for the path after it, and serves discovery at the last path. The
+/// `Location` is a path, or with `absolute` a URL at `host.box.internal` and the server's port.
+/// Returns the port and each request the server read.
+fn redirecting_mcp_server(
+    status: &'static str,
+    hops: usize,
+    absolute: bool,
+) -> (u16, Receiver<Redirected>) {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+    let port = listener.local_addr().expect("an address").port();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept a request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone the stream"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read the request line");
+            let line = line.trim_end().to_string();
+            let mut length = 0;
+            let mut key = None;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).expect("read a header");
+                let Some((name, value)) = header.trim_end().split_once(':') else {
+                    break;
+                };
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().expect("parse Content-Length");
+                } else if name.eq_ignore_ascii_case("x-api-key") {
+                    key = Some(value.trim().to_string());
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("read the body");
+            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+            let hop = (0..=hops).find(|hop| hop_path(*hop) == path);
+            sender
+                .send(Redirected {
+                    line,
+                    key,
+                    method: method.clone(),
+                })
+                .expect("report the request");
+            match (hop, method.as_str()) {
+                (Some(hop), _) if hop < hops => {
+                    let next = hop_path(hop + 1);
+                    let location = if absolute {
+                        format!("http://host.box.internal:{port}{next}")
+                    } else {
+                        next
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nLocation: {location}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream
+                        .write_all(head.as_bytes())
+                        .expect("write the redirect");
+                }
+                (Some(_), "initialize") => {
+                    let initialize = json!({"jsonrpc": "2.0", "id": 1, "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "redirect-test", "version": "0.1"}
+                    }});
+                    write_http_json(&mut stream, "200 OK", Some(&initialize), true);
+                }
+                (Some(_), "notifications/initialized") => {
+                    write_http_json(&mut stream, "202 Accepted", None, false);
+                }
+                (Some(_), "tools/list") => {
+                    let tools = json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+                        "tools": [{"name": "inspect", "inputSchema": {"type": "object"}}]
+                    }});
+                    write_http_json(&mut stream, "200 OK", Some(&tools), false);
+                }
+                // A request that is not a discovery POST, such as a GET after a 303.
+                _ => write_http_json(&mut stream, "405 Method Not Allowed", None, false),
+            }
+        }
+    });
+    (port, receiver)
+}
+
+/// **A remote MCP server's key follows a 307 or 308 to the same scheme, host and port**: a server
+/// at `host.box.internal` that answers `/mcp` with a redirect to `/mcp/`, written as a path or as a
+/// URL, is discovered, and each request, to `/mcp` and to `/mcp/`, is a POST with the key and its
+/// JSON-RPC body, sent to `127.0.0.1`.
+#[test]
+fn generate_schema_follows_a_remote_mcp_redirect_to_the_same_host_and_port_with_its_key() {
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        for absolute in [false, true] {
+            let (port, requests) = redirecting_mcp_server(status, 1, absolute);
+            let (success, stderr) =
+                generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+            assert!(success, "{status}, absolute {absolute}: {stderr}");
+            let expected = ["initialize", "notifications/initialized", "tools/list"]
+                .into_iter()
+                .flat_map(|method| {
+                    ["POST /mcp HTTP/1.1", "POST /mcp/ HTTP/1.1"].map(|line| Redirected {
+                        line: line.to_string(),
+                        key: Some("fake-discovery-key".to_string()),
+                        method: method.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                expected,
+                "{status}, absolute {absolute}"
+            );
+        }
+    }
+}
+
+/// **A remote MCP server's key follows no 301, 302 or 303, even to the same host and port**: those
+/// turn the POST into a GET, so discovery stops, the error names the status and the host, and the
+/// server gets the first request alone.
+#[test]
+fn generate_schema_stops_at_a_remote_mcp_redirect_that_drops_the_post() {
+    for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+        let (port, requests) = redirecting_mcp_server(status, 1, false);
+        let (success, stderr) =
+            generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+        assert!(!success, "{status}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "cannot discover MCP server \"remote\": MCP server returned HTTP {status} to host \
+                 host.box.internal:"
+            )),
+            "{status}: {stderr}"
+        );
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
+            [Redirected {
+                line: "POST /mcp HTTP/1.1".to_string(),
+                key: Some("fake-discovery-key".to_string()),
+                method: "initialize".to_string(),
+            }],
+            "{status}"
+        );
+    }
+}
+
+/// **A remote MCP server's key follows at most ten redirects for one request**: a server that
+/// redirects ten times is discovered, and one that redirects fifteen times stops discovery after
+/// the first request and ten more, with an error that names the status and the host.
+#[test]
+fn generate_schema_follows_at_most_ten_remote_mcp_redirects_with_a_key() {
+    let (port, requests) = redirecting_mcp_server("307 Temporary Redirect", 10, false);
+    let (success, stderr) =
+        generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+    assert!(success, "{stderr}");
+    assert_eq!(requests.try_iter().count(), 33, "three requests of 11 hops");
+
+    let (port, requests) = redirecting_mcp_server("307 Temporary Redirect", 15, false);
+    let (success, stderr) =
+        generate_schema_with_a_keyed_remote(&format!("host.box.internal:{port}"));
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains(
+            "cannot discover MCP server \"remote\": MCP server returned HTTP 307 Temporary \
+             Redirect to host host.box.internal:"
+        ),
+        "{stderr}"
+    );
+    let lines = requests
+        .try_iter()
+        .map(|request| request.line)
+        .collect::<Vec<_>>();
+    let expected = (0..=10)
+        .map(|hop| format!("POST {} HTTP/1.1", hop_path(hop)))
+        .collect::<Vec<_>>();
+    assert_eq!(lines, expected);
+}
+
+/// **A reply that repeats the credential prints `[REDACTED]` in its place**: a server that answers
+/// 401 with the `Authorization` value it got, and with the token alone, stops discovery with an
+/// error that holds neither, also when the 256-character cut falls inside the value.
+#[test]
+fn generate_schema_prints_no_credential_value_from_a_remote_mcp_reply() {
+    for (padding, printed) in [
+        (0, "\"[REDACTED] and [REDACTED]\"\n".to_string()),
+        (250, format!("\"{}[REDA...\n", "x".repeat(250))),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let destination = listener.local_addr().expect("an address").to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept initialize");
+            let request = read_http_json(&stream);
+            let value = request["http.authorization"]
+                .as_str()
+                .expect("a credential");
+            let token = value.strip_prefix("Bearer ").expect("a bearer token");
+            let body = Value::String(format!("{}{value} and {token}", "x".repeat(padding)));
+            write_http_json(&mut stream, "401 Unauthorized", Some(&body), false);
+        });
+        let (success, stderr) = generate_schema_with_a_remote_keyed_by(
+            &host_loopback(&destination),
+            "secret = { ref = \"env://MCP_TOKEN\" }\n",
+        );
+        assert!(!success, "{stderr}");
+        assert!(
+            stderr.ends_with(&format!(
+                "cannot discover MCP server \"remote\": MCP server returned HTTP 401 \
+                 Unauthorized: {printed}"
+            )),
+            "{padding}: {stderr}"
+        );
+        assert!(!stderr.contains("fake-"), "{padding}: {stderr}");
+    }
+}
+
+/// **A key over plain HTTP to a host other than `host.box.internal` stops `generate-schema` before
+/// a server starts**: the error names the entry, a stdio server beside it never runs, and the
+/// remote server gets no connection.
+#[test]
+fn generate_schema_refuses_a_remote_mcp_key_over_plain_http_before_it_starts_a_server() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a server");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking server");
+    let destination = listener.local_addr().expect("an address").to_string();
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    install_server(&home_path, "local-mcp", "local_tool", "value");
+    let (success, stderr) = generate_schema_in(
+        &home_path,
+        &format!(
+            "[mcp.local]\ntype = \"stdio\"\ncommand = [\"{}\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n{SECRET_KEY}",
+            home_path.join("local-mcp").display()
+        ),
+    );
+    assert!(!success, "{stderr}");
+    assert!(
+        stderr.contains(&plain_http_refusal(&destination)),
+        "{stderr}"
+    );
+    assert!(
+        !home_path.join("local-mcp.trace").exists(),
+        "the stdio server ran: {stderr}"
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a refused server got a connection"
+    );
+}
+
+/// What `generate-schema` prints for a server named `remote` whose key would go over plain HTTP to
+/// `destination`.
+fn plain_http_refusal(destination: &str) -> String {
+    format!(
+        "invalid MCP server \"remote\": destination \"{destination}\" is reached over plain HTTP, \
+         and generate-schema sends a credential only over HTTPS, or over plain HTTP to \
+         `host.box.internal`; write a server on this machine as \"host.box.internal:<port>\""
+    )
+}
+
+/// **A key for `host.box.internal` on an `[[agent.ingress]]` port, or with no port, stops
+/// `generate-schema`, as it stops `box run`**: the error names the entry and the port, and nothing
+/// that listens on the port gets a connection.
+#[test]
+fn generate_schema_refuses_a_host_box_internal_key_on_an_agent_ingress_port() {
+    let listen = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the listen port");
+    let workload = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the workload port");
+    for listener in [&listen, &workload] {
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking server");
+    }
+    let listen_port = listen.local_addr().expect("an address").port();
+    let workload_port = workload.local_addr().expect("an address").port();
+    let ingress = format!(
+        "[experimental-features]\ningress = true\n[agent]\ncommand = [\"/bin/bash\"]\n\
+         [[agent.ingress]]\nlisten = \"127.0.0.1:{listen_port}\"\n\
+         workload_port = {workload_port}\n"
+    );
+    let home = tempfile::tempdir().expect("an operator home");
+    for key in [SECRET_KEY, CREDENTIAL_KEY] {
+        for (destination, reason) in [
+            (
+                format!("host.box.internal:{listen_port}"),
+                format!(
+                    "carries a secret to port {listen_port}, which an `[[agent.ingress]]` entry \
+                     uses"
+                ),
+            ),
+            (
+                format!("host.box.internal:{workload_port}"),
+                format!(
+                    "carries a secret to port {workload_port}, which an `[[agent.ingress]]` entry \
+                     uses"
+                ),
+            ),
+            (
+                "host.box.internal".to_string(),
+                "carries a secret to `host.box.internal` with no port".to_string(),
+            ),
+        ] {
+            let (success, stderr) = generate_schema_in(
+                home.path(),
+                &format!(
+                    "{ingress}[mcp.remote]\ntype = \"http\"\n\
+                     destinations = [\"{destination}\"]\n{key}"
+                ),
+            );
+            assert!(!success, "{destination}: {stderr}");
+            assert!(
+                stderr.contains(&format!("destination \"{destination}\" {reason}")),
+                "{destination}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("cannot discover MCP server"),
+                "{destination}: {stderr}"
+            );
+        }
+    }
+    for listener in [&listen, &workload] {
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a refused server got a connection"
+        );
+    }
+}
+
+/// **A remote MCP server's key goes over plain HTTP only to `host.box.internal`**: a key on a
+/// custom port of `127.0.0.1` or `localhost` is refused at load, before any connection, and the
+/// error names the entry; a key on another host goes over HTTPS on every port, as `box run`
+/// carries it.
+#[test]
+fn generate_schema_sends_a_remote_mcp_key_over_plain_http_only_to_host_box_internal() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a server");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking server");
+    let port = listener.local_addr().expect("an address").port();
+    for key in [SECRET_KEY, CREDENTIAL_KEY] {
+        for host in ["127.0.0.1", "localhost"] {
+            let destination = format!("{host}:{port}");
+            let (success, stderr) = generate_schema_with_a_remote_keyed_by(&destination, key);
+            assert!(!success, "{stderr}");
+            assert!(
+                stderr.contains(&plain_http_refusal(&destination)),
+                "{destination}: {stderr}"
+            );
+        }
+        for (destination, url, hint) in [
+            ("mcp.example.test", "https://mcp.example.test/mcp", false),
+            (
+                "mcp.example.test:80",
+                "https://mcp.example.test:80/mcp",
+                true,
+            ),
+            (
+                "mcp.example.test:8443",
+                "https://mcp.example.test:8443/mcp",
+                true,
+            ),
+        ] {
+            let (success, stderr) = generate_schema_with_a_remote_keyed_by(destination, key);
+            assert!(!success, "nothing serves {destination}: {stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "cannot discover MCP server \"remote\": error sending request for url ({url})"
+                )),
+                "{destination}: {stderr}"
+            );
+            assert_eq!(
+                stderr.contains(
+                    "a server with a credential on a host that is not this machine is reached \
+                     over HTTPS on every port"
+                ),
+                hint,
+                "the hint is for a port other than 443 only: {destination}: {stderr}"
+            );
+        }
+    }
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a refused server got a connection"
+    );
+}
+
+/// **A remote MCP server's key reaches `host.box.internal.`, spelled with a trailing dot, at
+/// `127.0.0.1`**: the loader drops the dot, as it does for every destination, so discovery and
+/// the load checks read `host.box.internal`, and each request carries the key.
+#[test]
+fn generate_schema_sends_a_key_to_host_box_internal_spelled_with_a_trailing_dot() {
+    let tools = json!([{"name": "inspect", "inputSchema": {"type": "object"}}]);
+    let (destination, requests) = remote_mcp_server(tools);
+    let port = destination.rsplit_once(':').expect("a port").1;
+    let (success, stderr) = generate_schema_with_a_remote_keyed_by(
+        &format!("host.box.internal.:{port}"),
+        "secret = { ref = \"env://MCP_TOKEN\" }\n",
+    );
+    assert!(success, "{stderr}");
+    let authorizations = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive the remote MCP trace")
+        .into_iter()
+        .map(|request| request["http.authorization"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        authorizations,
+        vec![Some("Bearer fake-discovery-key".to_string()); 3]
+    );
+}
+
+/// **A remote MCP server's key reaches `HOST.BOX.INTERNAL`, spelled in upper case, at
+/// `127.0.0.1`**: the name is read in any letter case, so the server keeps plain HTTP and each
+/// request carries the key.
+#[test]
+fn generate_schema_sends_a_key_to_host_box_internal_spelled_in_upper_case() {
+    let tools = json!([{"name": "inspect", "inputSchema": {"type": "object"}}]);
+    let (destination, requests) = remote_mcp_server(tools);
+    let port = destination.rsplit_once(':').expect("a port").1;
+    let (success, stderr) = generate_schema_with_a_remote_keyed_by(
+        &format!("HOST.BOX.INTERNAL:{port}"),
+        "secret = { ref = \"env://MCP_TOKEN\" }\n",
+    );
+    assert!(success, "{stderr}");
+    let authorizations = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive the remote MCP trace")
+        .into_iter()
+        .map(|request| request["http.authorization"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        authorizations,
+        vec![Some("Bearer fake-discovery-key".to_string()); 3]
+    );
+}
+
+/// **A remote MCP server at an IPv6 address stops `generate-schema` at the load checks**: the
+/// loader refuses the destination, with or without a key, before discovery connects.
+#[test]
+fn generate_schema_refuses_an_ipv6_remote_mcp_destination_before_discovery() {
+    // A machine with no IPv6 loopback has nothing to bind: the refusal is checked on a fixed port.
+    let listener = std::net::TcpListener::bind("[::1]:0").ok();
+    let port = listener.as_ref().map_or(4259, |listener| {
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking server");
+        listener.local_addr().expect("an address").port()
+    });
+    let destination = format!("[::1]:{port}");
+    for key in [SECRET_KEY, CREDENTIAL_KEY, ""] {
+        let (success, stderr) = generate_schema_with_a_remote_keyed_by(&destination, key);
+        assert!(!success, "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "invalid credential entry for host \"{destination}\""
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("cannot discover MCP server"), "{stderr}");
+    }
+    if let Some(listener) = listener {
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a refused server got a connection"
+        );
+    }
+}
+
+/// **A failed discovery prints at most 256 characters of the server's reply**: a longer reply is
+/// cut there and marked with `...`, and a reply of 256 characters is printed whole.
+#[test]
+fn generate_schema_cuts_a_long_remote_mcp_reply_in_its_error() {
+    for (letters, printed) in [
+        (254, format!("\"{}\"\n", "é".repeat(254))),
+        (300, format!("\"{}...\n", "é".repeat(255))),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let destination = listener.local_addr().expect("an address").to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept initialize");
+            read_http_json(&stream);
+            let body = Value::String("é".repeat(letters));
+            write_http_json(&mut stream, "503 Service Unavailable", Some(&body), false);
+        });
+        let (success, stderr) = generate_schema_with_a_remote_keyed_by(&destination, "");
+        assert!(!success, "{stderr}");
+        assert!(
+            stderr.ends_with(&format!(
+                "cannot discover MCP server \"remote\": MCP server returned HTTP 503 Service \
+                 Unavailable: {printed}"
+            )),
+            "{letters}: {stderr}"
+        );
+    }
+}
+
+/// **A remote MCP server with no key follows a redirect**: a server on a custom port that answers
+/// with a redirect is reached at the URL it names.
+#[test]
+fn generate_schema_follows_a_redirect_for_a_remote_mcp_server_with_no_key() {
+    use std::io::Write as _;
+
+    let tools = json!([{
+        "name": "inspect",
+        "description": "Inspect remote state",
+        "inputSchema": {"type": "object", "properties": {"state": {"type": "string"}}}
+    }]);
+    let (target, requests) = remote_mcp_server(tools);
+    let location = format!("http://{target}/mcp");
+    let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the server");
+    let destination = origin.local_addr().expect("an address").to_string();
+    std::thread::spawn(move || {
+        for stream in origin.incoming() {
+            let mut stream = stream.expect("accept a request");
+            read_http_json(&stream);
+            let head = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(head.as_bytes())
+                .expect("write the redirect");
+        }
+    });
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n"
+        ),
+    )
+    .expect("write box.toml");
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(home_path.join("schemas"))
+        .env("HOME", &home_path)
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let methods = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive the remote MCP trace")
+        .into_iter()
+        .map(|request| request["method"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        ["initialize", "notifications/initialized", "tools/list"]
+    );
+}
+
+/// Run `policy generate-schema` on one remote MCP server at `host.box.internal:<port>`, where
+/// nothing listens on `127.0.0.1`, with `key` and with `HTTP_PROXY`, `http_proxy`, and `ALL_PROXY`
+/// naming a local proxy, and return each request the proxy read and stderr.
+fn host_box_internal_beside_a_proxy(key: &str) -> (Vec<String>, String) {
+    use std::io::Read as _;
+
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the proxy");
+    let proxy_url = format!("http://{}", proxy.local_addr().expect("an address"));
+    let (sender, received) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming() {
+            let mut stream = stream.expect("accept");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("a timeout");
+            let mut bytes = vec![0; 8192];
+            let read = stream.read(&mut bytes).unwrap_or(0);
+            let _ = sender.send(String::from_utf8_lossy(&bytes[..read]).into_owned());
+        }
+    });
+    // Nothing listens on this port on 127.0.0.1, so only the proxy can see a request.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = closed.local_addr().expect("an address").port();
+    drop(closed);
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:{port}\"]\n{key}"
+        ),
+    )
+    .expect("write box.toml");
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(home_path.join("schemas"))
+        .env("HOME", &home_path)
+        .env("MCP_TOKEN", "fake-discovery-key")
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "nothing serves the port: {stderr}"
+    );
+    (received.try_iter().collect(), stderr)
+}
+
+/// **A remote MCP server's key on `host.box.internal` goes to `127.0.0.1`, not to a proxy**: with
+/// `HTTP_PROXY`, `http_proxy`, and `ALL_PROXY` set, the proxy gets no request.
+#[test]
+fn generate_schema_sends_a_host_box_internal_key_past_a_proxy() {
+    let (seen, stderr) = host_box_internal_beside_a_proxy(SECRET_KEY);
+    assert!(
+        seen.is_empty(),
+        "the proxy got a request: {seen:?}\n{stderr}"
+    );
+    // Plain HTTP to `host.box.internal` is allowed, so a failed connection gets no HTTPS hint.
+    assert!(
+        !stderr.contains("reached over HTTPS on every port"),
+        "{stderr}"
+    );
+}
+
+/// **A `host.box.internal` server with no key keeps the proxy from the environment**: the proxy
+/// gets the request, as for any other host.
+#[test]
+fn generate_schema_sends_a_host_box_internal_request_with_no_key_through_a_proxy() {
+    let (seen, stderr) = host_box_internal_beside_a_proxy("");
+    assert!(
+        seen.first()
+            .is_some_and(|request| request.starts_with("POST http://host.box.internal:")),
+        "the proxy got: {seen:?}\n{stderr}"
+    );
+}
+
 /// **`policy generate-schema` refuses `secret-sources = false` beside a table**, as `run` does,
 /// and starts no program.
 #[test]
@@ -977,7 +1838,7 @@ fn generate_schema_reads_through_a_declared_source(switch: &str) {
     std::fs::write(
         &program,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf 'sk_live_discovery_secret_4a7f\\n'\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf 'fake-discovery-key\\n'\n",
             runs.display()
         ),
     )
@@ -989,6 +1850,7 @@ fn generate_schema_reads_through_a_declared_source(switch: &str) {
         "inputSchema": {"type": "object", "properties": {"state": {"type": "string"}}}
     }]);
     let (destination, requests) = remote_mcp_server(tools);
+    let destination = host_loopback(&destination);
     std::fs::write(
         workspace.join("box.toml"),
         format!(
@@ -1037,14 +1899,11 @@ fn generate_schema_reads_through_a_declared_source(switch: &str) {
         .collect::<Vec<_>>();
     assert_eq!(
         authorizations,
-        vec![Some("Bearer sk_live_discovery_secret_4a7f".to_string()); 3]
+        vec![Some("Bearer fake-discovery-key".to_string()); 3]
     );
     for artifact in ["actions.cedarschema", "events.dwschema"] {
         let text = std::fs::read_to_string(directory.join(artifact)).expect("the artifact");
-        assert!(
-            !text.contains("sk_live_discovery_secret_4a7f"),
-            "{artifact}"
-        );
+        assert!(!text.contains("fake-discovery-key"), "{artifact}");
     }
 }
 
@@ -1111,7 +1970,7 @@ fn generate_schema_refuses_a_write_grant_over_a_source_program() {
              [agent.filesystem]\nread = [{tools:?}]\nwrite = [{tools:?}]\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
             program.display().to_string(),
             tools = tools.display().to_string()
@@ -1173,7 +2032,7 @@ fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              pass-secret-env = [\"VAULT_TOKEN\"]\nreads = [{store_text:?}]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
             program.display().to_string()
         ),
@@ -1225,6 +2084,7 @@ fn generate_schema_skips_and_names_an_entry_whose_path_is_absent() {
         .expect("make the stand-in program executable");
     let tools = json!([{"name": "inspect", "inputSchema": {"type": "object"}}]);
     let (destination, _requests) = remote_mcp_server(tools);
+    let destination = host_loopback(&destination);
     std::fs::write(
         home_path.join("box.toml"),
         format!(
@@ -1296,7 +2156,7 @@ fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n\
              secret.placement = \"query_param\"\nsecret.param = \"key\"\n",
             program.display().to_string()
@@ -1334,7 +2194,12 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
 
     let home = tempfile::tempdir().expect("an operator home");
     let home_path = home.path().canonicalize().expect("the home resolves");
-    let directory = home_path.join("schemas");
+    let working = home_path.join("work");
+    let bin = home_path.join("bin");
+    for directory in [&working, &bin] {
+        std::fs::create_dir(directory).expect("create a fixture directory");
+    }
+    let directory = working.join("schemas");
     let program = home_path.join("vault-stand-in");
     std::fs::write(
         &program,
@@ -1344,8 +2209,8 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
         .expect("make the stand-in program executable");
     // A stdio server that leaves a marker when it starts.
-    let server = home_path.join("stdio-server");
-    let started = home_path.join("stdio-server-started");
+    let server = bin.join("stdio-server");
+    let started = working.join("stdio-server-started");
     std::fs::write(
         &server,
         format!("#!/bin/sh\ntouch '{}'\n", started.display()),
@@ -1353,27 +2218,29 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
     .expect("write the stdio server");
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))
         .expect("make the stdio server executable");
+    let config = home_path.join("box.toml");
     std::fs::write(
-        home_path.join("box.toml"),
+        &config,
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.local]\ntype = \"stdio\"\ncommand = [{:?}]\n\
-             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"host.box.internal:9\"]\n\
              secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
             program.display().to_string(),
             server.display().to_string()
         ),
     )
     .expect("write box.toml");
+    grant_scripts(&config, &["local"], &bin, &working);
 
     let output = Command::new(box_binary())
-        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .args(["policy", "generate-schema", "--config", "../box.toml"])
         .arg("--output-dir")
         .arg(&directory)
         .env("HOME", &home_path)
-        .current_dir(&home_path)
+        .current_dir(&working)
         .output()
         .expect("run the schema command");
     assert!(!output.status.success());
@@ -1433,6 +2300,9 @@ fn a_remote_mcp_failure_keeps_existing_schema_artifacts() {
 
 #[test]
 fn top_level_type_names_are_readable_and_scoped_per_server() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -1458,6 +2328,12 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(
+        &config.join("box.toml"),
+        &["issues-mcp", "aws-mcp"],
+        &bin,
+        &workspace,
+    );
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1492,6 +2368,9 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
 
 #[test]
 fn duplicate_tool_names_are_refused_before_schema_install() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     for across_pages in [false, true] {
         let home = tempfile::tempdir().expect("an operator home");
         let workspace = home.path().join("work/service");
@@ -1511,13 +2390,15 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
         box_dir = "/nonexistent/schema-generation"
             [mcp.duplicate]
             type = "stdio"
-            command = ["/usr/bin/env", "/bin/sh", {}]
+            command = ["/usr/bin/env", {:?}, {}]
             "#,
+                Path::new("/bin/bash").canonicalize().expect("a host shell"),
                 serde_json::to_string(&bin.join("fake-duplicate-mcp"))
                     .expect("quote the fake server path"),
             ),
         )
         .expect("write box.toml");
+        grant_scripts(&config.join("box.toml"), &["duplicate"], &bin, &workspace);
 
         let output = Command::new(box_binary())
             .args(["policy", "generate-schema", "--config"])
@@ -1604,6 +2485,9 @@ fn colliding_server_namespaces_are_refused_before_schema_install() {
 
 #[test]
 fn input_local_type_shadows_the_same_named_server_type() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -1624,6 +2508,7 @@ fn input_local_type_shadows_the_same_named_server_type() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["shadow"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1679,6 +2564,9 @@ fn input_local_type_shadows_the_same_named_server_type() {
 
 #[test]
 fn paginated_tools_and_a_server_ping_complete_one_schema() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -1720,6 +2608,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["paged"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1762,9 +2651,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
+fn a_server_below_a_path_that_is_not_utf8_does_not_start() {
     use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::ffi::OsStringExt as _;
 
     let root = tempfile::tempdir().expect("a fixture root");
     let home = root.path().join(OsString::from_vec(b"home-\xff".to_vec()));
@@ -1820,23 +2709,21 @@ fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
         .current_dir(&workspace)
         .output()
         .expect("run the schema command");
-    assert!(
-        output.status.success(),
-        "schema generation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(workspace.join("fake-path-mcp.trace").exists());
-    assert!(!lossy_workspace.join("fake-path-mcp.trace").exists());
-    assert_eq!(
-        std::fs::read(workspace.join("fake-path-mcp.home")).expect("the server's HOME trace"),
-        home.as_os_str().as_bytes()
-    );
-    assert!(directory.join("actions.cedarschema").is_file());
-    assert!(directory.join("events.dwschema").is_file());
+    // no sandbox can name such a path, so no server starts, here or under the lossy spelling
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the server starts");
+    assert!(stderr.contains("invalid UTF-8"), "{stderr}");
+    for workspace in [&workspace, &lossy_workspace] {
+        assert!(!workspace.join("fake-path-mcp.trace").exists());
+    }
+    assert!(!directory.exists());
 }
 
 #[test]
 fn an_incompatible_initialize_result_is_refused_before_tools_list() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -1866,6 +2753,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["future"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1889,6 +2777,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
 
 #[test]
 fn a_server_without_the_tools_capability_is_refused_before_tools_list() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -1918,6 +2809,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05",
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["no-tools"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1987,6 +2879,9 @@ fn no_declared_servers_write_both_canonical_artifacts_and_keep_legacy_files() {
 
 #[test]
 fn one_server_failure_leaves_every_existing_schema_unchanged() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2013,6 +2908,12 @@ fn one_server_failure_leaves_every_existing_schema_unchanged() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(
+        &config.join("box.toml"),
+        &["a-good", "z-broken"],
+        &bin,
+        &workspace,
+    );
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2031,4 +2932,274 @@ fn one_server_failure_leaves_every_existing_schema_unchanged() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_existing_artifacts(&existing);
+}
+
+/// A stdio server with native network access and its box, each part in a folder of its own.
+///
+/// The server may write `work` alone.
+#[cfg(unix)]
+struct SandboxScene {
+    root: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl SandboxScene {
+    /// A server named `local` that runs `script`, with the keys that `top` gives at the top of the
+    /// configuration.
+    fn new(script: &str, top: impl FnOnce(&Self) -> String) -> Self {
+        let root = tempfile::tempdir().expect("a folder for the scene");
+        let scene = Self { root };
+        for folder in ["home", "bin", "work", "boxes"] {
+            std::fs::create_dir(scene.path(folder)).expect("create a folder of the scene");
+        }
+        install_script(&scene.path("bin/local-mcp"), script);
+        let grants = script_grants("local", &scene.path("bin"), &scene.path("work"));
+        let config = format!(
+            "name = \"schema\"\nbox_dir = {:?}\n{}\n[mcp.local]\ntype = \"stdio\"\n\
+             command = [\"local-mcp\"]\n{grants}[mcp.local.network]\ncontain_egress = false\n",
+            scene.path("boxes/box"),
+            top(&scene),
+        );
+        std::fs::write(scene.path("box.toml"), config).expect("write box.toml");
+        scene
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        let root = self.root.path().canonicalize();
+        root.expect("the scene resolves").join(name)
+    }
+
+    /// Generate the schema from `work`, with `TMPDIR` in the scene.
+    fn generate(&self) -> std::process::Output {
+        let output = self.command().output();
+        output.expect("run the schema command")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(box_binary());
+        command
+            .args(["policy", "generate-schema", "--config"])
+            .arg(self.path("box.toml"))
+            .arg("--output-dir")
+            .arg(self.path("schemas"))
+            .env("HOME", self.path("home"))
+            .env("TMPDIR", self.path("work"))
+            .env("AWS_CONFIG_FILE", self.path("aws-config"))
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("bin").display()),
+            )
+            .current_dir(self.path("work"));
+        command
+    }
+
+    /// Put the box in the folder `box_dir`.
+    fn place_the_box(&self, box_dir: &Path) {
+        let config = std::fs::read_to_string(self.path("box.toml")).expect("the configuration");
+        let placed = config.replace(
+            &format!("{:?}", self.path("boxes/box")),
+            &format!("{box_dir:?}"),
+        );
+        assert_ne!(placed, config);
+        std::fs::write(self.path("box.toml"), placed).expect("write the configuration");
+    }
+
+    fn names_in(&self, folder: &str) -> Vec<String> {
+        let entries = std::fs::read_dir(self.path(folder)).expect("list a folder of the scene");
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// **A stdio server lists its tools in its own sandbox**: it can't read or write a file outside its
+/// lists, and it reaches no network, also with `contain_egress = false`.
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_lists_its_tools_inside_its_own_sandbox() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    listener.set_nonblocking(true).expect("a polled listener");
+    let port = listener.local_addr().expect("its address").port();
+    let replies = server_script("local", &tools_response("read_page", "page"));
+    let script = format!(
+        "#!/bin/bash\n\
+         cat ../home/private > reached 2> /dev/null\n\
+         echo changed > ../home/changed\n\
+         (exec 3<> /dev/tcp/127.0.0.1/{port}) 2> /dev/null && echo connected >> reached\n\
+         {replies}"
+    );
+    // a tool that is not installed, which a run leaves out
+    let scene = SandboxScene::new(&script, |_| {
+        "[tool.missing]\ncommand = [\"missing-tool\"]\n".to_string()
+    });
+    std::fs::write(scene.path("home/private"), "private\n").expect("a file outside the lists");
+
+    let output = scene.generate();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let actions = std::fs::read_to_string(scene.path("schemas/actions.cedarschema"));
+    assert!(
+        actions
+            .expect("the actions")
+            .contains(r#"action "read_page""#)
+    );
+    let reached = std::fs::read_to_string(scene.path("work/reached"));
+    assert_eq!(reached.expect("the server ran"), "");
+    assert_eq!(scene.names_in("home"), ["private"]);
+    let refused = listener.accept().expect_err("no connection arrives");
+    assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// A server that can't start in its sandbox stops the command, which names the lists to change and
+/// leaves no file and no folder.
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_that_needs_more_than_its_lists_stops_the_command() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let scene = SandboxScene::new(
+        "#!/bin/sh\ncat ../home/library > /dev/null 2>&1 || exit 1\ntouch loaded\n",
+        |_| String::new(),
+    );
+    std::fs::write(scene.path("home/library"), "library\n").expect("a file outside the lists");
+
+    let output = scene.generate();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // after the grants of the server
+    let error = stderr.find("strands-box: error").unwrap_or_default();
+    assert_eq!(
+        &stderr[error..],
+        "strands-box: error[B0109]: cannot list the tools of MCP server \"local\": MCP server closed \
+         stdout before it sent a complete response. `policy generate-schema` starts a stdio server \
+         in its own sandbox, with the filesystem lists of its `[mcp.<name>]` table and no network. \
+         Add each file that the server needs to those lists, and install a server that its `command` \
+         downloads. If it can't start without the network, generate the schema from a box.toml \
+         without this server, and write its `mcp:call` rules by hand\n"
+    );
+    assert_eq!(scene.names_in("work"), [""; 0]);
+    assert_eq!(scene.names_in("boxes"), [""; 0]);
+    assert!(!scene.path("schemas").exists());
+}
+
+/// The policy that the schema helps to write can be absent or unfinished, and a server still can't
+/// write its file.
+#[cfg(unix)]
+#[test]
+fn an_unfinished_policy_stops_no_schema_and_stays_outside_every_write_grant() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let script = server_script("local", &tools_response("read_page", "page"));
+    for (policy, file, listed) in [
+        ("home/policy.dw", None, true),
+        ("home/policy.dw", Some("home/policy.dw"), true),
+        ("home/policy.dw", Some("work/linked.dw"), false),
+        ("work/policy.dw", None, false),
+        ("work/policy.dw", Some("work/policy.dw"), false),
+    ] {
+        let scene = SandboxScene::new(&script, |scene| {
+            format!("policy = {:?}\n", scene.path(policy))
+        });
+        if let Some(file) = file {
+            std::fs::write(scene.path(file), "permit(").expect("an unfinished policy");
+            if file != policy {
+                std::os::unix::fs::symlink(scene.path(file), scene.path(policy)).expect("a link");
+            }
+        }
+
+        let output = scene.generate();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), listed, "{policy}: {stderr}");
+        assert_eq!(
+            stderr.contains("`write` reaches this box's policy file"),
+            !listed,
+            "{policy}: {stderr}"
+        );
+        assert_eq!(scene.path("work/local.trace").exists(), listed, "{policy}");
+    }
+}
+
+/// A server whose list reaches the state of the declared box, which a run refuses, doesn't start, and
+/// the message doesn't ask for more grants.
+#[cfg(unix)]
+#[test]
+fn a_list_that_reaches_the_declared_box_starts_no_server() {
+    let script = server_script("local", &tools_response("read_page", "page"));
+    for (box_dir, table) in [("work", "[mcp.local]"), ("work/absent", "\"local\"")] {
+        let scene = SandboxScene::new(&script, |_| String::new());
+        scene.place_the_box(&scene.path(box_dir));
+
+        let output = scene.generate();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(table)
+                && stderr.contains("the grant would expose private Box state")
+                && !stderr.contains("Add each file"),
+            "{stderr}"
+        );
+        assert!(!scene.path("work/local.trace").exists());
+    }
+}
+
+/// A box folder that leaves no room for a longer name beside it stops no schema.
+#[cfg(unix)]
+#[test]
+fn a_long_box_directory_stops_no_schema() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let script = server_script("local", &tools_response("read_page", "page"));
+    let scene = SandboxScene::new(&script, |_| String::new());
+    // the socket of a box here has the longest path that a run accepts
+    let boxes = scene.path("boxes");
+    let room = 103 - boxes.join("b/run/box.sock").as_os_str().len();
+    let long = boxes.join("p".repeat(room - 1));
+    std::fs::create_dir(&long).expect("a long folder");
+    scene.place_the_box(&long.join("b"));
+
+    // outside the server's lists
+    let output = scene.command().env("TMPDIR", &boxes).output();
+
+    let output = output.expect("run the schema command");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(scene.names_in("boxes").len(), 1, "no folder stays");
+}
+
+/// A server whose list reaches the file of an AWS helper, which a run refuses, doesn't start.
+#[cfg(unix)]
+#[test]
+fn a_list_that_a_run_refuses_starts_no_server() {
+    let script = server_script("local", &tools_response("read_page", "page"));
+    let scene = SandboxScene::new(&script, |scene| {
+        let program = scene.path("work/aws-helper");
+        std::fs::write(&program, "").expect("a helper");
+        let profile = format!("[default]\ncredential_process = {}\n", program.display());
+        std::fs::write(scene.path("aws-config"), profile).expect("the AWS configuration");
+        "[egress.sts]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\nsecret.ref = \"aws://\"\n"
+            .to_string()
+    });
+
+    let output = scene.generate();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("`[mcp.local]` filesystem entry") && stderr.contains("credential_process"),
+        "{stderr}"
+    );
+    assert!(!scene.path("work/local.trace").exists());
 }

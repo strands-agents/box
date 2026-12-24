@@ -12,7 +12,8 @@ use crate::record::config::egress::EgressSecret;
 use crate::record::config::{
     read_mcp_servers, read_remote_mcp_servers, read_secret_sources, read_tool_grammars,
 };
-use crate::record::layout::operator_home_directory;
+use crate::run::broker::mcp::list_tools;
+use crate::run::schema_box::SchemaBox;
 use crate::run::secret_sources::{SchemaSecrets, SecretSources};
 
 const ACTION_SCHEMA_FILE: &str = "actions.cedarschema";
@@ -43,6 +44,10 @@ pub(crate) async fn generate_schema(
         references,
         ::diagnostics::stderr(),
     )?;
+    // before a secret is read, so no program of a source runs for lists that a run refuses
+    let schema_box = (!servers.is_empty())
+        .then(|| SchemaBox::open(&config, &working))
+        .transpose()?;
     for server in &remote_servers {
         for secret in server
             .credentials
@@ -54,18 +59,24 @@ pub(crate) async fn generate_schema(
             with_secret(&server.name, secret, &secrets, |_| ())?;
         }
     }
-    let home = operator_home_directory()?;
 
     let mut generated = Vec::with_capacity(servers.len());
-    for server in &servers {
-        let response = crate::run::broker::mcp::list_tools(server, &home, &working)
-            .await
-            .map_err(|source| McpSchemaError::Discover {
-                server: server.name.clone(),
-                source,
-            })?;
-        let schema = generate_left_out_warned(&server.name, &response.to_string())?;
-        generated.push((server.name.clone(), schema));
+    if let Some(schema_box) = &schema_box {
+        for server in &servers {
+            let response = list_tools(async || schema_box.start(server).await)
+                .await
+                .map_err(|source| {
+                    let server = server.name.clone();
+                    // a refusal, such as of a list that is too broad, states its own fix
+                    if source.get_ref().is_some_and(|it| it.is::<BoxError>()) {
+                        McpSchemaError::Discover { server, source }
+                    } else {
+                        McpSchemaError::Sandboxed { server, source }
+                    }
+                })?;
+            let schema = generate_left_out_warned(&server.name, &response.to_string())?;
+            generated.push((server.name.clone(), schema));
+        }
     }
 
     // Remote MCP servers (`[egress.<name>]` speaking `mcp`) are discovered over HTTP by a direct

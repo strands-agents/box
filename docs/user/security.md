@@ -100,13 +100,17 @@ when {
   (context.input has ip4 && (
     context.input.ip4 like "169.254.*" ||
     context.input.ip4 == "168.63.129.16" ||
-    context.input.ip4 == "100.100.100.200")) ||
+    context.input.ip4 == "100.100.100.200" ||
+    context.input.ip4 == "100.96.0.96")) ||
   (context.input has ip6 && (
     context.input.ip6 == "fd00:ec2::254" ||
     context.input.ip6 like "fe8*" || context.input.ip6 like "fe9*" ||
     context.input.ip6 like "fea*" || context.input.ip6 like "feb*"))
 };
 ```
+
+The address list in `metadata_addresses` is not complete, so add your cloud's metadata address if
+it is missing.
 
 [Cloud instance metadata](../design/egress.md#cloud-instance-metadata) in the design guide states
 that these two rules are the only check on the metadata endpoints.
