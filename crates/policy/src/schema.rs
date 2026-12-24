@@ -163,6 +163,7 @@ pub(crate) fn path_in_root(reported: &str, root: &str) -> bool {
 
 /// The effective action schema used for policy validation and request binding.
 pub(crate) struct ActionSchema {
+    pub(crate) http_paths: crate::http_path::HttpPathRules,
     pub(crate) source: String,
     pub(crate) cedar: Schema,
     pub(crate) tool_actions: HashSet<EntityUid>,
@@ -214,6 +215,7 @@ pub(crate) fn composed_action_schema(
         .collect::<HashSet<_>>();
     let tool_inputs = crate::mcp_input::ToolInputs::new(&source, &tool_actions);
     Ok(ActionSchema {
+        http_paths: Default::default(),
         source,
         cedar,
         tool_actions,
@@ -552,13 +554,13 @@ fn cached_uid(
 }
 
 /// The fixed principal UID.
-fn principal_uid(_principal: &Principal) -> Result<EntityUid, PolicyError> {
+pub(crate) fn principal_uid(_principal: &Principal) -> Result<EntityUid, PolicyError> {
     static AGENT: OnceLock<Result<EntityUid, String>> = OnceLock::new();
     cached_uid(&AGENT, AGENT_TYPE, DEFAULT_PRINCIPAL_ID)
 }
 
 /// The fixed resource UID.
-fn resource_uid() -> Result<EntityUid, PolicyError> {
+pub(crate) fn resource_uid() -> Result<EntityUid, PolicyError> {
     static RESOURCE: OnceLock<Result<EntityUid, String>> = OnceLock::new();
     cached_uid(&RESOURCE, RESOURCE_TYPE, UNUSED_RESOURCE_ID)
 }
@@ -722,6 +724,38 @@ fn credential_read_field(paths: &[String]) -> Option<(String, RestrictedExpressi
     })
 }
 
+pub(crate) fn http_input(
+    request: egress_gateway::HttpPathContext<'_>,
+    path: RestrictedExpression,
+) -> Result<Vec<(String, RestrictedExpression)>, PolicyError> {
+    let mut fields = vec![
+        (
+            attr::HOST.to_string(),
+            RestrictedExpression::new_string(request.host.to_string()),
+        ),
+        (
+            attr::PORT.to_string(),
+            RestrictedExpression::new_long(i64::from(request.port)),
+        ),
+        (
+            attr::METHOD.to_string(),
+            RestrictedExpression::new_string(request.method.to_string()),
+        ),
+        (attr::PATH.to_string(), path),
+    ];
+    if !request.websocket {
+        fields.push((
+            attr::BODY_BYTES.to_string(),
+            RestrictedExpression::new_long(usize_to_cedar_long(request.body_bytes)?),
+        ));
+    }
+    fields.push((
+        attr::INTERCEPTED.to_string(),
+        RestrictedExpression::new_bool(request.intercepted),
+    ));
+    Ok(fields)
+}
+
 /// Build the `context` record for a [`Request`], grouped under `input`. Every
 /// discriminating field lives here, never on the resource.
 ///
@@ -788,37 +822,17 @@ fn context_for(
             body_bytes,
             intercepted,
             websocket,
-        } => {
-            let mut fields = vec![
-                (
-                    attr::HOST.to_string(),
-                    RestrictedExpression::new_string((*host).to_string()),
-                ),
-                (
-                    attr::PORT.to_string(),
-                    RestrictedExpression::new_long(i64::from(*port)),
-                ),
-                (
-                    attr::METHOD.to_string(),
-                    RestrictedExpression::new_string((*method).to_string()),
-                ),
-                (
-                    attr::PATH.to_string(),
-                    RestrictedExpression::new_string((*path).to_string()),
-                ),
-            ];
-            if !websocket {
-                fields.push((
-                    attr::BODY_BYTES.to_string(),
-                    RestrictedExpression::new_long(usize_to_cedar_long(*body_bytes)?),
-                ));
-            }
-            fields.push((
-                attr::INTERCEPTED.to_string(),
-                RestrictedExpression::new_bool(*intercepted),
-            ));
-            fields
-        }
+        } => http_input(
+            egress_gateway::HttpPathContext {
+                host,
+                port: *port,
+                method,
+                body_bytes: *body_bytes,
+                intercepted: *intercepted,
+                websocket: *websocket,
+            },
+            RestrictedExpression::new_string((*path).to_string()),
+        )?,
         Request::McpCall {
             server,
             method,

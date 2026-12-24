@@ -2123,6 +2123,112 @@ fn credentialed_encoded_bodies_are_refused_but_empty_encoded_replies_are_allowed
     }
 }
 
+/// A `tools/list` reply is collected whole before it is staged and released. One whose header name
+/// holds the route's credential is refused before that: nothing is staged, and the workload gets
+/// the refusal alone. The same reply without that header is staged once and delivered.
+#[test]
+fn a_catalog_reply_with_a_credential_in_a_header_name_is_refused_and_not_staged() {
+    struct StagingInterceptor {
+        effects: RecordingInterceptor,
+        staged: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl EffectInterceptor for StagingInterceptor {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            self.effects.intercept(attempt)
+        }
+
+        fn stage_mcp_catalog(
+            &self,
+            _server: &str,
+            reply: egress_gateway::McpListReply<'_>,
+        ) -> io::Result<()> {
+            self.staged.lock().unwrap().push(reply.body.to_vec());
+            Ok(())
+        }
+    }
+
+    const VALUE: &str = "fake-catalog-value-0002";
+    const CATALOG: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"returns its input","inputSchema":{"type":"object"}}]}}"#;
+    for named in [true, false] {
+        let host = "mcp-catalog-names.test";
+        let (upstream, sender) = TlsUpstream::start_controlled(host);
+        let (controls, authorization) = credential_route(host, upstream.port(), VALUE);
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let interceptor = Arc::new(StagingInterceptor {
+            effects: RecordingInterceptor::allowing(shared.clone()),
+            staged: Mutex::new(Vec::new()),
+        });
+        let handle = MitmInterceptor::start(
+            MitmConfig {
+                mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+                ..config_for(host, &upstream)
+            },
+            controls,
+            interceptor.clone(),
+        )
+        .unwrap();
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.set_read_timeout(Duration::from_secs(3));
+        client.send_request(
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", &authorization),
+            ],
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        );
+        let extra = if named {
+            format!("x-{VALUE}-echo: 1\r\n")
+        } else {
+            String::new()
+        };
+        sender
+            .send(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{CATALOG}",
+                    CATALOG.len(),
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+        drop(sender);
+
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.last_request().header("authorization"),
+            Some(format!("Bearer {VALUE}")),
+            "the request reached the server with the credential"
+        );
+        let staged = interceptor.staged.lock().unwrap();
+        let released = shared.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                Event::Attempt(AttemptSnapshot::ResponseRelease { .. })
+            )
+        });
+        if named {
+            assert_eq!(
+                response,
+                "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\
+                 x-strands-box-egress: refused\r\ncontent-length: 68\r\n\r\n\
+                 response blocked by egress control: a header name holds a credential"
+            );
+            assert!(staged.is_empty(), "nothing is staged from a refused reply");
+            assert!(!released, "a refused reply is not released");
+        } else {
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert_eq!(body, CATALOG);
+            assert_eq!(staged.len(), 1);
+            assert_eq!(String::from_utf8_lossy(&staged[0]), CATALOG);
+            assert!(released);
+        }
+    }
+}
+
 #[test]
 fn bodyless_responses_keep_http_framing_without_waiting_for_body_bytes() {
     use std::io::Read;

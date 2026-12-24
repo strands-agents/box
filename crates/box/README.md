@@ -74,8 +74,7 @@ the process working directory. Box canonicalizes it before use.
 **The operator home is not a workspace, and `run` refuses it.** A policy scoped to
 the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/config`, `~/.ssh`, and
 every harness's stored credentials, through an interpreter that runs outside containment. The
-refusal tells the operator to make a directory for the workspace and to work there, and
-`the_operator_home_is_not_a_project` pins it.
+refusal tells the operator to make a directory for the workspace and to work there.
 
 The config file's complete key set is **fifteen**: `name`, `box_dir`, `policy`, `[agent]`,
 `[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
@@ -634,7 +633,7 @@ that boundary honest:
 | The alias image has no serving role at all | The workload can exec the alias, so a `--serve` flag would let it start its own Shell with no policy. The role is gone rather than guarded |
 | The alias derives its socket from its own path | An argument would let the workload aim requests at a socket it controls |
 | The hosted Shell has no network of its own | It is not behind the proxy, so egress there would bypass the only governed route |
-| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. `a_snapshotted_bind_refuses_to_serve` pins that a bind which drifts from its snapshot refuses to serve |
+| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. |
 
 The floors are not the bind scope. The product-state floor refuses the box product directory and
 every authority source this run loaded, whatever a rule permits. The authority-source floor refuses mutations to the exact configuration and

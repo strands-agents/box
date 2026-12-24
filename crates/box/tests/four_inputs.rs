@@ -63,10 +63,6 @@
 //! declared program outside containment. The selected configuration is loaded as an authority
 //! source, and both interpreters refuse mutations to that filesystem identity.
 //!
-//! `[[bind]]` was the previous fifth key and is gone. The shared operator home removed the case
-//! for it: both interpreters already see the whole home beneath the deny floor, so there is
-//! nothing left for a bind to make reachable.
-//!
 //! `configuration_keys_are_not_command_line_flags` carries the other half — **no `--env`,
 //! `--credential`, or `--bind` flag, and none of them on the argv parser.** It is a separate test
 //! because the field-name sweep scans the whole file, so it cannot tell a record's key from a flag.

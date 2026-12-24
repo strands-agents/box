@@ -181,6 +181,12 @@ class RepoTest(unittest.TestCase):
             cv.check(cv.validate(self.model), self.repo)
         self.assertIn(needle, str(caught.exception))
 
+    def invoke(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cv.main([str(a) for a in argv])
+        return code, out.getvalue(), err.getvalue()
+
 
 class CheckTest(RepoTest):
     def test_a_model_that_matches_the_checkout_passes(self):
@@ -451,10 +457,8 @@ class CliTest(RepoTest):
         out.mkdir(exist_ok=True)
         path = out / "m.json"
         path.write_text(json.dumps(data))
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code = cv.main([str(path), "--html", str(out / "p.html"), "--markdown", str(out / "c.md"), *extra])
-        return code, err.getvalue(), (out / "p.html").exists(), (out / "c.md").exists()
+        code, _, err = self.invoke(path, "--html", out / "p.html", "--markdown", out / "c.md", *extra)
+        return code, err, (out / "p.html").exists(), (out / "c.md").exists()
 
     def test_a_checked_model_writes_the_page_and_the_comment(self):
         self.assertEqual(self.run_cli(self.model, "--check", str(self.repo)), (0, "", True, True))
@@ -693,17 +697,11 @@ class MoreCheckTest(RepoTest):
 
 
 class MoreCliTest(RepoTest):
-    def invoke(self, *argv):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code = cv.main([str(a) for a in argv])
-        return code, err.getvalue()
-
     def test_check_is_required(self):
         model_path = Path(self.dir.name) / "m.json"
         model_path.write_text(json.dumps(self.model))
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
-            cv.main([str(model_path), "--html", str(Path(self.dir.name) / "p.html")])
+        with self.assertRaises(SystemExit) as caught:
+            self.invoke(model_path, "--html", Path(self.dir.name) / "p.html")
         self.assertEqual(caught.exception.code, 2)
 
     def test_an_output_is_required(self):
@@ -718,7 +716,7 @@ class MoreCliTest(RepoTest):
         bad.write_bytes(b"\xff\xfe")
         self.assertEqual(self.invoke(bad, "--check", self.repo, "--html", out)[0], 2)
         bad.write_text("{not json")
-        code, err = self.invoke(bad, "--check", self.repo, "--html", out)
+        code, _, err = self.invoke(bad, "--check", self.repo, "--html", out)
         self.assertEqual(code, 1)
         self.assertIn("change-view:", err)
         bad.write_text("[" * 100000 + "]" * 100000)
@@ -728,7 +726,7 @@ class MoreCliTest(RepoTest):
     def test_an_unwritable_output_exits_cleanly(self):
         model_path = Path(self.dir.name) / "m.json"
         model_path.write_text(json.dumps(self.model))
-        code, err = self.invoke(model_path, "--check", self.repo, "--html", Path(self.dir.name) / "no/dir/p.html")
+        code, _, err = self.invoke(model_path, "--check", self.repo, "--html", Path(self.dir.name) / "no/dir/p.html")
         self.assertEqual(code, 2)
         self.assertIn("cannot write", err)
 
@@ -760,10 +758,7 @@ class RoundThreeTest(RepoTest):
     def test_a_number_json_cannot_parse_exits_1(self):
         bad = Path(self.dir.name) / "big.json"
         bad.write_text('{"version": ' + "9" * 5000 + "}")
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code = cv.main([str(bad), "--check", str(self.repo), "--html", str(Path(self.dir.name) / "p.html")])
-        self.assertEqual(code, 1)
+        self.assertEqual(self.invoke(bad, "--check", self.repo, "--html", Path(self.dir.name) / "p.html")[0], 1)
 
 
 def three_files(m):
@@ -828,12 +823,6 @@ class SmallChangeTest(unittest.TestCase):
 class GateTest(RepoTest):
     """Only a change big enough to earn a view gets one posted; tests, docs and locks do not count."""
 
-    def gate(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cv.main([str(a) for a in argv])
-        return code, out.getvalue(), err.getvalue()
-
     def test_tests_docs_and_lock_files_do_not_count(self):
         uncounted = ["tests/a.rs", "crates/x/tests/b.rs", "src/run_tests.rs", "src/a_test.rs",
                      "scripts/test_x.py", "web/a.test.ts", "web/a.spec.js", "docs/x.html", "README.md",
@@ -858,19 +847,19 @@ class GateTest(RepoTest):
 
     def test_the_gate_reads_the_diff_from_git(self):
         pr = self.model["pr"]
-        code, out, err = self.gate("--gate", pr["base"], pr["head"], "--check", self.repo)
+        code, out, err = self.invoke("--gate", pr["base"], pr["head"], "--check", self.repo)
         self.assertEqual((code, out), (0, "skip\n"))
         self.assertIn("1 counted file, 12 changed lines", err)
         self.commit({"src/big.rs": b"x\n" * cv.GATE_LINES})
-        code, out, _ = self.gate("--gate", pr["base"], self.model["pr"]["head"], "--check", self.repo)
+        code, out, _ = self.invoke("--gate", pr["base"], self.model["pr"]["head"], "--check", self.repo)
         self.assertEqual((code, out), (0, "post\n"))
 
     def test_the_gate_takes_shas_only_and_no_model_or_output(self):
         pr = self.model["pr"]
-        code, out, err = self.gate("--gate", "HEAD~1", pr["head"], "--check", self.repo)
+        code, out, err = self.invoke("--gate", "HEAD~1", pr["head"], "--check", self.repo)
         self.assertEqual((code, out), (2, ""))
         self.assertIn("--gate BASE: expected a full 40-character commit sha", err)
-        code, _, err = self.gate("--gate", "3" * 40, pr["head"], "--check", self.repo)
+        code, _, err = self.invoke("--gate", "3" * 40, pr["head"], "--check", self.repo)
         self.assertEqual(code, 3)
         self.assertIn("is not in", err)
         model_path = Path(self.dir.name) / "m.json"
@@ -878,11 +867,11 @@ class GateTest(RepoTest):
         for extra in ([model_path], ["--markdown", Path(self.dir.name) / "c.md"],
                       ["--html", Path(self.dir.name) / "c.md"], ["--html-link", "https://example.com/p"]):
             with self.subTest(extra=extra):
-                code, out, err = self.gate(*extra, "--gate", pr["base"], pr["head"], "--check", self.repo)
+                code, out, err = self.invoke(*extra, "--gate", pr["base"], pr["head"], "--check", self.repo)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("--gate takes no model and writes nothing", err)
         self.assertFalse((Path(self.dir.name) / "c.md").exists())
-        code, _, err = self.gate("--check", self.repo, "--markdown", Path(self.dir.name) / "c.md")
+        code, _, err = self.invoke("--check", self.repo, "--markdown", Path(self.dir.name) / "c.md")
         self.assertEqual(code, 2)
         self.assertIn("give a model, or --gate BASE HEAD", err)
 

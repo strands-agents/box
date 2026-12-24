@@ -254,13 +254,6 @@ impl Request {
         request
     }
 
-    /// A box created with a config file that names no policy at all.
-    pub fn with_config_only(name: &str, config_body: &str) -> Self {
-        let mut request = Self::with_nothing(name);
-        request.config_body = Some(request.resolve_host_tokens(config_body));
-        request
-    }
-
     /// Substitute the fixture tokens in a **config** body with host paths, which is what a
     /// `filesystem` entry or a telemetry destination names.
     fn resolve_host_tokens(&self, text: &str) -> String {

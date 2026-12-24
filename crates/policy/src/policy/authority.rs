@@ -500,6 +500,26 @@ impl Authority {
         self.log_only = true;
     }
 
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn check_ambiguous_http_path(
+        &self,
+        principal: &Principal,
+        request: egress_gateway::HttpPathContext<'_>,
+    ) -> std::io::Result<()> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| std::io::Error::other("policy authority lock poisoned"))?;
+        // `decide` repeats the check, and records there what a trial lets through
+        if self.lets_denials_through(&live) {
+            return Ok(());
+        }
+        live.engine
+            .request_schema()
+            .http_paths
+            .check(principal, request)
+    }
+
     /// Decides one request; in log-only mode, a recorded policy denial is let through.
     pub(super) fn decide(
         &self,
@@ -553,10 +573,47 @@ impl Authority {
                     }
                     Readiness::Ready => {}
                 }
-                let (decision, request_id) = live.engine.decide(governed, principal, request);
+                // A reload may have replaced the policy since the pre-credential check. Repeat only
+                // the read-only path check under this same lock as the single durable authorization.
+                let ambiguous = if let ActionRequest::Request(Request::Http {
+                    host,
+                    port,
+                    method,
+                    path,
+                    body_bytes,
+                    intercepted,
+                    websocket,
+                }) = request
+                    && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
+                {
+                    live.engine
+                        .request_schema()
+                        .http_paths
+                        .check(
+                            principal,
+                            egress_gateway::HttpPathContext {
+                                host,
+                                port: *port,
+                                method,
+                                body_bytes: *body_bytes,
+                                intercepted: *intercepted,
+                                websocket: *websocket,
+                            },
+                        )
+                        .is_err()
+                } else {
+                    false
+                };
+                let log_only = self.lets_denials_through(&live);
+                if ambiguous && !log_only {
+                    return (Decision::no_match(), None);
+                }
+                let (mut decision, request_id) = live.engine.decide(governed, principal, request);
+                if ambiguous && decision.is_allow() {
+                    decision = Decision::no_match();
+                }
                 (
-                    decision
-                        .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
+                    decision.unenforced_when(log_only, request_id.is_some()),
                     request_id,
                 )
             }
@@ -1177,6 +1234,8 @@ fn commit_discovering(
 ) -> Result<(), DurableError> {
     match retaining {
         Some((policies, installed)) => {
+            let mut served_schema = served_schema;
+            served_schema.http_paths = installed.http_paths;
             engine.commit_staged_under(&policies, &installed.source, served_schema)
         }
         None => engine.commit_staged(subset, served_schema),
@@ -1970,6 +2029,39 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
             ),
             "cached source calls must not reset the retained rule's previous-run history"
         );
+    }
+
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_retained_tool_rule_that_reads_a_recorded_path_counts_while_its_server_rediscovers() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("history.redb");
+        let open = || {
+            let rules = source(
+                r#"
+permit(principal, action == Box::Action::"http:request", resource);
+permit(principal, action == beta::Action::"read", resource);
+forbid(principal, action == beta::Action::"read", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.path: "/catalog" } ) };
+"#,
+            );
+            Authority::open_staged(&Operator::unanchored(), rules, &path).expect("history opens")
+        };
+        let first = open();
+        accept_schema(&first, "beta", &generated("beta", "read", "value"));
+        drop(first);
+
+        let request = egress_gateway::HttpPathContext {
+            host: "textures.example",
+            port: 443,
+            method: "GET",
+            body_bytes: 0,
+            intercepted: true,
+            websocket: false,
+        };
+        open()
+            .check_ambiguous_http_path(&Principal::agent(), request)
+            .expect_err("the retained rule can read this request's path from history");
     }
 
     #[test]

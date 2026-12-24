@@ -1,11 +1,13 @@
-//! Load-time judgement of the path, program, host, address, and resource uri literals a rule compares.
+//! Load-time judgement of the path, program, host, address, request path, and resource uri literals a rule compares.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
-use egress_gateway::{canonicalize_resource_uri, is_bindable_host, normalize_host};
+use egress_gateway::{
+    HttpPathContext, canonicalize_resource_uri, is_bindable_host, normalize_host,
+};
 use serde_json::Value;
 
 use crate::PolicyError;
@@ -352,14 +354,17 @@ pub(crate) fn judge_naming(
         }
         let excluded = unless.comparisons;
         for (attribute, comparison) in found.comparisons {
-            let Some(checks) = scope.checks(&attribute) else {
-                continue;
-            };
-            let finding = match comparison {
-                Comparison::Equals(literal) => judge_literal(&attribute, &literal, &homes, checks),
-                Comparison::Like(elements) => {
+            let finding = match (scope.checks(&attribute), comparison) {
+                (Some(checks), Comparison::Equals(literal)) => {
+                    judge_literal(&attribute, &literal, &homes, checks)
+                }
+                (Some(checks), Comparison::Like(elements)) => {
                     judge_pattern(&attribute, &elements, &homes, &pattern_homes, checks)
                 }
+                (None, comparison) if scope == Scope::Network && attribute == PATH => {
+                    judge_request_path(&comparison)
+                }
+                (None, _) => continue,
             };
             match finding {
                 Finding::Sound => {}
@@ -906,6 +911,154 @@ fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
         }
         _ => Finding::Sound,
     }
+}
+
+/// A request path literal or pattern some canonical request path can match.
+fn judge_request_path(comparison: &Comparison) -> Finding {
+    let (subject, fault) = match comparison {
+        Comparison::Equals(literal) => (format!("\"{literal}\""), request_path_fault(literal)),
+        Comparison::Like(elements) => (
+            format!("the pattern \"{}\"", render(elements)),
+            request_pattern_fault(elements, render),
+        ),
+    };
+    match fault {
+        Some(fault) => Finding::Inert(format!(
+            "compares context.input.{PATH} with {subject}, {fault}"
+        )),
+        None => Finding::Sound,
+    }
+}
+
+/// Why no request path equals `literal`, and what to write, or `None` when one can.
+pub(crate) fn request_path_fault(literal: &str) -> Option<String> {
+    let spelled = |elements: &[PatternElement]| match elements {
+        [PatternElement::Literal(text)] => text.clone(),
+        _ => render(elements),
+    };
+    request_pattern_fault(&[PatternElement::Literal(literal.to_string())], spelled)
+}
+
+/// Why no request path matches a pattern, and what to write as `spelled` writes it, or `None` when
+/// one can.
+fn request_pattern_fault(
+    elements: &[PatternElement],
+    spelled: impl Fn(&[PatternElement]) -> String,
+) -> Option<String> {
+    match elements {
+        [PatternElement::Wildcard, ..] => {}
+        [PatternElement::Literal(first), ..] if first.starts_with('/') => {}
+        // the target of `OPTIONS *`
+        [PatternElement::Literal(first), rest @ ..]
+            if first == "*" && rest.iter().all(|next| *next == PatternElement::Wildcard) =>
+        {
+            return None;
+        }
+        _ => {
+            return Some(
+                "and a request path starts with \"/\"; write the path from the root, without a \
+                 scheme or a host"
+                    .to_string(),
+            );
+        }
+    }
+    let holds_query = |element: &PatternElement| matches!(element, PatternElement::Literal(text) if text.contains(['?', '#']));
+    if elements.iter().any(holds_query) {
+        return Some(
+            "and a request path holds no query or fragment; write the path alone, which covers \
+             every query"
+                .to_string(),
+        );
+    }
+
+    // one path the pattern matches, so the pattern is live when the gateway keeps its segments
+    let mut sample = String::new();
+    let mut canonical = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let PatternElement::Literal(text) = element else {
+            sample.push_str(if index == 0 { "/x" } else { "x" });
+            canonical.push(PatternElement::Wildcard);
+            continue;
+        };
+        let last = index + 1 == elements.len();
+        let end = if last { text.len() } else { cut_escape(text) };
+        let spelling = canonical_request_text(&text[..end]);
+        sample.push_str(&spelling);
+        canonical.push(PatternElement::Literal(spelling + &text[end..]));
+    }
+    let resolved = canonical_request_path(&sample)?;
+    let segments = |path: &str| -> Vec<String> {
+        let named = path.split('/').filter(|segment| !segment.is_empty());
+        named.map(str::to_string).collect()
+    };
+    if segments(&resolved) != segments(&sample) {
+        let advice = match elements {
+            [_] if !sample.contains("//") => {
+                format!(
+                    "write \"{}\"",
+                    spelled(&[PatternElement::Literal(resolved)])
+                )
+            }
+            _ => "write the path they resolve to".to_string(),
+        };
+        return Some(format!(
+            "and a request path holds no \".\" or \"..\" segment; {advice}"
+        ));
+    }
+    (canonical != elements).then(|| {
+        format!(
+            "and a request path is reported in its canonical spelling; write \"{}\"",
+            spelled(&canonical)
+        )
+    })
+}
+
+/// Where the escape starts that the end of `text` cuts, which a wildcard after it can complete.
+fn cut_escape(text: &str) -> usize {
+    let start = text.rfind('%').filter(|start| {
+        let digits = &text[start + 1..];
+        digits.len() < 2 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+    });
+    start.unwrap_or(text.len())
+}
+
+/// `text` as a request path spells it: each escape and each other character in the form a decision
+/// reads.
+fn canonical_request_text(text: &str) -> String {
+    let ambiguous = |text: &str| HttpPathContext::ambiguous_spelling(&format!("/{text}")).is_some();
+    let mut canonical = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let octet = rest
+            .get(1..3)
+            .filter(|digits| first == '%' && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        let (unit, next) = rest.split_at(match octet {
+            Some(_) => 3,
+            None => first.len_utf8(),
+        });
+        rest = next;
+        // the gateway reads the escape as ambiguous only because the character can stand there
+        let plain = octet
+            .map(|octet| char::from(octet).to_string())
+            .filter(|plain| ambiguous(unit) && !ambiguous(plain));
+        let spelled = plain.or_else(|| {
+            let path = canonical_request_path(&format!("/x{unit}"))?;
+            path.strip_prefix("/x").map(str::to_string)
+        });
+        match spelled {
+            Some(spelled) => canonical.push_str(&spelled),
+            None => canonical.extend(unit.bytes().map(|byte| format!("%{byte:02X}"))),
+        }
+    }
+    canonical
+}
+
+/// `path` in the gateway's normal form, with each repeated slash merged, or `None` when the
+/// gateway refuses it.
+fn canonical_request_path(path: &str) -> Option<String> {
+    let uri = canonicalize_resource_uri(&format!("http://h{path}")).ok()?;
+    uri.strip_prefix("http://h").map(str::to_string)
 }
 
 /// An address literal a pinned destination can equal under `attribute`, which it can only when
@@ -2261,9 +2414,8 @@ mod tests {
         }
     }
 
-    /// A URL path is not judged as a filesystem path.
     #[test]
-    fn a_network_scope_does_not_judge_a_url_path() {
+    fn a_url_path_is_not_judged_as_a_file_path() {
         let url = parsed(
             r#"permit(principal, action == Box::Action::"http:request", resource)
             when { context.input.path == "/v1/models/" || context.input.path == "/Users/me/api" };"#,
