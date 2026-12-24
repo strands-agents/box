@@ -20,6 +20,37 @@ command to the Shell. Each accepts one of these forms:
 Any other form is refused with `Shell alias accepts only -c COMMAND, -lc COMMAND, -c -l COMMAND, or
 SCRIPT`.
 
+### A program that starts `/bin/sh` by its path
+
+A program in the agent's sandbox that starts a shell by an absolute path, such as `/bin/sh`,
+`/bin/bash`, or `/bin/zsh`, does not search `PATH`, so it asks for the host's shell instead of the
+alias. The agent's sandbox grants no host shell, so the operating system refuses the launch, and
+no command reaches Strands Shell. On macOS the program reports an error such as
+`EPERM: operation not permitted, posix_spawn '/bin/sh'`. The program can fail at startup, before it
+runs any command of its own.
+
+| How the program starts the shell | Reaches Strands Shell |
+|---|---|
+| By name, through a `PATH` search, such as `execvp("sh", ...)` | Yes |
+| By the alias's path, such as `<box_dir>/bin/sh -c COMMAND` | Yes |
+| By an absolute host path, such as `/bin/sh -c COMMAND`, including a path built into the program and a harness's shell-form hook | No. The launch is refused. |
+
+A changed `PATH`, a shell alias, or a `SHELL` value does not reach a program that names `/bin/sh`
+itself. On macOS and on Linux, the choices are these:
+
+- **The program has a setting for its shell.** Set it to the alias in the box directory, such as
+  `<box_dir>/bin/sh`, through `[agent] env` or a configuration file that `[agent.filesystem]`
+  grants. Each command then raises `shell:exec`, and each file it touches raises its own `fs:*`.
+  [A harness hook runs only in exec form](../design/decisions.md#a-harness-hook-runs-only-in-exec-form)
+  shows this for hooks.
+- **The program's path is fixed.** Box has no supported route that sends the launch to Strands
+  Shell. Turn off the feature that starts the shell, if the program has a setting for it.
+- **Grant the host shell.** An [`[agent.filesystem] exec`](#agentfilesystem-exec) entry for the
+  file that `/bin/sh` resolves to lets the launch succeed, inside the agent's sandbox. The commands
+  that shell runs raise no `shell:exec` or `fs:*` decision, so no `forbid` in the policy sees them.
+  The agent's sandbox still bounds them. Where `/bin` or `/bin/sh` is a symbolic link, write the
+  target that the refusal names.
+
 ### Standard input
 
 When the alias's standard input is a pipe, a file, or a socket, the command reads it as its
