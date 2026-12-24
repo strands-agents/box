@@ -222,6 +222,31 @@ An agent pack can tell its agent how the box works and where your profile is, ea
 agent starts. Then, when the box blocks something, the agent should say so, name the path, program,
 or host, and show the change to make in `profile.toml`. It can't make that change itself.
 
+### Keep a file in storage from the agent
+
+An agent's storage is the agent's to write, and every project of the profile shares it. When the
+agent's program acts on a file there without asking, such as a record it restarts work from, what
+one run writes decides what a later run does. An agent pack can keep such a path from the agent:
+it copies a placeholder to the path, and lists the path in `deny`.
+
+```toml
+[[storage.files]]
+source = "${{ pack }}/placeholder/folder"   # a folder in the pack that holds one note
+target = "config/jobs"
+
+[filesystem]
+deny = ["${{ storage.config }}/jobs"]
+```
+
+The placeholder is there because on Linux a `deny` path has to exist when the box starts, and an
+`optional` entry inside a write grant stops the run
+([Entry tables](profiles-reference.md#entry-tables)). The copy is made once, so a path that an
+earlier run left keeps what it holds, out of the agent's reach. The program then neither reads nor
+writes the path, so name only a path it can do without, and give the operator an input that turns
+the row and the entry off when a feature needs the path. As with every `deny` entry of a pack, the
+box's shell and Python follow the policy, not this list. `@box/claude` does this for Claude
+Code's background session records ([its README](../../resources/packs/claude/README.md#what-claude-code-doesnt-keep-in-a-box)).
+
 ## Tool packs
 
 A tool pack runs one program. At each run, `box` finds the program on your `PATH`, the same one the

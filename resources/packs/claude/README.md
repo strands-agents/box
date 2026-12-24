@@ -318,6 +318,41 @@ forbid (principal, action == Tool::git::Action::"push", resource)
 when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 ```
 
+## What Claude Code doesn't keep in a box
+
+Claude Code's folder in the profile's storage, `agent/config`, is the agent's to write, and every
+project you run the profile in shares it. Claude Code keeps a few records there that a later run
+acts on without asking you. In a box, what one run wrote in them would decide what a run in
+another project does, so the box keeps these from the agent, and the agent is Claude Code itself:
+
+| In `agent/config` | What Claude Code does with it | What you lose in a box |
+| --- | --- | --- |
+| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | Applies the saved copy of the settings your organization sets on Anthropic's servers, with its hooks, its `apiKeyHelper`, and its `env`. | Claude Code keeps no saved copy of those settings between runs. |
+| `jobs`, `daemon`, `daemon.json` | Restarts a background session from its record, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
+| `session-env` | Runs the variable file a hook wrote, before each command of that session. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
+
+On a profile's first run, `box` puts an empty file or a folder with one note at each of these
+paths, because on Linux a path has to be there for the box to refuse it. `box profile show` lists
+each one as a `copy` line from the pack's `placeholder` folder. A file that an earlier run of the
+profile left there stays on disk, where Claude Code in the box no longer reads it, and `box`
+deletes nothing.
+
+Two options give records back. Set either under `[options]` in the profile:
+
+```toml
+claude.background-sessions = true   # jobs, daemon, and daemon.json
+claude.hook-env = true              # session-env
+```
+
+With an option on, the agent can write those records again, and a later run of the profile acts
+on what it finds there. Before you turn one on, delete its paths from `agent/config` in the
+storage folder that `box profile show` prints: that takes out both what `box` put there and
+anything an earlier run left. No option gives back the saved organization settings.
+
+These entries are on the agent. The box's shell and Python follow your policy instead, so under a
+policy that lets them write the profile's storage they can still write a file at one of these
+paths. Claude Code in the box doesn't read it while the path is kept from the agent.
+
 ## Claude Code knows it runs in a box
 
 Each time Claude Code starts, `box` tells it how the box works, where your profile is, and that its shell is not a full bash. So when
@@ -370,6 +405,12 @@ back on, remove
   [Scoped](../../policies/scoped/README.md) allows. A condition that
   lists commands must also name each setup command; `box runs history <box-id> --deny --action
   shell:exec` lists the ones a run refused.
+- Background sessions don't work in a box, and a hook's `CLAUDE_ENV_FILE` sets nothing, unless
+  you turn them on. Claude Code keeps no saved copy of your organization's server-managed settings.
+  See [What Claude Code doesn't keep in a box](#what-claude-code-doesnt-keep-in-a-box).
+- A copy of this pack in `~/.strands/box/packs` stops the run, because `box` copies no file from
+  the box home and the pack copies its placeholders from its own folder. Write a pack that extends
+  `@box/claude` instead.
 - The agent in the box can change `.claude/settings.json`, `.claude/settings.local.json`, and
   `.mcp.json` in your project, and Claude Code uses them the next time you run it there.
   For more info, check [the limitations section](../../../docs/cli/limitations.md#the-agent-can-plant-code-that-runs-outside-the-box-later).

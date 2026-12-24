@@ -150,7 +150,10 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
     let states: Vec<_> = preview
         .copies
         .iter()
-        .filter(|(_, _, what)| what != "absent on this host")
+        // The operator's own files: the pack's placeholders are not from `~/.claude`.
+        .filter(|(source, _, what)| {
+            source.starts_with("~/.claude") && what != "absent on this host"
+        })
         .map(|(_, target, what)| (target.as_str(), what.as_str()))
         .collect();
     assert_eq!(
@@ -730,6 +733,145 @@ fn a_second_project_of_a_claude_profile_gets_its_own_trust_and_project_servers()
     );
 }
 
+/// The paths in Claude Code's folder in storage that `launch` refuses the agent.
+fn refused_in_claude_storage(host: &FakeHost, launch: &strands_box_cli::Launch) -> Vec<String> {
+    let config =
+        resolved(&storage_root(&host.home().join(".strands/box"), "claude")).join("agent/config");
+    let file: toml::Table =
+        toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml")).expect("TOML");
+    let mut refused: Vec<String> = string_list(file["agent"]["filesystem"].get("deny"))
+        .into_iter()
+        .filter_map(|path| {
+            let path = PathBuf::from(path);
+            let name = path.strip_prefix(&config).ok()?;
+            assert!(
+                path.exists(),
+                "{} is there when the box starts, so Linux can refuse it",
+                path.display()
+            );
+            Some(name.display().to_string())
+        })
+        .collect();
+    refused.sort();
+    refused
+}
+
+/// **Claude Code in a box reads and keeps no saved organization settings, background session
+/// record, or hook variable file**: each is a file that a later run of the profile acts on without
+/// asking, in every project, so what one run wrote would decide what the next one does. A record
+/// that an earlier run left stays on disk and out of the agent's reach, and `box` deletes nothing.
+#[test]
+fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
+    let host = FakeHost::new();
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let left = storage_root(&host.home().join(".strands/box"), "claude")
+        .join("agent/config/jobs/deadbee1/state.json");
+    strands_box_cli_profile::fixtures::write(&left, r#"{"state":"working"}"#);
+    for run in ["first", "second"] {
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .unwrap_or_else(|error| panic!("the {run} launch: {error}"));
+        assert_eq!(
+            refused_in_claude_storage(&host, &launch),
+            [
+                "daemon",
+                "daemon.json",
+                "jobs",
+                "remote-settings-consent.json",
+                "remote-settings-helper-consent",
+                "remote-settings.json",
+                "session-env",
+            ],
+            "the {run} run"
+        );
+        assert!(left.exists(), "the {run} run deletes nothing in storage");
+    }
+}
+
+/// **A Claude Code profile whose folder in storage is a link still stops**, and `box` puts no
+/// placeholder through the link.
+#[test]
+fn a_claude_run_with_a_linked_folder_in_storage_stops_and_writes_nothing_through_the_link() {
+    let host = FakeHost::new();
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let storage = storage_root(&host.home().join(".strands/box"), "claude");
+    std::fs::create_dir_all(storage.join("agent")).expect("a storage root");
+    let elsewhere = host.home().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("a directory");
+    std::os::unix::fs::symlink(&elsewhere, storage.join("agent/config")).expect("a link");
+    let error = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect_err("a refusal");
+    assert!(error.to_string().contains("link"), "{error}");
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).expect("list").count(),
+        0,
+        "{error}"
+    );
+}
+
+/// **`claude.background-sessions` and `claude.hook-env` each give back only their own records**,
+/// and neither gives back the saved organization settings. A profile that turns one on gets no
+/// placeholder at those paths, so Claude Code writes its own files there.
+#[test]
+fn a_claude_option_gives_back_only_its_own_records() {
+    for (option, back) in [
+        (
+            "claude.background-sessions",
+            &["daemon", "daemon.json", "jobs"][..],
+        ),
+        ("claude.hook-env", &["session-env"][..]),
+    ] {
+        let host = FakeHost::new();
+        host.profile()
+            .with("claude")
+            .with("bedrock")
+            .option(option, "true")
+            .create()
+            .expect("a profile")
+            .write(false)
+            .expect("a write");
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .unwrap_or_else(|error| panic!("{option}: {error}"));
+        let refused = refused_in_claude_storage(&host, &launch);
+        let config = storage_root(&host.home().join(".strands/box"), "claude").join("agent/config");
+        for name in back {
+            assert!(
+                !refused.contains(&name.to_string()),
+                "{option}: {refused:?}"
+            );
+            assert!(
+                !config.join(name).exists(),
+                "{option}: box puts nothing at {name}"
+            );
+        }
+        assert_eq!(refused.len(), 7 - back.len(), "{option}: {refused:?}");
+        for name in [
+            "remote-settings.json",
+            "remote-settings-consent.json",
+            "remote-settings-helper-consent",
+        ] {
+            assert!(refused.contains(&name.to_string()), "{option}: {refused:?}");
+        }
+    }
+}
+
 #[test]
 fn a_claude_box_starts_with_an_organizations_managed_settings_folder() {
     let host = FakeHost::new();
@@ -752,6 +894,14 @@ fn a_claude_box_starts_with_an_organizations_managed_settings_folder() {
         .expect("the claude pack")
         .replace("/Library/Application Support/ClaudeCode", &folder)
         .replace("/etc/claude-code", &folder)
+        // `box` copies nothing from the box home, where this copy of the pack is.
+        .replace(
+            "${{ pack }}/placeholder",
+            &resources()
+                .join("packs/claude/placeholder")
+                .display()
+                .to_string(),
+        )
         .replace("name = \"@box/claude\"", "name = \"claude\"");
     std::fs::write(&pack, text).expect("the changed pack");
 
