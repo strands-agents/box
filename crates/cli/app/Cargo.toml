@@ -43,7 +43,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 strands-box-cli-telemetry = { path = "../telemetry", features = ["test-transport"] }
 nix = { version = "0.28", features = ["resource", "signal"] }
 strands-box-cli-profile = { path = "../profile", features = ["test-support"] }
-vt100 = "0.16"
+vt100 = "0.18"
 
 [features]
 native-filesystem-policy = ["strands-box/native-filesystem-policy"]
