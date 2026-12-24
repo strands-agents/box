@@ -200,8 +200,8 @@ protected macOS validation run.
 
 `box` runs on macOS on Apple silicon, and on Linux on aarch64 and x86_64. Box Core's Linux
 containment runs on both, with no opt-in. A release publishes an x86_64 archive of `box` when
-`publish_linux_x86` is set, which it is by default, and CI runs the engine suite only on macOS. Box
-Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an empty
+`publish_linux_x86` is set, which it is by default. [The engine suite](../../dev/engine-tests.md)
+says where CI runs real boxes. Box Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an empty
 `<workspace>/.box` before the run, and the run denies it as on macOS.
 
 **Rejected.** No deny on Linux when `.box` is absent: the agent could then create it, and a later
