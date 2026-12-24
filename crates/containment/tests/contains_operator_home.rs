@@ -198,6 +198,69 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
     );
 }
 
+/// **Above its project, a tool reads each name that it looks for as absent, there or not, and every
+/// other name stays refused.** Node's recursive `mkdir` never ends when a new directory reads as absent
+/// and its parent does not, so a name such as `~/.npm` and each deeper one must answer `EPERM`.
+#[test]
+fn a_projects_name_above_the_project_is_absent_and_every_other_is_refused() {
+    let (_fixture, root) = fixture_in_operator_home();
+    let home = root.parent().expect("the operator home");
+    let settings = tempfile::Builder::new()
+        .prefix(".box-test-")
+        .suffix("rc")
+        .tempfile_in(home)
+        .expect("a settings file in the home");
+    std::fs::create_dir_all(root.join(".git/deeper")).expect("a repository above the grant");
+    std::fs::write(root.join("package.json"), "{}").expect("a file above the grant");
+    let mut probes = vec![format!(
+        "expect-deny:exists-stat:{}",
+        settings.path().display()
+    )];
+    for directory in [home, &root] {
+        for name in [
+            ".git",
+            ".hg",
+            ".svn",
+            ".jj",
+            "package.json",
+            "pnpm-workspace.yaml",
+            "AGENTS.md",
+            "vite.config.ts",
+            ".eslintrc.js",
+            ".gitignore",
+            ".editorconfig",
+            ".tool-versions",
+        ] {
+            probes.push(format!(
+                "expect-deny:exists-stat:{}",
+                directory.join(name).display()
+            ));
+        }
+        for name in [
+            ".npm",
+            ".config",
+            ".terraform.d",
+            "socket.io",
+            "chart.js",
+            "new",
+            ".git/deeper",
+            ".npm/_logs",
+        ] {
+            probes.push(format!(
+                "expect-ok:exists-stat:{}",
+                directory.join(name).display()
+            ));
+        }
+    }
+    let output = probed(&root, &probes);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The home's second name answers nothing either.
 #[test]
 fn every_spelling_of_the_operator_home_answers_nothing() {

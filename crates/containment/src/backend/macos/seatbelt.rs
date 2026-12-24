@@ -338,6 +338,46 @@ fn directories_between<'a>(
         .take_while(move |ancestor| *ancestor != root && ancestor.starts_with(root))
 }
 
+/// Each directory from `home` down that a granted tree lies in, `home` included.
+fn directories_above_grants<'a>(
+    config: &'a ContainmentConfig,
+    home: &'a std::path::Path,
+) -> std::collections::BTreeSet<&'a std::path::Path> {
+    config
+        .authorizations()
+        .into_iter()
+        .filter(|granted| granted.scope == Scope::Root)
+        .flat_map(|granted| granted.resolved.ancestors().skip(1))
+        .filter(|directory| directory.starts_with(home))
+        .collect()
+}
+
+/// The rule that a refused lookup in `directory` of a name that a tool looks for above its project
+/// answers `ENOENT`, whether the name is there or not, so that the tool goes on as on Linux.
+///
+/// Every other name keeps `EPERM`: Node's recursive `mkdir` of `~/.npm` never ends while `~/.npm`
+/// answers `ENOENT` and `~` is there, so no name that a program gives a new directory belongs here.
+fn not_there_rule(directory: &std::path::Path) -> String {
+    const NAMES: &str = concat!(
+        r"\.git|\.hg|\.svn|\.jj",
+        r"|[^/]+\.(jsonc?|json5|ya?ml|toml|lock|mod|work|md)",
+        r"|[^/]+\.config\.[^/]+",
+        r"|\.[^/]+(rc|rc\.[^/]+|config|ignore|versions?)",
+    );
+    let mut pattern = String::new();
+    for character in directory.to_string_lossy().chars() {
+        match character {
+            // No escape for a quote inside a pattern, and it would end the pattern.
+            '"' => pattern.push_str("[^/]"),
+            '/' | '_' | '-' | ' ' => pattern.push(character),
+            _ if character.is_control() => pattern.push_str("[^/]"),
+            _ if character.is_ascii_punctuation() => pattern.extend(['\\', character]),
+            _ => pattern.push(character),
+        }
+    }
+    format!("(deny file-test-existence (regex #\"^{pattern}/({NAMES})$\") (with errno 2))\n")
+}
+
 /// The ancestor-metadata rule a lookup needs, or nothing for the root, which has none.
 fn ancestor_rule(path: &str) -> String {
     if path == "/" {
@@ -673,6 +713,12 @@ pub(crate) fn render_profile_with_streams(
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
             "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
         ));
+        for directory in directories_above_grants(config, home) {
+            cells
+                .entry(DENY_EXISTENCE)
+                .or_default()
+                .push_str(&not_there_rule(directory));
+        }
     }
     // Leaf discovery
     // (docs/design/decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated):
@@ -1174,6 +1220,26 @@ fn apply_current_process(profile: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A not-there rule matches its own directory alone, and no path ends its pattern.**
+    #[test]
+    fn a_not_there_rule_holds_any_path() {
+        for (path, pattern) in [
+            ("/Users/me/a-b_c", r"^/Users/me/a-b_c/("),
+            ("/Users/j.doe/é (1)", r"^/Users/j\.doe/é \(1\)/("),
+            (
+                "/Users/me/x\")(allow default)",
+                r"^/Users/me/x[^/]\)\(allow default\)/(",
+            ),
+            ("/Users/me/{{A}}", r"^/Users/me/\{\{A\}\}/("),
+        ] {
+            let rule = not_there_rule(std::path::Path::new(path));
+            let start = format!("(deny file-test-existence (regex #\"{pattern}");
+            assert!(rule.starts_with(&start), "{rule}");
+            assert!(rule.ends_with(")$\") (with errno 2))\n"), "{rule}");
+            assert_eq!(rule.matches('"').count(), 2, "{rule}");
+        }
+    }
 
     #[test]
     fn path_escaping_rejects_injection_and_escapes_quotes() {

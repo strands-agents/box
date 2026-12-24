@@ -111,8 +111,9 @@ Three refusals look like a denial, and no `permit` lifts them:
   whatever the policy says.** The tail is `[tool-grammar]`, then the
   reason, then `No policy can permit it.` [`shell:spawn`](shell.md#shellspawn) states the cases.
 - **A file tool of the harness itself fails with "operation not permitted" on macOS, or "no such
-  file or directory" on Linux, and the decision log holds no record.** The path is outside every
-  `[agent.filesystem]` list. Add it to a list in `box.toml` if the agent is meant to reach it.
+  file or directory" on Linux and for some paths under the operator's home on macOS, and the
+  decision log holds no record.** The path is outside every `[agent.filesystem]` list. Add it to a
+  list in `box.toml` if the agent is meant to reach it.
 
 ## The actions
 

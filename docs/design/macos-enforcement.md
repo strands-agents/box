@@ -69,6 +69,14 @@ File access has several separate parts. Knowing that a file exists, listing its 
 | List directories | Enumerate directory entries without granting file-content reads. | `list` names a directory tree. |
 | Inspect file information | Query metadata, such as existence and attributes, without reading file contents. | The agent's `metadata` list names a directory tree. |
 
+A refused path under the operator's home answers `EPERM`, whether it exists or not. Many tools look for a file in each folder above their project, though, and stop at any error but `ENOENT`. So in the home, and in each folder between it and a granted tree, a few names answer `ENOENT` instead, also whether they exist or not:
+
+- the version-control folders `.git`, `.hg`, `.svn`, and `.jj`;
+- a file such as `package.json`, `pnpm-workspace.yaml`, `Cargo.toml`, `yarn.lock`, `go.mod`, or `AGENTS.md`, by its extension, and one such as `vite.config.ts`;
+- a dot file that ends in `rc`, `config`, `ignore`, or `version`, such as `.prettierrc`, `.eslintrc.js`, or `.editorconfig`.
+
+A name in a `deny` entry and a credential store keep `EPERM`, and so do every other name and every deeper path. The list holds no name that a program gives a new folder: Node's recursive `mkdir` never returns when `~/.npm` answers that it is not there and `~` answers that it is. On Linux every ungranted path is absent.
+
 Setting `workspace` chooses the program's initial working directory. Setting `HOME` chooses its home directory. Neither setting grants access to the contents of that directory.
 
 The process also needs system libraries and other runtime files. Box adds a [minimum set of system paths](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one) to the filesystem grants configured by the operator. The agent and external tools receive different sets, and [`os-paths.macos.json`](../../crates/containment/src/containment-data/os-paths.macos.json) lists both.
