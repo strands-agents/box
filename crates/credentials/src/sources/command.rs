@@ -39,7 +39,7 @@ const STDERR_CAPTURE: usize = 8 * 1024;
 const STDERR_EXCERPT: usize = 512;
 
 /// The `PATH` every program receives.
-pub(super) const FIXED_PATH: &str = "/usr/bin:/bin";
+const FIXED_PATH: &str = "/usr/bin:/bin";
 
 /// Keeps Python from loading code out of the per-user package folder under `HOME`, which a workload can
 /// hold a write grant over.

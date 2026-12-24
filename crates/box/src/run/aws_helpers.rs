@@ -12,6 +12,7 @@ use containment::Operation;
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::AuthoritySource;
 use crate::record::config::Record;
+use crate::record::config::filesystem::DirectGrant;
 
 use super::contain::boundary::{judge_lists, places_of};
 use super::contain::executable::{host_search_path, shebang_interpreter_chain};
@@ -97,7 +98,8 @@ struct HelperPath {
 }
 
 impl HelperPath {
-    /// Sort the folders of `PATH` by the write grants of each process of `record`.
+    /// Sort the folders of `PATH` by the write grants of each process of `record`, and the system's
+    /// folders when that leaves none to use.
     fn judge(record: &Record, protected_sources: &[AuthoritySource]) -> Result<Self, BoxError> {
         let tables = record.process_tables();
         let mut writes = Vec::new();
@@ -113,23 +115,33 @@ impl HelperPath {
         let mut path = Self::default();
         let search_path = host_search_path();
         for folder in std::env::split_paths(&search_path).filter(|folder| folder.is_absolute()) {
-            let places = places_of([folder.clone()]);
-            if let Some((table, grant)) = writes
-                .iter()
-                .find(|(_, grant)| places.change(grant, &[]).is_some())
-            {
-                let reason = format!(
-                    "the `{}` entry {:?} of {table} meets it",
-                    grant.kind.key(),
-                    grant.authored
-                );
-                path.left_out.push((folder, reason));
-            } else if folder.is_dir() {
-                path.folders.push(folder);
-            } else {
-                path.missing.push(folder);
+            path.sort(folder, &writes);
+        }
+        if path.folders.is_empty() {
+            for folder in ["/usr/bin", "/bin"] {
+                path.sort(folder.into(), &writes);
             }
         }
         Ok(path)
+    }
+
+    /// Put `folder` where it belongs, by the write grants `writes`, each with its table.
+    fn sort(&mut self, folder: PathBuf, writes: &[(&String, DirectGrant)]) {
+        let places = places_of([folder.clone()]);
+        if let Some((table, grant)) = writes
+            .iter()
+            .find(|(_, grant)| places.change(grant, &[]).is_some())
+        {
+            let reason = format!(
+                "the `{}` entry {:?} of {table} meets it",
+                grant.kind.key(),
+                grant.authored
+            );
+            self.left_out.push((folder, reason));
+        } else if folder.is_dir() {
+            self.folders.push(folder);
+        } else {
+            self.missing.push(folder);
+        }
     }
 }

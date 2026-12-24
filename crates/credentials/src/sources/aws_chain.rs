@@ -1414,11 +1414,6 @@ mod tests {
                 "profile {profile}"
             );
         }
-        assert_eq!(
-            scene.resolve(&config, "full", "", &[]),
-            format!("resolved PATHKEY /| {HELPER_EXPIRY}"),
-            "a helper finds the system's programs with no usable PATH"
-        );
     }
 
     /// A helper reads nothing from the stdin of Box, where the operator types to the agent.
@@ -1542,7 +1537,7 @@ mod tests {
             ("absent", None),
         ] {
             let (files, resolved) = scene.ask_then_resolve(&config, &config, profile);
-            let named = runs.map(|runs| format!("{runs} [\"{root}/tools/helper\"]"));
+            let named = runs.map(|runs| format!("{runs} [\"{root}/tools/helper\", \"/bin/sh\"]"));
             assert_eq!(files, named.unwrap_or("none".into()), "{profile:?}");
             assert_eq!(
                 resolved.contains("helper ran"),

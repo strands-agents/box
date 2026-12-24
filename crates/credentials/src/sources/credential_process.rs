@@ -22,7 +22,7 @@ use aws_credential_types::provider::{self, ProvideCredentials, future};
 use serde_json::Value;
 
 use super::aws::AwsSource;
-use super::command::{Bounds, ChildVariable, FIXED_PATH, STDOUT_LIMIT, run};
+use super::command::{Bounds, ChildVariable, STDOUT_LIMIT, run};
 use super::helper_line::{found_only_in, named_files};
 use crate::{CredentialError, Locator};
 
@@ -49,7 +49,8 @@ const READ_FIRST: [&str; 8] = [
 static ANSWERED: Mutex<BTreeMap<(String, String), OsString>> = Mutex::new(BTreeMap::new());
 
 /// The AWS profile whose `credential_process` helper gives the `aws://` reference its credentials,
-/// with each file that the helper's line names, or `None` when no helper does.
+/// with the shell that reads the helper's line and each file that the line names, or `None` when no
+/// helper does.
 ///
 /// The helper finds a program by name in `folders` alone, and an error about a name that only a folder
 /// of `left_out` holds gives the reason beside that folder. This process runs a helper only when a call
@@ -63,7 +64,7 @@ pub fn aws_helper_files(
     let Some((profile, line)) = read_helper(profile.as_deref())? else {
         return Ok(None);
     };
-    let files = named_files(&line, folders).ok_or_else(|| {
+    let mut files = named_files(&line, folders).ok_or_else(|| {
         CredentialError::Credential(format!(
             "Box can't tell which files the credential_process of profile {profile:?} runs, \
              because its line is more than a program with its arguments. It holds shell syntax such as \
@@ -80,6 +81,7 @@ pub fn aws_helper_files(
             folder.display()
         )));
     }
+    files.push(SHELL.into());
     let mut answered = ANSWERED.lock().unwrap_or_else(|poison| poison.into_inner());
     answered.insert((profile.clone(), line), joined(folders));
     Ok(Some((profile, files)))
@@ -272,14 +274,11 @@ impl ProvideCredentials for Helper {
     }
 }
 
-/// The `PATH` of the full paths in `folders`, or of the system's folders when it holds none.
+/// The `PATH` of the full paths in `folders`.
 ///
 /// The helper starts in `/`, where a relative entry would name another folder.
 fn joined(folders: &[PathBuf]) -> OsString {
-    std::env::join_paths(folders.iter().filter(|folder| folder.is_absolute()))
-        .ok()
-        .filter(|folders| !folders.is_empty())
-        .unwrap_or_else(|| FIXED_PATH.into())
+    std::env::join_paths(folders.iter().filter(|folder| folder.is_absolute())).unwrap_or_default()
 }
 
 /// The credentials in the JSON object that a helper printed, whose keys match in any letter case.

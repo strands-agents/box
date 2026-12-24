@@ -524,8 +524,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
   `./bin/helper` or `--config=../helper.toml` stops `box run`.
 - The helper, and each program that it starts by name, comes from the folders in the `PATH` of
-  `box run`, or from `/usr/bin:/bin` when none is left. Box decides when it starts which folders the
-  helper gets. It leaves out each entry that:
+  `box run`, or from `/usr/bin` and `/bin` when none is left. Box decides when it starts which folders the
+  helper gets. It leaves out each folder, also one of these two, that:
   - is not a full path,
   - doesn't exist, or
   - a process of the box can write: a write grant of any table lies in the folder, holds it, or holds a
@@ -538,7 +538,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   because no helper of this configuration looks there. After you make a missing folder yourself, start
   the box again.
 - No process of the box can write a file that the `credential_process` line names: the helper, and a
-  script, a settings file, or another file in its arguments. The same holds for the interpreter in the
+  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for the interpreter in the
   `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
   write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
   keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file

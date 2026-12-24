@@ -1075,7 +1075,8 @@ fn an_aws_helper_in_a_writable_path_folder_alone_stops_the_box() {
 
 /// **No process of a box can write a file that a `credential_process` line names**, for the default
 /// profile and for one that `source_profile` leads to, also where `deny_write` keeps the file, through a
-/// second hard link, and through the interpreter in its `#!` line: the box stops before the helper runs.
+/// second hard link, and through the interpreter in its `#!` line, or the shell that reads the line: the
+/// box stops before the helper runs.
 #[test]
 fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1086,6 +1087,9 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
          source_profile = base\n[profile base]\ncredential_process = {tools}/bin/aws-helper\n";
     const OWN: &str = "[default]\ncredential_process = ~/programs/own\n";
     const FOLDER: &str = "[default]\ncredential_process = ~/programs/own {tools}\n";
+    const BINARY: &str = "[default]\ncredential_process = /usr/bin/true\n";
+    let shell = std::fs::canonicalize("/bin/sh").expect("a shell");
+    let shell = shell.display().to_string();
     let policy = permit_egress_to("api.example.test", 443);
     for (name, secret, profiles, expected) in [
         ("aws-file-source", "aws://dev", LINKED, "profile \"base\""),
@@ -1098,6 +1102,7 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
             OWN,
             "/tools/bin/aws-helper",
         ),
+        ("aws-file-shell", "aws://", BINARY, &shell),
     ] {
         let mut it = BesideHelper::new(name, &policy, &signed_route(secret), profiles);
         let programs = it.request.operator_home().join("programs");
@@ -1116,6 +1121,11 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
                 let script = format!("#!{}\n", helper.display());
                 std::fs::write(&own, script).expect("the operator's helper");
             }
+            "aws-file-shell" => {
+                for list in ["read_file", "write_file"] {
+                    it.request = it.request.agent_list(list, &["/bin/sh"]);
+                }
+            }
             _ => {}
         }
         let (box_, output) = it.request.attempt();
@@ -1123,6 +1133,54 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains("deny_write"), "{name}: {stderr}");
         assert_eq!(it.helper.runs().len(), 0, "{name}: the helper starts");
+    }
+}
+
+/// **A helper gets the system's folders when `PATH` leaves it none**, without one where a process of the
+/// box can write a program.
+#[test]
+fn an_aws_helper_gets_a_folder_of_the_system_only_where_no_process_can_write() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = permit_egress_to("api.example.test", 443);
+    // one folder on a Linux host where `/bin` is a link
+    let one = std::fs::canonicalize("/bin").ok() == std::fs::canonicalize("/usr/bin").ok();
+    for (name, path, expected) in [
+        ("aws-system", "/missing", "/usr/bin:/bin"),
+        (
+            "aws-system-written",
+            "/usr/bin",
+            if one { "" } else { "/bin" },
+        ),
+    ] {
+        let upstream = RecordingUpstream::start();
+        let profiles = "[default]\ncredential_process = ~/programs/own\n";
+        let it = BesideHelper::new(name, &policy, &signed_route_to(&upstream), profiles);
+        let programs = it.request.operator_home().join("programs");
+        std::fs::create_dir(&programs).expect("the operator's programs");
+        let seen = programs.join("seen");
+        let own = StandInProgram::new(&format!(
+            "echo \"$PATH\" > '{}'; {}",
+            seen.display(),
+            helper_that_signs_as("OPERATOR")
+        ));
+        std::fs::copy(own.path(), programs.join("own")).expect("the operator's helper");
+        let roots = it.aws.path().join("roots.pem");
+        std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+        let mut request = it
+            .request
+            .env("PATH", path)
+            .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"));
+        if name == "aws-system-written" {
+            for list in ["read_file", "write_file"] {
+                request = request.agent_list(list, &["/usr/bin/true"]);
+            }
+        }
+        let box_ = request.expect();
+        assert_ran(&box_.bash("echo READY; zsh -lc 'curl -sS https://api.example.test/'"));
+        let seen = std::fs::read_to_string(&seen).expect("the helper ran");
+        assert_eq!(seen, format!("{expected}\n"), "{name}");
     }
 }
 
