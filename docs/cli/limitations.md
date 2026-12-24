@@ -167,41 +167,6 @@ git apply --stat ~/agent.patch
 Read the whole patch, as in step 3, then run `git apply ~/agent.patch` in your project. To leave out
 a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
-## `box run` asks only about the files it can name
-
-Before a run starts a program or reads a file that an earlier box could write, `box`
-[asks you](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses). It knows what each
-earlier box could write from the `box.toml` in that box's folder in `~/.strands/box/r/`, so it
-doesn't ask about:
-
-- A file from a box whose folder is gone. `box profile clean` and `box profile delete` remove those
-  folders, and the files that the box wrote stay. When you run a box again with `--box-id`, its folder
-  keeps only what the last run could write.
-- A write that a rule in your `policy.dw` allows in a folder that no `write` entry holds.
-- A write by the box's shell or Python while policy is off (**Ctrl+\\**), such as one in a `deny_write`
-  folder.
-- A change that a box makes after `box` has checked the file. When a rule file changes during a run,
-  `box` loads it without a question.
-- A file or folder that was moved, renamed or copied after a box wrote it, or that a second hard link
-  leads to.
-- A box that ran with another `BOX_HOME`.
-- A file that a program loads by itself, such as a `package.json` script, a `Makefile`, a module that
-  a script imports, or a program in an `exec` folder. A folder that a command names is one of these.
-- A version of a file that you said yes to before. A box that can write the file can put it back.
-- A file that an argument or a variable names, when only an earlier box of the same profile could write
-  it and the new box can write it too.
-  `box` compares the profile names, so a profile file that you run by its path counts as the same
-  profile as an earlier one with its name.
-- A script inside a longer command string, such as `bash -c "scripts/publish.sh --prod"`.
-- A file that an argument names in another way than by its full path or from the project: from the
-  folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
-  in `awk -fprog.awk`.
-- A link that leads to the profile file you name. `box` checks the file itself.
-- A path in the `args` of an MCP server that `box` imports from your agent's settings.
-- A folder that `box` copies into storage, such as one with your agent's skills. It does ask about a
-  single file that it copies, such as your agent's settings.
-- A file that a starter reads while it creates a profile.
-
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
@@ -539,6 +504,41 @@ the agent's settings, which takes the agent's list. They don't apply to a grant 
 folder that holds a tool's private file, and a file that appears during the run is the agent's to
 read. To refuse a path to every process, list it in your profile's
 `[filesystem] deny` ([Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process)).
+
+## `box run` asks only about the files it can name
+
+Before a run starts a program or reads a file that an earlier box could write, `box`
+[asks you](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses). It knows what each
+earlier box could write from the `box.toml` in that box's folder in `~/.strands/box/r/`, so it
+doesn't ask about:
+
+- A file from a box whose folder is gone. `box profile clean` and `box profile delete` remove those
+  folders, and the files that the box wrote stay. When you run a box again with `--box-id`, its folder
+  keeps only what the last run could write.
+- A write that a rule in your `policy.dw` allows in a folder that no `write` entry holds.
+- A write by the box's shell or Python while policy is off (**Ctrl+\\**), such as one in a `deny_write`
+  folder.
+- A change that a box makes after `box` has checked the file. When a rule file changes during a run,
+  `box` loads it without a question.
+- A file or folder that was moved, renamed or copied after a box wrote it, or that a second hard link
+  leads to.
+- A box that ran with another `BOX_HOME`.
+- A file that a program loads by itself, such as a `package.json` script, a `Makefile`, a module that
+  a script imports, or a program in an `exec` folder. A folder that a command names is one of these.
+- A version of a file that you said yes to before. A box that can write the file can put it back.
+- A file that an argument or a variable names, when only an earlier box of the same profile could write
+  it and the new box can write it too.
+  `box` compares the profile names, so a profile file that you run by its path counts as the same
+  profile as an earlier one with its name.
+- A script inside a longer command string, such as `bash -c "scripts/publish.sh --prod"`.
+- A file that an argument names in another way than by its full path or from the project: from the
+  folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
+  in `awk -fprog.awk`.
+- A link that leads to the profile file you name. `box` checks the file itself.
+- A path in the `args` of an MCP server that `box` imports from your agent's settings.
+- A folder that `box` copies into storage, such as one with your agent's skills. It does ask about a
+  single file that it copies, such as your agent's settings.
+- A file that a starter reads while it creates a profile.
 
 ## Packs get the same trust as the profile
 
