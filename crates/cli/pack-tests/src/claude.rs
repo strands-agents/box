@@ -792,7 +792,7 @@ fn a_claude_box_keeps_the_records_a_later_run_acts_on_from_the_agent() {
     let config = storage_root(&host.home().join(".strands/box"), "claude").join("agent/config");
     let left = [
         (
-            config.join("jobs/deadbee1/state.json"),
+            config.join("jobs/0a1b2c3d/state.json"),
             r#"{"state":"working"}"#,
         ),
         (
