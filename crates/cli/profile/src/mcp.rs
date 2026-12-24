@@ -6886,7 +6886,8 @@ mod tests {
         for (args, declared, skipped) in [
             (&["-y", "tickets"][..], false, true),
             (&["tickets", "-p", "1"], false, true),
-            (&["-y", "-p", "@acme/tools", "tickets"], false, false),
+            (&["-y", "-p", "tickets", "tickets"], false, false),
+            (&["--package=@acme/tools", "tickets"], false, false),
             (&["-y", "tickets@1"], false, false),
             (&["-y", "listed"], false, false),
             (&["-y", "other"], false, false),
