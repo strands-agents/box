@@ -381,6 +381,128 @@ writing a rule, run `strands-box policy generate-schema`, which does the same ge
 For the pages, the limits, and what happens when a server lists again, see [how Box discovers MCP
 tools](./mcp-discovery.md).
 
+### Open question: refusing undeclared arguments
+
+This section lays out options for a maintainer to decide. It records no decision, and no option
+described here is implemented. It answers the design follow-up in
+[issue 759](https://github.com/strands-agents/box/issues/759).
+
+#### The gap
+
+On an open object, Box removes extra fields from the policy input and from per-tool history, and
+the server still receives them. Two things follow for an operator:
+
+- No rule can refuse every undeclared field on an otherwise open object.
+- A rule on a declared `path` cannot constrain a server-specific alias such as `file_path`, because
+  the alias never reaches policy.
+
+Objects with `additionalProperties: false` already reject extras at the request gate, so the gap
+exists only on open objects. Any answer has to leave three things unchanged: the default behavior
+above, declared-field rules, and closed objects.
+
+#### Constraints from the current design
+
+- **The schema gate is exact in both directions.** Sending a context attribute that the action's
+  schema does not declare, or omitting one that it does declare, is an `InternalFault` when Box
+  builds the context. A new attribute therefore has to come from the action's own generated schema
+  and never be added to every call.
+- **Global rules need a guard.** An attribute declared only on some actions fails validation in a
+  rule written for all of them, such as one on `Box::Action::"mcp:call"`. A rule would test
+  `context has undeclared` before reading it.
+- **History reads `input` and nothing else.** The event schema builds `request` and `response` from
+  the action's inputs and outputs, and the temporal extension reads `input` only. A sibling context
+  attribute is invisible to history unless the event spread names it.
+- **The attacker chooses the argument JSON.** Whatever Box reports must have a fixed upper size.
+- **Frozen surface.** Policy actions and attributes are interface-frozen, so every option that adds
+  an attribute needs a maintainer's approval before code.
+
+#### Questions every option answers
+
+| Question | Candidate answer |
+| --- | --- |
+| Nested objects | Report the dotted path, such as `a.b`. |
+| Arrays | Collapse elements into one path, such as `items[].x`. |
+| Unions | A field is undeclared only when no matching member declares it. |
+| References | Resolve `$ref` with the same step that projection uses, so the two cannot disagree. |
+| Below an undeclared field | Do not descend. Once `file_path` is extra, its children add nothing. |
+| Closed objects | Extras never enter the report, because the gate already refuses them. |
+| Size | Cap path count, path length, and depth, and fail closed when a cap is hit. |
+| History | Record names only, never values, in a field that cannot collide with a real argument. |
+| Opt-in | Decided when the schema is generated, so the default schema is byte-for-byte unchanged. |
+
+#### Option A: an `undeclared` set in the context
+
+Tools that opt in get a required `undeclared: Set<String>` next to `input`, always sent and empty
+when the call is clean. A rule reads it directly:
+
+```cedar
+forbid (principal, action, resource)
+when { context has undeclared && !context.undeclared.isEmpty() };
+
+forbid (principal, action == files::Action::"read_file", resource)
+when { context has undeclared && context.undeclared.contains("file_path") };
+```
+
+- **For:** the smallest change to the policy vocabulary. The operator can refuse all extras or name
+  one alias. Names, not values, enter policy, so the set holds no secret an argument might carry.
+  Required, not optional, lets a rule call `isEmpty()` without a `has` guard once the tool opts in.
+- **Against:** it adds a policy attribute, which is frozen. History needs a separate explicit field.
+  Opt-in is per generated fragment, so an operator needs a way to request it, and that way is a
+  second new surface.
+
+#### Option B: a strict mode that refuses the call
+
+Box refuses any call with an undeclared field before policy runs, as it does for closed objects.
+
+- **For:** no new attribute and no new rule syntax.
+- **Against:** policy stops being the only authorizer, which is a foundational premise. The refusal
+  cannot be scoped by principal, action, or history. It cannot allow an alias on one tool and refuse
+  it on another without a new per-tool setting. The issue asks for a way for policy to require
+  declared fields, so this answers a different question.
+
+#### Option C: undeclared values in the input
+
+Keep the extras in `input` so rules can read `file_path` directly.
+
+- **For:** a rule can constrain an alias's value, which A cannot do.
+- **Against:** generated records cannot declare keys the server never listed, so the type system
+  cannot validate rules over them. Values enter history, which grows with attacker input and can
+  hold secrets. It reverses the behavior that the fix for issue 756 set, so it fails the
+  requirement that the default stay as is.
+
+#### Option D: do nothing
+
+An operator who needs this today can ask the server's author to close the schema with
+`additionalProperties: false`, which the gate already enforces. This costs nothing and adds no
+surface, and it leaves the gap for servers the operator does not control.
+
+#### Recommendation
+
+Option A, because it is the only one that keeps policy as the authorizer, keeps the default
+unchanged, and lets an operator target one alias. This is a recommendation for the maintainer to
+accept or reject, not a decision. Names alone are enough: the aim is to refuse unknown fields, and
+a rule that needs an alias's value can wait for evidence that operators want it.
+
+If A is accepted, the work splits in two so each part can be reviewed alone. The first adds the
+schema generation, the opt-in, the caps, and the request gate. The second adds the history field.
+Both need these regression cases:
+
+- An extra `file_path` alias is refused by `contains("file_path")` and by `!isEmpty()`.
+- A rule on a declared `path` behaves the same with and without the extra field present.
+- A closed object still fails at the gate, and its extras never enter the set.
+- Nested, array, union, and `$ref` paths report the names in the table above.
+- History holds names and no values, and a real argument named `undeclared` does not collide.
+- Each cap fails closed.
+
+#### Questions for the maintainer
+
+- Is a new policy attribute acceptable, and if so, is a set of names the right shape?
+- How does an operator request strictness: a `box.toml` key, a per-server setting, or a policy
+  declaration? This document leaves the choice open.
+- Should the set be reachable from history in the first change or a later one?
+- Should a dedicated denial reason for invalid tool arguments come first? The issue treats it as
+  separate work.
+
 ### Staged policy commits
 
 A rule on a per-tool action can't load until its server's schema stages. A policy with no such rule
