@@ -1358,7 +1358,10 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     }
     assert_eq!(stdout(&run()), "released v1\n");
     writes("v2");
-    stopped_to_ask(&run(), question);
+    let changed = format!("{question}. It changed since your last yes");
+    stopped_to_ask(&run(), &changed);
+    writes("v1");
+    assert_eq!(stdout(&run()), "released v1\n");
 }
 
 #[test]
