@@ -422,6 +422,13 @@ impl WorkloadClient {
         tls.flush().unwrap();
     }
 
+    /// Say that no more bytes come, and keep the connection open to read.
+    pub fn half_close(&mut self) {
+        let tls = self.tls.as_mut().expect("connect (TLS) first");
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    }
+
     /// Drop the TCP connection to the proxy without a TLS close_notify, as a killed client does.
     pub fn abort(self) {
         if let Some(tls) = self.tls {

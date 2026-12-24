@@ -22,12 +22,15 @@ use crate::effect::{ClaimedEffectPermit, EffectOutcome};
 use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::SharedState;
 use crate::intercept::mitm::http1::{self, ResponseHead, StreamedBody};
+use crate::intercept::mitm::listener::UpstreamCut;
 use crate::proxy::websocket::{Relay, Upgrade};
-use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, WriteCount};
+use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, SocketShutdown, WriteCount};
 
 /// The pinned upstream socket, and the deadline of the one exchange on it.
 pub(crate) struct Upstream<'a> {
     socket: TcpStream,
+    /// Interrupts `socket` after hyper owns it.
+    interrupt: SocketShutdown,
     /// The name to verify, when the exchange runs inside TLS.
     tls: Option<ServerName<'static>>,
     deadline: Instant,
@@ -58,13 +61,14 @@ impl<'a> Upstream<'a> {
         tls: Option<ServerName<'static>>,
         state: &SharedState,
         completion: &'a ResponseCompletion,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        Ok(Self {
+            interrupt: socket.shutdown_handle()?,
             socket,
             tls,
             deadline: Instant::now() + state.config.upstream_read_deadline,
             completion,
-        }
+        })
     }
 
     /// Send the serialized request and receive the response head under the exchange deadline.
@@ -78,6 +82,7 @@ impl<'a> Upstream<'a> {
     ) -> (EffectOutcome, Result<UpstreamResponse>) {
         let Self {
             socket,
+            interrupt,
             tls,
             deadline,
             completion,
@@ -120,6 +125,10 @@ impl<'a> Upstream<'a> {
         };
         if let Ok(response) = &response {
             completion.body.set(Some(response.body.clone()));
+            // Not before the head: a cut then would lose the status that policy can read later.
+            if let Some(cut) = completion.cut.take() {
+                cut.arm(interrupt);
+            }
         }
         (outcome, response)
     }
@@ -136,9 +145,19 @@ pub(crate) struct UpstreamResponse {
 #[derive(Default)]
 pub(crate) struct ResponseCompletion {
     body: Cell<Option<UpstreamBody>>,
+    /// Armed with the upstream socket once the response head arrives.
+    cut: Cell<Option<UpstreamCut>>,
 }
 
 impl ResponseCompletion {
+    /// A completion whose response shutdown can end through `cut`.
+    pub(crate) fn new(cut: UpstreamCut) -> Self {
+        Self {
+            body: Cell::default(),
+            cut: Cell::new(Some(cut)),
+        }
+    }
+
     pub(crate) async fn finish(&self) -> io::Result<()> {
         if let Some(mut body) = self.body.take() {
             while let Some(frame) = body.frame().await {

@@ -1106,8 +1106,9 @@ thresholds. Box accepts the loss of requests and outcomes since the last success
 restart, a rule can admit requests that those missing events would have denied. After successful
 startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
-the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
-workers after their existing outcome handling finishes. Recorded timer
+the timer and performing its final flush. Gateway shutdown interrupts client sockets, and each
+upstream socket whose response head has arrived, and joins workers after their existing outcome
+handling finishes. Recorded timer
 failures stop the workload; final-flush failures make the run fail. Each flush retries completed
 outcomes retained after a recording failure, then persists events the engine has already accepted.
 Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
