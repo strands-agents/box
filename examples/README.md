@@ -28,6 +28,9 @@ it reads, writes, or deletes goes through the box's shell.
 Agent runs require model access.
 For Box installation and configuration, follow [getting started](../docs/user/getting-started.md).
 
+[Data exfiltration controls for model requests](./strands-box/honeytoken/): use a local service to block tool results
+that contain a decoy filename before they reach a mock model provider.
+
 [Linux cloud deployments](./cloud-deployments/): run workloads on Amazon EKS, AgentCore Runtime, or Google Compute Engine.
 The samples include source, deployment commands, expected refusals, and tested-platform limits.
 
