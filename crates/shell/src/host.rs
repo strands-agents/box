@@ -420,11 +420,9 @@ fn open_file(
 
 /// Open the pinned file as a descriptor of `proc`.
 ///
-/// A read takes the first [`HOST_READ_AT_OPEN`] bytes here, so a read that fails within them,
-/// such as of a directory, fails the open, and holds at most [`HOST_READER_DEPTH`] chunks beyond
-/// them in memory, whatever the file's size. Past those bytes, a read that fails, or a file that
-/// ends before the length it had at the open, reaches the command as the end of the file. A write
-/// reaches the host before the writer's `write` returns, so a command's status follows its bytes.
+/// A read that fails past the first [`HOST_READ_AT_OPEN`] bytes, or finds the file shorter than
+/// it was at the open, reaches the command as the end of the file. A write reaches the host before
+/// the writer's `write` returns, so a command's status follows its bytes.
 pub(super) async fn open(
     proc: &mut Process,
     host_path: &Path,
@@ -433,8 +431,13 @@ pub(super) async fn open(
 ) -> io::Result<(Fd, Option<Writer>)> {
     let mut file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
+        // The first `HOST_READ_AT_OPEN` bytes are read here, so a read that fails within them,
+        // such as of a directory, fails the open. Beyond them a reader holds at most
+        // `HOST_READER_DEPTH` chunks in memory, whatever the file's size.
+        //
         // A regular file is read to the length it had at the open, so `cat f >> f` ends. A
-        // length of 0 bounds nothing, because procfs reports 0 for files that hold content.
+        // length of 0 bounds nothing, because procfs reports 0 for files that hold content, and
+        // neither does the length of a pipe, which some systems report as the bytes waiting in it.
         let metadata = file.metadata()?;
         let length = match metadata.len() {
             length if metadata.is_file() && length > 0 => length,
@@ -1078,6 +1081,36 @@ mod tests {
             Ok(HOST_READ_CHUNK),
         ]);
         assert_eq!(received, 2 * HOST_READ_CHUNK);
+    }
+
+    #[test]
+    fn a_file_no_longer_than_the_open_reads_is_closed_at_the_open() {
+        let fixture = fixture();
+        std::fs::write(
+            fixture.workspace.join("even"),
+            vec![b'x'; HOST_READ_AT_OPEN],
+        )
+        .expect("a file of exactly the bytes the open reads");
+        let path = host(&fixture, "/mnt/deep/ws/even").expect("a host path");
+        let identity = fixture
+            .mounts
+            .identity("/mnt/deep/ws/even", Follow::Yes)
+            .expect("a pinned identity");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let mut proc = Process::new(PathBuf::from("/"), Default::default());
+            let _fd = open(&mut proc, &path, &OpenFlags::read(), Some(&identity))
+                .await
+                .expect("the open succeeds");
+            assert_eq!(
+                read_offset_of(&path),
+                None,
+                "nothing is left to send, so no task holds the file"
+            );
+        });
     }
 
     #[test]

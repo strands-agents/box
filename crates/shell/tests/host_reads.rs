@@ -28,12 +28,7 @@ fn wc_counts_a_host_file_larger_than_one_chunk() {
         .recv_timeout(STUCK)
         .expect("the Shell returns from the read");
     assert_eq!(out.status, 0, "{}", out.stderr);
-    assert!(
-        out.stdout.contains(&SIZE.to_string()),
-        "{:?} {}",
-        out.stdout,
-        out.stderr
-    );
+    assert_eq!(out.stdout, format!("{SIZE} big\n"), "{}", out.stderr);
 }
 
 #[test]
@@ -102,7 +97,8 @@ fn a_file_cut_short_past_what_its_open_read_ends_the_read_with_status_0() {
 
 #[test]
 fn the_timeout_stops_a_read_of_a_host_file_that_is_still_arriving() {
-    const SIZE: u64 = 1024 * 1024 * 1024;
+    // Far more than a command can count before the timeout, on any build.
+    const SIZE: u64 = 8 * 1024 * 1024 * 1024;
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         let folder = support::Folder::standard();
@@ -151,7 +147,37 @@ fn a_host_file_that_reports_a_length_of_0_is_read_to_its_end() {
         shell.run("cat status").await
     });
     assert_eq!(out.status, 0, "{}", out.stderr);
-    assert!(out.stdout.contains("Pid:"), "{:?}", out.stdout);
+    let line = format!("Pid:\t{}\n", std::process::id());
+    assert!(out.stdout.contains(&line), "{:?}", out.stdout);
+}
+
+#[test]
+fn a_named_pipe_in_a_host_folder_is_read_to_its_end() {
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // More than the open reads, so the rest arrives while the command reads.
+    const SIZE: usize = 2 * AT_OPEN;
+    let folder = support::Folder::standard();
+    let pipe = folder.ws.join("pipe");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).expect("a C string");
+    // SAFETY: `name` is a valid C string for the length of the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    std::thread::spawn(move || {
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pipe)
+            .expect("the read opens the other end");
+        let _ = writer.write_all(&vec![b'x'; SIZE]);
+    });
+    let ran = folder.run("wc -c pipe");
+    assert_eq!(ran.out.status, 0, "{}", ran.out.stderr);
+    assert_eq!(
+        ran.out.stdout,
+        format!("{SIZE} pipe\n"),
+        "{}",
+        ran.out.stderr
+    );
 }
 
 host_case!(
