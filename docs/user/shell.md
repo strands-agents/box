@@ -74,6 +74,9 @@ The Shell reads the first 1 MiB at the open. If the file gets shorter after that
 the first 1 MiB fails, the command sees the end of the file and can exit `0` with part of the data.
 So `tr a b < f > f` rewrites a file of up to 1 MiB whole and keeps only the first part of a larger
 one.
+In the same way, `cp` of a larger file whose read fails late leaves a shorter copy, and
+`sha256sum` prints the hash of the first part. The Shell can't yet pass a late read failure to the
+command; [strands-agents/shell#499](https://github.com/strands-agents/shell/issues/499) tracks that.
 
 The alias takes the directory it was run from from `PWD` when `PWD` names it, and otherwise asks
 the operating system. A directory other than the workspace takes the same `fs:read` decision, with
