@@ -3493,7 +3493,6 @@ key = ["mcpServers"]
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn npx_launcher_tool_downloads_and_runs_a_command() {
     check_launcher(
         "npx",
@@ -3505,7 +3504,6 @@ fn npx_launcher_tool_downloads_and_runs_a_command() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn pnpx_launcher_tool_downloads_and_runs_a_command() {
     check_launcher(
         "pnpx",
@@ -3517,7 +3515,6 @@ fn pnpx_launcher_tool_downloads_and_runs_a_command() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn bunx_launcher_tool_downloads_and_runs_a_command() {
     check_launcher(
         "bunx",
@@ -3529,7 +3526,6 @@ fn bunx_launcher_tool_downloads_and_runs_a_command() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn uvx_launcher_tool_downloads_and_runs_a_command() {
     check_launcher(
         "uvx",
@@ -3546,7 +3542,10 @@ fn uvx_launcher_tool_downloads_and_runs_a_command() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "an MCP server under pnpm 10 from npm stops at its start in a Linux box"
+)]
 fn a_launcher_tool_and_mcp_server_use_separate_caches() {
     check_launcher(
         "pnpx",
@@ -3558,7 +3557,6 @@ fn a_launcher_tool_and_mcp_server_use_separate_caches() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn npx_downloads_into_profile_storage_and_lists_tools() {
     launcher_lists_tools(
         "npx",
@@ -3569,7 +3567,6 @@ fn npx_downloads_into_profile_storage_and_lists_tools() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn uvx_downloads_into_profile_storage_and_lists_tools() {
     launcher_lists_tools(
         "uvx",
@@ -3580,7 +3577,6 @@ fn uvx_downloads_into_profile_storage_and_lists_tools() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
 fn bunx_downloads_into_profile_storage_and_lists_tools() {
     launcher_lists_tools(
         "bunx",
@@ -3591,7 +3587,10 @@ fn bunx_downloads_into_profile_storage_and_lists_tools() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "needs npx, uvx, bunx and pnpx")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "an MCP server under pnpm 10 from npm stops at its start in a Linux box"
+)]
 fn pnpx_downloads_into_profile_storage_and_lists_tools() {
     launcher_lists_tools(
         "pnpx",

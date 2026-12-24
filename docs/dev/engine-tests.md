@@ -45,9 +45,9 @@ git in a box, so it fails every git test. The GitHub macOS runner has Homebrew g
 
 The four `*_downloads_into_profile_storage_and_lists_tools` tests run real `npx`, `uvx`, `bunx`,
 and `pnpx` servers. Install Node.js with npm, Python 3, uv, Bun, and pnpm, and put their programs
-on `PATH`. Missing launchers fail these tests on macOS, where CI installs the same prerequisites
-before the engine suite. On Linux, `cargo test` ignores each test that needs a launcher. Run them
-there with `cargo test -p strands-box-cli --all-features --test engine -- --include-ignored`. The tests download pinned MCP packages from the public npm registry and PyPI, so
+on `PATH`. Missing launchers fail these tests. CI installs the same prerequisites before the
+engine suite. On Linux, the two tests that start an MCP server through pnpm 10 are ignored, because that
+server stops at its start in a box. The tests download pinned MCP packages from the public npm registry and PyPI, so
 registry access is required.
 
 `an_absolute_mcp_command_imports_its_filename_and_starts_the_selected_server` selects an
