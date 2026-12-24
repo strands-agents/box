@@ -48,12 +48,20 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
     ])
 }
 
-/// Why `box` doesn't start the server `table` with `npx`: its package is a path into the project or
-/// from it, or, without a version, the command names a local package of the project, or a program that
-/// the project has from another package, and anyone can publish a package of that name.
+/// Why `box` doesn't start the server `table` with `npx`: the agent fills in a word that npx reads, or
+/// its package is a path into the project or from it, or, without a version, the command names a local
+/// package of the project, or a program that the project has from another package, and anyone can
+/// publish a package of that name.
 pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String> {
+    let (options, packages, has_variable) = options_and_packages(table)?;
+    if has_variable {
+        return Some(
+            "tells `npx` what to run with a variable, and the agent fills in its value, so it could \
+             start another package; write that word out"
+                .into(),
+        );
+    }
     let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
-    let (options, packages) = options_and_packages(table)?;
     let named = |option: &&str| matches!(*option, "p" | "package");
     let installed = project.join("node_modules");
     let (name, programs) = own_package(project);
@@ -140,7 +148,7 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
         value.as_str().filter(|value| !value.is_empty())
     };
     let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
-    let (options, packages) = options_and_packages(table)?;
+    let (options, packages, _) = options_and_packages(table)?;
     // `--registry`, or `--@acme:registry`
     if options.iter().any(|option| option.ends_with(REGISTRY)) {
         return None;
@@ -174,12 +182,18 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
     })
 }
 
-/// The name of each option of `npx` in the command of `table`, and each package that it takes: those of
-/// `-p`, or else the first word that is no option and no option's value.
-fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>)> {
-    let (mut options, mut packages) = (Vec::new(), Vec::new());
-    let command = table.get("command")?.as_array()?;
-    let mut words = command.iter().skip(1).filter_map(toml::Value::as_str);
+/// What the command of `table` tells `npx`: the name of each option, each package (those of `-p`, or
+/// else the first word that is no option and no option's value), and whether one of these words has a
+/// variable.
+fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>, bool)> {
+    let (mut options, mut packages, mut has_variable) = (Vec::new(), Vec::new(), false);
+    let (program, words) = table.get("command")?.as_array()?.split_first()?;
+    if !Path::new(program.as_str()?).ends_with(PROGRAM) {
+        return None;
+    }
+    let words = words.iter().filter_map(toml::Value::as_str);
+    // `box` writes `*` for a word with a variable
+    let mut words = words.inspect(|word| has_variable |= *word == "*");
     while let Some(word) = words.next() {
         if !word.starts_with('-') {
             if packages.is_empty() {
@@ -204,7 +218,7 @@ fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>)> {
             _ => {}
         }
     }
-    Some((options, packages))
+    Some((options, packages, has_variable))
 }
 
 /// The line of the npm settings `text` that names the registry of `package`, as its key and value.

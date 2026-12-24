@@ -6937,6 +6937,7 @@ mod tests {
         const PROGRAM: Option<&str> = Some("has a program of that name");
         const INSIDE: Option<&str> = Some("leads into the project");
         const BESIDE: Option<&str> = Some("write the full path");
+        const VARIABLE: Option<&str> = Some("the agent fills in its value");
         let full = |below: &str| host.home().join(below).display().to_string();
         for (args, declared, skipped) in [
             (&["-y", "tickets"][..], false, PROGRAM),
@@ -6954,6 +6955,9 @@ mod tests {
             ),
             (&["--loglevel=error", "tickets"], false, PROGRAM),
             (&["-p=own", "tickets"], false, LOCAL),
+            (&["-y", "${PACKAGE}"], false, VARIABLE),
+            (&["--registry", "${REGISTRY}", "other@1"], false, VARIABLE),
+            (&["-y", "@acme/server@1", "${WORKSPACE}"], false, None),
             (&["-y", "own"], false, LOCAL),
             (&["-y", "outside"], false, LOCAL),
             (&["-y", "@acme/server"], false, LOCAL),
@@ -6997,6 +7001,11 @@ mod tests {
                 }
             }
         }
+        // the agent also picks the package of a server that can't reach the project
+        host.project = crate::profile::ProjectAccess::None;
+        let entry = serde_json::json!({"command": "npx", "args": ["${PACKAGE}"]});
+        let reason = host.unclear(&entry, "").unwrap_or_default();
+        assert!(reason.contains(VARIABLE.unwrap()), "{reason:?}");
     }
 
     /// **The agent can't pick the registry of an `npx` server, or make npm ask the public one for a

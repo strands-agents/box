@@ -1593,7 +1593,9 @@ the command names, so `box` skips a server that would get another package than t
   does not, so the program comes from a package of another name.
 
 The package is the one that each `-p` names, or else the first word of the command that is neither an
-option nor the value of one, as `npx` reads it.
+option nor the value of one, as `npx` reads it. `box` writes a word with a variable as `*`, and Box Core
+then takes any value there from the agent. So `box` also skips a server with a variable in the package
+or in a word before it. The words after the package go to the server and can have one.
 
 A package can also be a path. npm links to a folder and does not copy it, so the server's code stays
 where the path leads. `box` skips a path that leads into the project, as written or through a link,

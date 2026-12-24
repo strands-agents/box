@@ -31,6 +31,10 @@ change its entry:
     [let the server read that file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
     The line can stay in the project too.
   - Or set `npm_config_registry` in the entry's `env`.
+- A variable in the package, or in an option before it, such as `npx -y ${TICKETS_PACKAGE}` or
+  `npx --registry ${NPM_REGISTRY} tickets-mcp`, gets its value from your agent, which could then choose
+  what runs with the server's keys. So `box` skips the server. Write those words out. A variable after
+  the package goes to the server, and `npx -y @acme/server ${WORKSPACE}` starts.
 - The server's `PATH` doesn't hold the project's `node_modules/.bin`. A server that starts `eslint` or
   `tsc` by name doesn't find the project's copy. Where the server lets you choose the command, give it
   the full path, or `npx eslint`.
