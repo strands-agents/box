@@ -1871,6 +1871,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "sources",
         "policies",
         "storage",
+        "runnable",
         "project",
         "inputs",
         "skipped",

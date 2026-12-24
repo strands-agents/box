@@ -375,7 +375,7 @@ pub enum Error {
     },
     /// An incoming selection requires its own exact executable directory entry.
     #[error(
-        "the `[{table}.filesystem] exec` folder {exec} contains incoming mount selection {selected}; replace that exec entry with the exact selected directory and list any other executable directories separately"
+        "the `[{table}.filesystem] exec` folder {exec} contains incoming mount selection {selected}; select a directory outside it, or replace that exec entry with the exact selected directory and list any other executable directories separately"
     )]
     IncomingMountExecAncestor {
         /// The process table that selects the incoming directory.
@@ -394,6 +394,19 @@ pub enum Error {
         exec: PathBuf,
         /// The write grant inside it.
         grant: PathBuf,
+    },
+
+    /// Another process writes a storage folder that the agent runs code from.
+    #[error(
+        "the agent runs code from its storage folder {folder}, and `[{writer}]` holds the write grant {grant}, so it could change what the agent runs; remove that write entry"
+    )]
+    WriteUnderRunnable {
+        /// The folder that `[storage] runnable` names.
+        folder: PathBuf,
+        /// The write grant.
+        grant: PathBuf,
+        /// The process that holds the write grant.
+        writer: String,
     },
 
     /// A write grant reaches a directory that later runs trust.

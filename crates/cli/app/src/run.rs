@@ -1645,6 +1645,8 @@ pub struct Preview {
     pub policies: Vec<String>,
     /// The storage directory of this profile.
     pub storage: PathBuf,
+    /// Each storage folder whose files the agent may run, as `[storage] runnable` names it.
+    pub runnable: Vec<String>,
     /// The profile's `[project]`, or `None` when it has none.
     pub project: Option<Project>,
     /// Each tool the run leaves out, as `(tool, reason)`, where `tool` names its pack too.
@@ -1740,6 +1742,7 @@ impl Preview {
             }),
             "policies": self.policies,
             "storage": self.storage.display().to_string(),
+            "runnable": self.runnable,
             "project": self.project,
             "inputs": rows(&self.inputs, |(name, value, source)| {
                 json!({"name": name, "value": value, "source": source})
@@ -1792,8 +1795,8 @@ impl Preview {
     }
 
     /// The lines that `box profile show` prints first, as `(label, text)`: the packs, the
-    /// plugins, each declared secret source and the program it runs, the policies, storage, and
-    /// project access.
+    /// plugins, each declared secret source and the program it runs, the policies, storage,
+    /// each runnable folder in it, and project access.
     pub fn overview(&self) -> Vec<(&'static str, String)> {
         let mut lines = vec![("packs", self.pack_list())];
         if !self.plugins.is_empty() {
@@ -1807,6 +1810,13 @@ impl Preview {
             lines.push(("policies", self.policies.join(", ")));
         }
         lines.push(("storage", self.storage.display().to_string()));
+        if !self.runnable.is_empty() {
+            let folders = self.runnable.join(", ");
+            lines.push((
+                "runnable",
+                format!("{folders} (the agent can run what it writes there)"),
+            ));
+        }
         lines.push(("project", self.project_row().to_string()));
         lines
     }
@@ -1940,6 +1950,13 @@ impl Launcher {
                 .inputs
                 .into_iter()
                 .map(|input| (input.name, input.value, input.source))
+                .collect(),
+            runnable: compiled
+                .storage
+                .runnable
+                .iter()
+                .filter_map(|folder| folder.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
                 .collect(),
             storage: compiled.storage.root,
             project: resolved.project,
@@ -3004,6 +3021,7 @@ mod tests {
             ],
             policies: vec![text("policy.dw")],
             storage: PathBuf::from("/home/.strands/box/storage/probe/default"),
+            runnable: vec![text("cache")],
             project: Some(Project {
                 access: ProjectAccess::Read,
             }),
@@ -3083,6 +3101,7 @@ mod tests {
             ],
             "policies": ["policy.dw"],
             "storage": "/home/.strands/box/storage/probe/default",
+            "runnable": ["cache"],
             "project": {"access": "read"},
             "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],
