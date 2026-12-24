@@ -127,8 +127,7 @@ fn in_home(text: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Why `box` declares no server whose variable `name` holds `value`, when a part of `value` is a
-/// path that is not a full path, a file of the workspace, or a path where a box can write, as written
-/// or real.
+/// path that is not a full path, or a path where a box can write, as written or real.
 fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<String> {
     let options = written_as_options(value);
     let listed: Vec<&str> = value.split([':', ';']).collect();
@@ -171,15 +170,6 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
         }
         let path = Path::new(part);
         if !path.is_absolute() {
-            let file = context.workspace.join(path);
-            // a plain word, such as `test`, can be a mode and also a folder
-            let names_it = part.contains('/') || !part.is_empty() && !file.is_dir();
-            if names_it && file.symlink_metadata().is_ok() {
-                return Some(format!(
-                    "sets {name} to {part}, which is in the workspace, where the box can write, so \
-                     box does not declare this server automatically"
-                ));
-            }
             continue;
         }
         if let Some(reason) = context.refusals.inside(path) {
@@ -7488,50 +7478,6 @@ mod tests {
             ]
         );
         assert!(mcp.is_empty(), "{mcp:?}");
-    }
-
-    #[test]
-    fn a_variable_that_names_a_file_of_the_workspace_skips_the_server() {
-        let host = Host::new();
-        std::fs::create_dir_all(host.workspace().join("tools/plugins")).expect("a folder");
-        std::fs::create_dir(host.workspace().join("test")).expect("a folder");
-        for file in ["Gemfile", "tools/gems.rb"] {
-            std::fs::write(host.workspace().join(file), "").expect("a file");
-        }
-        let (servers, mcp) = with_envs(
-            &host,
-            &[
-                ("file", r#"{"BUNDLE_GEMFILE": "Gemfile"}"#),
-                ("below", r#"{"RUBYGEMS_GEMDEPS": "tools/gems.rb"}"#),
-                ("folder", r#"{"PLUGINS": "tools/plugins"}"#),
-                ("option", r#"{"NOTES_OPTIONS": "--load=tools/gems.rb"}"#),
-                (
-                    "mode",
-                    r#"{"NODE_ENV": "test", "TZ": "America/New_York", "NONE": ""}"#,
-                ),
-            ],
-        );
-        let found: Vec<(&str, &str)> = servers
-            .skipped
-            .iter()
-            .map(|skip| (skip.name.as_str(), skip.reason.as_str()))
-            .collect();
-        let named = |name: &str, file: &str| {
-            format!(
-                "sets {name} to {file}, which is in the workspace, where the box can write, so box \
-                 does not declare this server automatically"
-            )
-        };
-        assert_eq!(
-            found,
-            [
-                ("below", named("RUBYGEMS_GEMDEPS", "tools/gems.rb").as_str()),
-                ("file", named("BUNDLE_GEMFILE", "Gemfile").as_str()),
-                ("folder", named("PLUGINS", "tools/plugins").as_str()),
-                ("option", named("NOTES_OPTIONS", "tools/gems.rb").as_str()),
-            ]
-        );
-        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["mode"]);
     }
 
     #[test]
