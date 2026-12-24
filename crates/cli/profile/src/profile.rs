@@ -6,8 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::files::{read_small, remove_if_present};
-use crate::host::resolved;
+use crate::files::remove_if_present;
 use crate::lang::{self, Input, Inputs, Layer, Lookup, Refusal, Storage};
 use crate::reference::{self, Sources};
 
@@ -463,62 +462,31 @@ impl Profile {
     }
 }
 
-/// Each path that decides what the `policies` of the profile at the real path `file` loads: each policy
-/// file, existing or not, and each link on the way to it.
-pub fn policy_paths(file: &Path) -> Vec<PathBuf> {
-    let folder = file.parent().unwrap_or_else(|| Path::new(""));
-    let table: toml::Table = read_small(file)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default();
-    let references = table.get("policies").and_then(toml::Value::as_array);
-    let mut paths = Vec::new();
-    for reference in references.into_iter().flatten() {
-        let route = reference
-            .as_str()
-            .and_then(|reference| policy_route(folder, folder, reference).ok());
-        for path in route.into_iter().flatten() {
-            if !paths.contains(&path) && (path.is_symlink() || !path.is_dir()) {
-                paths.push(path);
-            }
-        }
-    }
-    paths
-}
-
-fn outside(folder: &Path) -> io::Error {
-    io::Error::other(format!(
-        "policy path leaves the profile folder {}",
-        folder.display()
-    ))
-}
-
 fn policy_path(folder: &Path, real_folder: &Path, reference: &str) -> io::Result<PathBuf> {
+    let outside = || {
+        io::Error::other(format!(
+            "policy path leaves the profile folder {}",
+            folder.display()
+        ))
+    };
     let path = std::fs::canonicalize(folder.join(reference))?;
     if !path.starts_with(real_folder) {
-        return Err(outside(folder));
+        return Err(outside());
     }
-    policy_route(folder, real_folder, reference)?;
-    Ok(path)
-}
-
-/// Each link on the way from the profile folder to `reference`, then the real path that it leads to,
-/// or an error when a step leaves the folder.
-fn policy_route(folder: &Path, real_folder: &Path, reference: &str) -> io::Result<Vec<PathBuf>> {
-    let absolute = std::path::absolute(folder)?;
+    let folder = std::path::absolute(folder)?;
     let relative = |path: &Path| {
         if path.is_absolute() {
-            path.strip_prefix(&absolute)
+            path.strip_prefix(&folder)
                 .or_else(|_| path.strip_prefix(real_folder))
                 .map(Path::to_path_buf)
-                .map_err(|_| outside(folder))
+                .map_err(|_| outside())
         } else {
             Ok(path.to_path_buf())
         }
     };
     let mut remaining = relative(Path::new(reference))?;
     let mut current = real_folder.to_path_buf();
-    let mut route = Vec::new();
+    let mut links = 0;
     loop {
         let mut components = remaining.components();
         let Some(component) = components.next() else {
@@ -529,17 +497,18 @@ fn policy_route(folder: &Path, real_folder: &Path, reference: &str) -> io::Resul
             Component::CurDir => {}
             Component::ParentDir => {
                 if current == real_folder {
-                    return Err(outside(folder));
+                    return Err(outside());
                 }
                 current.pop();
             }
             Component::Normal(name) => {
                 let next = current.join(name);
-                if let Ok(target) = std::fs::read_link(&next) {
-                    route.push(resolved(&current).join(name));
-                    if route.len() > 40 {
+                if std::fs::symlink_metadata(&next)?.file_type().is_symlink() {
+                    links += 1;
+                    if links > 40 {
                         return Err(io::Error::other("too many symbolic links in policy path"));
                     }
+                    let target = std::fs::read_link(&next)?;
                     if target.is_absolute() {
                         current = real_folder.to_path_buf();
                     }
@@ -548,12 +517,11 @@ fn policy_route(folder: &Path, real_folder: &Path, reference: &str) -> io::Resul
                 }
                 current = next;
             }
-            _ => return Err(outside(folder)),
+            _ => return Err(outside()),
         }
         remaining = rest;
     }
-    route.push(resolved(&current));
-    Ok(route)
+    Ok(path)
 }
 
 fn join_policy_files(files: &[String]) -> String {

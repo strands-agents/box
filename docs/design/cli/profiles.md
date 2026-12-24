@@ -426,7 +426,7 @@ Compared with the merged profile and packs, `box run` made these changes:
 | Set the workspace, put it first in `read` and `write` as far as `[project] access` allows, and added each storage directory. | `[agent]`, `[agent.filesystem]`. |
 | Added an `[mcp.<name>]` table for each server that the packs' `[[mcp-servers]]` rows name and the box can run. | `[mcp]`. |
 | Added a deny of `<workspace>/.box`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`. A detected stdio server gets every `deny` entry of the agent. |
-| Added each entry of the profile's `[filesystem] deny_write` to each process's `deny_write`, then dropped each `deny_write` entry that no write grant of that process holds. The `.box` folder of each recorded profile file goes with them, and a recorded file that a write grant holds without its `.box` folder, or a link to its policy file, goes in that process's `deny` or its folder in `deny_write` ([decisions.md](decisions.md#a-profile-file-loads-by-its-path-and-names-itself)). Added each entry of its `[filesystem] deny` to each process's `deny`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`, detected servers included. |
+| Added each entry of the profile's `[filesystem] deny_write` to each process's `deny_write`, then dropped each `deny_write` entry that no write grant of that process holds. Added each entry of its `[filesystem] deny` to each process's `deny`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`, detected servers included. |
 | When the operator's `PATH` mixes full and relative entries, set `env.PATH` to its full entries, in order (`compile::inherit_path`). With a nonempty `PATH` that has no full entry, an absolute command gets `/usr/bin:/bin`; a bare command gets no `shell:spawn` permit. An empty operator `PATH` already uses Core's `/usr/bin:/bin` default. A detected launcher's `PATH` holds only full entries already, and a table whose `env.PATH` the profile writes keeps it. The report names each dropped entry once when a server inherits the operator's `PATH`. | Each `type = "stdio"` `[mcp.<name>]` with no `env.PATH`. |
 | Added a file target for the run's records. | `[telemetry.records]`. |
 | Removed `packs`, `policies`, `extend`, `[pack]`, `[inputs]`, `[options]`, `[storage]`, the profile's `[filesystem]`, `[[mcp-servers]]`, each `when`, `dependency`, and each `[egress.<name>]` with only `destinations`. | `box run` uses them itself. Box Core v0.1.0 refuses `dependency` and an `[egress]` entry with no secret. |
@@ -456,7 +456,7 @@ work in this order:
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
-   program or the `.npmrc` of the project makes unclear is not imported either
+   package, a program, or the `.npmrc` of the project makes unclear is not imported either
    ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,

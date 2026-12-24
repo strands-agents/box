@@ -29,7 +29,6 @@ use crate::npx;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
-    policy_paths,
 };
 use crate::render::tool_rules;
 use crate::resources;
@@ -128,8 +127,8 @@ pub(crate) struct Loaded<'a> {
     pub(crate) profile: &'a Profile,
     pub(crate) name: &'a str,
     pub(crate) policy: Option<&'a str>,
-    /// The paths outside the workspace's `.box` that decide what a later run reads: the profile file
-    /// and its policies, and those of each other profile file that ran.
+    /// The profile file and its policy files when they lie outside the workspace's `.box`, which
+    /// later runs read again.
     pub(crate) trusted: &'a [PathBuf],
     /// Whether the profile is a profile file that runs by its path.
     pub(crate) by_path: bool,
@@ -208,49 +207,26 @@ fn profile_file_protections(
     Ok(protected)
 }
 
-/// The real path of each profile file that an earlier run loaded by its path, in order.
-fn recorded_profiles(box_homes: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = box_homes
-        .iter()
-        .filter_map(|box_home| std::fs::read_dir(box_home.join("storage")).ok())
-        .flatten()
-        .flatten()
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)).ok())
-        .filter_map(|owner| canonical(Path::new(owner.trim_end())))
-        .collect();
-    files.sort();
-    files
-}
-
-/// The profile files `own` and `recorded`, each with the paths that decide what its `policies` loads,
-/// outside the `.box` of `workspace`, which every process is denied.
-fn trusted_paths(own: Option<&Path>, recorded: &[PathBuf], workspace: &Path) -> Vec<PathBuf> {
-    let denied = workspace.join(PROJECT_CONFIGURATION);
-    let mut trusted = Vec::new();
-    for file in own.into_iter().chain(recorded.iter().map(PathBuf::as_path)) {
-        for path in std::iter::once(file.to_path_buf()).chain(policy_paths(file)) {
-            if !trusted.contains(&path) && !path.starts_with(&denied) {
-                trusted.push(path);
-            }
-        }
-    }
-    trusted
-}
-
 /// Refuse `workspace` when it holds a profile file that an earlier run loaded, outside its `.box`,
 /// because the agent of a box here could change it before that profile's next run.
-fn refuse_workspace_holding_profiles(recorded: &[PathBuf], workspace: &Path) -> Result<(), Error> {
+fn refuse_workspace_holding_profiles(box_home: &Path, workspace: &Path) -> Result<(), Error> {
+    let Ok(entries) = std::fs::read_dir(box_home.join("storage")) else {
+        return Ok(());
+    };
     let protected = workspace.join(PROJECT_CONFIGURATION);
-    let held = recorded
-        .iter()
-        .find(|profile| profile.starts_with(workspace) && !profile.starts_with(&protected));
-    match held {
-        Some(profile) => Err(Error::WorkspaceHoldsProfile {
-            workspace: workspace.to_path_buf(),
-            profile: profile.clone(),
-        }),
-        None => Ok(()),
+    for entry in entries.flatten() {
+        let Ok(owner) = std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)) else {
+            continue;
+        };
+        let profile = PathBuf::from(owner.trim_end());
+        if profile.starts_with(workspace) && !profile.starts_with(&protected) && profile.exists() {
+            return Err(Error::WorkspaceHoldsProfile {
+                workspace: workspace.to_path_buf(),
+                profile,
+            });
+        }
     }
+    Ok(())
 }
 
 /// Refuse a profile or policy file that another name or another user can change: a file with a
@@ -843,22 +819,6 @@ impl Launcher {
         replace(&record, &format!("{}\n", file.display()))
     }
 
-    /// The paths that decide what a later run reads, then those of the profile file `file` that no
-    /// write grant may reach, or a refusal when `workspace` holds another recorded profile file.
-    fn protections(
-        &self,
-        file: Option<&Path>,
-        profile: &Profile,
-        workspace: &Path,
-    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Error> {
-        let recorded = recorded_profiles(&self.host.box_homes());
-        refuse_workspace_holding_profiles(&recorded, workspace)?;
-        Ok((
-            trusted_paths(file, &recorded, workspace),
-            profile_file_protections(file, profile, workspace)?,
-        ))
-    }
-
     /// The operator's profiles.
     pub fn profiles(&self) -> Profiles {
         Profiles::at(profiles_root(&self.host.box_home), crate::VERSION)
@@ -1217,7 +1177,9 @@ impl Launcher {
             }
         };
         refuse_linked_project_configuration(&workspace)?;
-        let (trusted, extra) = self.protections(file.as_deref(), &profile, &workspace)?;
+        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
+        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        let extra: Vec<PathBuf> = trusted.clone();
         let runs = runs_root(&self.host.box_home);
         let base = box_home_base(&self.host.home, &self.host.box_home);
         let (instance, reused, mut minted) = match box_id {
@@ -1256,7 +1218,7 @@ impl Launcher {
                 file.as_deref(),
                 workspace.clone(),
                 instance.clone(),
-                trusted.clone(),
+                extra.clone(),
                 &run,
             );
             let CompiledRun {
@@ -1910,7 +1872,9 @@ impl Launcher {
         } = self.locate(argument, &workspace, |_| {})?;
         let name = name.as_str();
         let instance = preview_instance(&self.host.box_home);
-        let (trusted, extra) = self.protections(file.as_deref(), &profile, &workspace)?;
+        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
+        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        let extra: Vec<PathBuf> = trusted.clone();
         let CompiledRun {
             compiled,
             resolved,

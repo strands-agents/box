@@ -34,8 +34,7 @@ pub struct Run<'a> {
     pub home: &'a Path,
     /// The box home first, then `~/.strands/box` when it is another folder.
     pub box_homes: &'a [PathBuf],
-    /// The paths outside every box home that decide what a later run reads: the profile file and its
-    /// policy files, then those of each other profile that ran by its path, with each link to them.
+    /// Files outside every box home that a later run reads again: a profile file and its policies.
     pub trusted: &'a [PathBuf],
     pub protected: &'a [PathBuf],
     /// `box`'s resources directory, which `box profile create` and later runs read.
@@ -224,18 +223,6 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     for process in profile.processes_mut() {
         add(&mut process.filesystem.deny, &deny);
     }
-    let agent_deny = profile.agent.filesystem.deny.clone();
-    for process in profile.processes_mut() {
-        let lists = &mut process.filesystem;
-        let writes: Vec<PathBuf> = lists.write.iter().map(|entry| resolve(entry)).collect();
-        let closed = trusted_closures(run, &writes)?;
-        for folder in &closed.read_only {
-            add(&mut lists.deny_write, folder);
-        }
-        for path in &closed.denied {
-            add(&mut lists.deny, path);
-        }
-    }
     for (name, tool) in &mut profile.tool {
         drop_covered_files(&mut tool.filesystem, run.home, &resolve);
         refuse_file_protections(
@@ -253,6 +240,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             .deny_write
             .retain(|entry| writes.iter().any(|write| within(&resolve(entry), write)));
     }
+    let agent_deny = profile.agent.filesystem.deny.clone();
     let servers = profile.servers.clone();
     for (name, entry) in stdio_servers(&mut profile.mcp) {
         let refuse = |reason: &str| Error::Profile {
@@ -339,7 +327,11 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
                 filesystem.remove(files);
             }
         }
-        let closed = trusted_closures(run, &writes)?;
+        let list = filesystem
+            .entry("deny")
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| refuse("`filesystem.deny` is not a list"))?;
         let denied = if servers.is_detected_stdio(&name) {
             agent_deny.clone()
         } else {
@@ -347,25 +339,12 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
                 .chain(denied_everywhere.iter().cloned())
                 .collect()
         };
-        for (key, entries) in [
-            ("deny_write", closed.read_only),
-            ("deny", [denied, closed.denied].concat()),
-        ] {
-            if entries.is_empty() {
-                continue;
-            }
-            let list = filesystem
-                .entry(key)
-                .or_insert_with(|| toml::Value::Array(Vec::new()))
-                .as_array_mut()
-                .ok_or_else(|| refuse(&format!("`filesystem.{key}` is not a list")))?;
-            for entry in entries {
-                if !list
-                    .iter()
-                    .any(|item| item.as_str() == Some(entry.as_str()))
-                {
-                    list.push(toml::Value::String(entry));
-                }
+        for entry in denied {
+            if !list
+                .iter()
+                .any(|item| item.as_str() == Some(entry.as_str()))
+            {
+                list.push(toml::Value::String(entry));
             }
         }
     }
@@ -858,52 +837,6 @@ fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[P
             ),
         );
     }
-}
-
-/// What keeps the trusted paths under the write grants of one process as they are.
-#[derive(Default)]
-struct Closures {
-    /// For `deny_write`: each folder that the process can still read.
-    read_only: Vec<String>,
-    /// For `deny`.
-    denied: Vec<String>,
-}
-
-/// The entries that close each trusted path under `writes`: its `.box` folder, the folder of a link that
-/// no entry on the link alone keeps, or else the path alone. No entry closes a whole grant or the
-/// workspace.
-fn trusted_closures(run: &Run<'_>, writes: &[PathBuf]) -> Result<Closures, Error> {
-    let mut closed = Closures::default();
-    let holds_a_grant = |place: &Path| {
-        let mut held = writes.iter().map(PathBuf::as_path).chain([run.workspace]);
-        held.any(|held| within(held, place))
-    };
-    for path in run.trusted {
-        let linux = cfg!(target_os = "linux");
-        let link = path.is_symlink();
-        // on Linux, Box Core denies no link, no pipe, and no absent path
-        let deniable = !linux || path.is_file() && !link;
-        let configuration = path
-            .ancestors()
-            .find(|folder| folder.ends_with(PROJECT_CONFIGURATION));
-        // a `deny` holds each folder above a file in place, and none above a link
-        let held = |folder: &Path| {
-            let mut files = run.trusted.iter().filter(|file| !file.is_symlink());
-            !linux && files.any(|file| within(file, folder))
-        };
-        let of_link = path.parent().filter(|folder| link && !held(folder));
-        let folders = [configuration, of_link];
-        for write in writes.iter().filter(|write| within(path, write)) {
-            let mut folders = folders.into_iter().flatten();
-            let folder = folders.find(|folder| within(folder, write) && !holds_a_grant(folder));
-            if let Some(folder) = folder {
-                add(&mut closed.read_only, &utf8(folder)?);
-            } else if deniable && !holds_a_grant(&(run.resolve)(path)) {
-                add(&mut closed.denied, &utf8(path)?);
-            }
-        }
-    }
-    Ok(closed)
 }
 
 /// The strings of the list `value`, if it is one.
@@ -1503,7 +1436,6 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             if let Some(protected) = protected
                 .iter()
                 .find(|protected| within(protected, &grant) || within(&grant, protected))
-                .or_else(|| run.trusted.iter().find(|path| **path == grant))
             {
                 return Err(Error::WriteOverProtected {
                     grant,
@@ -1818,8 +1750,8 @@ fn refuse_file_protections(
 }
 
 /// The `@description` of each rule that a `deny_write` folder writes.
-const DENY_WRITE_DESCRIPTION: &str = "This folder is read-only: it holds a part of a profile, or a \
-                                      deny_write entry in the profile or a pack names it.";
+const DENY_WRITE_DESCRIPTION: &str =
+    "A deny_write entry in the profile or a pack keeps this folder read-only.";
 
 /// The `@description` of each rule that a profile's `[filesystem] deny` writes.
 const DENY_DESCRIPTION: &str = "The profile's [filesystem] deny keeps this path out of the box.";

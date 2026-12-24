@@ -439,16 +439,6 @@ that reaches the file or a policy file, a file with a second hard link, another 
 other write, and a project that holds a recorded profile file outside its own `.box`. The compiled
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
-A box of another profile gets the same forbids. Its write grant above a recorded file, such as
-`~/projects`, stays, and each process that holds the grant cannot change the file: the file's `.box`
-folder goes in `deny_write`, and a file outside a `.box` folder goes in `deny`, because Box Core takes
-only a folder in `deny_write`. A grant on the file alone is refused. A policy file that does not exist
-yet counts by its path. So does each link on the way to a policy file: on macOS, a `deny` on the link
-closes the link and all it leads to. That `deny` holds no folder above the link in place, so a folder
-that holds only links goes in `deny_write`. Box Core on Linux starts no box that denies a link or an
-absent path. There the folder of each link goes in `deny_write`, and an absent file gets only the
-policy forbids. No entry closes a whole write grant or the project. `box` reads the records at the
-start alone, so a later record changes no reload.
 
 **Rejected.** A `--profile` flag: the positional argument already names the profile. The file name
 or a hash of the path as the name: many projects use `profile.toml`, so a file name collides, and a
@@ -457,10 +447,7 @@ hash changes when the project moves, which leaves its storage behind. Reusing th
 not one profile.
 
 **Cost.** Two clones of one project need two names. A moved profile file is refused until its old
-storage is removed. The editing guide is not refreshed for a profile file. A box whose write grant
-holds a profile file outside a `.box` folder cannot read that file, and starts no tool or local MCP
-server once an editor has replaced it. The [limits](../../cli/cli.md#run-a-profile-file) of the
-protection are in the user guide.
+storage is removed. The editing guide is not refreshed for a profile file.
 
 <a id="the-binary-owns-the-profile-editing-guide"></a>
 ### The release owns the standalone profile editing guide

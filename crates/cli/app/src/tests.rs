@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::fixtures::{link, pipe};
+use crate::fixtures::link;
 use crate::report::NAME_COLUMN;
 use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, pack, resolution, script};
 use crate::{Error, FakeHost};
@@ -2738,326 +2738,47 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
         .expect("a profile in this workspace's own .box is protected by it");
 }
 
-/// **A box of another profile cannot change a recorded profile file** or its policy files, though a
-/// write grant of the agent, a tool, or a server holds them, and the grant keeps the rest. A `.box`
-/// folder closes to writes, and any other file is denied alone. Reads need no such entry. A file that
-/// two records name counts once, by its real path, and a deleted one and this project's own do not. A
-/// server that `box` imports holds no such grant, so it gets no entry, and the policy closes the files
-/// that the servers come from.
+/// **The policy closes each file that `box` imports MCP servers from**, and each link on the way,
+/// because the next run starts what the file says. A file of the project is
+/// not read, so it stays open.
 #[test]
-fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
+fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
     let host = FakeHost::new();
-    let record = |folder: &str, name: &str| {
-        let file = profile_file(&host, folder, Some(name));
-        let folder = file.parent().expect("a folder").to_path_buf();
-        let text = std::fs::read_to_string(&file).expect("a profile file");
-        std::fs::write(&file, format!("policies = [\"rules/team.dw\"]\n{text}")).expect("a list");
-        std::fs::create_dir_all(folder.join("rules")).expect("a policy folder");
-        std::fs::write(folder.join("rules/team.dw"), "").expect("a policy file");
-        let storage = host.home().join(".strands/box/storage").join(name);
-        std::fs::create_dir_all(&storage).expect("a storage folder");
-        std::fs::write(storage.join(".profile-source"), argument(&file) + "\n").expect("a record");
-        folder
-    };
-    let boxed = record("work/site/.box", "site");
-    let loose = record("work/weather/agent", "weather");
-    let settings = r#"{"mcpServers": {"imported": {"command": "/usr/bin/false"}}}"#;
-    std::fs::write(host.home().join("real.json"), settings).expect("a settings file");
+    std::fs::write(host.home().join("real.json"), "{}").expect("a settings file");
     link("../real.json", &host.home().join("dot/second.json"));
     link("dot/second.json", &host.home().join("first.json"));
-    std::fs::write(host.project().join(".mcp.json"), settings).expect("a project's settings");
-    let rows = ["home }}/first", "home }}/absent", "workspace }}/.mcp"].map(|file| {
+    std::fs::write(host.project().join(".mcp.json"), "{}").expect("a project's settings");
+    let rows = ["home }}/first", "home }}/new/absent", "workspace }}/.mcp"].map(|file| {
         format!("[[mcp-servers]]\nfile = \"${{{{ {file}.json\"\nkind = \"json\"\nkey = [\"mcpServers\"]\n")
     });
     pack(&host, "servers", &rows.concat());
-    for index in 0..20 {
-        record(&format!("others/{index}"), &format!("other{index}"));
-    }
-    record("project/.box", "own");
-    std::fs::remove_dir_all(record("work/gone", "gone")).expect("a deleted project");
-    link("weather", &host.home().join("work/moved"));
-    let moved = argument(&host.home().join("work/moved/agent/profile.toml"));
-    let storage = host.home().join(".strands/box/storage");
-    std::fs::create_dir_all(storage.join("moved")).expect("a storage folder");
-    std::fs::write(storage.join("moved/.profile-source"), moved).expect("a record");
-    std::fs::create_dir_all(host.home().join("free")).expect("a folder");
-    let named = host.home().join(".strands/box/profiles/wide");
+    let named = host.home().join(".strands/box/profiles/imports");
     std::fs::create_dir_all(&named).expect("a profile folder");
-    let preview = |write: &str| {
-        let grants = format!("filesystem = {{ read = [\"~/work\", \"~/free\"], {write} }}");
-        let command = "command = [\"/usr/bin/true\"]";
-        std::fs::write(
-            named.join("profile.toml"),
-            format!(
-                "packs = [\"@box/base\", \"servers\"]\nproject.access = \"write\"\n[agent]\n{command}\n{grants}\n\
-                 [tool.t]\n{command}\n{grants}\n[mcp.s]\ntype = \"stdio\"\n{command}\n{grants}\n"
-            ),
-        )
-        .expect("a named profile");
-        host.launcher().preview("wide", &host.project())
-    };
-    let own = host.project().join(".box");
-    let files = |folder: &Path| [folder.join("profile.toml"), folder.join("rules/team.dw")];
-    for (write, denied, read_only) in [
-        ("~/work", &files(&loose)[..], Some(&boxed)),
-        ("~/work/site/.box/rules", &files(&boxed)[1..], None),
-        ("~/free", &[], None),
+    let text = "packs = [\"servers\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n";
+    std::fs::write(named.join("profile.toml"), text).expect("a named profile");
+    let preview = host.launcher().preview("imports", &host.project());
+    let policy = preview.expect("a preview").policy;
+    let files = [
+        "first.json",
+        "dot/second.json",
+        "real.json",
+        "new/absent.json",
+    ];
+    for (ids, paths) in [
+        (&["file_write", "file_delete", "file_move"][..], &files[..]),
+        (&["folder_move", "folder_delete"], &["dot", "new"]),
     ] {
-        let preview = preview(&format!("write = [{write:?}]")).expect("the grant is kept");
-        let launch = host.launcher().prepare("wide", &host.project(), None);
-        let started = launch.expect("a run");
-        let started = std::fs::read_to_string(started.config()).expect("box.toml");
-        for box_toml in [&preview.box_toml, &started] {
-            let config: toml::Table = toml::from_str(box_toml).expect("box.toml");
-            let paths = |paths: &mut dyn Iterator<Item = &PathBuf>| {
-                toml::Value::Array(paths.map(|path| argument(path).into()).collect())
-            };
-            for process in [&config["agent"], &config["tool"]["t"], &config["mcp"]["s"]] {
-                let lists = &process["filesystem"];
-                let expected = paths(&mut std::iter::once(&own).chain(denied));
-                assert_eq!(lists["deny"], expected, "{write}: {box_toml}");
-                let expected = read_only.map(|folder| paths(&mut std::iter::once(folder)));
-                assert_eq!(
-                    lists.get("deny_write"),
-                    expected.as_ref(),
-                    "{write}: {process}"
-                );
-            }
-            let imported = &config["mcp"]["imported"]["filesystem"];
-            let only_own = paths(&mut std::iter::once(&own));
-            assert_eq!(imported["deny"], only_own, "it has no grant above them");
-        }
-        let forbid = |id: &str| {
-            let mut rules = preview.policy.lines();
-            let id = format!("@id({id:?})");
-            rules.find(|rule| rule.starts_with(&id)).expect("a forbid")
-        };
-        for id in [
-            "settings_file_write",
-            "settings_file_delete",
-            "settings_file_move",
-        ] {
-            let files: Vec<&str> = forbid(id)
+        for id in ids {
+            let id = format!("@id(\"settings_{id}\")");
+            let rule = policy.lines().find(|rule| rule.starts_with(&id));
+            let named: Vec<&str> = rule
+                .expect("a forbid")
                 .split('"')
-                .filter(|part| part.starts_with("~/"))
+                .filter_map(|part| part.strip_prefix("~/"))
                 .collect();
-            let expected = [
-                "~/first.json",
-                "~/dot/second.json",
-                "~/real.json",
-                "~/absent.json",
-            ];
-            assert_eq!(
-                files, expected,
-                "{id}: each link, and not the project's file"
-            );
-        }
-        assert!(forbid("settings_folder_move").contains("\"~/dot\""));
-        for file in files(&boxed).iter().chain(&files(&loose)) {
-            let file = file.strip_prefix(host.home()).expect("a file in the home");
-            let named = format!("context.input.path == \"~/{}\"", file.display());
-            for id in [
-                "profile_file_write",
-                "profile_file_delete",
-                "profile_file_move",
-            ] {
-                let id = format!("@id({id:?})");
-                let rules = preview.policy.lines().filter(|line| line.starts_with(&id));
-                let times: usize = rules.map(|rule| rule.matches(&named).count()).sum();
-                assert_eq!(times, 1, "{id} {named}");
-            }
+            assert_eq!(named, paths, "{id}");
         }
     }
-    let error = preview("write_file = [\"~/work/weather/agent/profile.toml\"]")
-        .expect_err("a grant on the file alone");
-    assert!(matches!(error, Error::WriteOverProtected { .. }), "{error}");
-}
-
-/// **Each path that decides what a recorded profile's `policies` loads is closed**: a link on the way,
-/// an absent file, and each file beside a wrong entry. An entry never closes a whole grant or the
-/// project. Linux denies no link and no absent path, so there the folder of a link closes to writes.
-#[test]
-fn each_link_and_absent_policy_file_of_a_recorded_profile_is_closed() {
-    let linux = cfg!(target_os = "linux");
-    let large = format!("#{}", "x".repeat(1 << 20));
-    for (policies, header, write, deny, deny_write) in [
-        (
-            r#""rules/team.dw""#,
-            "",
-            "~/work",
-            &["profile.toml", "real/team.dw", "rules"][..],
-            &["."][..],
-        ),
-        (
-            r#""sub/rules/team.dw""#,
-            "",
-            "~/work",
-            &["profile.toml", "real/team.dw"],
-            &["sub"],
-        ),
-        (
-            r#""Sub/rules/team.dw""#,
-            "",
-            "~/work",
-            &["profile.toml", "real/team.dw"],
-            &["sub"],
-        ),
-        (
-            r#""sub/rules/team.dw""#,
-            "",
-            "~/work/agent/sub",
-            &["sub/rules"],
-            &[],
-        ),
-        (
-            r#""real/absent.dw", "real/team.dw""#,
-            "",
-            "~/work",
-            &["profile.toml", "real/absent.dw", "real/team.dw"],
-            &[],
-        ),
-        (
-            r#""later.dw""#,
-            "",
-            "~/work",
-            &["profile.toml", "later.dw", "real/later.dw"],
-            &["."],
-        ),
-        (
-            r#"1, ".", "real", "../site.dw", "real/team.dw""#,
-            "unknown = true",
-            "~/work",
-            &["profile.toml", "real/team.dw"],
-            &[],
-        ),
-        (
-            r#""here/team.dw""#,
-            "",
-            "~/work",
-            &["profile.toml", "site/team.dw"],
-            &[],
-        ),
-        ("[", "", "~/work", &["profile.toml"], &[]),
-        ("a pipe", "", "~/work", &["profile.toml"], &[]),
-        (
-            r#""real/team.dw""#,
-            &large,
-            "~/work",
-            &["profile.toml"],
-            &[],
-        ),
-    ] {
-        let host = FakeHost::new();
-        let folder = host.home().join("work/agent");
-        let workspace = match policies.contains("here") {
-            true => folder.join("site"),
-            false => host.project(),
-        };
-        for made in ["real", "site", "sub"] {
-            std::fs::create_dir_all(folder.join(made)).expect("a folder");
-        }
-        for file in ["real/team.dw", "site/team.dw", "../site.dw"] {
-            std::fs::write(folder.join(file), "").expect("a policy file");
-        }
-        link("real", &folder.join("rules"));
-        link("../real", &folder.join("sub/rules"));
-        link("real/later.dw", &folder.join("later.dw"));
-        link("site", &folder.join("here"));
-        if policies.contains("Sub") && !folder.join("Sub").exists() {
-            continue; // this disk tells `Sub` from `sub`
-        }
-        let text = format!("policies = [{policies}]\n{header}\n");
-        let file = folder.join("profile.toml");
-        match policies {
-            "a pipe" => pipe(&file),
-            _ => std::fs::write(&file, text).expect("a profile file"),
-        }
-        let storage = host.home().join(".strands/box/storage/recorded");
-        std::fs::create_dir_all(&storage).expect("a storage folder");
-        let source = argument(&folder.join("profile.toml"));
-        std::fs::write(storage.join(".profile-source"), source).expect("a record");
-        let named = host.home().join(".strands/box/profiles/wide");
-        std::fs::create_dir_all(&named).expect("a profile folder");
-        std::fs::write(
-            named.join("profile.toml"),
-            format!(
-                "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
-                 filesystem = {{ read = [\"~/work\"], write = [{write:?}] }}\n"
-            ),
-        )
-        .expect("a named profile");
-        let preview = host.launcher().preview("wide", &workspace);
-        let preview = preview.expect("the grant is kept");
-        let config: toml::Table = toml::from_str(&preview.box_toml).expect("box.toml");
-        let lists = &config["agent"]["filesystem"];
-        let closed = |list: &str| {
-            let entries = lists.get(list).and_then(toml::Value::as_array);
-            let mut paths: Vec<PathBuf> = entries
-                .into_iter()
-                .flatten()
-                .map(|entry| PathBuf::from(entry.as_str().expect("a path")))
-                .filter(|path| *path != workspace.join(".box"))
-                .collect();
-            paths.sort();
-            paths
-        };
-        let expected = |paths: &[&str], kept: &dyn Fn(&Path) -> bool| {
-            let mut paths: Vec<PathBuf> = paths
-                .iter()
-                .map(|path| folder.join(path).components().collect())
-                .filter(|path: &PathBuf| kept(path))
-                .collect();
-            paths.sort();
-            paths
-        };
-        assert_eq!(
-            closed("deny"),
-            expected(deny, &|path| !linux || path.is_file() && !path.is_symlink()),
-            "deny for {policies}: {}",
-            preview.box_toml
-        );
-        assert_eq!(
-            closed("deny_write"),
-            expected(deny_write, &|path| linux || path != folder),
-            "deny_write for {policies}: {}",
-            preview.box_toml
-        );
-        for path in deny {
-            let named = format!("context.input.path == \"~/work/agent/{path}\"");
-            let mut rules = preview.policy.lines();
-            assert!(
-                rules.any(|rule| rule.contains("profile_file_write") && rule.contains(&named)),
-                "{named}: {}",
-                preview.policy
-            );
-        }
-    }
-}
-
-/// **A run with its own `BOX_HOME` keeps the profile files that `~/.strands/box` records.**
-#[test]
-fn a_profile_file_that_the_other_box_home_records_is_closed() {
-    let host = FakeHost::new();
-    let file = profile_file(&host, "work/agent", Some("weather"));
-    let storage = host.home().join(".strands/box/storage/weather");
-    std::fs::create_dir_all(&storage).expect("a storage folder");
-    std::fs::write(storage.join(".profile-source"), argument(&file)).expect("a record");
-    let box_home = host.home().join("boxes");
-    std::fs::create_dir_all(box_home.join("profiles/wide")).expect("a profile folder");
-    std::fs::write(
-        box_home.join("profiles/wide/profile.toml"),
-        "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem = { write = [\"~/work\"] }\n",
-    )
-    .expect("a named profile");
-    let launcher = host.launcher().box_home(box_home);
-    let preview = launcher
-        .preview("wide", &host.project())
-        .expect("a preview");
-    assert!(
-        preview.box_toml.contains(&argument(&file)),
-        "{}",
-        preview.box_toml
-    );
 }
 
 /// **`${{ profile.file }}` names the profile's own file**: the file a path named, whatever its
