@@ -181,7 +181,7 @@ writes a range of a blob with `x-ms-range`, keeps all four headers.
 | Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
 | An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
 | A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
-| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
+| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. When another route with an `env://` or declared-scheme credential names the same host and port, the gateway instead removes the four headers from a `GET` or `HEAD` before it signs for the backend, and refuses a partial response. |
 | No route matches it, and it goes to [a host and port that a route with an `env://` or declared-scheme credential names](#responses-from-a-routes-host) | Removes the four headers from a `GET` or `HEAD` and refuses a partial response, as for a request that a route matches. |
 | No route matches it, and no such route names its host and port | Changes nothing. |
 
@@ -319,7 +319,8 @@ For each such request:
   [header name holds the credential](#a-credential-in-a-response-header-name).
 - The gateway removes the range headers from a `GET` or `HEAD` and refuses a partial response,
   as [on a credential route](#ranged-requests-on-a-credential-route). A request that only an
-  `aws://` route signs keeps its range headers and its partial response.
+  `aws://` route signs keeps its range headers and its partial response. A request that only a
+  backend's `aws://` `auth` signs does not.
 - A response with a body reaches the workload without the server's `Content-Length`: with
   `Transfer-Encoding: chunked` for an HTTP/1.1 request, and ended by the close of the connection
   for an HTTP/1.0 request.
@@ -340,9 +341,9 @@ The gateway does not scan for:
 - A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms and the
   `query_param` spellings under [Placement](#placement).
 - A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
-- A copy that arrives in parts, when requests ask for ranges of a response. This holds for a
-  request on the route as well as for one to another path of the host and port. The gateway passes
-  `Range` to the server unchanged and scans each part on its own.
+- A copy that arrives in parts, in the partial responses to requests that only an `aws://` route
+  signs. Those requests [keep their range headers](#ranged-requests-on-a-credential-route), and
+  the gateway scans each part on its own.
 - Part of a credential in a body, when two credentials of one host and port overlap: one ends with the text
   that the other starts with, or one contains the other. A header value has no such gap.
 

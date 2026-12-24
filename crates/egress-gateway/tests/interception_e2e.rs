@@ -2410,7 +2410,7 @@ fn the_library_response_check_passes_a_signed_partial_reply_on_a_host_another_ro
             .collect(),
     )
     .unwrap();
-    let signed = DestinationPattern::parse(&format!("{host}:443/bucket/")).unwrap();
+    let signed = DestinationPattern::parse(&format!("{host}:443/@bucket/")).unwrap();
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -2427,7 +2427,8 @@ fn the_library_response_check_passes_a_signed_partial_reply_on_a_host_another_ro
     ]);
 
     for (path, delivered) in [
-        ("/bucket/key", true),
+        ("/@bucket/key", true),
+        ("/%40bucket/key", true),
         ("/v1/items", false),
         ("/other", false),
     ] {
@@ -2558,6 +2559,59 @@ fn a_rerouted_request_that_only_a_backend_signer_edits_keeps_its_range_fields() 
         "{signed_headers}"
     );
     assert_eq!(response, PARTIAL_RESPONSE_DELIVERED_SCANNED);
+}
+
+/// A re-routed `GET` that only the backend's `aws://` auth signs loses its range fields before
+/// that signature, and its partial reply is refused, when another route's credential is scanned
+/// on the host and port the workload named.
+#[test]
+fn a_rerouted_request_on_a_host_another_route_names_loses_its_range_fields() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let original = "api.files.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let other = DestinationPattern::parse(&format!("{original}:{port}/v1/")).unwrap();
+    let (other_store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(original, port), store),
+        CredentialCapability::new(other, other_store),
+    ]);
+    let handle = start_rerouted(original, backend_host, &upstream, controls);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/file", &[("Range", "bytes=0-18")], b"");
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range"), None);
+    let authz = seen.header("authorization").expect("a signed request");
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("signed headers");
+    assert!(
+        !signed_headers.split(';').any(|name| name == "range"),
+        "{signed_headers}"
+    );
+    assert_eq!(response, PARTIAL_REPLY_REFUSAL);
 }
 
 /// A request no route matches keeps its range fields, and its partial reply is delivered as the
@@ -3037,10 +3091,12 @@ fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
             .collect(),
     )
     .unwrap();
+    // The request spells the route's `@` as an escape.
+    let signed = DestinationPattern::parse(&format!("{host}:{port}/@bucket/")).unwrap();
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
-                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+                .route(RouteSpec::signed_aws(signed.clone(), aws_auth)),
         )
         .unwrap()
         .into_vault(),
@@ -3048,7 +3104,7 @@ fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
     let other = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
     let (store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
     let controls = CapabilitySet::new(vec![
-        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(signed, signer),
         CredentialCapability::new(other, store),
     ]);
     let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
@@ -3056,7 +3112,7 @@ fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
     let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
     client.send_request(
         "GET",
-        "/bucket/key",
+        "/%40bucket/key",
         &[("Range", "bytes=0-18"), ("If-Range", "\"v1\"")],
         b"",
     );

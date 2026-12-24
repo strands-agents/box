@@ -6,7 +6,7 @@
 //! | The scrubbers a response is scanned with are one list, and every other per-response check reads that list | `CapabilitySet::host_scrubbers` builds it, with the attachments' own scrubbers; `header_edits` reads it on both response paths |
 //! | A response is scanned by its host and port, so the request-side treatment applies to every request to that host and port, whether or not a route matched its path | `CapabilitySet::scans_host` decides; `CapabilitySet::prepare_scanned_request` applies it on both request paths, the whole-response rule below included |
 //! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, and on the streamed path before `for_status` drops a form |
-//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
+//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign; `CapabilitySet::apply_to_response` refuses one from another path of a scanned host and port that no signer of the set signs |
 
 mod credential;
 mod host;
@@ -1763,6 +1763,7 @@ mod tests {
                 ("api.echo.example", 443, "GET", true, true),
                 ("api.echo.example", 80, "HEAD", true, true),
                 ("api.echo.example", 443, "get", true, true),
+                ("API.Echo.Example.", 443, "GET", true, true),
                 ("api.echo.example", 443, "PUT", true, false),
                 ("api.echo.example", 8443, "GET", false, false),
                 ("ported.echo.example", 8443, "GET", true, true),
@@ -2266,6 +2267,53 @@ mod tests {
             assert_eq!(controls.redactors.len(), 1);
             assert!(controls.requires_empty_body);
             assert_eq!(headers, baseline.headers);
+        }
+
+        /// A request whose path spells a route's characters as escapes is matched to that route
+        /// when the host's scrubbers are listed, so its response holds one scrubber for the
+        /// route's secret and not a second from the host's list.
+        #[test]
+        fn a_request_on_an_escaped_spelling_of_its_route_gets_one_scrubber() {
+            let (credentials, phantoms) =
+                shared_vault(&["api.github.com/@octo/", "api.stripe.com"], "real-secret");
+            let set = CapabilitySet::new(credentials);
+            for path in ["/@octo/notes", "/%40octo/notes"] {
+                let mut outbound = HeaderMap::new();
+                outbound.append("Authorization", format!("Bearer {}", phantoms[0]));
+                let mut req = request("api.github.com", outbound);
+                req.target.path = path.to_string();
+                let controls = set
+                    .apply_exchange_request(&mut req)
+                    .unwrap()
+                    .controls(200, &mut HeaderMap::new())
+                    .unwrap();
+                assert_eq!(controls.redactors.len(), 1, "{path}");
+            }
+        }
+
+        /// A compressed response on an escaped spelling of a route's path is refused like one on
+        /// the path as written, where the route's vault holds no fixed secret for the host.
+        #[test]
+        fn an_encoded_response_on_an_escaped_spelling_of_a_route_is_refused() {
+            let vault = Vault::open(VaultConfig::new(Backend::local(), "tenant"))
+                .unwrap()
+                .into_vault();
+            let set = CapabilitySet::new(vec![CredentialCapability::new(
+                DestinationPattern::parse("api.example.com/@x/").unwrap(),
+                Arc::new(vault),
+            )]);
+            for (path, refused) in [("/@x/y", true), ("/%40x/y", true), ("/other", false)] {
+                let mut target = Target::new("api.example.com", 443);
+                target.path = path.to_string();
+                let mut headers = HeaderMap::new();
+                headers.append("Content-Encoding", "gzip");
+                let mut res = InterceptedResponse::http(200, headers, vec![1]);
+                assert_eq!(
+                    set.apply_to_response(&mut res, &target).is_err(),
+                    refused,
+                    "{path}"
+                );
+            }
         }
 
         /// The exchange of a request on another port of a bound host is left alone: the request
