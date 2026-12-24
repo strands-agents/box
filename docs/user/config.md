@@ -926,10 +926,10 @@ This includes directories that inherited their group bit: GNU `chmod g+w` and ev
 ### Box refuses a fixed list of credential stores
 
 Box refuses a list entry that encloses a credential store, and the box does not start. The stores
-are a fixed list: `~/.aws`, `~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.docker`, `~/.kube`,
-`~/.config/gcloud`, the user's keychains on macOS, and the Chrome and Firefox profile folders. A
-read or write entry that names a store itself, or a path inside it, is accepted, and Box reports it
-at startup. [The floors](../design/containment.md#the-floors) describe the check.
+are a fixed list, such as `~/.aws` and `~/.ssh`. [The floors](../design/containment.md#the-floors)
+describe the check and link to the whole list. Each entry of the list is one exact path, so the
+same kind of file in another folder is not on it. A read or write entry that names a store itself,
+or a path inside it, is accepted, and Box reports it at startup.
 
 Box does not know where every program keeps its sensitive files, and the list does not grow for
 each tool. A grant on a folder reaches every file in it, including a sensitive file that a program
@@ -940,9 +940,7 @@ keeps there, and Box accepts it. The grants you write are yours to check:
   [cargo example](tool-grammars.md#step-5-allow-a-push-only-after-the-tests-pass) grants two
   folders inside `~/.cargo` for this reason.
 - With the `box` CLI, use the shipped pack for a tool where there is one. For a tool with no pack,
-  write a pack for it, with a shipped pack as the reference. The author of a pack is responsible
-  for its grants and its denials, which include the tool's sensitive files. See
-  [Keep a tool's own files from the agent](../cli/packs.md#keep-a-tools-own-files-from-the-agent).
+  [write one](../cli/packs.md#keep-a-tools-own-files-from-the-agent).
 
 ### Incoming mount declarations
 

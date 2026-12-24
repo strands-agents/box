@@ -326,6 +326,7 @@ shipped tool packs do this for their own tools, in packs named `@box/<tool>-deni
 
 The author of a pack is responsible for what it grants and what it refuses. `box` and Box Core don't
 know which of your tool's files are sensitive, so these entries are the only place that says it.
+For a tool with no pack, write one, with a shipped tool pack as the reference.
 
 List two kinds of file, and say where each path comes from in a comment:
 

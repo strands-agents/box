@@ -536,9 +536,8 @@ list of every program's private files, so a `read` on a folder that another prog
 in goes through. Before you add a folder, look at what's in it, and grant the subfolder you need
 instead of its parent. `box profile show --full <profile>` prints every grant of a run.
 
-For a tool with no pack, write a pack for it, with a shipped tool pack as the reference, in place
-of grants on the tool's folders in your profile. The author of a pack is responsible for its grants
-and its denials ([Keep a tool's own files from the agent](packs.md#keep-a-tools-own-files-from-the-agent)).
+For a tool with no pack, [write one](packs.md#keep-a-tools-own-files-from-the-agent) in place of
+grants on the tool's folders in your profile.
 
 A pack's `deny` entries don't decide the box's shell or Python. Those follow your policy
 ([Where file rules apply](file-rules.md)), so a rule that permits reading a folder also permits
