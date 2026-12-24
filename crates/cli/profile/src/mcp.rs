@@ -149,13 +149,14 @@ fn relative_source(name: &str, value: &str) -> bool {
         })
 }
 
-/// Whether `text` is written as a version of Python: one to three numbers with `.` between them.
+/// Whether `text` is written as a version of Python: one to three numbers of one or two digits
+/// with `.` between them.
 fn names_version(text: &str) -> bool {
     let numbers: Vec<&str> = text.split('.').collect();
     numbers.len() <= 3
-        && numbers
-            .iter()
-            .all(|number| !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit()))
+        && numbers.iter().all(|number| {
+            (1..=2).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
+        })
 }
 
 /// Whether `text` is written as the name of an index: letters, digits, `-`, `_`, and `.`.
@@ -9239,6 +9240,17 @@ mod tests {
             ("python-pattern", "UV_PYTHON", "3.*"),
             ("python-open-end", "UV_PYTHON", "3."),
             ("python-four-numbers", "UV_PYTHON", "3.12.1.0"),
+            ("python-long-number", "UV_PYTHON", "3.256"),
+            ("python-no-dot", "UV_PYTHON", "3999"),
+            ("python-no-first-number", "UV_PYTHON", ".12"),
+            ("python-other-digit", "UV_PYTHON", "\u{ff13}.12"),
+            ("python-url", "UV_PYTHON", "https://example.com/python3"),
+            ("python-and-a-folder", "UV_PYTHON", "3.12 venv"),
+            (
+                "constraint-after-a-name",
+                "UV_CONSTRAINT",
+                "team=/usr/share/uv/constraints.txt",
+            ),
         ];
         let by_place = [
             (
@@ -9347,7 +9359,12 @@ mod tests {
             ("python", "UV_PYTHON", "/usr/bin/python3"),
             ("python-version", "UV_PYTHON", "3.12"),
             ("python-major", "UV_PYTHON", "3"),
-            ("python-patch", "UV_PYTHON", "3.12.1"),
+            ("python-patch", "UV_PYTHON", "3.12.11"),
+            (
+                "python-with-a-space",
+                "UV_PYTHON",
+                "/usr/share/my python/bin/python3",
+            ),
             ("python-no-python", "UV_PYTHON", ""),
             ("other-python", "NOTES_PYTHON", "venv"),
         ];
