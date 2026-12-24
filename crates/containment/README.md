@@ -228,7 +228,10 @@ Four properties of that block:
   executed but cannot be stat'd is reported as "command not found", so exec
   authority alone leaves the grant present and unreachable. The rule is
   **metadata only** — never `file-read*` — so the file's size and mode become
-  visible and its bytes stay unreadable. Execute-without-read still holds.
+  visible and its bytes stay unreadable. Execute-without-read still holds on
+  macOS. The Linux backend renders the same grant as a read-only bind mount,
+  which the contained process can also read; see
+  [execute without read](../../docs/design/platform-differences.md#behavior-and-configuration).
 - **`process-fork` is unscoped, and SBPL cannot scope it.** `posix_spawn` and
   `fork` need the operation, and the profile offers no effective path, argv,
   one-shot, or child-count filter for it. The exact exec literals scope the

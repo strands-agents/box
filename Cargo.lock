@@ -5238,6 +5238,7 @@ dependencies = [
  "async-trait",
  "bolero",
  "cedar-policy",
+ "cedar-policy-core",
  "cedar-policy-mcp-schema-generator",
  "chrono",
  "dogwood-language",

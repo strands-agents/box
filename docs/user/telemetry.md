@@ -92,6 +92,8 @@ and MCP routing diagnostics.
 `include` keeps them out. The word `logs` selects Box's MCP routing diagnostics; the workload's own
 logs arrive even without it. The word `metrics` is optional. The file `include = ["deny"]` writes
 therefore holds the denials, plus whatever log records and metrics the workload itself exported.
+At startup, Box prints one line on stderr for each endpoint target that receives the workload's
+spans, log records, or metrics, naming which of them it receives and where they go.
 
 `trace` names two things at once. A target that omits `trace` receives no control-plane record, so this
 box's `box_started`, `policy_installed`, and `box_stopped` records are absent from it.
@@ -102,7 +104,10 @@ An empty list is refused, and so is a repeated word.
 
 An endpoint target sends each batch from the box itself, over OTLP/HTTP with protobuf. The batch
 does not go through the egress gateway, and policy makes no decision for it. The workload never
-holds the target's credential.
+holds the target's credential. A `forbid` on `net:connect` and `http:request` therefore does not
+stop it: the endpoint still receives the workload's own spans, log records, or metrics, whichever it
+takes, as the workload exports them. Box sends no batch over the network for a box that declares only
+`file` targets, or no target.
 
 Write the vendor's kind, and Box sets the vendor's path, headers, and credential placement:
 
@@ -141,6 +146,10 @@ a reference in a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sou
 declares. The box holds the key in a vault of its own for each target, and attaches it on each
 request. A literal key is refused, and so is a `file://` reference. An `op://` reference is refused
 unless a table declares `op`.
+
+A target whose credential uses `basic_auth` placement, such as `langfuse`, gets the same `B0602`
+warning as an egress route for a short secret key. The target still receives its data. See
+[placement](egress.md#placement).
 
 A credential needs an `https://` destination, unless the destination is loopback.
 
@@ -226,11 +235,12 @@ the policy's own cause and rules, and also carries `strands.box.policy.enforced 
 first such denial also carries `strands.box.policy.first_flip = true`, because later decisions can
 differ from what an enforcing run would decide. `strands.box.policy.would_deny.ids` lists every
 rule that would have denied the action, across all its steps and gates, in the order decided; a
-missing `permit` appears as `<default-deny>`. A record Box applied carries `would_deny.ids` too
-when a step log-only let through came before what really blocked the action, such as the kernel or
-a floor, so a trial still finds that rule. An applied record never carries `enforced` or
-`first_flip`, so `verdict == "deny"` finds every would-deny, and `enforced` separates them from real
-blocks.
+missing `permit` appears as `<default-deny>`, and so does an
+[HTTP path that servers split in more than one way](policy.md#forbid-one-url-path-on-a-host) that a
+`permit` admits. A record Box applied carries `would_deny.ids` too when a step log-only let through
+came before what really blocked the action, such as the kernel or a floor, so a trial still finds
+that rule. An applied record never carries `enforced` or `first_flip`, so `verdict == "deny"` finds
+every would-deny, and `enforced` separates them from real blocks.
 
 A record whose cause is `internal_fault` also carries the key `error.type`, with the value
 `strands.box.policy.evaluation_error`.
@@ -451,7 +461,7 @@ message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
 | ``needs `region`, an AWS region such as `us-west-2` `` | A CloudWatch target names no region, or an invalid one. |
 | `` `secret.ref` names no scheme this box reads `` | The reference is a literal value, or its scheme is not `env://`, `secret://`, `aws://`, `credsd://`, or a [declared scheme](config.md#secret-sourcescheme). A declared scheme with nothing after `://` is refused in the same way. |
 | `its destination is neither https nor loopback` | A credential would cross the network in the clear. |
-| `` the `aws://` credential cannot sign `` | The profile is missing, or holds no static keys. The run stops before the workload starts. |
+| `` the `aws://` credential cannot sign `` | The profile is missing, or its source gives no credentials. The run stops before the workload starts. |
 | `` `[telemetry.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return `` | The program of a declared secret source returned no secret for this target. The line before it on stderr holds the reason. No record holds this failure, because Box reads the secret before it opens its records. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
 
 Each message names the table it came from.

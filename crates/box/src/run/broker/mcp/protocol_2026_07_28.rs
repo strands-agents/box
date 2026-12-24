@@ -6,7 +6,7 @@ use std::io;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::jsonrpc::invalid_data;
+use super::jsonrpc::{invalid_data, is_request_id};
 
 pub(super) const PROTOCOL_VERSION: &str = "2026-07-28";
 pub(super) const MAXIMUM_PENDING: usize = 64;
@@ -80,12 +80,9 @@ impl ModernRequest {
                 "an MCP request cannot also be a response",
             ));
         }
-        if !request
-            .get("id")
-            .is_some_and(|id| id.is_string() || id.is_i64() || id.is_u64())
-        {
+        if !request.get("id").is_some_and(is_request_id) {
             return Err(ProtocolError::params(
-                "a modern MCP request needs a string or integer id",
+                "a modern MCP request needs a string id or an integer id of at most 2^53 - 1 in magnitude",
             ));
         }
         let params = request

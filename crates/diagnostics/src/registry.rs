@@ -117,6 +117,7 @@ codes! {
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
     B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
     B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start.";
+    B0125 => strands_box error, "directories as standard streams", "The box's standard input, output, or error is a directory, so the box did not start.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";
     B0202 => strands_box note, "exposed credential stores", "A process's filesystem grant reaches a credential store.";
@@ -134,6 +135,7 @@ codes! {
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
+    B0218 => strands_box note, "workload telemetry disclosures", "A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";
@@ -166,6 +168,7 @@ codes! {
     B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start.";
     B1006 => strands_box warning, "workloads paused at their CPU limit", "The workload reached `limits.cpu`, so Linux paused it for part of each period.";
     B1007 => strands_box warning, "workloads slowed near their memory limit", "The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit.";
+    B1008 => strands_box error, "failed copies of redirected streams", "Copying a standard stream that was redirected to a file failed, so part of the input or output is missing.";
     B1009 => strands_box note, "programs that left the process group", "On macOS, programs of the workload that left its process group still ran at the end of the run, so the box ended them.";
     B1010 => strands_box error, "programs that outlived the run", "On macOS, the box could not end every program that the workload started, or could not look for them.";
     // Box: broker connections.
