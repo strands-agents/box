@@ -253,8 +253,8 @@ fn shutdown_keeps_an_unanswered_request_until_its_status_then_ends_the_body() {
     );
 }
 
-/// A WebSocket relay whose server stays silent and never reads after its `101` ends at gateway
-/// shutdown, not at the relay's idle limit.
+/// A WebSocket relay whose workload closed its side, and whose server stays silent and never reads
+/// after its `101`, ends at gateway shutdown, not at the relay's idle limit.
 #[test]
 fn shutdown_ends_a_websocket_relay_whose_server_stays_silent() {
     let upstream = TlsUpstream::start_custom(HOST, |upstream, _| {
@@ -281,6 +281,9 @@ fn shutdown_ends_a_websocket_relay_whose_server_stays_silent() {
     );
     let head = client.read_head();
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // An open workload side would end the relay by itself, with its error at shutdown.
+    client.half_close();
+    thread::sleep(Duration::from_millis(200));
     assert!(
         shuts_down_within_wait(handle),
         "shutdown still waited on the silent WebSocket relay after {WAIT:?}"
