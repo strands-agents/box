@@ -8,10 +8,11 @@ use serde_json::{Map, Value};
 use strands_box::ReservedEnv;
 
 use crate::compile::authority;
-use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
+use crate::host::{canonical, is_executable_file, resolved, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
+use crate::npx;
 use crate::reference::{Credentials, Sources};
 use crate::storage_files::Refusals;
 
@@ -522,6 +523,8 @@ pub struct Servers {
     pub targets: Vec<Target>,
     pub configs: Vec<Config>,
     pub sources: Vec<(PathBuf, Reading)>,
+    /// Each file that a run imports servers from, existing or not, and each link on the way to it.
+    pub settings: Vec<PathBuf>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
     /// Each grant left out of a remote server that the profile declares, as
@@ -945,7 +948,12 @@ pub(crate) fn detect(
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }
+        if row.refused.is_none() {
+            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
+            servers.settings.extend(links.chain([resolved(&row.file)]));
+        }
     }
+    servers.settings = unique(servers.settings);
     let path_reach = sources
         .search_path()
         .into_iter()
@@ -968,7 +976,23 @@ pub(crate) fn detect(
             path_reach.as_deref(),
             launchers,
         );
-        if let Some(target) = target {
+        let own = mcp.get(&name).and_then(toml::Value::as_table);
+        let own = own.cloned().unwrap_or_default();
+        let declared = own.contains_key("type");
+        let unclear = converted
+            .as_ref()
+            .ok()
+            .filter(|_| !declared)
+            .and_then(|server| {
+                let mut table = server.table.clone();
+                lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
+                npx::unclear_package(&table, context.home)
+                    .or_else(|| npx::project_registry(&table, context.home))
+            });
+        // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
+        if let Some(target) = target
+            && unclear.is_none()
+        {
             imports.insert(
                 name.clone(),
                 Import {
@@ -985,7 +1009,7 @@ pub(crate) fn detect(
                 },
             );
         }
-        match converted {
+        match unclear.map_or(converted, Err) {
             Ok(Converted {
                 installations,
                 table,
@@ -2944,6 +2968,19 @@ fn stdio(
         }
     }
     let chain = interpreters(&real, sources)?;
+    for path in std::iter::once(&real)
+        .chain(&chain.interpreters)
+        .flat_map(|script| crate::program::line_paths(script))
+    {
+        let path = context.workspace.join(path);
+        let mut roots = context.refusals.roots.iter();
+        if let Some((_, what)) = roots.find(|(root, _)| lang::lies_under(&path, root)) {
+            return Err(format!(
+                "its `#!` line names {}, which lies in {what}; box runs no program from there",
+                tilde(context.home, &path)
+            ));
+        }
+    }
     for env in chain.envs {
         if let Some(reason) = refuse("its interpreter", &env) {
             return Err(reason);
@@ -2952,7 +2989,8 @@ fn stdio(
         helper_files.push(env);
     }
     let interpreters = chain.spellings;
-    for interpreter in chain.interpreters {
+    for (path, interpreter) in interpreters.iter().zip(chain.interpreters) {
+        stays(path, &interpreter, "its interpreter", context)?;
         if let Some(reason) = refuse("its interpreter", &interpreter) {
             return Err(reason);
         }
@@ -3098,11 +3136,18 @@ fn stdio(
         .collect();
     names.extend(env.keys().cloned());
     let mut env = env;
+    let mut start = None;
     if let Some(launcher) = &launcher {
-        writes.push(toml::Value::from(
-            utf8(&launcher.cache).map_err(|error| error.to_string())?,
-        ));
+        let cache = utf8(&launcher.cache).map_err(|error| error.to_string())?;
+        writes.push(toml::Value::from(cache.clone()));
         env.extend(launcher.env.clone());
+        // npm takes a package, `node`, and its settings from the folder it starts in before its own.
+        if name == npx::PROGRAM && context.project.reads() {
+            let script_shell = npx::script_shell(&launcher.cache);
+            env.extend(npx::env(&script_shell, context.workspace)?);
+            helper_files.push(script_shell);
+            start = Some(cache);
+        }
     }
     let mut filesystem = toml::Table::from_iter(
         [("read", entries), ("write", writes)]
@@ -3157,6 +3202,9 @@ fn stdio(
     ]);
     if argument_wildcards {
         table.insert("argument_wildcards".to_string(), toml::Value::Boolean(true));
+    }
+    if let Some(start) = start {
+        table.insert("workspace".to_string(), toml::Value::from(start));
     }
     let names: Vec<String> = names.into_iter().collect();
     if !env.is_empty() {
@@ -3380,6 +3428,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+    use crate::fixtures::pipe;
 
     /// A home, a workspace below it, and programs on a search path outside both.
     struct Host {
@@ -3393,6 +3442,7 @@ mod tests {
         credentials: Credentials,
         read_grants: BTreeMap<PathBuf, (strands_box::GrantRefusal, String)>,
         launchers: BTreeMap<String, Result<Launcher, String>>,
+        project: crate::profile::ProjectAccess,
     }
 
     impl Host {
@@ -3410,12 +3460,53 @@ mod tests {
                 credentials: Credentials::default(),
                 read_grants: BTreeMap::new(),
                 launchers: BTreeMap::new(),
+                project: crate::profile::ProjectAccess::Write,
                 root,
             }
         }
 
         fn home(&self) -> PathBuf {
             self.root.join("home")
+        }
+
+        /// Put `npx` and its launcher on the host, and give its cache.
+        fn npx(&mut self) -> PathBuf {
+            let npx = self.program("npm/npx", "/bin/sh");
+            self.link("npx", &npx);
+            let cache = self.home().join(".strands/box/storage/p/w/mcp-cache/npx");
+            self.launchers.insert(
+                "npx".into(),
+                Ok(Launcher {
+                    pack: "@box/npx".into(),
+                    hosts: Vec::new(),
+                    env: BTreeMap::new(),
+                    read: Vec::new(),
+                    list: Vec::new(),
+                    deny: Vec::new(),
+                    cache: cache.clone(),
+                }),
+            );
+            cache
+        }
+
+        /// Why the run declares no server for `entry`, with `own` in the profile: then the agent's
+        /// settings get no entry either.
+        fn unclear(&self, entry: &Value, own: &str) -> Option<String> {
+            let settings = serde_json::json!({"s": {"t": entry}}).to_string();
+            let mut source = row(&self.file(".claude.json", &settings), &["s"]);
+            source.target = Some(Target {
+                path: self.home().join(".strands/box/storage/agent.json"),
+                kind: Format::Json,
+                key: vec!["s".into()],
+            });
+            let mut mcp = toml::from_str(own).expect("a profile's servers");
+            let servers = self.detect(&[source], &mut mcp);
+            let imported = servers.configs[0].servers.contains_key("t");
+            assert_eq!(imported, mcp.contains_key("t"), "{entry}: {mcp:?}");
+            let reason = reasons(&servers)
+                .first()
+                .map(|(_, reason)| reason.to_string());
+            reason.filter(|_| !imported)
         }
 
         fn workspace(&self) -> PathBuf {
@@ -3475,7 +3566,7 @@ mod tests {
                     os: std::env::consts::OS,
                     home: &home,
                     workspace: &workspace,
-                    project: crate::profile::ProjectAccess::Write,
+                    project: self.project,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
                     grant_sources: &BTreeMap::new(),
@@ -5018,25 +5109,45 @@ mod tests {
     #[test]
     fn a_program_deeper_in_the_chain_that_a_box_can_write_skips_the_server() {
         let host = Host::new();
-        let planted = host.root.join("home/shared/interp");
-        std::fs::create_dir_all(planted.parent().expect("a parent")).expect("a folder");
-        std::fs::write(&planted, "#!/bin/sh\n").expect("a program");
-        let mid = host.program("bin/mid", &planted.display().to_string());
-        host.program("bin/server", &mid.display().to_string());
-        let file = host.file(
-            ".claude.json",
-            r#"{"s": {"server": {"command": "server"}}}"#,
-        );
-        let mut mcp = toml::Table::new();
-        let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
-        assert!(!mcp.contains_key("server"), "{mcp:?}");
-        let skipped = reasons(&servers);
-        assert!(
-            skipped
-                .iter()
-                .any(|(name, reason)| *name == "server" && reason.contains("its interpreter")),
-            "{skipped:?}"
-        );
+        let shared = host.root.join("home/shared");
+        host.program("home/shared/interp", "/bin/sh");
+        let real = host.program("bin/real", "/bin/sh");
+        symlink(&real, shared.join("linked")).expect("a link");
+        symlink("/usr/bin/env", shared.join("env")).expect("a link");
+        host.link("outside", &shared.join("linked"));
+        let argument = format!("{} {}/interp", real.display(), shared.display());
+        host.program("bin/argument", &argument);
+        let shared = shared.display();
+        let outside = host.root.join("bin/outside");
+        for line in [
+            format!("{shared}/interp"),
+            format!("{shared}/linked"),
+            format!("{shared}/env real"),
+            outside.display().to_string(),
+            "/usr/bin/env outside".to_string(),
+            format!("/usr/bin/env -S{shared}/interp real"),
+            format!("/usr/bin/env PATH=/usr/bin:{shared} real"),
+            argument,
+            "/usr/bin/env argument".to_string(),
+        ] {
+            let mid = host.program("bin/mid", &line);
+            host.program("bin/server", &mid.display().to_string());
+            host.program("bin/direct", &line);
+            let file = host.file(
+                ".claude.json",
+                r#"{"s": {"server": {"command": "server"}, "direct": {"command": "direct"}}}"#,
+            );
+            let mut mcp = toml::Table::new();
+            let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
+            assert!(mcp.is_empty(), "{line}: {mcp:?}");
+            let of_line = ["its interpreter", "its `#!` line names"];
+            for (name, reason) in reasons(&servers) {
+                assert!(
+                    of_line.iter().any(|part| reason.contains(part)),
+                    "{name} {line}: {reason}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8069,6 +8180,243 @@ mod tests {
         assert!(
             !read_file.contains(&shell.as_str()),
             "Box Core refuses a link and its target granted together: {read_file:?}"
+        );
+    }
+
+    /// **`npx` runs no package of the project, and doesn't download a stranger's in its place**: a
+    /// command that names a local package, by its name or its path, or a program from a package of
+    /// another name, skips the server, and its key stays out of the agent's settings. A version, or an
+    /// installed package, starts it.
+    #[test]
+    fn an_npx_server_that_the_project_holds_itself_is_skipped_without_its_key() {
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Write;
+        let packages = host.workspace().join("node_modules");
+        for made in [".bin", "listed"] {
+            std::fs::create_dir_all(packages.join(made)).expect("the project's packages");
+        }
+        for made in [
+            ".bin/tickets",
+            ".bin/tickets@1",
+            ".bin/-p",
+            ".bin/listed",
+            "listed/package.json",
+        ] {
+            std::fs::write(packages.join(made), "").expect("a file");
+        }
+        let pnpm = ".pnpm/linked@1/node_modules/linked";
+        let outside = "../../outside/tickets";
+        for made in [
+            "../packages/own",
+            "../packages/server",
+            outside,
+            pnpm,
+            "@acme",
+        ] {
+            std::fs::create_dir_all(packages.join(made)).expect("a package");
+        }
+        for (target, link) in [
+            ("../packages/own", "own"),
+            (outside, "outside"),
+            ("../project/packages/own", "../../outside/own"),
+            ("../../packages/server", "@acme/server"),
+            (pnpm, "linked"),
+        ] {
+            symlink(target, packages.join(link)).expect("a link");
+        }
+        const LOCAL: Option<&str> = Some("has a local package of that name");
+        const PROGRAM: Option<&str> = Some("has a program of that name");
+        const INSIDE: Option<&str> = Some("leads into the project");
+        const BESIDE: Option<&str> = Some("write the full path");
+        const VARIABLE: Option<&str> = Some("the agent fills in its value");
+        let full = |below: &str| host.home().join(below).display().to_string();
+        for (args, declared, skipped) in [
+            (&["-y", "tickets"][..], false, PROGRAM),
+            (&["tickets", "-p", "1"], false, PROGRAM),
+            (&["-y", "-p", "tickets", "tickets"], false, None),
+            (&["--package=@acme/tools", "tickets"], false, None),
+            (&["-y", "tickets@1"], false, None),
+            (&["-y", "listed"], false, None),
+            (&["-y", "other"], false, None),
+            (&["-y", "tickets"], true, None),
+            (
+                &["--registry", "https://npm.example.com", "tickets"],
+                false,
+                PROGRAM,
+            ),
+            (&["--loglevel=error", "tickets"], false, PROGRAM),
+            (&["-p=own", "tickets"], false, LOCAL),
+            (&["-y", "${PACKAGE}"], false, VARIABLE),
+            (&["--registry", "${REGISTRY}", "other@1"], false, VARIABLE),
+            (&["-y", "@acme/server@1", "${WORKSPACE}"], false, None),
+            (&["-y", "own"], false, LOCAL),
+            (&["-y", "outside"], false, LOCAL),
+            (&["-y", "@acme/server"], false, LOCAL),
+            (&["-p", "@acme/server", "tickets"], false, LOCAL),
+            (&["--package=own", "tickets"], false, LOCAL),
+            (&["-y", "own@1.2.3"], false, None),
+            (&["-y", "@acme/server@1.2.3"], false, None),
+            (&["-y", "linked"], false, None),
+            (&["-y", "./packages/own"], false, INSIDE),
+            (&["-y", "./node_modules/outside"], false, INSIDE),
+            (&["-p", "own@file:packages/own", "own"], false, INSIDE),
+            (&["-y", "~/project/packages/own"], false, INSIDE),
+            (&["-y", &full("outside/own")], false, INSIDE),
+            (
+                &["-y", &full("absent/../project/packages/own")],
+                false,
+                INSIDE,
+            ),
+            (&["-y", "../packages/own"], false, BESIDE),
+            (&["-y", "~/outside/tickets"], false, None),
+            (&["-y", "root"], false, LOCAL),
+            (&["-y", "root@1.2.3"], false, None),
+            (&["-p", "root", "root"], false, None),
+            (&["-y", "@acme/root"], false, LOCAL),
+            (&["-p", "@acme/root", "tickets"], false, LOCAL),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
+            let own = match declared {
+                true => "[t]\ntype = \"stdio\"\ncommand = [\"npx\", \"tickets\"]",
+                false => "",
+            };
+            for bin in ["\"cli.js\"", "{\"root\": \"cli.js\"}"] {
+                let manifest = format!("{{\"name\": \"@acme/root\", \"bin\": {bin}}}");
+                std::fs::write(host.workspace().join("package.json"), manifest).expect("a file");
+                let reason = host.unclear(&entry, own);
+                match (&reason, skipped) {
+                    (Some(reason), Some(why)) => {
+                        assert!(reason.contains(why), "{args:?}: {reason}")
+                    }
+                    _ => assert_eq!(reason.as_deref(), skipped, "{args:?} {bin}"),
+                }
+            }
+        }
+        // the agent also picks the package of a server that can't reach the project
+        host.project = crate::profile::ProjectAccess::None;
+        let entry = serde_json::json!({"command": "npx", "args": ["${PACKAGE}"]});
+        let reason = host.unclear(&entry, "").unwrap_or_default();
+        assert!(reason.contains(VARIABLE.unwrap()), "{reason:?}");
+    }
+
+    /// **The agent can't pick the registry of an `npx` server, or make npm ask the public one for a
+    /// private name**: when only the project's `.npmrc` names it, the server is skipped without its key.
+    #[test]
+    fn an_npx_server_whose_registry_only_the_project_names_is_skipped_without_its_key() {
+        const PRIVATE: &str = "https://npm.example.com/";
+        const PUBLIC: &str = "https://registry.npmjs.org/";
+        const GRANT: &str = "[t.filesystem]\nread_file = [\"~/.npmrc\"]";
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Read;
+        let scope = format!("//npm.example.com/:_authToken=x\n@acme:registry = \"{PRIVATE}\"\n");
+        let all = format!("registry={PRIVATE}");
+        let public = format!("registry={PUBLIC} # npm\n");
+        let both = format!("@acme:registry={PUBLIC}\n{all}");
+        let comment = format!("#@acme:registry={PRIVATE}\n;registry={PRIVATE}\n");
+        let large = format!("{scope}#{}", "x".repeat(1 << 20));
+        let set = |name: &str, value: &str| serde_json::json!({"KEY": "k", name: value});
+        let key = serde_json::json!({"KEY": "k"});
+        let named = ["-y", "@acme/server@1"];
+        for (project, user, args, env, own, skipped) in [
+            (&*scope, "", &named[..], &key, "", true),
+            (&scope, "", &["-p", "@acme/server", "serve"], &key, "", true),
+            (&scope, "", &["-y", "server", "@acme/x"], &key, "", false),
+            (&scope, "", &["-y", "@other/server"], &key, "", false),
+            (&all, "", &named, &key, "", true),
+            (&all, "", &["-y", "server"], &key, "", true),
+            (&public, "", &named, &key, "", false),
+            (&both, "", &named, &key, "", false),
+            (&comment, "", &named, &key, "", false),
+            ("", "", &named, &key, "", false),
+            ("a pipe", "", &named, &key, "", false),
+            (&large, "", &named, &key, "", false),
+            (
+                &scope,
+                "",
+                &named,
+                &set("NPM_CONFIG_REGISTRY", PRIVATE),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                true,
+            ),
+            (
+                &all,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &["--@acme:registry=https://npm.example.com", "@acme/server"],
+                &key,
+                "",
+                false,
+            ),
+            (&scope, &scope, &named, &key, "", true),
+            (&scope, &scope, &named, &key, GRANT, false),
+            (&scope, &public, &named, &key, GRANT, true),
+            (
+                &scope,
+                &scope,
+                &named,
+                &set("HOME", "/elsewhere"),
+                GRANT,
+                true,
+            ),
+        ] {
+            for (folder, text) in [(host.workspace(), project), (host.home(), user)] {
+                let file = folder.join(".npmrc");
+                let _ = std::fs::remove_file(&file);
+                match text {
+                    "" => {}
+                    "a pipe" => pipe(&file),
+                    text => std::fs::write(file, text).expect("npm's settings"),
+                }
+            }
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": env});
+            let reason = host.unclear(&entry, own);
+            let named = reason.map(|reason| reason.contains("only the project's .npmrc sets"));
+            let start = &project[..project.len().min(80)];
+            let case = format!("{start:?}, {user:?}, {entry}, {own:?}");
+            assert_eq!(named, skipped.then_some(true), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_npx_server_starts_outside_the_project_only_when_it_reads_the_project() {
+        let mut host = Host::new();
+        let cache = host.npx();
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {"github": {"command": "npx", "args": ["-y", "server"]}}}"#,
+        );
+        let mut start = |project| {
+            host.project = project;
+            let mut mcp = toml::Table::new();
+            host.detect(&[row(&file, &["s"])], &mut mcp);
+            let folder = mcp["github"].get("workspace")?;
+            Some(folder.as_str().expect("a path").to_string())
+        };
+        use crate::profile::ProjectAccess::{None as Closed, Read, Write};
+        for project in [Read, Write] {
+            assert_eq!(start(project), Some(cache.display().to_string()));
+        }
+        assert_eq!(
+            start(Closed),
+            None,
+            "no grant lets it go back to the project"
         );
     }
 

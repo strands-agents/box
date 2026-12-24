@@ -492,16 +492,20 @@ pub(crate) struct McpLeafLauncher {
     /// `private/mcp` (the non-unix/no-launcher fallback start's cwd): that is private Box state and
     /// a leaf grant on it is refused ("would expose private Box state").
     workspace: PathBuf,
+    /// The egress of every server, when it is not the one that the server's own table selects.
+    egress: Option<EgressMode>,
 }
 
 impl McpLeafLauncher {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         attachment: Attachment,
         layout: BoxRoot,
         record: Record,
         approved: Arc<ApprovedReach>,
         protected_sources: Vec<AuthoritySource>,
         workspace: PathBuf,
+        egress: Option<EgressMode>,
         #[cfg(any(
             all(target_os = "macos", feature = "native-filesystem-policy"),
             all(target_os = "linux", feature = "native-filesystem-policy")
@@ -520,6 +524,7 @@ impl McpLeafLauncher {
             approved,
             protected_sources,
             workspace,
+            egress,
         }
     }
 
@@ -588,7 +593,9 @@ impl McpLeafLauncher {
             stored: &self.record,
             protected_sources: &self.protected_sources,
         };
-        let egress = EgressMode::for_spec(&contained.spec);
+        let egress = self
+            .egress
+            .unwrap_or_else(|| EgressMode::for_spec(&contained.spec));
         let boundary = Boundary::translate(
             &contained.spec,
             Launch {
@@ -1137,6 +1144,7 @@ impl HostedBox {
                 Arc::clone(&approved),
                 protected_sources.to_vec(),
                 workspace.to_path_buf(),
+                None,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")
@@ -3856,6 +3864,7 @@ while :; do :; done"#
                 approved,
                 Vec::new(),
                 workspace,
+                None,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")

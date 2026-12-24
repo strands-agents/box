@@ -548,6 +548,24 @@ dependencies, even when a later library is not writable. Existing content-read g
 trusted system-library allowances must cover reads on that branch. Write, Exec, metadata, and
 directory-listing permissions do not substitute for content Read on macOS.
 
+The workload's write reach is every process table's `write` and `write_file` entries, not one
+table's own. The agent, its tools, and its local MCP servers are one workload, and any of them can
+have changed a library or a link on the way to one before another starts, in this run or an
+earlier one. `strands-box` states each other table's write grants to containment, which grant the
+receiving process nothing and restrict a branch they reach. For the agent, startup fails. For a
+tool or a server, the box starts and the tool or server is refused when it starts. The refusal
+lists the other tables' write grants that hold a named file, each beside its table, or all of them
+when none does, as when a link or a second name leads there. A multiply linked file is restricted by another
+table's write directory only on the same filesystem, since a hard link cannot cross one. A tool's or a server's grants therefore give the agent's
+sandbox no access, and can only add this restriction to it.
+
+A directory that another table keeps from itself with `deny_write`, or with `deny` on a real
+directory, is stated beside that table's write grant and is not counted as written, so a program
+the operator placed there keeps its automatic reads. Two limits remain. A `deny` or `deny_write`
+entry on a single file is not subtracted, so a library no process can change can still need a
+Read entry. The Strands Shell and Monty write where policy permits, which no table's list states. The Linux execution check below also judges a
+process's own write grants only.
+
 Linux also checks execution authority for each writable dependency, including the program's native
 loader. It refuses automatic executable access unless an explicit Exec grant covers the dependency
 or the workload has broad execution permission. This check applies inside system-library directories
@@ -563,6 +581,24 @@ its permissions. These exceptions affect execution admission only; the conservat
 checks above remain unchanged. Read access cannot authorize execution of writable bytes. An
 immutable dependency of a writable program retains its existing read checks without an additional
 Exec requirement.
+
+Discovery grants a dependency only as a shared library. Linux requires a 64-bit little-endian ELF
+header of type `ET_DYN` whose `DT_FLAGS_1` does not carry `DF_1_PIE`, since a position-independent
+executable has that type too and the loader refuses to load one, and macOS requires a 64-bit Mach-O header of type `MH_DYLIB`, in a universal
+file or alone. Box refuses startup for any other file that a library list, a search path, or a Linux
+program's interpreter entry resolves to, including a file that a Read grant reaches. The search
+follows the platform loader in what it passes over: a Linux search skips an ELF of another word
+size, and a macOS run-path search skips a file that is not a dynamic library. To do so, the search
+reads the header of each candidate before the floor and denial checks run; it learns only whether
+the candidate is such a file, which decides the candidate it names. The executable itself is
+exempt, so a script or a static binary still starts. The refusal reads the header of the file it
+has opened for the grant, after the read checks above pass. It does not validate the remaining
+contents, and it accepts a library for another processor architecture.
+
+A dependency reached through a symbolic link is judged as the file the link resolves to, so a
+library directory filled with links into per-package directories keeps its automatic reads. Who can
+change such a link is covered by the write reach above. On a restricted branch, the missing-read
+report above takes precedence over the shared-library refusal.
 
 A read-only dependency mount does not freeze the file's contents through another writable mount. The
 retained descriptor fixes the file identity, while the execution check prevents implicit admission

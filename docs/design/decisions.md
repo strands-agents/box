@@ -373,11 +373,14 @@ Box keeps automatic dependency discovery and derives bounded runtime read roots.
 change a dependency branch, that branch requires existing content-read authority or trusted
 system-library allowances. The floors still apply. That restriction includes replaceable resolution
 paths and follows indirect dependencies. With a writable directory, Box also restricts multiply
-linked files because path checks cannot exclude a writable alias. Other chains outside the
-workload's write reach retain automatic derived reads. Box derives no exec permission from a
+linked files because path checks cannot exclude a writable alias. The workload's write reach is
+every process table's write grants: the agent, its tools, and its local MCP servers are one
+workload, and each can start after another has written. Other chains outside the
+workload's write reach retain automatic derived reads of shared libraries. On every chain, Box
+refuses a dependency that is not a shared library. Box derives no exec permission from a
 dependency graph because it could authorize general-purpose helpers without an operator decision.
-The cost is additional Read entries for writable programs and for hard-linked files whose other
-names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
+The cost is additional Read entries for writable programs, for a process whose libraries another
+table can write, and for hard-linked files whose other names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
 remain outside this restriction. The [dependency startup
 design](containment.md#dependency-read-startup-design) states the operator experience and the limits
 of static discovery.
@@ -1886,8 +1889,9 @@ in workload output. The workload controls those bytes.
 
 Box starts a separate sandbox for each operator-declared host program: a toolchain binary that a
 `shell:spawn` permit admits, or a stdio MCP server. Each is contained separately from the agent's
-sandbox, and each exception below applies to that sandbox alone. The configuration and rendered
-profile of the agent's sandbox stay byte-identical whether or not any such sandbox exists.
+sandbox, and each exception below applies to that sandbox alone. The agent's sandbox gains no
+grant from any such sandbox: its configuration differs only by stating what those tables may
+write, which can restrict the agent's automatic dependency reads and can grant nothing.
 
 <a id="a-leaf-discovers-existence-and-metadata-content-stays-gated"></a>
 #### A tool or MCP server discovers existence and metadata across the operator home, and content stays gated
@@ -2792,13 +2796,15 @@ profile is refused, and the refusal names the missing provider.
 
 The cost: the SDK, a runtime, and a TLS stack link into the one process that holds every resolved
 plaintext; and a workload with write access to `~/.aws` can name a `credential_process` program the
-trusted process runs outside the sandbox, which is remote code execution
+trusted process runs outside the sandbox at the next start, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
 the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
-operator keeps `~/.aws` and the program that it names unwritable by the workload. Box refuses a write
-grant over a folder on the operator's `PATH`, where a bare name finds that program.
+operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
+`credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
+that no process of the box can write. Box starts no helper that the configuration gained after the box
+started.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom
