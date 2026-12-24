@@ -843,6 +843,22 @@ impl Launcher {
         replace(&record, &format!("{}\n", file.display()))
     }
 
+    /// The paths that decide what a later run reads, then those of the profile file `file` that no
+    /// write grant may reach, or a refusal when `workspace` holds another recorded profile file.
+    fn protections(
+        &self,
+        file: Option<&Path>,
+        profile: &Profile,
+        workspace: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), Error> {
+        let recorded = recorded_profiles(&self.host.box_homes());
+        refuse_workspace_holding_profiles(&recorded, workspace)?;
+        Ok((
+            trusted_paths(file, &recorded, workspace),
+            profile_file_protections(file, profile, workspace)?,
+        ))
+    }
+
     /// The operator's profiles.
     pub fn profiles(&self) -> Profiles {
         Profiles::at(profiles_root(&self.host.box_home), crate::VERSION)
@@ -1201,10 +1217,7 @@ impl Launcher {
             }
         };
         refuse_linked_project_configuration(&workspace)?;
-        let recorded = recorded_profiles(&self.host.box_homes());
-        refuse_workspace_holding_profiles(&recorded, &workspace)?;
-        let trusted = trusted_paths(file.as_deref(), &recorded, &workspace);
-        let extra = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        let (trusted, extra) = self.protections(file.as_deref(), &profile, &workspace)?;
         let runs = runs_root(&self.host.box_home);
         let base = box_home_base(&self.host.home, &self.host.box_home);
         let (instance, reused, mut minted) = match box_id {
@@ -1897,10 +1910,7 @@ impl Launcher {
         } = self.locate(argument, &workspace, |_| {})?;
         let name = name.as_str();
         let instance = preview_instance(&self.host.box_home);
-        let recorded = recorded_profiles(&self.host.box_homes());
-        refuse_workspace_holding_profiles(&recorded, &workspace)?;
-        let trusted = trusted_paths(file.as_deref(), &recorded, &workspace);
-        let extra = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        let (trusted, extra) = self.protections(file.as_deref(), &profile, &workspace)?;
         let CompiledRun {
             compiled,
             resolved,

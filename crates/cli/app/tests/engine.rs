@@ -3782,6 +3782,40 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
     );
 }
 
+/// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP
+/// servers from**, or make an absent one, because the next run starts what the file says.
+#[test]
+fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
+    let scene = Scene::new();
+    let settings = scene.home().join("dot/agent.json");
+    std::fs::create_dir_all(scene.home().join("dot")).expect("a folder");
+    std::fs::write(&settings, "{}").expect("a host MCP configuration");
+    std::os::unix::fs::symlink("dot/agent.json", scene.home().join(".agent.json")).expect("a link");
+    let absent = "[[mcp-servers]]\nfile = \"${{ home }}/dot/absent.json\"\nkind = \"json\"\n\
+                  key = [\"mcpServers\"]\n";
+    scene.pack("servers", &format!("{AGENT_SERVERS}\n{absent}"));
+    scene.profile(
+        "imports",
+        &format!("packs = [\"servers\"]\n{PROBE}"),
+        &format!("{PROBE_POLICY}\n@id(\"all_files\") permit (principal, action, resource);"),
+    );
+    let script = "for file in agent absent beside; do bash -c \"echo {} > $HOME/dot/$file.json\"; done\n\
+                  bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"; true";
+    let output = scene
+        .command(&scene.workspace(), "imports", &["-c", script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let text = std::fs::read_to_string(&settings).expect("the settings stay in place");
+    assert_eq!(text, "{}", "{}", stderr(&output));
+    assert!(!scene.home().join("dot/absent.json").exists());
+    assert!(
+        scene.home().join("dot/beside.json").is_file(),
+        "the operator permit opens the file beside them: {}",
+        stderr(&output)
+    );
+}
+
 /// **An operator permit on the whole home does not let the Shell write a launcher cache**, which
 /// the next run's MCP server runs code from. The same permit still opens the rest of the home.
 #[test]

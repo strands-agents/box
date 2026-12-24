@@ -222,8 +222,11 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .deny_write
         .retain(|entry| writes.iter().any(|write| within(&resolve(entry), write)));
     for process in profile.processes_mut() {
+        add(&mut process.filesystem.deny, &deny);
+    }
+    let agent_deny = profile.agent.filesystem.deny.clone();
+    for process in profile.processes_mut() {
         let lists = &mut process.filesystem;
-        add(&mut lists.deny, &deny);
         let writes: Vec<PathBuf> = lists.write.iter().map(|entry| resolve(entry)).collect();
         let closed = trusted_closures(run, &writes)?;
         for folder in &closed.read_only {
@@ -250,7 +253,6 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             .deny_write
             .retain(|entry| writes.iter().any(|write| within(&resolve(entry), write)));
     }
-    let agent_deny = profile.agent.filesystem.deny.clone();
     let servers = profile.servers.clone();
     for (name, entry) in stdio_servers(&mut profile.mcp) {
         let refuse = |reason: &str| Error::Profile {
@@ -688,7 +690,8 @@ fn generated_policy(
         }
     }
     protected_root_rules(&mut rules, run);
-    trusted_file_rules(&mut rules, run);
+    trusted_file_rules(&mut rules, home, "profile", run.trusted);
+    trusted_file_rules(&mut rules, home, "settings", &profile.servers.settings);
     Ok((rules, unstarted))
 }
 
@@ -802,25 +805,21 @@ fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &P
     true
 }
 
-/// A `forbid` on writing, deleting, and moving each trusted file, and on moving or deleting each
+/// A `forbid` on writing, deleting, and moving each of `trusted`, and on moving or deleting each
 /// folder above it, so the Shell and Monty cannot change a file that a later run reads.
-fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
-    if run.trusted.is_empty() {
+fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[PathBuf]) {
+    if trusted.is_empty() {
         return;
     }
-    let files: Vec<String> = run
-        .trusted
-        .iter()
-        .map(|file| tilde(run.home, file))
-        .collect();
+    let files: Vec<String> = trusted.iter().map(|file| tilde(home, file)).collect();
     let mut parents: Vec<String> = Vec::new();
-    for file in run.trusted {
+    for file in trusted {
         for parent in file
             .ancestors()
             .skip(1)
-            .take_while(|parent| *parent != run.home && parent.parent().is_some())
+            .take_while(|parent| *parent != home && parent.parent().is_some())
         {
-            let parent = tilde(run.home, parent);
+            let parent = tilde(home, parent);
             if !parents.contains(&parent) {
                 parents.push(parent);
             }
@@ -840,7 +839,7 @@ fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
         ("fs:move", "move"),
     ] {
         rules.forbid(
-            &format!("profile_file_{verb}"),
+            &format!("{prefix}_file_{verb}"),
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
                 exactly(&files)
@@ -852,7 +851,7 @@ fn trusted_file_rules(rules: &mut Rules, run: &Run<'_>) {
     }
     for (action, verb) in [("fs:move", "move"), ("fs:delete", "delete")] {
         rules.forbid(
-            &format!("profile_folder_{verb}"),
+            &format!("{prefix}_folder_{verb}"),
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
                 exactly(&parents)

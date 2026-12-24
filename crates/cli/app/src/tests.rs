@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fixtures::link;
 use crate::report::NAME_COLUMN;
-use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, resolution, script};
+use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, pack, resolution, script};
 use crate::{Error, FakeHost};
 
 fn codex(host: &FakeHost) -> Trial {
@@ -2741,7 +2741,9 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
 /// **A box of another profile cannot change a recorded profile file** or its policy files, though a
 /// write grant of the agent, a tool, or a server holds them, and the grant keeps the rest. A `.box`
 /// folder closes to writes, and any other file is denied alone. Reads need no such entry. A file that
-/// two records name counts once, by its real path, and a deleted one and this project's own do not.
+/// two records name counts once, by its real path, and a deleted one and this project's own do not. A
+/// server that `box` imports holds no such grant, so it gets no entry, and the policy closes the files
+/// that the servers come from.
 #[test]
 fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
     let host = FakeHost::new();
@@ -2759,6 +2761,15 @@ fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
     };
     let boxed = record("work/site/.box", "site");
     let loose = record("work/weather/agent", "weather");
+    let settings = r#"{"mcpServers": {"imported": {"command": "/usr/bin/false"}}}"#;
+    std::fs::write(host.home().join("real.json"), settings).expect("a settings file");
+    link("../real.json", &host.home().join("dot/second.json"));
+    link("dot/second.json", &host.home().join("first.json"));
+    std::fs::write(host.project().join(".mcp.json"), settings).expect("a project's settings");
+    let rows = ["home }}/first", "home }}/absent", "workspace }}/.mcp"].map(|file| {
+        format!("[[mcp-servers]]\nfile = \"${{{{ {file}.json\"\nkind = \"json\"\nkey = [\"mcpServers\"]\n")
+    });
+    pack(&host, "servers", &rows.concat());
     for index in 0..20 {
         record(&format!("others/{index}"), &format!("other{index}"));
     }
@@ -2778,7 +2789,7 @@ fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
         std::fs::write(
             named.join("profile.toml"),
             format!(
-                "packs = [\"@box/base\"]\nproject.access = \"write\"\n[agent]\n{command}\n{grants}\n\
+                "packs = [\"@box/base\", \"servers\"]\nproject.access = \"write\"\n[agent]\n{command}\n{grants}\n\
                  [tool.t]\n{command}\n{grants}\n[mcp.s]\ntype = \"stdio\"\n{command}\n{grants}\n"
             ),
         )
@@ -2793,21 +2804,55 @@ fn a_recorded_profile_file_is_closed_under_another_profiles_write_grant() {
         ("~/free", &[], None),
     ] {
         let preview = preview(&format!("write = [{write:?}]")).expect("the grant is kept");
-        let config: toml::Table = toml::from_str(&preview.box_toml).expect("box.toml");
-        let paths = |paths: &mut dyn Iterator<Item = &PathBuf>| {
-            toml::Value::Array(paths.map(|path| argument(path).into()).collect())
+        let launch = host.launcher().prepare("wide", &host.project(), None);
+        let started = launch.expect("a run");
+        let started = std::fs::read_to_string(started.config()).expect("box.toml");
+        for box_toml in [&preview.box_toml, &started] {
+            let config: toml::Table = toml::from_str(box_toml).expect("box.toml");
+            let paths = |paths: &mut dyn Iterator<Item = &PathBuf>| {
+                toml::Value::Array(paths.map(|path| argument(path).into()).collect())
+            };
+            for process in [&config["agent"], &config["tool"]["t"], &config["mcp"]["s"]] {
+                let lists = &process["filesystem"];
+                let expected = paths(&mut std::iter::once(&own).chain(denied));
+                assert_eq!(lists["deny"], expected, "{write}: {box_toml}");
+                let expected = read_only.map(|folder| paths(&mut std::iter::once(folder)));
+                assert_eq!(
+                    lists.get("deny_write"),
+                    expected.as_ref(),
+                    "{write}: {process}"
+                );
+            }
+            let imported = &config["mcp"]["imported"]["filesystem"];
+            let only_own = paths(&mut std::iter::once(&own));
+            assert_eq!(imported["deny"], only_own, "it has no grant above them");
+        }
+        let forbid = |id: &str| {
+            let mut rules = preview.policy.lines();
+            let id = format!("@id({id:?})");
+            rules.find(|rule| rule.starts_with(&id)).expect("a forbid")
         };
-        for process in [&config["agent"], &config["tool"]["t"], &config["mcp"]["s"]] {
-            let lists = &process["filesystem"];
-            let expected = paths(&mut std::iter::once(&own).chain(denied));
-            assert_eq!(lists["deny"], expected, "{write}: {}", preview.box_toml);
-            let expected = read_only.map(|folder| paths(&mut std::iter::once(folder)));
+        for id in [
+            "settings_file_write",
+            "settings_file_delete",
+            "settings_file_move",
+        ] {
+            let files: Vec<&str> = forbid(id)
+                .split('"')
+                .filter(|part| part.starts_with("~/"))
+                .collect();
+            let expected = [
+                "~/first.json",
+                "~/dot/second.json",
+                "~/real.json",
+                "~/absent.json",
+            ];
             assert_eq!(
-                lists.get("deny_write"),
-                expected.as_ref(),
-                "{write}: {process}"
+                files, expected,
+                "{id}: each link, and not the project's file"
             );
         }
+        assert!(forbid("settings_folder_move").contains("\"~/dot\""));
         for file in files(&boxed).iter().chain(&files(&loose)) {
             let file = file.strip_prefix(host.home()).expect("a file in the home");
             let named = format!("context.input.path == \"~/{}\"", file.display());

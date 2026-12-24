@@ -155,6 +155,10 @@ The box doesn't protect these:
   and Python, and on a Mac, from that shell and Python under a name in another case, such as
   `Team.dw` for `team.dw`.
 - A link, when closing it would also close the box's project or a whole write grant.
+- A link to the profile file itself. The box can point it at a file with another `[profile]` name, and
+  `box run` with the link's path then loads that file.
+- On Linux, a profile file outside a `.box` folder that your editor saves by a rename while the box
+  runs. The new file isn't protected until the box's next start.
 - The `policies` files of a profile file that isn't valid TOML, and a path there that leaves the
   profile's folder.
 

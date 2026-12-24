@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use strands_box::ReservedEnv;
 
 use crate::compile::authority;
-use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
+use crate::host::{canonical, is_executable_file, resolved, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
@@ -523,6 +523,8 @@ pub struct Servers {
     pub targets: Vec<Target>,
     pub configs: Vec<Config>,
     pub sources: Vec<(PathBuf, Reading)>,
+    /// Each file that a run imports servers from, existing or not, and each link on the way to it.
+    pub settings: Vec<PathBuf>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
     /// Each grant left out of a remote server that the profile declares, as
@@ -941,11 +943,16 @@ pub(crate) fn detect(
                 servers: Map::new(),
             });
         }
+        if row.refused.is_none() {
+            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
+            servers.settings.extend(links.chain([resolved(&row.file)]));
+        }
         let entry = (row.file.clone(), read(row, &mut documents, &mut found));
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }
     }
+    servers.settings = unique(servers.settings);
     let path_reach = sources
         .search_path()
         .into_iter()
