@@ -15,7 +15,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Sleep;
-use tokio_rustls::TlsAcceptor;
 
 use crate::audit::{Decision as AuditDecision, RequestId};
 use crate::client::http::{ResponseCompletion, ResponseProgress, ResponseState};
@@ -24,7 +23,7 @@ use crate::intercept::mitm::body::ResponseBody;
 use crate::intercept::mitm::connect::{self, ConnectRequest, Invited, Uninvited};
 use crate::intercept::mitm::l7::{self, WorkloadResponse};
 use crate::intercept::mitm::listener::{emit_connect_decision, open_governed_upstream};
-use crate::intercept::mitm::{BackendDial, SharedState, http1, tls};
+use crate::intercept::mitm::{BackendDial, SharedState, handshake_note, http1, tls};
 use crate::proxy::websocket::{self, Handshake};
 use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, Socket, WriteCount};
 
@@ -230,10 +229,30 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
         .upgrade
         .await
         .map_err(|e| ProxyError::Io(format!("CONNECT upgrade: {e}")))?;
-    let client = TlsAcceptor::from(Arc::new(server_config))
-        .accept(TokioIo::new(raw))
-        .await
-        .map_err(|e| ProxyError::Intercept(format!("server TLS handshake: {e}")))?;
+    let client = match handshake_note::accept(TokioIo::new(raw), Arc::new(server_config)).await {
+        Ok(client) => client,
+        Err((stage, error)) => {
+            let (host, failure) = (&tunnel.connect.host, handshake_note::Failure::of(&error));
+            // A shutdown closes every client socket, so the handshake it ends is not the
+            // workload's doing.
+            if failure.worth_noting(stage)
+                && !state.connections.is_stopped()
+                && state.noted_handshakes.first(host, failure)
+            {
+                // A stderr that cannot be written loses the note, as for every message.
+                let _ = handshake_note::write_note(
+                    &mut diagnostics::stderr(),
+                    host,
+                    tunnel.connect.port,
+                    failure,
+                    &error,
+                );
+            }
+            return Err(ProxyError::Intercept(format!(
+                "server TLS handshake: {error}"
+            )));
+        }
+    };
     let Tunnel {
         connect,
         upstream,

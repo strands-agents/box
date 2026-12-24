@@ -677,6 +677,30 @@ inside a project's `.venv`, with the project writable: unset the variable for `b
 `deny` entry for the bundle. The Shell and Python also refuse to change these paths, whatever your
 policy permits.
 
+## Failed TLS handshakes with the gateway
+
+A program's HTTPS request reaches the gateway only after the program finishes a TLS handshake with
+it, trusting the certificate the gateway shows. When that handshake fails, the history holds the
+`net:connect` permit for the tunnel but no `http:request`, and the program may retry for minutes
+and look hung. The box then names the host and what the program did on stderr, once per host,
+kind of failure, and TLS alert in a run, for at most 64. A program that hangs up before it sends
+any TLS never saw the certificate, and a handshake that the box's own shutdown ends is not the
+program's doing, so neither gets a note:
+
+```text
+strands-box: warning[B0504]: a program in the box refused the box's certificate (TLS alert UnknownCA) for cas-server.xethub.hf.co:443, so its HTTPS requests to that host fail before the gateway sees them
+  the program may not read SSL_CERT_FILE or the other CA settings Box gives it; on macOS, some programs check certificates only against the system keychain
+  see docs/user/egress.md#failed-tls-handshakes-with-the-gateway
+```
+
+| What the program did | Likely cause | What to do |
+|---|---|---|
+| Refused the box's certificate | It doesn't read `SSL_CERT_FILE` or the other CA settings. On macOS, some programs check certificates only against the system keychain. | Point it at the box's CA through the setting it does read, have it send plain `http://` as [below](#upgrade-plain-http-to-https), or switch it to a client that reads `SSL_CERT_FILE`. |
+| Closed the connection after the gateway showed its certificate | Some programs that distrust a certificate hang up without an alert. It may also have given up early. | As for a refused certificate. |
+| Sent something other than TLS | The gateway expects TLS inside every `CONNECT` tunnel, whatever the port, and the program sent a plain `http://` request through one. | Send plain `http://` as an ordinary proxy request rather than a `CONNECT`, or use `https://`. |
+| Ended the handshake with another alert | It accepts no TLS version or cipher suite the gateway offers. Some programs that distrust a certificate also end this way. | Update the program or its TLS library, or treat it as a refused certificate. |
+| Failed some other way | The note gives the error. | Read the error in the note. |
+
 ## Upgrade plain HTTP to HTTPS
 
 Some tools check certificates with the macOS platform verifier, which can't trust the box's CA.
@@ -884,6 +908,9 @@ the gateway couldn't resolve or connect to. Any other 502 without the header com
 When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
 box prints the resolver's error on stderr:
 `strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
+
+A program whose TLS handshake with the gateway fails gets no response at all, and the box prints
+`warning[B0504]` instead. See [failed TLS handshakes with the gateway](#failed-tls-handshakes-with-the-gateway).
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and

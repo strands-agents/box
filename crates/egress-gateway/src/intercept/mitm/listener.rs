@@ -17,7 +17,7 @@ use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
 use crate::transport::socket::{Socket, SocketShutdown};
 
 /// The bounded set of client sockets whose connection workers have not finished.
-pub(super) struct Connections {
+pub(crate) struct Connections {
     max: usize,
     state: Mutex<ConnectionState>,
     freed: Condvar,
@@ -40,7 +40,7 @@ impl Connections {
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
     }
 
@@ -714,6 +714,8 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            noted_handshakes: Default::default(),
+            connections: Arc::new(Connections::new(1)),
         }
     }
 
@@ -1015,6 +1017,8 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            noted_handshakes: Default::default(),
+            connections: Arc::new(Connections::new(1)),
         }
     }
 

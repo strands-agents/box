@@ -147,6 +147,7 @@ codes! {
     B0501 => strands_box warning, "failed upstream requests", "A request through the egress gateway to an upstream failed.";
     B0502 => strands_box warning, "fetches with no egress route", "A Monty fetch was refused because no egress route reaches it.";
     B0503 => strands_box warning, "fetches refused by the address floor", "A Monty fetch was refused before it was sent: its URL names a private or local address, or a scheme Box does not fetch.";
+    B0504 => strands_box warning, "failed TLS handshakes with the gateway", "A program in the box failed its TLS handshake with the egress gateway, so its HTTPS requests to that host fail.";
     // Box: credentials at run time.
     B0602 => strands_box warning, "credential conditions", "A credential capability reported a condition that does not stop the run.";
     // Box: ingress.
