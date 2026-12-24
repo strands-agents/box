@@ -414,8 +414,7 @@ exec = [
 # them, and a file an earlier run left stays out of its reach. These entries do not keep a
 # profile's projects apart: settings.json in the same folder still carries a statusLine command
 # or a plugin from one run to the next. The box's shell and Python follow your policy, not this
-# list. No entry in docs/design/cli/decisions.md covers a pack that refuses the agent a file in
-# its own storage yet.
+# list.
 deny = [
     # The saved copy of the settings an organization sets on Anthropic's servers, and the two
     # records of your consent to them. Claude Code applies the saved copy as policy, with its
