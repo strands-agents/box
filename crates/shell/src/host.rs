@@ -616,21 +616,31 @@ struct Late {
 
 /// Send the rest of `reader`, and report a failed read, or a file that ended before the length it
 /// had at the open, once the reader has taken every chunk before that point.
+///
+/// After a failed read the stream stays open until the reader closes, so the command waits for
+/// the Shell's timeout, and neither it nor a command after it takes the first part for the file.
 async fn send_rest<R: io::Read>(
     mut reader: io::Take<R>,
     tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
     late: Late,
 ) {
-    let what = match fill(&mut reader, vec![0; HOST_READ_CHUNK], &tx).await {
-        Ok(true) if late.bounded && reader.limit() > 0 => {
-            "the file is shorter than it was when it was opened".to_string()
-        }
+    let (what, failed) = match fill(&mut reader, vec![0; HOST_READ_CHUNK], &tx).await {
+        Ok(true) if late.bounded && reader.limit() > 0 => (
+            "the file is shorter than it was when it was opened".to_string(),
+            false,
+        ),
         Ok(_) => return,
-        Err(error) => format!("a read failed before the end of the file: {error}"),
+        Err(error) => (
+            format!("a read failed before the end of the file: {error}"),
+            true,
+        ),
     };
     // A reader that closes with chunks still waiting, as `head -c 10` does, did not need the rest.
     if tx.reserve_many(tx.max_capacity()).await.is_ok() {
         late.readers.ended_early(format!("{}: {what}", late.name));
+        if failed {
+            tx.closed().await;
+        }
     }
 }
 
@@ -1327,6 +1337,15 @@ mod tests {
     /// What `send_rest` reports for a source of `steps` capped at `length`, when the reader takes
     /// every chunk, or closes first.
     fn reported(steps: Vec<io::Result<usize>>, length: Option<u64>, reads: bool) -> Vec<String> {
+        sent(steps, length, reads).0
+    }
+
+    /// What `send_rest` reports, as [`reported`] does, and whether its reader saw the stream end.
+    fn sent(
+        steps: Vec<io::Result<usize>>,
+        length: Option<u64>,
+        reads: bool,
+    ) -> (Vec<String>, bool) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
@@ -1339,19 +1358,110 @@ mod tests {
             };
             let (tx, mut rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
             let source = io::Read::take(Steps(steps.into()), length.unwrap_or(u64::MAX));
-            if reads {
-                tokio::join!(send_rest(source, tx, late), async {
-                    while rx.recv().await.is_some() {}
-                });
+            let ended = if reads {
+                let reader = async {
+                    // The reader gives up once the stream stays open with nothing more in it.
+                    let mut idle = 0;
+                    let ended = loop {
+                        match rx.try_recv() {
+                            Ok(_) => idle = 0,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                break true;
+                            }
+                            Err(_) if idle == 20 => break false,
+                            Err(_) => {
+                                idle += 1;
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    };
+                    drop(rx);
+                    ended
+                };
+                tokio::join!(send_rest(source, tx, late), reader).1
             } else {
                 // The reader closes with the chunks before the early end still waiting.
                 tokio::join!(send_rest(source, tx, late), async {
                     tokio::task::yield_now().await;
                     drop(rx);
                 });
-            }
-            readers.take_ended_early()
+                false
+            };
+            (readers.take_ended_early(), ended)
         })
+    }
+
+    #[test]
+    fn a_failed_read_leaves_the_stream_open_and_a_shorter_file_ends_it() {
+        const LENGTH: u64 = 4 * HOST_READ_CHUNK as u64;
+        let failing = vec![
+            Ok(HOST_READ_CHUNK),
+            Err(io::Error::other("the device stopped answering")),
+        ];
+        let (reported, ended) = sent(failing, Some(LENGTH), true);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(!ended, "the reader must not take a failed read for the end");
+
+        let (reported, ended) = sent(vec![Ok(HOST_READ_CHUNK)], Some(LENGTH), true);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(ended, "a file that became shorter ends where it ends");
+    }
+
+    /// What `script` does with its input sent by `send_rest` over `steps`, and what was reported.
+    fn run_on_input(
+        steps: Vec<io::Result<usize>>,
+        script: &str,
+    ) -> (strands_shell::Output, Vec<String>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let readers = Arc::new(Readers::default());
+            let late = Late {
+                readers: Arc::clone(&readers),
+                name: "/ws/f".to_string(),
+                bounded: true,
+            };
+            let (tx, rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+            let source = io::Read::take(Steps(steps.into()), 4 * HOST_READ_CHUNK as u64);
+            let mut shell = strands_shell::Shell::builder().build().expect("a Shell");
+            shell.proc.set_channel_reader(0, rx);
+            shell.proc.deadline =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_millis(300));
+            tokio::task::spawn_local(send_rest(source, tx, late));
+            let out = shell.run(script).await;
+            (out, readers.take_ended_early())
+        })
+    }
+
+    #[test]
+    fn a_command_waits_after_a_failed_read_so_the_next_command_does_not_run() {
+        let failing = vec![
+            Ok(HOST_READ_CHUNK),
+            Err(io::Error::other("the device stopped answering")),
+        ];
+        let (out, reported) = run_on_input(failing, "wc -c && echo ran");
+        assert_eq!(out.status, 1, "{:?} {}", out.stdout, out.stderr);
+        assert_eq!(out.stdout, "", "neither command finished");
+        assert!(
+            out.stderr.contains("execution timeout exceeded"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(
+            reported,
+            ["/ws/f: a read failed before the end of the file: the device stopped answering"]
+        );
+
+        let (out, reported) = run_on_input(vec![Ok(HOST_READ_CHUNK)], "wc -c && echo ran");
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(out.stdout.trim_start(), format!("{HOST_READ_CHUNK}\nran\n"));
+        assert_eq!(
+            reported,
+            ["/ws/f: the file is shorter than it was when it was opened"]
+        );
     }
 
     #[test]
