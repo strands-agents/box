@@ -15,6 +15,7 @@ use crate::files::{
 };
 use crate::host::tilde;
 use crate::lang::Storage;
+use crate::storage_edit::shown;
 use crate::storage_files::{self, HostFile, Refusals, State, StorageFile, host_tree};
 
 /// The name of the record in the storage root, where no grant reaches.
@@ -35,7 +36,15 @@ pub struct Entry {
 pub struct Record {
     version: u32,
     rows: BTreeMap<String, BTreeMap<String, Entry>>,
+    /// Each kept value of a `sync` row with `keep`, by file in storage and then by key path:
+    /// what the host held when `box` last took it, `None` when the host lacked it. A key path with
+    /// no entry has no record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    values: BTreeMap<String, Values>,
 }
+
+/// What the host held at each kept key path, as [`crate::storage_edit::shown`] writes the path.
+pub type Values = BTreeMap<String, Option<Entry>>;
 
 impl Record {
     pub fn row(&self, relative: &str) -> Option<&BTreeMap<String, Entry>> {
@@ -45,6 +54,26 @@ impl Record {
     pub(crate) fn set(&mut self, relative: &str, files: BTreeMap<String, Entry>) {
         self.version = VERSION;
         self.rows.insert(relative.to_string(), files);
+    }
+
+    pub fn values(&self, relative: &str) -> Option<&Values> {
+        self.values.get(relative)
+    }
+
+    /// Record `values` for the file `relative`, over what an earlier run recorded at each path.
+    /// Paths of another workspace keep their entries.
+    pub(crate) fn set_values(&mut self, relative: &str, values: Values) {
+        self.version = VERSION;
+        self.values
+            .entry(relative.to_string())
+            .or_default()
+            .extend(values);
+    }
+
+    /// Record `values` as all that a first copy of the file `relative` holds.
+    pub(crate) fn first_values(&mut self, relative: &str, values: Values) {
+        self.version = VERSION;
+        self.values.insert(relative.to_string(), values);
     }
 }
 
@@ -73,7 +102,8 @@ pub fn lock(root: &Path, wait: Duration) -> Result<std::fs::File, Error> {
 }
 
 /// Read the record in `root`. A record that is missing, unreadable, a link, a linked file, or not
-/// this version reads as empty, so each copy keeps what the box left in it.
+/// this version reads as empty, so a copied file keeps what the box left in it, and a kept value
+/// takes the host's.
 pub fn load(root: &Path) -> Result<Record, Error> {
     let directory = match open_directory(root) {
         Ok(directory) => directory,
@@ -140,6 +170,10 @@ pub struct Update {
     pub(crate) gone: Vec<String>,
     /// Files `box` copied before that the row's `exclude` now names, kept as the box left them.
     pub(crate) excluded: Vec<String>,
+    /// Kept values that the host no longer has, removed from the copy.
+    pub(crate) removed: Vec<String>,
+    /// Kept values that the box changed and the host no longer has, removed from the copy.
+    pub(crate) removed_edits: Vec<String>,
     /// Files `box` could not update, with the reason.
     pub(crate) blocked: Vec<(String, String)>,
     /// Each link or entry on the host that the copy leaves out, as `(host path, reason)`.
@@ -180,6 +214,18 @@ impl Update {
                 "kept {} from an earlier copy, which the row's `exclude` now names; delete it in \
                  storage to take it out of the box",
                 self.excluded.join(", ")
+            ));
+        }
+        if !self.removed.is_empty() {
+            lines.push(format!(
+                "removed {}, which {source} no longer has",
+                self.removed.join(", ")
+            ));
+        }
+        if !self.removed_edits.is_empty() {
+            lines.push(format!(
+                "removed the box's edit of {}, which {source} no longer has",
+                self.removed_edits.join(", ")
             ));
         }
         lines.extend(
@@ -224,6 +270,18 @@ impl Update {
             parts.push(format!(
                 "keeps {} from an earlier copy, which the row's `exclude` now names",
                 self.excluded.join(", ")
+            ));
+        }
+        if !self.removed.is_empty() {
+            parts.push(format!(
+                "will remove {}, which the host no longer has",
+                self.removed.join(", ")
+            ));
+        }
+        if !self.removed_edits.is_empty() {
+            parts.push(format!(
+                "will remove the box's edit of {}, which the host no longer has",
+                self.removed_edits.join(", ")
             ));
         }
         parts.extend(
@@ -354,6 +412,29 @@ pub(crate) fn entry(bytes: &[u8]) -> Entry {
             .collect(),
         size: bytes.len() as u64,
     }
+}
+
+/// The SHA-256 and size of `value` as JSON with the keys of each table in order, so neither key
+/// order nor layout counts as a change.
+pub(crate) fn value_entry(value: &serde_json::Value) -> Entry {
+    fn sorted(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<_> = map.iter().collect();
+                keys.sort_by(|left, right| left.0.cmp(right.0));
+                serde_json::Value::Object(
+                    keys.into_iter()
+                        .map(|(key, value)| (key.clone(), sorted(value)))
+                        .collect(),
+                )
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sorted).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    entry(sorted(value).to_string().as_bytes())
 }
 
 /// The record of a first copy, from what [`crate::storage_files::copy`] wrote.
@@ -635,6 +716,113 @@ pub fn update(
     Ok(update)
 }
 
+/// Bring each kept value of the copy of `file`, a `sync` row with `keep`, up to date with the
+/// host, as `last` says what the host held when `box` last took each one, and write only when
+/// `write` holds. The record is `None` when the run learned nothing about the host.
+pub fn update_values(
+    file: &StorageFile,
+    last: Option<&Values>,
+    refusals: &Refusals,
+    write: bool,
+) -> Result<(Update, Option<Values>), Error> {
+    let mut update = Update::default();
+    let Some(edit) = &file.edit else {
+        return Ok((update, None));
+    };
+    let host = match storage_files::host_text(file, refusals) {
+        Ok(Some(host)) => match edit.kept(&host) {
+            Ok(_) => Some(host),
+            Err(failure) => {
+                let refused = storage_files::edit_failure(file, edit, "the host file", failure);
+                update
+                    .blocked
+                    .push((file.relative.clone(), refused.to_string()));
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(reason) => {
+            update.blocked.push((file.relative.clone(), reason));
+            None
+        }
+    };
+    // Without the host file, the kept values stay as they are, and `set` still applies.
+    let Some(host) = host else {
+        if write {
+            storage_files::rewrite(file)?;
+        }
+        return Ok((update, None));
+    };
+    let in_storage = format!("{} in storage", file.relative);
+    let copy = storage_files::Copy {
+        target: &file.target,
+        relative: &file.relative,
+        at: &file.at,
+        create: false,
+        limit: None,
+    };
+    let mut followed = None;
+    let left = storage_files::edit_in_storage(&copy, true, |text| {
+        let mut done = edit
+            .follow(text.unwrap_or_default(), &host, last)
+            .map_err(|failure| storage_files::edit_failure(file, edit, &in_storage, failure))?;
+        let text = done.text.take().filter(|_| write);
+        followed = Some(done);
+        Ok(text)
+    })?;
+    if let Some(why) = left {
+        update.blocked.push((file.relative.clone(), why));
+        return Ok((update, None));
+    }
+    let Some(followed) = followed else {
+        return Ok((update, None));
+    };
+    let named = |path: &[String]| format!("{} in {}", shown(path), file.relative);
+    for (path, step) in &followed.steps {
+        let gone = followed.record.get(&shown(path)) == Some(&None);
+        match step {
+            Step::Same => {}
+            Step::Kept => update.kept.push(named(path)),
+            Step::Adopted => update.adopted.push(named(path)),
+            Step::Copied if gone => update.removed.push(named(path)),
+            Step::Replaced if gone => update.removed_edits.push(named(path)),
+            Step::Copied => update.copied.push(named(path)),
+            Step::Replaced => update.replaced.push(named(path)),
+        }
+    }
+    update.blocked.extend(followed.blocked.iter().map(|path| {
+        (
+            named(path),
+            "a value above it in the copy is not a table".to_string(),
+        )
+    }));
+    Ok((update, Some(followed.record)))
+}
+
+/// The record of a first copy of `file`, a `sync` row with `keep`: what the copy holds at each
+/// kept path, read without following a link.
+fn first_values(file: &StorageFile) -> Result<Values, Error> {
+    let Some(edit) = &file.edit else {
+        return Ok(Values::new());
+    };
+    let copy = storage_files::Copy {
+        target: &file.target,
+        relative: &file.relative,
+        at: &file.at,
+        create: false,
+        limit: None,
+    };
+    let in_storage = format!("{} in storage", file.relative);
+    let mut values = Values::new();
+    storage_files::edit_in_storage(&copy, false, |text| {
+        values = edit
+            .values(text.unwrap_or_default())
+            .map_err(|failure| storage_files::edit_failure(file, edit, &in_storage, failure))?;
+        Ok(None)
+    })?;
+    Ok(values)
+}
+
 /// Whether the row's `exclude` names a part of `key`, a `/`-separated path in the copy. A name
 /// matches without regard to case, as the walk matches it.
 fn excluded_by(file: &StorageFile, key: &str) -> bool {
@@ -739,6 +927,15 @@ pub(crate) fn copy_files_waiting(
         clear_tool_link(file, &storage.root)?;
     }
     for (index, file) in storage.files.iter().enumerate() {
+        if file.sync && file.edit.is_some() && std::fs::symlink_metadata(&file.target).is_ok() {
+            let (update, values) =
+                update_values(file, record.values(&file.relative), &storage.refusals, true)?;
+            copied.synced.extend(update.notices(file, home));
+            if let Some(values) = values {
+                record.set_values(&file.relative, values);
+            }
+            continue;
+        }
         if file.sync && std::fs::symlink_metadata(&file.target).is_ok() {
             let update = update(
                 file,
@@ -766,7 +963,9 @@ pub(crate) fn copy_files_waiting(
                         not_copied.extend(plan.skipped.iter().map(|(path, why)| {
                             (tilde(home, &file.source.join(path)), why.clone())
                         }));
-                        if file.sync {
+                        if file.sync && file.edit.is_some() {
+                            record.first_values(&file.relative, first_values(file)?);
+                        } else if file.sync {
                             record.set(&file.relative, first_record(made));
                         }
                         continue;
@@ -1030,6 +1229,167 @@ mod tests {
         );
         assert_eq!(fixture.read("config/CLAUDE.md"), "host 3");
         assert!(fixture.run(&file).synced.is_empty());
+    }
+
+    /// A copy that an earlier `box` made, with no record of its kept values: the host's value comes
+    /// in over one that differs, a missing one comes in, a key outside `keep` stays, and later host
+    /// changes, a removal too, replace what the copy holds.
+    #[test]
+    fn kept_values_follow_the_host_and_a_copy_without_a_record_takes_the_host() {
+        let fixture = Fixture::new();
+        fixture.write("s.json", r#"{"a": 1, "b": 2, "c": 3}"#);
+        let mut file = fixture.row("s.json", "config/s.json", true);
+        file.edit = Some(crate::storage_edit::Edit {
+            kind: crate::mcp::Format::Json,
+            keep: Some(vec![vec!["a".into()], vec!["b".into()]]),
+            set: Vec::new(),
+            fill: false,
+        });
+        std::fs::write(&file.target, r#"{"a": 10, "z": 0}"#).expect("an earlier copy");
+        let value = || -> serde_json::Value {
+            serde_json::from_str(&fixture.read("config/s.json")).expect("JSON")
+        };
+        assert_eq!(
+            fixture.run(&file).synced,
+            [
+                "updated b in config/s.json from ~/s.json",
+                "replaced the box's edit of a in config/s.json with the host's version from \
+                 ~/s.json",
+            ]
+        );
+        assert_eq!(value(), serde_json::json!({"a": 1, "z": 0, "b": 2}));
+        assert!(fixture.run(&file).synced.is_empty(), "named once");
+
+        fixture.write("s.json", r#"{"a": 11, "c": 3}"#);
+        assert_eq!(
+            fixture.run(&file).synced,
+            [
+                "updated a in config/s.json from ~/s.json",
+                "removed b in config/s.json, which ~/s.json no longer has",
+            ]
+        );
+        assert_eq!(value(), serde_json::json!({"a": 11, "z": 0}));
+
+        std::fs::write(&file.target, r#"{"a": 12, "z": 0}"#).expect("a box edit");
+        fixture.write("s.json", r#"{"c": 3}"#);
+        let refusals = Refusals {
+            home: fixture.home.clone(),
+            ..Refusals::default()
+        };
+        let record = load(&fixture.root).expect("a record");
+        let (preview, _) = update_values(&file, record.values(&file.relative), &refusals, false)
+            .expect("an update");
+        assert_eq!(
+            preview.summary(),
+            "will remove the box's edit of a in config/s.json, which the host no longer has"
+        );
+        assert_eq!(
+            fixture.run(&file).synced,
+            ["removed the box's edit of a in config/s.json, which ~/s.json no longer has"]
+        );
+    }
+
+    /// A host file that no longer parses, or holds no JSON object, is the host's problem: the run
+    /// names it, leaves the copy and the record as they are, and goes on.
+    #[test]
+    fn a_host_file_that_does_not_parse_leaves_the_kept_values_and_blames_the_host() {
+        for (host, reason) in [
+            (r#"{"a": "#, "is not JSON"),
+            ("null", "is not a JSON object"),
+            ("[]", "is not a JSON object"),
+        ] {
+            let fixture = Fixture::new();
+            fixture.write("s.json", r#"{"a": 1}"#);
+            let mut file = fixture.row("s.json", "config/s.json", true);
+            file.edit = Some(crate::storage_edit::Edit {
+                kind: crate::mcp::Format::Json,
+                keep: Some(vec![vec!["a".into()]]),
+                set: Vec::new(),
+                fill: false,
+            });
+            fixture.run(&file);
+            std::fs::write(&file.target, r#"{"a": 5}"#).expect("a box edit");
+            fixture.write("s.json", host);
+            let synced = fixture.run(&file).synced;
+            assert_eq!(synced.len(), 1, "{host}: {synced:?}");
+            assert!(
+                synced[0].starts_with(&format!(
+                    "did not update config/s.json: `storage.files[0]`: the host file {reason}"
+                )),
+                "{host}: {synced:?}"
+            );
+            assert_eq!(fixture.read("config/s.json"), r#"{"a": 5}"#, "{host}");
+            fixture.write("s.json", r#"{"a": 1}"#);
+            fixture.run(&file);
+            assert_eq!(
+                fixture.read("config/s.json"),
+                r#"{"a": 5}"#,
+                "{host}: the record still holds the host's 1, so the box's edit stays"
+            );
+        }
+    }
+
+    /// A first copy, or a copy in storage, that holds no JSON object stops the run, as one that
+    /// does not parse does.
+    #[test]
+    fn a_json_file_that_holds_no_object_stops_a_first_copy_and_a_copy_in_storage() {
+        let fixture = Fixture::new();
+        let source = fixture.write("s.json", "null");
+        let mut file = fixture.row("s.json", "config/s.json", true);
+        file.edit = Some(crate::storage_edit::Edit {
+            kind: crate::mcp::Format::Json,
+            keep: Some(vec![vec!["a".into()]]),
+            set: Vec::new(),
+            fill: false,
+        });
+        let run = fixture.home.join(".strands/box/r/r");
+        std::fs::create_dir_all(&run).expect("a run folder");
+        let stopped = || {
+            copy_files(&fixture.storage(&file), &run, &fixture.home, &fixture.home)
+                .expect_err("the run stops")
+                .to_string()
+        };
+        assert_eq!(
+            stopped(),
+            format!(
+                "cannot copy {} into storage: `storage.files[0]`: the source is not a JSON object",
+                source.display()
+            )
+        );
+        fixture.write("s.json", r#"{"a": 1}"#);
+        fixture.run(&file);
+        std::fs::write(&file.target, "null").expect("a box edit");
+        assert_eq!(
+            stopped(),
+            "`storage.files[0]`: config/s.json in storage is not a JSON object"
+        );
+    }
+
+    /// A first copy starts the record of its kept values again, so a path that an earlier copy
+    /// recorded, here one that only another workspace keeps, comes in when the new copy lacks it.
+    #[test]
+    fn a_first_copy_starts_the_record_of_its_kept_values_again() {
+        let fixture = Fixture::new();
+        fixture.write("s.json", r#"{"a": 1, "b": 2}"#);
+        let keeping = |keep: &[&str]| {
+            let mut file = fixture.row("s.json", "config/s.json", true);
+            file.edit = Some(crate::storage_edit::Edit {
+                kind: crate::mcp::Format::Json,
+                keep: Some(keep.iter().map(|key| vec![key.to_string()]).collect()),
+                set: Vec::new(),
+                fill: false,
+            });
+            file
+        };
+        let (both, one) = (keeping(&["a", "b"]), keeping(&["a"]));
+        fixture.run(&both);
+        std::fs::remove_file(&both.target).expect("the box deletes its copy");
+        fixture.run(&one);
+        assert_eq!(fixture.read("config/s.json"), "{\n  \"a\": 1\n}\n");
+        assert_eq!(
+            fixture.run(&both).synced,
+            ["updated b in config/s.json from ~/s.json"]
+        );
     }
 
     fn planned(fixture: &Fixture, file: &StorageFile) -> storage_files::Plan {

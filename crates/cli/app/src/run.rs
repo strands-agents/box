@@ -1541,6 +1541,24 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
             .map(|(path, reason)| (path, format!("not copied: {reason}"))),
     );
     for file in &storage.files {
+        if file.sync && file.edit.is_some() && std::fs::symlink_metadata(&file.target).is_ok() {
+            let (update, _) = storage_sync::update_values(
+                file,
+                record.values(&file.relative),
+                &storage.refusals,
+                false,
+            )?;
+            if let Some(edit) = file.edit.as_ref().filter(|edit| !edit.set.is_empty()) {
+                let keys = edit.set.iter().map(|setting| setting.key.clone()).collect();
+                parts.push(("sets".to_string(), file.relative.clone(), keys));
+            }
+            copies.push((
+                tilde(home, &file.source),
+                file.relative.clone(),
+                update.summary(),
+            ));
+            continue;
+        }
         if file.sync && std::fs::symlink_metadata(&file.target).is_ok() {
             let update = storage_sync::update(
                 file,

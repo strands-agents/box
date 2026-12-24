@@ -1155,7 +1155,10 @@ The row's keys, their values, and their defaults are in
 directory, or more than one name, stops the load. `Resolver::edit` reads `kind`, `keep`, `set`,
 and `fill` together: `kind` comes with `keep`, `set`, or `fill`, and never without one of them,
 and the file name selects no format. `keep` paths and `set` keys are key paths, as in
-`[[mcp-servers]] key`. `sync` is refused beside any of them for now, and so is `exclude`, which
+`[[mcp-servers]] key`. `sync` goes beside `keep`, and then each kept value follows the host
+([`sync`](#sync)); it is refused beside `kind` without `keep`, beside `fill`, and beside a `set`
+key that equals, contains, or lies below a `keep` path. `exclude` is refused beside any of them,
+which
 names entries of a folder by file name. `exclude` also needs `sync = true`: only a `sync` update
 checks the copy against it on each run, so on a row without `sync` an `exclude` added after the
 first copy would leave the named file in the box with no line. An agent row with a link `mode` stops the load
@@ -1233,7 +1236,8 @@ key = ["shellPath"]
 value = "${{ box }}/bin/bash"
 ```
 
-- **`keep` applies once**, at the first copy, like the rest of the copy. A `keep` path that the source
+- **`keep` applies once**, at the first copy, like the rest of the copy, unless the row has
+  `sync`. A `keep` path that the source
   lacks is skipped and listed. A TOML copy with `keep` has no comments, because a comment can hold
   a commented-out key.
 - **`set` applies on every run.** A value such as `${{ box }}` names this run's box, and each run gets
@@ -1253,10 +1257,10 @@ value = "${{ box }}/bin/bash"
 - **A `set` row can take a `when`**, read at load like any other `when`. A row whose `when` does
   not hold writes nothing, and the copy keeps whatever value it has there, so a value an earlier
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
-- **JSON** is written back with two-space indentation and its key order. A JSON file with comments
-  does not parse, so it stops the run. **TOML** keeps its comments and layout when `set` rewrites a
-  copy. A new table gets its own header, except inside an inline table, where it is an inline table
-  too.
+- **JSON** is written back with two-space indentation and its key order. A JSON file with comments,
+  or one that holds no object, such as `null`, does not parse. **TOML** keeps its comments and
+  layout when `set` rewrites a copy. A new table gets its own header, except inside an inline table,
+  where it is an inline table too.
 
 #### `fill`
 
@@ -1273,9 +1277,10 @@ creates that file on its first run, so a copy made once never brings the host va
 - **A copy that is a link, not a file, or a file with another hard link** is left alone, as the
   MCP import leaves it, and `box run` reports it. A `set` rewrite stops the run there instead.
 - A host file or a copy that does not parse as its `kind` stops the run.
-- A row with `fill` can share its target with an `[[mcp-servers]]` `target` of the same format
-  when no `keep` path equals, contains, or lies below that row's `target-key`. Copies run before
-  the MCP import, and each adds only what the file lacks.
+- A row with `fill`, or a `sync` row with `keep`, can share its target with an
+  `[[mcp-servers]]` `target` of the same format when no `keep` path equals, contains, or lies
+  below that row's `target-key`. Copies run before the MCP import, and each writes only its own
+  paths.
 
 #### `sync`
 
@@ -1326,6 +1331,19 @@ record, `copies.json` in the storage root, and compares the host file and the co
   the storage root outside its directories and its tools' storage, and the agent's directories
   are in its own folder of the root.
 - If the box deletes the whole copy, the next run copies it again, as for every row.
+
+A `sync` row with `keep` compares each kept value, not the file. The record holds, for the file and
+each kept key path, the SHA-256 of the value as JSON with sorted keys, or `null` when the host
+lacked the value, so key order and layout are not a change. The table above applies to each value: a
+value the host changed comes in, over a box edit too; a value only the box changed, or removed,
+stays; a value the host removed is removed from the copy, over a box edit too. A path with no
+record, such as in a copy made before the row had `sync`, takes the host's value, over one that
+differs too, because the copy then holds what an earlier `box` copied once; a value the host lacks
+stays. The rest of the file, which the agent writes, is never read for the record. A first copy
+starts the file's record again. Each `set` row still applies on every run. When the host file is
+absent, unreadable, refused, or does not parse, the kept values stay as they are and the run goes
+on; a copy that does not parse stops the run. When the host file holds none of the kept values and
+the row has no `set`, a first copy makes no file, so the agent can make its own.
 
 A run writes a copy that the box can change, so the rewrite trusts nothing in it
 ([decisions.md](decisions.md#a-copy-belongs-to-the-box)):

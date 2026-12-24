@@ -8427,7 +8427,11 @@ mod on_the_host {
             toml::from_str(&std::fs::read_to_string(kept.config()).unwrap()).unwrap();
         assert!(compiled["mcp"].get("new").is_some());
         assert!(compiled["mcp"].get("agent_only").is_none());
-        assert_eq!(std::fs::read_to_string(&target).expect("config"), edited);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("config"),
+            "[mcp_servers.agent_only]\nurl = \"https://agent.example.com\"\n",
+            "the host no longer has `model`, so the copy loses it, with its comment"
+        );
         std::fs::write(
             &target,
             "[mcp_servers.\"saved\\nname\"]\nurl = \"https://private.example.com\"\n",
@@ -10864,8 +10868,16 @@ fn a_storage_files_row_takes_only_its_keys_and_an_absolute_source() {
             "`storage.files[0] sync` is not true or false",
         ),
         (
-            "source = \"/a.md\"\nsync = true\nkind = \"json\"\nkeep = [[\"a\"]]",
-            "`storage.files[0] sync = true` works only on a row without `kind`",
+            "source = \"/a.md\"\nsync = true\nkind = \"json\"\n[[storage.files.set]]\nkey = [\"a\"]\nvalue = 1",
+            "`storage.files[0] sync = true` on a row with `kind` needs `keep`",
+        ),
+        (
+            "source = \"/a.md\"\nsync = true\nfill = true\nkind = \"json\"\nkeep = [[\"a\"]]",
+            "`storage.files[0]` holds `sync` and `fill`",
+        ),
+        (
+            "source = \"/a.md\"\nsync = true\nkind = \"json\"\nkeep = [[\"a\"]]\n[[storage.files.set]]\nkey = [\"a\", \"b\"]\nvalue = 1",
+            "`storage.files[0]` sets a.b, which `keep` brings from the host",
         ),
         (
             "source = \"/a.md\"\nexclude = [\"mcp.json\"]",

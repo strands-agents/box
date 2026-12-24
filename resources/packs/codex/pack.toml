@@ -227,13 +227,14 @@ when = { variable = "inputs.codex.import-mcp", equals = "true" }
 [storage]
 directories = ["home", "tmp"]
 
-# Preferences and MCP settings share this file, so fill missing preferences and preserve saved choices.
+# Preferences and MCP settings share this file. Each run adds a preference that the copy lacks and
+# brings in one you changed; a choice that only the box changed stays.
 [[storage.files]]
 source = "${{ inputs.codex.home }}/config.toml"
 target = "home/config.toml"
 kind = "toml"
 optional = true
-fill = true
+sync = true
 keep = [
     ["model"],
     ["model_verbosity"],

@@ -217,8 +217,9 @@ Storage holds the agent's state for a profile. The rules are in
    declared storage directory. Add `optional = true` when the source can be absent.
 3. Copy selected keys with `kind` and `keep` from a file that can hold a credential. Do not copy a
    credential file or a folder that holds one.
-4. An ordinary copy is taken once. Use `sync = true` for host files that must stay current, and
-   `[[storage.files.set]]` for a value that must be restored on each run.
+4. An ordinary copy is taken once. Use `sync = true` for host files that must stay current, also
+   beside `keep` for kept values that must, and `[[storage.files.set]]` for a value that must be
+   restored on each run.
 
 Do [Check a change](#check-a-change). A stored copy that exists is not replaced by a new row, so
 tell the operator when an old copy must be removed.
@@ -996,7 +997,7 @@ host source alone does not update an existing ordinary copy.
 | `when` | Apply the row only when its condition holds |
 | `kind` | `json` or `toml` when selecting or rewriting structured values |
 | `keep` | Array of key paths to retain, such as `[["theme"], ["spinnerVerbs", "mode"]]`; requires `kind` |
-| `sync` | Copy changed host files on every run; cannot combine with `kind`, `keep`, `set`, or `fill` |
+| `sync` | Copy changed host files on every run; beside `keep`, bring each kept value up to date on every run instead; needs `keep` when `kind` is set; cannot combine with `fill` or with a `set` key on a kept value |
 | `exclude` | File or folder names a folder copy leaves out at any depth, such as `["mcp.json"]`, also on each `sync`; one whole name each, matched without regard to case, no `/` and no `*`, `?`, or `[`; needs `sync = true`; cannot combine with `kind`, `keep`, `set`, or `fill`, and refused for a source that is one file |
 | `fill` | Add missing selected values on every run; requires `keep` and `kind = "json"` or `"toml"`, and cannot have `set` |
 
@@ -1015,7 +1016,7 @@ settings files rather than copying credential files or entire credential-bearing
 | `mode = "link"` | Only in a tool's own storage. No copy: one read-only link to the host path, which each run brings up to date. |
 | `mode = "link-children"` | Only in a tool's own storage. No copy: a real folder with one read-only link for each entry inside the host folder. Each run adds links for new entries and removes links whose entry is gone. |
 | `mode = "copy"` | The default in an agent row. A tool row must write it. A tool row's copy is in the tool's own storage, and the agent cannot reach it. A link mode on an agent row is refused. |
-| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Avoid this for agent-maintained memory. When the row's `when` turns false, the copy remains; while a file that the record of copies names is still there, each run reports `not copied` with the path to delete. |
+| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Beside `keep`, the same holds for each kept value, except that a value removed on the host is removed from the copy; the rest of the file stays. Avoid this for agent-maintained memory. When the row's `when` turns false, the copy remains; without `keep`, while a file that the record of copies names is still there, each run reports `not copied` with the path to delete. |
 | `fill = true` | Add each `keep` value only if absent; preserve existing values. A target that is a symlink, hard link, or non-file is left unchanged with a reason. |
 | `[[storage.files.set]]` | Rewrite each named value before every run, preserving the rest. Concurrent runs share the file, so the last run's values win. A row with a `when` that does not hold writes nothing and leaves the stored value. |
 | `[[storage.hooks]]` | Replace the hooks of the copy before every run with the hooks of `source` that each run one shell script, or remove them when the row's `when` is false. `kind = "json"` is the file format. `key` is the key path to each hook, with `"*"` for each key or item, and the row owns the value at its first key. `keep-above` names the keys an object above a hook keeps. `only = { key, equals }` selects the hooks that run a command. `command` and `args` name where a hook holds them. `keep` and `drop` name the other fields a hook can hold, and a `drop` entry of `{ key, equals }` accepts only that one value. `[[storage.hooks.set]]` rows give each imported hook its fields, with `${{ script }}` once for the script's real path. `disable-key` names the host's off switch, which the copy gets too. Each script gets one generated `fs:read` permit and no file grant. Agent edits to the hooks do not survive a run. |
@@ -1032,9 +1033,11 @@ keep = [["theme"], ["outputStyle"]]
 ```
 
 A `keep` path selects one value at each named nesting level. Unlisted keys stay out. Selection
-runs at the initial copy; TOML comments are lost. Use `fill = true` when missing selected JSON or
-TOML values should enter an existing file on every run. A fill may share an MCP import target only
-with the same format and when its `keep` paths do not overlap that import's `target-key`.
+runs at the initial copy; TOML comments are lost. Add `sync = true` when selected values must
+follow the host on every run, also in a file the agent writes itself. Use `fill = true` when
+missing selected values should enter an existing file and never change after. A fill or a sync row
+with `keep` may share an MCP import target only with the same format and when its `keep` paths do
+not overlap that import's `target-key`.
 
 For a setting that must be restored each run, add `set` under its copy row:
 
@@ -1181,7 +1184,8 @@ still blocks import; an empty nested section is filled. No host entries means no
 Invalid JSON or TOML fails without changing the file. Symlinks, hard links, or non-file targets
 are left unchanged; symlink parents are refused. Rows sharing a target must use the same format.
 They can name the same section or separate sections, but one section cannot be inside the other.
-A normal storage copy cannot overlap that target; only a non-overlapping `fill` row may share it.
+A normal storage copy cannot overlap that target; only a non-overlapping `fill` row or `sync` row
+with `keep` may share it.
 
 To refresh after changing host servers:
 
