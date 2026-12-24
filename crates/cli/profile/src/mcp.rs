@@ -943,13 +943,13 @@ pub(crate) fn detect(
                 servers: Map::new(),
             });
         }
-        if row.refused.is_none() {
-            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
-            servers.settings.extend(links.chain([resolved(&row.file)]));
-        }
         let entry = (row.file.clone(), read(row, &mut documents, &mut found));
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
+        }
+        if row.refused.is_none() {
+            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
+            servers.settings.extend(links.chain([resolved(&row.file)]));
         }
     }
     servers.settings = unique(servers.settings);
