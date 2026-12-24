@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [dependencies]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 nix = { version = "0.28", features = ["dir", "resource", "term", "user"] }
