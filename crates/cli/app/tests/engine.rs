@@ -3815,7 +3815,9 @@ fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
     );
     let script = "for file in agent absent beside; do bash -c \"echo {} > $HOME/dot/$file.json\"; done\n\
                   bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"\n\
-                  bash -c \"ln -s other $HOME/newdir\"; bash -c \"mkdir $HOME/made\"; true";
+                  bash -c \"ln -s other $HOME/newdir\"; bash -c \"mkdir $HOME/made\"\n\
+                  bash -c \"echo {} > $HOME/new.json; mv $HOME/new.json $HOME/.agent.json\"\n\
+                  bash -c \"rm $HOME/.agent.json\"; true";
     let output = scene
         .command(&scene.workspace(), "imports", &["-c", script])
         .output()
@@ -3823,6 +3825,9 @@ fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
     succeeded(&output);
     let text = std::fs::read_to_string(&settings).expect("the settings stay in place");
     assert_eq!(text, "{}", "{}", stderr(&output));
+    let link = std::fs::read_link(scene.home().join(".agent.json"));
+    let link = link.unwrap_or_else(|error| panic!("the link: {error}\n{}", stderr(&output)));
+    assert_eq!(link, Path::new("dot/agent.json"));
     for absent in ["dot/absent.json", "newdir", "made"] {
         let path = scene.home().join(absent);
         assert!(
