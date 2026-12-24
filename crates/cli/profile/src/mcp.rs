@@ -6947,6 +6947,13 @@ mod tests {
             (&["-y", "listed"], false, None),
             (&["-y", "other"], false, None),
             (&["-y", "tickets"], true, None),
+            (
+                &["--registry", "https://npm.example.com", "tickets"],
+                false,
+                PROGRAM,
+            ),
+            (&["--loglevel=error", "tickets"], false, PROGRAM),
+            (&["-p=own", "tickets"], false, LOCAL),
             (&["-y", "own"], false, LOCAL),
             (&["-y", "outside"], false, LOCAL),
             (&["-y", "@acme/server"], false, LOCAL),

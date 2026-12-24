@@ -54,7 +54,7 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
 pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String> {
     let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
     let (options, packages) = options_and_packages(table)?;
-    let named = |option: &&str| *option == "-p" || option.starts_with("--package");
+    let named = |option: &&str| matches!(*option, "p" | "package");
     let installed = project.join("node_modules");
     let (name, programs) = own_package(project);
     packages.into_iter().find_map(|package| {
@@ -141,11 +141,8 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
     };
     let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
     let (options, packages) = options_and_packages(table)?;
-    let registry = |option: &&str| {
-        option.starts_with("--registry")
-            || option.starts_with("--@") && option.contains(":registry")
-    };
-    if options.iter().any(registry) {
+    // `--registry`, or `--@acme:registry`
+    if options.iter().any(|option| option.ends_with(REGISTRY)) {
         return None;
     }
     let user = env("npm_config_userconfig").map_or_else(
@@ -177,8 +174,8 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
     })
 }
 
-/// The options of `npx` in the command of `table`, and each package that it takes: those of `-p`, or
-/// else the first other word.
+/// The name of each option of `npx` in the command of `table`, and each package that it takes: those of
+/// `-p`, or else the first word that is no option and no option's value.
 fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>)> {
     let (mut options, mut packages) = (Vec::new(), Vec::new());
     let command = table.get("command")?.as_array()?;
@@ -190,11 +187,22 @@ fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>)> {
             }
             break;
         }
-        options.push(word);
-        if matches!(word, "-p" | "--package") {
-            packages.extend(words.next());
+        let option = word.trim_start_matches('-');
+        let (name, value) = option.split_once('=').unzip();
+        let name = name.unwrap_or(option);
+        options.push(name);
+        match name {
+            "p" | "package" => packages.extend(value.or_else(|| words.next())),
+            // npx and npm take the next word as the value of these
+            "c" | "C" | "cache" | "call" | "loglevel" | "n" | "node-arg" | "node-options"
+            | "npm" | "prefix" | "registry" | "script-shell" | "shell" | "tag" | "userconfig"
+            | "w" | "workspace"
+                if value.is_none() =>
+            {
+                words.next();
+            }
+            _ => {}
         }
-        packages.extend(word.strip_prefix("--package="));
     }
     Some((options, packages))
 }
