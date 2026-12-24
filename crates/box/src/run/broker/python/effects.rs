@@ -2454,6 +2454,60 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         }
     }
 
+    /// A file that holds more than the size it reports raises `MemoryError` once the read passes
+    /// the limit, and the supervisor reads no further.
+    #[test]
+    fn a_read_that_outgrows_its_reported_size_stops_one_byte_past_the_limit() {
+        use std::io::Write as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const LIMIT: usize = super::super::SCRIPT_MAX_ALLOCATION;
+        const OFFERED: usize = LIMIT + 64 * 1024 * 1024;
+        let (root, reach) = fixture();
+        // A named pipe reports a size of 0 whatever a writer sends through it.
+        let pipe = home(&root).join("grows.bin");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).expect("a C string");
+        // SAFETY: `name` is a valid C string for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&pipe)
+                .expect("the read opens the other end");
+            let block = vec![0_u8; 64 * 1024];
+            let mut taken = 0;
+            while taken < OFFERED {
+                match writer.write(&block) {
+                    Ok(wrote) => taken += wrote,
+                    Err(_) => break,
+                }
+            }
+            let _ = done.send(taken);
+        });
+        let policy = permissive();
+
+        let result = admit_and_perform(
+            &interceptor(&policy),
+            OsFunctionCall::ReadBytes(MontyPath::new("grows.bin".to_string())),
+            &reach,
+        )
+        .expect("admission allows a reachable path; perform refuses the size");
+        match result {
+            ExtFunctionResult::Error(exception) => {
+                assert_eq!(exception.exc_type(), ExcType::MemoryError);
+            }
+            other => panic!("a read past the limit must raise MemoryError: {other:?}"),
+        }
+        let taken = finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the writer sees the read end close");
+        assert!(
+            taken < OFFERED,
+            "the read took all {taken} bytes it was offered"
+        );
+    }
+
     /// The floor refuses a new single-path effect through a symlink out of the home, in the
     /// caller's spelling — the same deny-only floor the read/write arms share.
     #[cfg(unix)]
