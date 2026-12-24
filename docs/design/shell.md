@@ -181,8 +181,9 @@ into a pipe to the program's sandbox while the program runs. When the program ex
 input it didn't read. Strands Shell keeps a command's input once it hands the command to Box, so the
 commands after the program read no input either way, and dropping the rest loses nothing. A
 command whose input is already at its end, or closed, gives the program `/dev/null`, because a
-tool chooses what to read by the kind of stdin it holds. The program's output comes back whole
-when it exits, and the Shell writes it to the command's own output.
+tool chooses what to read by the kind of stdin it holds. The program's output, up to 64 MiB of each
+stream, comes back whole when it exits, and the Shell writes it to the command's own output. Past
+that, Box ends the program and the command fails with `153`.
 
 Use `context.input.program_path` to allow a program by its resolved file, which reads as `~/…` under
 the operator's home, as a path does. `program` and the argument fields work as they do for

@@ -102,8 +102,9 @@ policy = "@box/scoped"                                  # answers the policy que
 [starter.options]
 "claude.host" = "bedrock"
 "bedrock.region" = "us-east-1"
-"claude.import-mcp" = false       # @box/claude asks about both of these otherwise
+"claude.import-mcp" = false       # @box/claude asks about each of these otherwise
 "claude.import-hooks" = false
+"claude.import-agents" = false
 ```
 
 Then offer it in `~/.strands/box/config.toml`, with `[starters] add = ["acme-claude"]`. Making a profile

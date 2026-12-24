@@ -234,6 +234,16 @@ connection opens. A command that reads its input still holds at most `shell.max_
 it in one buffer, so raise `shell.max_output` too when a command such as `x=$(cat)` must keep a
 larger input.
 
+Box keeps at most 64 MiB (67108864 bytes) of a tool program's stdout and 64 MiB of its stderr, each
+counted on its own. Programs that run at once, such as the stages of a pipeline, each hold up to
+this much. A tool program is one that the Shell starts under a `[tool.<name>]` table or an `exec`
+entry. Past either limit, Box ends the program, returns none of its output, and fails the command
+with status `153` and a [message that names the limit](shell.md#exit-statuses). The box keeps
+running. No key changes these limits, and they still apply when `shell.max_output` is `0`. To
+produce more output, have the tool write the file itself, with its own output option, instead of
+through a pipe or `>`. The tool's `write` list must cover that file. For a pipe between two tools,
+put the pipeline in a script and run the script as one tool, so the pipe stays inside its sandbox.
+
 Broker messages remain capped at 1 MiB, including encoding. Streamed stdout and stderr share
 an 8 MiB budget for the lifetime of one opened Shell program. These limits still apply when either
 Shell setting is increased or set to `0`.
@@ -777,6 +787,48 @@ Fedora and Amazon Linux, each sandbox has the same link at its top level. With
 A link reaches only what the sandbox already shows, so it grants nothing. A grant or deny written
 with the link's name, such as `/bin/bash`, applies to the same file, at `/usr/bin/bash`.
 
+### Redirected input and output
+
+You can redirect the agent's standard input, output, and error to files:
+
+```sh
+strands-box run --config box.toml < task.md >> run.log 2>&1
+```
+
+The agent needs no grant for these files, and it can't open them. Box reads and writes them itself
+and gives the agent a pipe for each one, so the agent can read what `task.md` holds and add to
+`run.log`, and can't change `task.md` or read earlier lines of `run.log`. A terminal, a pipe, or
+`/dev/null` goes to the agent as it is.
+
+A program that expects a file on these streams sees a pipe instead:
+
+- It can't seek in the stream, map it into memory, or read its size. A program that needs one of
+  those needs the file's path and a grant for it.
+- Its input ends where the file ended when Box reached it. It doesn't see lines added later.
+- When its output can't be written, such as on a full disk, it gets a broken pipe rather than the
+  disk's error. Box prints `error[B1008]` with that error. It prints the same code when it can't read
+  the input file. If the agent still exits with status 0, the run exits with status 1.
+- On macOS, a Node.js program that calls `process.exit()` right after it writes more than 64 KiB can
+  lose the rest, and still exit with status 0. The same happens with `| cat`. A program that sets
+  `process.exitCode` and lets Node.js finish writes everything.
+
+`2>&1` keeps the order of the two streams. Box writes a line to the file once it is complete, so runs
+that append to one file at the same time don't split each other's lines. It writes out an unfinished
+line after half a second, or at 1 MiB. The rest of that line comes later, and another run's text can
+land in between.
+
+Box reads ahead of the agent, and when the run ends it leaves the input where the agent stopped
+reading. So `while read -r task; do strands-box run ...; done < tasks.txt` runs once for each line.
+A command that reads the same input while the box still runs can miss some of it. When a loop starts
+its boxes in the background with `&`, give each one its own input, such as `< /dev/null`.
+
+Everything the agent wrote before it ended is in the file when `run` exits. On macOS, a process that
+left the agent's process group can outlive the run, and what it writes later isn't copied. If Box
+itself is killed with `SIGKILL`, the last output can be lost.
+
+A directory can't be a standard stream. `run` refuses it with `error[B0125]` before it creates
+`box_dir`.
+
 ## `[[agent.ingress]]`
 
 Each entry is one listener: the box listens on `listen` and relays each caller's TCP connection to
@@ -972,6 +1024,25 @@ that the file or directory already has. The request must clear both bits to succ
 This includes directories that inherited their group bit: GNU `chmod g+w` and even
 `chmod 755` preserve that bit and fail. A refused request leaves the existing permissions unchanged.
 
+### Box refuses a fixed list of credential stores
+
+Box refuses a list entry that encloses a credential store, and the box does not start. The stores
+are a fixed list, such as `~/.aws` and `~/.ssh`. [The floors](../design/containment.md#the-floors)
+describe the check and link to the whole list. Each entry of the list is one exact path, so the
+same kind of file in another folder is not on it. A read or write entry that names a store itself,
+or a path inside it, is accepted, and Box reports it at startup.
+
+Box does not know where every program keeps its sensitive files, and the list does not grow for
+each tool. A grant on a folder reaches every file in it, including a sensitive file that a program
+keeps there, and Box accepts it. The grants you write are yours to check:
+
+- Look at what a folder holds before you grant it.
+- Grant the subfolders that the program needs, not their parent. The
+  [cargo example](tool-grammars.md#step-5-allow-a-push-only-after-the-tests-pass) grants two
+  folders inside `~/.cargo` for this reason.
+- With the `box` CLI, use the shipped pack for a tool where there is one. For a tool with no pack,
+  [write one](../cli/packs.md#keep-a-tools-own-files-from-the-agent).
+
 ### Incoming mount declarations
 
 On Linux, `receive_mounts` in `[agent.filesystem]`, `[tool.<name>.filesystem]`, or a local
@@ -1115,7 +1186,7 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
   that folder. A link listed next to its own file is refused as granted twice.
 - A link inside a credential store, such as `~/.ssh/config`, is refused. Name the file itself.
 - The links in between, such as `/etc/alternatives/cc`, and the folders that hold them are not
-  granted.
+  granted. On macOS, a program can still test that the folder of each link exists.
 - A link to a directory, and a link in `write`, `write_file`, `exec`, `list` or `metadata`, is still
   refused.
 - The disclosure shows the entry as `read_file   /usr/bin/cc -> /usr/bin/gcc`.
@@ -1874,7 +1945,9 @@ See [a tool call](telemetry.md#a-tool-call).
 
 Every target receives the agent's log records and metrics. `include = ["deny"]` delivers the
 refusals, the agent's log records, and the agent's metrics. `accepts` is the exception: an endpoint
-that takes only `traces`, such as a `langfuse` target, is sent no log or metric batch.
+that takes only `traces`, such as a `langfuse` target, is sent no log or metric batch. At startup,
+`strands-box: note[B0218]` names each endpoint that receives the agent's spans, log records, or
+metrics, and which of them it receives.
 
 `logs` also selects the box's unmatched MCP routing diagnostics. A target with an explicit
 `include` list receives these diagnostics only when the list names `logs`.

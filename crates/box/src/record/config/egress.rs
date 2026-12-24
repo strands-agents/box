@@ -1415,6 +1415,13 @@ impl EgressEntry {
                  against: {reason}"
             ));
         }
+        let compared = without_compared_escapes(destination);
+        if compared != destination {
+            return refuse(&format!(
+                "destination path holds the percent-escape of a character that the gateway \
+                 compares as itself; write {compared:?}"
+            ));
+        }
         if self.protocol == Protocol::Mcp
             && self.pattern(destination)?.as_written().starts_with('*')
         {
@@ -2264,6 +2271,25 @@ fn not_a_canonical_host(host: &str) -> Option<&'static str> {
         return None;
     }
     super::unbindable_host_name(host)
+}
+
+/// `destination` with the character in place of each escape that the gateway compares as that
+/// character.
+fn without_compared_escapes(destination: &str) -> String {
+    let ambiguous =
+        |path: &str| egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some();
+    let mut compared = destination.to_string();
+    for octet in b'!'..=b'~' {
+        let plain = char::from(octet).to_string();
+        let escape = format!("%{octet:02X}");
+        // the escape is ambiguous only because the character can stand there
+        if ambiguous(&format!("/{escape}")) && !ambiguous(&format!("/{plain}")) {
+            compared = compared
+                .replace(&escape, &plain)
+                .replace(&escape.to_lowercase(), &plain);
+        }
+    }
+    compared
 }
 
 /// The host key the config-time collision check and the runtime match must agree on: an IP in its
@@ -3190,6 +3216,29 @@ mod tests {
             let error = load(&rerouted).expect_err(destination).to_string();
             assert!(error.contains(reason), "{destination:?} re-routed: {error}");
         }
+    }
+
+    /// The credential of such a route would attach to no request.
+    #[test]
+    fn a_destination_path_that_escapes_a_character_a_path_can_hold_is_refused() {
+        let entry = |destination: &str| {
+            load(&format!(
+                "[egress.a]\ndestinations = [{destination:?}]\nsecret.ref = \"env://A\"\n"
+            ))
+        };
+        for (destination, write) in [
+            (
+                "*.example.com:8443/%40cards/v1%3a0%2Fb",
+                "*.example.com:8443/@cards/v1:0%2Fb",
+            ),
+            ("api.example.com/*%2Bpng", "api.example.com/*+png"),
+            ("api.example.com/%7e%61", "api.example.com/~a"),
+        ] {
+            let error = entry(destination).expect_err(destination).to_string();
+            assert!(error.contains(&format!("write {write:?}")), "{error}");
+            entry(write).expect(write);
+        }
+        entry("api.example.com/my%20cards%2fblue/%C3%A9%3B%25%2540").expect("no such escape");
     }
 
     #[test]

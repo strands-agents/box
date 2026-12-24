@@ -219,7 +219,9 @@ that declares it:
   whose `env` sets such a variable, or whose `env` holds the operator's value of a variable that
   an entry covers, a prefix entry included: `Sources::env_with_prefix` lists the variables that
   start with a prefix ([profiles.md](profiles.md#mcp-servers)). Box Core does not look for these
-  values in `box.toml`, so this is the only check. It also skips a stdio server whose
+  values in `box.toml`, so this is the only check. A server with that value in another
+  setting, such as an argument, a header, its `url`, or a stdio server's `cwd`, and a remote
+  server with it in the variable of its key, are skipped too. It also skips a stdio server whose
   `command`, `env`, or `variable-names` field reads a variable that a `secret.env` names for a key
   from a source, because the host's value of that variable is not the key. In `args`, such a
   variable stays for the harness, which passes the stand-in.
