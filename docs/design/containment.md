@@ -577,7 +577,8 @@ immutable dependency of a writable program retains its existing read checks with
 Exec requirement.
 
 Discovery grants a dependency only as a shared library. Linux requires a 64-bit little-endian ELF
-header of type `ET_DYN`, and macOS requires a 64-bit Mach-O header of type `MH_DYLIB`, in a universal
+header of type `ET_DYN` whose `DT_FLAGS_1` does not carry `DF_1_PIE`, since a position-independent
+executable has that type too and the loader refuses to load one, and macOS requires a 64-bit Mach-O header of type `MH_DYLIB`, in a universal
 file or alone. Box refuses startup for any other file that a library list, a search path, or a Linux
 program's interpreter entry resolves to, including a file that a Read grant reaches. The search
 follows the platform loader in what it passes over: a Linux search skips an ELF of another word

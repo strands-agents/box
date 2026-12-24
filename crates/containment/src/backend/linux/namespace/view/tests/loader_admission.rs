@@ -862,6 +862,21 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
     // Byte 4 holds the word size, byte 5 the byte order, and byte 16 the object type.
     let narrow = altered("first/libreal.so", 4, 1);
     let swapped = altered("vendor/libswapped.so", 5, 2);
+    // The dynamic table ends the image: its first entry becomes `DT_FLAGS_1` with `DF_1_PIE`.
+    let flagged = |name: &str, flags: u64| {
+        let mut image = synthetic_elf(None, &[], Some("unused"));
+        let entry = image.len() - 48;
+        image[entry..entry + 8].copy_from_slice(&0x6fff_fffb_u64.to_le_bytes());
+        image[entry + 8..entry + 16].copy_from_slice(&flags.to_le_bytes());
+        planted_image(&home, name, &image)
+    };
+    let executable = flagged("vendor/git", 0x0800_0000);
+    let now_bound = flagged("vendor/libnow.so", 1);
+    assert_eq!(
+        plan(&now_bound, None).unwrap(),
+        std::slice::from_ref(&now_bound),
+        "other flags leave a shared library a library"
+    );
     let program_image = altered("vendor/program", 16, 2);
 
     // A search passes over a library of another word size and takes the next directory's.
@@ -893,6 +908,7 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
         (&note, Some(&note), "not a shared library"),
         (&narrow, None, "not a shared library"),
         (&swapped, None, "not a shared library"),
+        (&executable, None, "not a shared library"),
         (&program_image, None, "not a shared library"),
         (&note_link, Some(&note), "not a shared library"),
         (&note_link, None, "leaves its directory"),

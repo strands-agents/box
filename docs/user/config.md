@@ -1163,6 +1163,7 @@ Their filesystem tables reject `exec`; only `[agent.filesystem]` accepts that li
 
 Box grants an automatically discovered dependency only when the file is a shared library.
 Linux accepts a 64-bit little-endian ELF shared object, and macOS accepts a 64-bit Mach-O dynamic library.
+A position-independent executable such as `/usr/bin/git` is not a shared library.
 For any other file, the process is refused with `<program> needs <path>, which is not a shared library` on Linux
 or `<program> loads <path>, which is not a shared library` on macOS.
 A `read` or `read_file` entry does not resolve this error.

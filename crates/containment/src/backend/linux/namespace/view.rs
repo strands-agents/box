@@ -1742,6 +1742,8 @@ struct ImageNeeds {
     needed: Vec<String>,
     runpath: Option<Vec<String>>,
     rpath: Vec<String>,
+    /// Whether `DT_FLAGS_1` marks the image as a position-independent executable.
+    executable: bool,
 }
 
 /// An image's search directories and its shared RPATH ancestry.
@@ -2053,7 +2055,7 @@ fn require_loadable(
     Ok(Some((granted.resolved, file, restricted)))
 }
 
-/// Whether `file` starts with the header of a 64-bit little-endian ELF shared object.
+/// Whether `file` is a 64-bit little-endian ELF shared object and not a position-independent executable.
 fn is_shared_object(file: &std::fs::File) -> bool {
     use std::os::unix::fs::FileExt as _;
 
@@ -2065,6 +2067,12 @@ fn is_shared_object(file: &std::fs::File) -> bool {
         && header[4] == 2
         && header[5] == 1
         && u16::from_le_bytes([header[16], header[17]]) == ET_DYN
+        // A position-independent executable is `ET_DYN` too, and the loader refuses to load one.
+        && !file
+            .try_clone()
+            .ok()
+            .and_then(|mut file| image_needs_from_file(&mut file).ok())
+            .is_some_and(|needs| needs.executable)
 }
 
 /// Refuse a dependency that is not a 64-bit little-endian ELF shared object.
@@ -2306,6 +2314,8 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
     const DT_STRTAB: u64 = 5;
     const DT_RPATH: u64 = 15;
     const DT_RUNPATH: u64 = 29;
+    const DT_FLAGS_1: u64 = 0x6fff_fffb;
+    const DF_1_PIE: u64 = 0x0800_0000;
 
     // Two passes over the table: `DT_STRTAB` may appear after the `DT_NEEDED` entries.
     let mut string_table_address = None;
@@ -2321,6 +2331,7 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
             DT_STRTAB => string_table_address = Some(value),
             DT_RUNPATH => runpath_offsets.push(value),
             DT_RPATH => rpath_offsets.push(value),
+            DT_FLAGS_1 => needs.executable = value & DF_1_PIE != 0,
             _ => {}
         }
     }
