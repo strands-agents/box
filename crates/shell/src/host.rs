@@ -25,8 +25,9 @@ const HOST_WRITER_DEPTH: usize = 16;
 const HOST_READER_DEPTH: usize = 16;
 
 /// The bytes one host reader reads into each chunk.
-// The Shell moves a chunk's unread bytes forward on each read and `read` takes one byte at a
-// time, so a small chunk keeps a line-by-line loop fast while losing little throughput.
+// The channel counts chunks, so this size and `HOST_READER_DEPTH` set how many bytes one reader
+// holds ahead of its command. The Shell takes a chunk's bytes from the front without moving
+// the rest, so a larger chunk costs memory and not time.
 const HOST_READ_CHUNK: usize = 16 * 1024;
 
 /// One host folder the Shell names at `visible`.
