@@ -1900,6 +1900,46 @@ fn a_packs_grammar_reaches_box_toml_unchanged_and_turns_on_tool_grammars() {
     );
 }
 
+/// **A tool grammar decides each start of its program**, and no policy decides a start in the agent's
+/// own sandbox, so `[run] tools` does not open that program, under the name of another tool too.
+#[test]
+fn an_agent_starts_no_program_whose_grammar_decides_each_start() {
+    let host = FakeHost::new();
+    let trees = Trees::new();
+    pack(
+        &host,
+        "acme",
+        "kind = \"agent\"\ninclude = [\"greet\", \"hail\"]\n[run]\n\
+         command = [\"/usr/bin/true\"]\ntools = [\"greet\", \"hail\"]\n\
+         [env]\nPATH = \"/usr/bin:/bin\"",
+    );
+    pack(
+        &host,
+        "hail",
+        "kind = \"tool\"\n[inputs.hail.path]\ntype = \"program\"\nprogram = \"hail\"\n\
+         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.hail.path }}\"]",
+    );
+    for (grammar, opened) in [(None, true), (Some(GREET_GRAMMAR), false)] {
+        let bin = greet(&host, &trees, "", grammar, true);
+        if opened {
+            link("greet", &bin.join("hail"));
+        }
+        let generated = host
+            .trial()
+            .search_path(bin.display().to_string())
+            .os("linux")
+            .with("acme")
+            .generate()
+            .expect("a configuration");
+        let agent = &box_toml(&generated)["agent"];
+        let folder = bin.canonicalize().expect("a folder").display().to_string();
+        assert_eq!(agent.to_string().contains(&folder), opened, "{agent}");
+        for name in ["greet", "hail"] {
+            assert!(tool(&generated, name)["command"].is_array());
+        }
+    }
+}
+
 #[test]
 fn a_grammar_keeps_its_when_value_and_placeholder_text_as_written() {
     let host = FakeHost::new();

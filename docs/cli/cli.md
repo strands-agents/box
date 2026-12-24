@@ -246,8 +246,8 @@ Options
   mcp      fetch declared from ~/.claude.json
 ```
 
-A line that starts with `!` is a note: the run goes on without what it names, and the note says
-why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
+A line that starts with `!` is a note. It names something that the run goes on without, and why, or an
+access that your policy doesn't decide. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
 shell, or `search` for a program `box` found. A profile that lists a
 [plugin](plugins.md) also gets a `plugins` line. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `copy` line is a file of yours that comes into the
 profile's storage, and [Copy status](packs-reference.md#copy-status) explains each status.
@@ -280,6 +280,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `inputs` | `name`, `value`, and `source` of each option and variable. |
 | `skipped` | `tool` (the toolchain and its pack) and `reason` of each `skipped tool` line. |
 | `dropped` | `tool` and `path` of each folder or helper program that a toolchain's pack names and this machine lacks. |
+| `agent_starts` | `tool` and `opened` of each toolchain on a `the agent starts` or `the agent does not start` line. When `opened` is `true`, the agent runs the program itself, and [your policy decides none of those starts](packs-reference.md#programs-that-the-agent-starts-itself). |
 | `limits_ignored` | The text after `ignored` on the line for the `[limits] workload.*` caps that this platform leaves out, such as `[limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. It's `null` on Linux, or when the profile sets no cap. |
 | `open_routes` | `route` and `destinations` (a list of its hosts) of each `route` line. |
 | `copies` | `source`, `target`, and `action` (such as `will copy`) of each `copy` line. |

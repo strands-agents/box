@@ -396,6 +396,19 @@ after you make a profile table match a server's entry. So to take a key out of t
 follow these steps, and then replace the key with a new one from its provider, because the agent
 could read the old one. Delete the backup once you no longer need it, since it holds the old key.
 
+### Every tool stops with exit status 126
+
+```text
+~/.strands/box/storage/<profile>/default/agent/home/worktrees cannot be read (No such file or directory (os error 2)) since the run judged it. A spawn acts on the identity the run approved, so it is refused
+```
+
+The agent, or a command it ran, removed the folder where it keeps its git worktrees. Each tool may use
+that folder, and the box starts no tool while a folder that it checked is missing. Create the folder
+again with `mkdir`, or start the run again, which creates it.
+
+When a link stands in its place, the next `box run` stops with `is a symbolic link; box writes only
+into a real directory`. Look at what the link names, then remove the link.
+
 ### A long command stops with an execution timeout
 
 ```text
