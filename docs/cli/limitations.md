@@ -394,7 +394,9 @@ opens:
   the agent replaces that code, it runs with the server's keys. `bunx` takes a package that your
   project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
   finds in your agent's settings takes neither. One that your profile declares itself does, until
-  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. A
+  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says.
+  `box` skips an `npx` server when only the project's `.npmrc` names the registry of its package, but
+  the agent can delete that line, and then the next run asks the public registry for that name. A
   server whose `HOME` is in your project keeps what it writes there, such as a cached token, where
   the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or

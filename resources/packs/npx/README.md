@@ -17,9 +17,19 @@ change its entry:
   package called `tickets-mcp`, and anyone can publish one. So when your project has a program of
   that name but no package of that name, `box` skips the server and says so, and your agent doesn't
   get the entry.
-- A registry in the project's `.npmrc` isn't used. Put it in `~/.npmrc` and
-  [let the server read that file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry),
-  or set `npm_config_registry` in the entry's `env`.
+- A registry in the project's `.npmrc` isn't used. When that file names another registry than npm's
+  public one for the server's package, such as `@acme:registry=https://npm.example.com` for
+  `@acme/server`, `box` skips the server and says so, and your agent doesn't get the entry. Without
+  that, npm would ask the public registry for `@acme/server`, and whoever has that name there would
+  get the server's keys. `box` checks the package that the command names, not the packages it depends
+  on. To start the server, name the registry outside the project:
+  - Copy the line to `~/.npmrc` and
+    [let the server read that file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
+    The line can stay in the project too.
+  - Or set `npm_config_registry` in the entry's `env`.
+- The server's `PATH` doesn't hold the project's `node_modules/.bin`. A server that starts `eslint` or
+  `tsc` by name doesn't find the project's copy. Where the server lets you choose the command, give it
+  the full path, or `npx eslint`.
 
 ## Limitations
 

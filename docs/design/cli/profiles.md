@@ -456,7 +456,7 @@ work in this order:
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
-   program of the project makes unclear is not imported either
+   program or the `.npmrc` of the project makes unclear is not imported either
    ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,

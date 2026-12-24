@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
-use crate::files::{holds, io_error, open_real_directory};
-use crate::host::utf8;
+use crate::files::{holds, io_error, open_real_directory, read_regular};
+use crate::host::{expand_home, utf8};
 use crate::storage_files::write_beside;
 
 /// The launcher that npm brings.
@@ -12,6 +12,12 @@ pub(crate) const PROGRAM: &str = "npx";
 
 /// The variable that holds the project's folder.
 const PROJECT: &str = "BOX_NPX_PROJECT";
+
+/// npm's settings file.
+const NPMRC: &str = ".npmrc";
+
+/// The npm setting that names a registry, alone or after a scope and `:`.
+const REGISTRY: &str = "registry";
 
 /// The name of `SCRIPT_SHELL` beside the launcher cache, where no server writes.
 const FILE: &str = "npx-script-shell";
@@ -59,6 +65,102 @@ pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
              {name:?}, so npx would download another one; name its package with `-p <package>`"
         )
     })
+}
+
+/// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent
+/// can change, names the registry of its package, so npm would ask the public one for that name.
+pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<String> {
+    let env = |name: &str| {
+        let mut set = table.get("env")?.as_table()?.iter();
+        let (_, value) = set.find(|(own, _)| own.eq_ignore_ascii_case(name))?;
+        value.as_str().filter(|value| !value.is_empty())
+    };
+    let project = read_regular(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
+    let command: Option<Vec<&str>> = table
+        .get("command")?
+        .as_array()?
+        .iter()
+        .map(toml::Value::as_str)
+        .collect();
+    let (options, packages) = options_and_packages(&command?);
+    if options.iter().any(|option| option.contains("registry")) {
+        return None;
+    }
+    let user = env("npm_config_userconfig").map_or_else(
+        || env("HOME").map_or(home, Path::new).join(NPMRC),
+        PathBuf::from,
+    );
+    let mut readable = ["read", "read_file"]
+        .into_iter()
+        .filter_map(|list| table.get("filesystem")?.get(list)?.as_array())
+        .flatten()
+        .filter_map(toml::Value::as_str);
+    let user = readable
+        .any(|entry| user.starts_with(expand_home(home, Path::new(entry))))
+        .then(|| read_regular(&user).ok())
+        .flatten()
+        .unwrap_or_default();
+    packages.into_iter().find_map(|package| {
+        let (key, registry) = registry_of(&project, package)?;
+        let own = env("npm_config_registry").filter(|own| key == REGISTRY || !is_public(own));
+        let own =
+            own.is_some() || registry_of(&user, package).is_some_and(|(_, own)| !is_public(own));
+        (!is_public(registry) && !own).then(|| {
+            format!(
+                "runs {package} with `npx`, and only the project's {NPMRC} sets `{key}` for it, \
+                 which the agent can change; set `npm_config_registry` in the server's `env`, or \
+                 put the line in ~/{NPMRC} and give the server `read_file = [\"~/{NPMRC}\"]`"
+            )
+        })
+    })
+}
+
+/// The options of `npx` in `command`, and each package that it takes: those of `-p`, or else the first
+/// other word.
+fn options_and_packages<'a>(command: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let (mut options, mut packages) = (Vec::new(), Vec::new());
+    let mut words = command.iter().skip(1);
+    while let Some(word) = words.next() {
+        if matches!(*word, "-p" | "--package") {
+            packages.extend(words.next());
+        } else if let Some(package) = word.strip_prefix("--package=") {
+            packages.push(package);
+        } else if word.starts_with('-') {
+            options.push(*word);
+        } else {
+            if packages.is_empty() {
+                packages.push(*word);
+            }
+            break;
+        }
+    }
+    (options, packages)
+}
+
+/// The line of the npm settings `text` that names the registry of `package`, as its key and value.
+fn registry_of<'a>(text: &'a str, package: &str) -> Option<(String, &'a str)> {
+    let quotes = ['"', '\''];
+    let value = |key: &str| {
+        let lines = text.lines().filter_map(|line| line.split_once('='));
+        let (_, value) = lines
+            .filter(|(own, _)| own.trim().trim_matches(quotes) == key)
+            .last()?;
+        let value = value.split([';', '#']).next()?.trim().trim_matches(quotes);
+        (!value.is_empty()).then_some(value)
+    };
+    let scope = package.starts_with('@').then(|| package.split_once('/'));
+    let scope = scope
+        .flatten()
+        .map(|(scope, _)| format!("{scope}:{REGISTRY}"));
+    scope
+        .into_iter()
+        .chain([REGISTRY.to_string()])
+        .find_map(|key| value(&key).map(|value| (key, value)))
+}
+
+/// Whether `registry` is the one that npm asks when no setting names another.
+fn is_public(registry: &str) -> bool {
+    registry.trim_end_matches('/') == "https://registry.npmjs.org"
 }
 
 /// Write the script shell of the `npx` cache in `caches`, if it has one.

@@ -975,12 +975,18 @@ pub(crate) fn detect(
             path_reach.as_deref(),
             launchers,
         );
-        let declared = mcp.get(&name).is_some_and(|own| own.get("type").is_some());
+        let own = mcp.get(&name).and_then(toml::Value::as_table);
+        let own = own.cloned().unwrap_or_default();
+        let declared = own.contains_key("type");
         let unclear = converted
             .as_ref()
             .ok()
             .filter(|_| !declared)
-            .and_then(|server| npx::unclear_package(&server.table));
+            .and_then(|server| {
+                let mut table = server.table.clone();
+                lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
+                npx::unclear_package(&table).or_else(|| npx::project_registry(&table, context.home))
+            });
         // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
         if let Some(target) = target
             && unclear.is_none()
@@ -3161,6 +3167,26 @@ mod tests {
                 }),
             );
             cache
+        }
+
+        /// Why the run declares no server for `entry`, with `own` in the profile: then the agent's
+        /// settings get no entry either.
+        fn unclear(&self, entry: &Value, own: &str) -> Option<String> {
+            let settings = serde_json::json!({"s": {"t": entry}}).to_string();
+            let mut source = row(&self.file(".claude.json", &settings), &["s"]);
+            source.target = Some(Target {
+                path: self.home().join(".strands/box/storage/agent.json"),
+                kind: Format::Json,
+                key: vec!["s".into()],
+            });
+            let mut mcp = toml::from_str(own).expect("a profile's servers");
+            let servers = self.detect(&[source], &mut mcp);
+            let imported = servers.configs[0].servers.contains_key("t");
+            assert_eq!(imported, mcp.contains_key("t"), "{entry}: {mcp:?}");
+            let reason = reasons(&servers)
+                .first()
+                .map(|(_, reason)| reason.to_string());
+            reason.filter(|_| !imported)
         }
 
         fn workspace(&self) -> PathBuf {
@@ -6894,30 +6920,101 @@ mod tests {
             (&["-y", "tickets"], true, false),
         ] {
             let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
-            let file = host.file(
-                ".claude.json",
-                &serde_json::json!({"s": {"t": entry}}).to_string(),
-            );
-            let mut source = row(&file, &["s"]);
-            source.target = Some(Target {
-                path: host.home().join(".strands/box/storage/agent.json"),
-                kind: Format::Json,
-                key: vec!["s".into()],
-            });
-            let mut mcp = toml::Table::new();
-            if declared {
-                mcp = toml::from_str("[t]\ntype = \"stdio\"\ncommand = [\"tool\"]")
-                    .expect("a server");
+            let own = match declared {
+                true => "[t]\ntype = \"stdio\"\ncommand = [\"tool\"]",
+                false => "",
+            };
+            let reason = host.unclear(&entry, own);
+            let named = reason.map(|reason| reason.contains("`-p <package>`"));
+            assert_eq!(named, skipped.then_some(true), "{args:?}");
+        }
+    }
+
+    /// **The agent can't pick the registry of an `npx` server, or make npm ask the public one for a
+    /// private name**: when only the project's `.npmrc` names it, the server is skipped without its key.
+    #[test]
+    fn an_npx_server_whose_registry_only_the_project_names_is_skipped_without_its_key() {
+        const PRIVATE: &str = "https://npm.example.com/";
+        const PUBLIC: &str = "https://registry.npmjs.org/";
+        const GRANT: &str = "[t.filesystem]\nread_file = [\"~/.npmrc\"]";
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Read;
+        let scope = format!("//npm.example.com/:_authToken=x\n@acme:registry = \"{PRIVATE}\"\n");
+        let all = format!("registry={PRIVATE}");
+        let public = format!("registry={PUBLIC} # npm\n");
+        let both = format!("@acme:registry={PUBLIC}\n{all}");
+        let comment = format!("#@acme:registry={PRIVATE}\n;registry={PRIVATE}\n");
+        let set = |name: &str, value: &str| serde_json::json!({"KEY": "k", name: value});
+        let key = serde_json::json!({"KEY": "k"});
+        let named = ["-y", "@acme/server@1"];
+        for (project, user, args, env, own, skipped) in [
+            (&*scope, "", &named[..], &key, "", true),
+            (&scope, "", &["-p", "@acme/server", "serve"], &key, "", true),
+            (&scope, "", &["-y", "server", "@acme/x"], &key, "", false),
+            (&scope, "", &["-y", "@other/server"], &key, "", false),
+            (&all, "", &named, &key, "", true),
+            (&all, "", &["-y", "server"], &key, "", true),
+            (&public, "", &named, &key, "", false),
+            (&both, "", &named, &key, "", false),
+            (&comment, "", &named, &key, "", false),
+            ("", "", &named, &key, "", false),
+            (
+                &scope,
+                "",
+                &named,
+                &set("NPM_CONFIG_REGISTRY", PRIVATE),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                true,
+            ),
+            (
+                &all,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &["--@acme:registry=https://npm.example.com", "@acme/server"],
+                &key,
+                "",
+                false,
+            ),
+            (&scope, &scope, &named, &key, "", true),
+            (&scope, &scope, &named, &key, GRANT, false),
+            (&scope, &public, &named, &key, GRANT, true),
+            (
+                &scope,
+                &scope,
+                &named,
+                &set("HOME", "/elsewhere"),
+                GRANT,
+                true,
+            ),
+        ] {
+            for (folder, text) in [(host.workspace(), project), (host.home(), user)] {
+                let file = folder.join(".npmrc");
+                match text {
+                    "" => drop(std::fs::remove_file(file)),
+                    text => std::fs::write(file, text).expect("npm's settings"),
+                }
             }
-            let servers = host.detect(&[source], &mut mcp);
-            let imported = servers.configs[0].servers.contains_key("t");
-            assert_eq!(imported, !skipped, "{args:?}: the agent's settings");
-            assert_eq!(mcp.contains_key("t"), !skipped, "{args:?}: {mcp:?}");
-            let reasons = reasons(&servers);
-            let named = reasons
-                .iter()
-                .any(|(_, reason)| reason.contains("`-p <package>`"));
-            assert_eq!(named, skipped, "{args:?}: {reasons:?}");
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": env});
+            let reason = host.unclear(&entry, own);
+            let named = reason.map(|reason| reason.contains("only the project's .npmrc sets"));
+            let case = format!("{project:?}, {user:?}, {entry}, {own:?}");
+            assert_eq!(named, skipped.then_some(true), "{case}");
         }
     }
 
