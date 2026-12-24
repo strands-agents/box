@@ -215,17 +215,16 @@ route's host. It names the headers and never a value:
 strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
 ```
 
-A request that no route matches, to a host and port a route names, prints a different line that
-names the request's host. [Responses from a route's host](#responses-from-a-routes-host) lists
-which requests these are:
+A request that no route matches, to a host and port a route names, prints a different line.
+[Responses from a route's host](#responses-from-a-routes-host) lists which requests these are:
 
 ```text
 strands-box: warning[B0602]: api.example.com: a request to a host and port a credential route names was sent without Range, so the server returns the whole response. A resumed or ranged download from this host and port fetches the whole body. Reported once for this host.
 ```
 
-Box prints each line once for the host it names. The first names the host as the route writes it,
-such as `*.example.com` for a wildcard route. When both would name the same host, Box prints only
-the line of the first request that loses a header.
+Both lines name the host as a route writes it, such as `*.example.com` for a wildcard route, so
+the hosts under a wildcard route share its line. Box prints each line once for the host it names.
+When both lines would name the same host, it prints only the first.
 
 What this costs on a credential route:
 

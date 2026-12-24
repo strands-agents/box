@@ -197,6 +197,15 @@ fn written_host(pattern: &credentials::DestinationPattern) -> String {
     written[..end].to_string()
 }
 
+/// Whether `written`, a route's host from [`written_host`], names the normalized `host`: itself,
+/// or a host under a wildcard.
+fn writes_host(written: &str, host: &str) -> bool {
+    match written.strip_prefix('*') {
+        Some(suffix) => host.to_ascii_lowercase().ends_with(suffix),
+        None => written.eq_ignore_ascii_case(host),
+    }
+}
+
 /// The body checks retained after response-header edits have passed the capability fold.
 #[cfg(feature = "tls-intercept")]
 #[derive(Debug, Default)]
@@ -363,8 +372,8 @@ impl CapabilitySet {
                 .into_iter()
                 .filter(|name| req.headers.contains(name))
                 .collect();
-            if let Some(line) =
-                self.host_range_notice(&normalize_host(&target.host), false, &removed)
+            if let Some(written) = self.scanning_route_host(target)
+                && let Some(line) = self.host_range_notice(&written, false, &removed)
             {
                 print_notice(&line);
             }
@@ -373,6 +382,21 @@ impl CapabilitySet {
             }
         }
         true
+    }
+
+    /// The host, as its route writes it, of a credential that scans `target`'s host and port: the
+    /// first whose route names that host, so the hosts reported are those the routes write.
+    fn scanning_route_host(&self, target: &Target) -> Option<String> {
+        let host = named_host(target);
+        let written = || {
+            self.credentials
+                .iter()
+                .filter(|credential| credential.scans_host(&host))
+                .map(|credential| written_host(credential.pattern()))
+        };
+        written()
+            .find(|written| writes_host(written, &host.host))
+            .or_else(|| written().next())
     }
 
     /// Whether a signer is among the credentials whose route matches `target`.
@@ -499,8 +523,8 @@ impl CapabilitySet {
         self.host_range_notice(&written_host(route), true, removed)
     }
 
-    /// The warning line of [`Self::range_notice`] for `host`, worded for a request `on_route` or for
-    /// one to another path of a route's host and port.
+    /// The warning line of [`Self::range_notice`] for `host`, a route's host as written, worded
+    /// for a request `on_route` or for one to another path of a route's host and port.
     fn host_range_notice(&self, host: &str, on_route: bool, removed: &[&str]) -> Option<String> {
         if removed.is_empty() {
             return None;
@@ -1596,10 +1620,10 @@ mod tests {
         );
     }
 
-    /// A request off the route gets its own wording under its own host, and no line when a request
-    /// on the route already reported that host.
+    /// A request off the route gets its own wording, and no line when a request on the route
+    /// already reported the host the route writes.
     #[test]
-    fn a_request_off_the_route_is_reported_once_for_its_own_host() {
+    fn a_request_off_the_route_is_reported_once_with_its_own_wording() {
         let set = CapabilitySet::default();
         let off_route = |host: &str| {
             format!(
@@ -1610,7 +1634,6 @@ mod tests {
             )
         };
 
-        // The route's host as written and the request's host are one host: one line for both.
         let api = DestinationPattern::parse("api.example.com/v1/").unwrap();
         assert!(set.range_notice(&api, &["Range"]).is_some());
         assert_eq!(
@@ -1618,25 +1641,59 @@ mod tests {
             None
         );
         // In either order.
-        let other = DestinationPattern::parse("other.example.com/v1/").unwrap();
-        assert_eq!(
-            set.host_range_notice("other.example.com", false, &["Range"]),
-            Some(off_route("other.example.com"))
-        );
-        assert_eq!(set.range_notice(&other, &["Range"]), None);
-
-        // A wildcard route is reported under the host it writes, so each host under it that gets
-        // a request off the route is reported under its own name, once.
         let wild = DestinationPattern::parse("*.example.net/v1/").unwrap();
-        assert!(set.range_notice(&wild, &["Range"]).is_some());
-        for host in ["a.example.net", "b.example.net"] {
-            assert_eq!(
-                set.host_range_notice(host, false, &["Range"]),
-                Some(off_route(host))
-            );
-            assert_eq!(set.host_range_notice(host, false, &["Range"]), None);
+        assert_eq!(
+            set.host_range_notice("*.example.net", false, &["Range"]),
+            Some(off_route("*.example.net"))
+        );
+        assert_eq!(set.range_notice(&wild, &["Range"]), None);
+        assert_eq!(set.host_range_notice("other.example.com", false, &[]), None);
+    }
+
+    /// A request off the route is reported under the host of the route that names its host, and
+    /// under the first route of a vault that scans it when no registered route names it.
+    #[test]
+    fn a_request_off_the_route_is_reported_under_a_host_a_route_writes() {
+        let hosts = ["a.shared.example/v1/", "b.shared.example/v1/"];
+        let (mut both, _) = shared_vault(&hosts, "fake-value-0005");
+        let mut target = Target::new("B.Shared.Example.", 443);
+        target.path = "/other".to_string();
+        // Each capability's vault scans both hosts; the second one's route names this host.
+        let set = CapabilitySet::new(std::mem::take(&mut both));
+        assert_eq!(
+            set.scanning_route_host(&target).as_deref(),
+            Some("b.shared.example")
+        );
+        let (mut both, _) = shared_vault(&hosts, "fake-value-0005");
+        both.truncate(1);
+        let set = CapabilitySet::new(both);
+        assert_eq!(
+            set.scanning_route_host(&target).as_deref(),
+            Some("a.shared.example")
+        );
+        // No route names another port, so nothing scans it.
+        assert_eq!(
+            set.scanning_route_host(&Target::new("b.shared.example", 8443)),
+            None
+        );
+    }
+
+    /// A route's written host names itself in any letter case and each host under a wildcard,
+    /// and not the host a wildcard is written under.
+    #[test]
+    fn a_written_host_names_itself_and_the_hosts_under_a_wildcard() {
+        for (written, host, names) in [
+            ("api.example.com", "api.example.com", true),
+            ("api.example.com", "API.example.com", true),
+            ("api.example.com", "v2.api.example.com", false),
+            ("*.example.net", "a.example.net", true),
+            ("*.example.net", "A.B.Example.Net", true),
+            ("*.example.net", "example.net", false),
+            ("*.example.net", "aexample.net", false),
+            ("*", "a.example.net", true),
+        ] {
+            assert_eq!(writes_host(written, host), names, "{written} {host}");
         }
-        assert_eq!(set.host_range_notice("a.example.net", false, &[]), None);
     }
 
     #[cfg(feature = "tls-intercept")]
@@ -1914,6 +1971,43 @@ mod tests {
             assert_eq!(
                 PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut())),
                 [notice("api.echo.example"), notice("ported.echo.example")]
+            );
+        }
+
+        /// Requests off a wildcard route are reported once, under the host the route writes,
+        /// however many hosts under it they name, and share that line with a request on the route.
+        #[test]
+        fn requests_off_a_wildcard_route_are_reported_once_under_the_host_the_route_writes() {
+            let (exact, _) = header_capability("api.wild.example/v1/", "fake-value-0003");
+            let (wild, phantom) = header_capability("*.wild.example/v1/", "fake-value-0004");
+            let set = CapabilitySet::new(vec![exact, wild]);
+            PRINTED_NOTICES.with(|printed| printed.borrow_mut().clear());
+            let send = |host: &str, path: &str| {
+                let mut headers = HeaderMap::new();
+                headers.append("Range", "bytes=0-9");
+                headers.append("Authorization", format!("Bearer {phantom}"));
+                let mut req = request(host, headers);
+                req.target = Target::new(host, 443);
+                req.target.path = path.to_string();
+                set.apply_to_request(&mut req).unwrap();
+                assert!(!req.headers.contains("range"), "{host}{path}");
+            };
+            for host in ["a.wild.example", "b.wild.example", "C.Wild.Example."] {
+                send(host, "/other");
+                send(host, "/v1/items");
+            }
+            send("api.wild.example", "/other");
+            let notice = |host: &str| {
+                format!(
+                    "strands-box: warning[B0602]: {host}: a request to a host and port a \
+                     credential route names was sent without Range, so the server returns the \
+                     whole response. A resumed or ranged download from this host and port \
+                     fetches the whole body. Reported once for this host.\n"
+                )
+            };
+            assert_eq!(
+                PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut())),
+                [notice("*.wild.example"), notice("api.wild.example")]
             );
         }
 
