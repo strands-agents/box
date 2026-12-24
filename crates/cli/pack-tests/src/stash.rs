@@ -1,7 +1,8 @@
 use crate::support::*;
 
 /// Assert that no grant of the stash tool in `generated` holds the data root `data`, a folder above
-/// it, or a path in it other than `daemon.lock`.
+/// it, or a path in it other than `daemon.lock`, and that no grant of the agent holds the data
+/// root, a folder above it, or a path in it.
 fn assert_keeps_the_data_root_out(generated: &Trialed, data: &Path) {
     let stash = tool(generated, "stash");
     let filesystem = stash["filesystem"]
@@ -25,10 +26,33 @@ fn assert_keeps_the_data_root_out(generated: &Trialed, data: &Path) {
             );
         }
     }
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let agent = file["agent"]["filesystem"]
+        .as_table()
+        .expect("the agent's filesystem table");
+    for (list, entries) in agent {
+        if list.starts_with("deny") {
+            continue;
+        }
+        for entry in entries.as_array().into_iter().flatten() {
+            let Some(entry) = entry
+                .as_str()
+                .or_else(|| entry.get("path").and_then(toml::Value::as_str))
+            else {
+                continue;
+            };
+            let entry = Path::new(entry);
+            assert!(
+                !data.starts_with(entry) && !entry.starts_with(&data),
+                "the agent's `{list}` entry {} reaches the data root",
+                entry.display()
+            );
+        }
+    }
 }
 
 #[test]
-fn stash_cannot_read_or_change_a_mount_in_the_data_root_that_the_host_names() {
+fn stash_gets_no_grant_in_the_data_root_that_the_host_names_but_the_lock() {
     let host = FakeHost::new();
     binary(&host.home().join(".cargo/bin/stash"));
     let data = host.scratch().join("stash-data");
@@ -50,7 +74,7 @@ fn stash_cannot_read_or_change_a_mount_in_the_data_root_that_the_host_names() {
 }
 
 #[test]
-fn stash_cannot_read_or_change_a_mount_in_the_default_data_root() {
+fn stash_gets_no_grant_in_the_default_data_root_but_the_lock() {
     let host = FakeHost::new();
     binary(&host.home().join(".cargo/bin/stash"));
     let data = host.home().join(".stash");
@@ -67,9 +91,31 @@ fn stash_cannot_read_or_change_a_mount_in_the_default_data_root() {
     assert_keeps_the_data_root_out(&generated, &data);
 }
 
+/// **A run without `daemon.lock` stops and says that the file is not there**, instead of starting
+/// a box where every `stash` command fails.
+#[test]
+fn a_stash_run_without_the_lock_of_the_data_root_is_refused_as_a_file_that_is_not_there() {
+    let host = FakeHost::new();
+    binary(&host.home().join(".cargo/bin/stash"));
+    std::fs::create_dir_all(host.home().join(".stash")).unwrap();
+    let refusal = host
+        .trial()
+        .with("claude")
+        .with("bedrock")
+        .tools(["stash"])
+        .generate()
+        .expect_err("a refusal")
+        .to_string();
+    assert!(
+        refusal.contains(".stash/daemon.lock, which is not there"),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn an_npm_stash_reads_its_global_node_modules() {
     let host = FakeHost::new();
+    write(&host.home().join(".stash/daemon.lock"), "");
     let package = host.brew().join("lib/node_modules/@strands-agents/stash");
     write(
         &package.join("package.json"),
