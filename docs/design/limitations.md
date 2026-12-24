@@ -107,7 +107,7 @@ Box does not provide the following protections:
   limits](containment.md#process-and-memory-limits) and [children inherit the
   boundary](decisions.md#children-inherit-the-boundary).
 - At each start, Box compares the links on the way of each `read` and `read_file` entry with the
-  filesystem lists of that configuration alone. It doesn't detect a change to a link by another
+  `write` entries of that configuration alone. It doesn't detect a change to a link by another
   program or another box, by Strands Shell or Monty where policy permits it, or under an earlier
   configuration of the same box. The entry then grants the file that the link leads to at that
   start. See [a read entry may name a link to a

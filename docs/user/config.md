@@ -1052,17 +1052,11 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
 - At each start, Box refuses the entry when a `write` entry of the agent, a tool, or a local MCP
   server covers the folder of a link on the way to the file. This includes a link in a writable
   project, such as `node_modules/.bin/tsc`, and an entry that was a plain file before and is now a
-  link. A folder that the same process lists in `deny` or `deny_write` doesn't count as writable,
-  unless a separate `write` entry of that process names that folder, or a folder above it, by
-  another name, and the folder is not closed under the name that this entry gives it. Name the real
-  path in `deny`. The folder still counts as writable when the path of its `deny` entry passes
-  through a symbolic link that a process can change.
+  link. A `deny` or `deny_write` entry for that folder doesn't change this.
 - When Box refuses such an entry, check the file you intend, and name it by a path with no link. A
   program can still open it by the link's name when `read` also covers the folder of the link. If
-  that folder holds the file, the `read` entry for the folder is enough. To keep such a link, check
-  where it leads, then list its folder, under each name that the process can write, in the
-  [`deny_write`](#agentfilesystem-and-toolnamefilesystem) of each process that writes there. The
-  check has [limits](../design/limitations.md#protections-box-doesnt-provide).
+  that folder holds the file, the `read` entry for the folder is enough. The check has
+  [limits](../design/limitations.md#protections-box-doesnt-provide).
 - Two links to one file, such as `/usr/bin/cc` and `/usr/bin/gcc` on Ubuntu, are two entries. A
   link beside a `read` folder that holds its file is kept too, because the link's name is outside
   that folder. A link listed next to its own file is refused as granted twice.

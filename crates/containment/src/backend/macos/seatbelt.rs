@@ -2684,50 +2684,6 @@ mod tests {
         (temp, root, config)
     }
 
-    /// **A write-protected tree inside a write root fixes every directory between the two**, so no
-    /// other tree can take its place by a rename above it.
-    #[test]
-    fn a_write_protected_tree_inside_a_write_root_fixes_its_ancestors() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let base = temp.path().canonicalize().expect("canonical");
-        let program = base.join("agent");
-        std::fs::write(&program, "agent").expect("program fixture");
-        let root = base.join("work");
-        let tree = root.join("outer/inner/kept");
-        std::fs::create_dir_all(&tree).expect("the protected tree");
-        std::fs::create_dir(root.join("plain")).expect("a directory with nothing protected");
-        let writable = || {
-            ContainmentConfig::new()
-                .set_network(Network::localhost().connect(33085))
-                .expect("localhost")
-                .allow(&program, Operation::Exec, Scope::File)
-                .expect("exec")
-                .allow(&root, Operation::Read, Scope::Root)
-                .expect("read root")
-                .allow(&root, Operation::Write, Scope::Root)
-                .expect("write root")
-        };
-        let config = writable()
-            .protect_write_tree(&tree)
-            .expect("protect the tree");
-        for (config, expected) in [(config, 1), (writable(), 0)] {
-            let profile = render_profile(&config).expect("profile");
-            for ancestor in [root.join("outer"), root.join("outer/inner")] {
-                assert_eq!(
-                    identity_pairs_on(&profile, &ancestor),
-                    expected,
-                    "{}: {profile}",
-                    ancestor.display()
-                );
-            }
-            assert_eq!(
-                identity_pairs_on(&profile, &root.join("plain")),
-                0,
-                "{profile}"
-            );
-        }
-    }
-
     /// **A refusal renders its data-volume spelling beside its own, after every allow.**
     #[test]
     fn a_refusal_renders_its_data_volume_spelling_after_every_allow() {

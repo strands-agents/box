@@ -739,47 +739,6 @@ fn a_box_starts_with_a_fixed_link_or_the_folder_of_a_changeable_one() {
     }
 }
 
-/// **A box starts with a read entry through a link in a folder that the agent denies itself**, also
-/// when the `deny` entry spells that folder through a linked parent.
-#[test]
-fn a_box_starts_with_a_link_in_a_folder_denied_through_a_linked_parent() {
-    if !namespace_launcher_is_usable() {
-        return;
-    }
-    let fixture = ContractFixture::new();
-    let home = fixture.home.path().canonicalize().expect("the home");
-    let workspace = PathBuf::from(fixture.workspace_text());
-    std::fs::create_dir(workspace.join("kept")).expect("a folder in the workspace");
-    std::fs::write(home.join("shared.json"), "named").expect("a file outside the workspace");
-    let entry = workspace.join("kept/settings.json");
-    std::os::unix::fs::symlink(home.join("shared.json"), &entry).expect("a link in the folder");
-    std::os::unix::fs::symlink("workspace", home.join("linked")).expect("a linked parent");
-    let tree = workspace.display().to_string();
-    for denied in [workspace.join("kept"), home.join("linked/kept")] {
-        fixture.write_document(
-            None,
-            no_op_program(),
-            "",
-            &format!(
-                "[agent.filesystem]\nread = [{tree:?}]\nwrite = [{tree:?}]\ndeny = [{:?}]\n\
-                 [tool.show]\ncommand = [\"/usr/bin/od\"]\n\
-                 [tool.show.filesystem]\nread_file = [{:?}]\n",
-                denied.display().to_string(),
-                entry.display().to_string()
-            ),
-        );
-        for run in ["first", "later"] {
-            let output = fixture.run(&fixture.config, &[]);
-            assert!(
-                output.status.success(),
-                "deny {} {run}: {}",
-                denied.display(),
-                text(&output)
-            );
-        }
-    }
-}
-
 /// **An `[agent.filesystem]` entry naming a child of the box directory is refused by name.**
 ///
 /// `box_dir` is a caller-selected absolute with no `.strands-box` component, so the component rule
