@@ -207,7 +207,7 @@ is what you intended.
 
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
-| `B0602` | warning | A credential capability reported a condition that does not stop the run. | Read the condition in the text. For a bare `aws://` route, name a profile as `aws://PROFILE`. For a wildcard signed route, name each host. See [credential sources](egress.md#credential-sources). |
+| `B0602` | warning | A credential capability reported a condition that does not stop the run. | Read the condition in the text. For a bare `aws://` route, name a profile as `aws://PROFILE`. For a wildcard signed route, name each host. For more than four earlier tokens of a credsd credential, have the daemon give tokens that live 10 seconds or longer. See [credential sources](egress.md#credential-sources). For a request sent without its range headers, see [ranged requests](egress.md#ranged-requests-on-a-credential-route). |
 
 <a id="b07"></a>
 

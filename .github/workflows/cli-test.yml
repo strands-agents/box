@@ -1,14 +1,14 @@
 name: "CLI: Test"
 
-# The CLI's test jobs: build, test, and lint on Linux, every macOS check in one job (the corpus's
-# launch checks included), and the macOS package. A reusable workflow (`workflow_call`): ci.yml calls
+# The CLI's test jobs: build, test, and lint on Linux x86_64, the engine suite on Linux ARM64, every
+# macOS check in one job (the corpus's launch checks included), and the macOS package. A reusable workflow (`workflow_call`): ci.yml calls
 # it, and the release workflow calls it to gate a release. Product tests use `ref`, which defaults
 # to the triggering commit (`github.sha`). Installer tooling and its tests use `github.sha`.
 #
 # `suite` picks what runs:
 #   all     every job below.
 #   core    for a Box Core change: the Linux build and tests, whose tests call Box Core's
-#           library, and the engine suite (crates/cli/app/tests/engine.rs) on macOS.
+#           library, and the engine suite (crates/cli/app/tests/engine.rs) on Linux and macOS.
 
 on:
   workflow_call:
@@ -63,8 +63,7 @@ jobs:
       contents: read
     runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-24.04' }}
     timeout-minutes: 20
-    # Host tests and incoming-mount CLI tests run on Linux x86_64. The separate macOS job
-    # also runs the legacy engine suite, which remains gated to macOS and Linux ARM64.
+    # The host tests, the incoming-mount tests and the engine suite on Linux x86_64.
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -99,6 +98,12 @@ jobs:
       - name: Build
         run: cargo build --locked --all-features -p strands-box-cli -p strands-box -p strands-box-containment --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
 
+      - name: Install the launchers of the engine suite
+        run: |
+          sudo python3 -m pip install --break-system-packages uv==0.13.7
+          npm install --global pnpm@10.34.9 bun@1.4.4
+          command -v npx uvx bunx pnpx python3 node
+
       # The CLI's packages only: Box Core's tests run in rust-test-lint.yml.
       - name: Test
         run: cargo test -p strands-box-cli -p strands-box-cli-pack-tests -p strands-box-cli-profile -p strands-box-cli-telemetry --all-features
@@ -107,6 +112,43 @@ jobs:
       - name: Test telemetry endpoint without test transport
         if: ${{ !cancelled() && inputs.suite == 'all' }}
         run: cargo test --locked -p strands-box-cli-telemetry --no-default-features --test endpoint_override
+
+  # A box on Linux ARM64: the engine suite.
+  engine-linux-arm64:
+    name: Engine suite, Linux ARM64
+    needs: check-suite
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      # Ubuntu 24.04's AppArmor default refuses the user namespaces a box needs.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build
+        run: cargo build --locked --all-features -p strands-box-cli -p strands-box -p strands-box-containment --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
+
+      - name: Install the launchers of the engine suite
+        run: |
+          sudo python3 -m pip install --break-system-packages uv==0.13.7
+          npm install --global pnpm@10.34.9 bun@1.4.4
+          command -v npx uvx bunx pnpx python3 node
+
+      - name: Test
+        run: cargo test --locked -p strands-box-cli --all-features --test engine
 
   # Every macOS check in one job, so a pull request waits for one macOS runner. The corpus and
   # launch checks run the build without test-support. The host tests and the engine suite run last,

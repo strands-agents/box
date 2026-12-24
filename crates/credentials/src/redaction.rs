@@ -1,15 +1,17 @@
 //! Incremental response redaction with retained state bounded by the credential's size.
 
 use std::fmt;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
 use crate::attach::{REDACTION, mask_in_str};
 use crate::legs::Spelling;
+use crate::rotating::RotatingToken;
 use crate::{InjectMode, Secret};
 
 /// An owned response scrubber that retains a tail between body chunks, as long as the longest
-/// form it searches for less one byte.
+/// form it searches for less one byte, or one such tail per form when it scans them in a chain.
 pub struct ResponseRedactor {
     secret: Zeroizing<String>,
     fallback: Zeroizing<Vec<usize>>,
@@ -17,10 +19,45 @@ pub struct ResponseRedactor {
     pending: Zeroizing<Vec<u8>>,
     /// Whether this form is scanned only in an error response, as [`Self::for_status`] decides.
     error_only: bool,
+    /// Whether a header name is searched for this form, as [`Self::finds_in_header_name`] decides.
+    in_names: bool,
     /// The scrubber for the credential's next wire form, fed this one's output.
     next: Option<Box<ResponseRedactor>>,
     /// Several forms scanned together instead of the single form above, which is then empty.
     joint: Option<Box<JointScan>>,
+    /// The rotating token whose later reads this scrubber adds while a response streams.
+    rotation: Option<Box<Rotation>>,
+    /// The rotating token this scrubber searches for a form of, so it is removed once that token
+    /// is no longer redacted.
+    token: Option<Arc<Secret>>,
+}
+
+/// A rotating token a scrubber follows, and the token generation it last covered.
+struct Rotation {
+    /// Asserted unwind-safe so the public scrubber keeps `UnwindSafe` and `RefUnwindSafe`: the
+    /// scrubber only reads the token's generation and its held set, and every lock on the token
+    /// recovers from poisoning.
+    token: std::panic::AssertUnwindSafe<Arc<RotatingToken>>,
+    inject: InjectMode,
+    generation: u64,
+    /// The token the request carried, which its response is scanned for until it ends.
+    carried: Option<Arc<Secret>>,
+}
+
+impl Rotation {
+    /// The token the request carried, then every other token the followed token now redacts.
+    fn wanted(&self) -> Vec<Arc<Secret>> {
+        let mut secrets: Vec<Arc<Secret>> = self.carried.iter().cloned().collect();
+        for secret in self.token.redactable() {
+            if !secrets
+                .iter()
+                .any(|known| known.as_str() == secret.as_str())
+            {
+                secrets.push(secret);
+            }
+        }
+        secrets
+    }
 }
 
 /// One wire form and how much of it the bytes just seen match.
@@ -80,8 +117,8 @@ impl Form {
     }
 }
 
-/// Several wire forms of one credential scanned together over the original bytes, so spellings
-/// that overlap are masked under one marker, as a header value is.
+/// Several wire forms, of one credential or of every token a route keeps, scanned together over
+/// the original bytes, so forms that overlap are masked under one marker, as a header value is.
 ///
 /// It holds a fixed tail of the longest form's length less one byte, whatever matches, so a
 /// partial match never changes which bytes are released.
@@ -101,9 +138,10 @@ struct JointScan {
 
 impl JointScan {
     fn new(forms: Vec<Spelling>) -> Self {
-        let hold = forms.iter().map(|form| form.text.len()).max().unwrap_or(1) - 1;
+        let forms: Vec<Form> = forms.into_iter().map(Form::new).collect();
+        let hold = Self::hold_for(&forms);
         Self {
-            forms: forms.into_iter().map(Form::new).collect(),
+            forms,
             pending: Zeroizing::new(Vec::with_capacity(hold)),
             released: 0,
             hold,
@@ -114,6 +152,42 @@ impl JointScan {
 
     fn fresh(&self) -> bool {
         self.released == 0 && self.pending.is_empty()
+    }
+
+    /// Search for exactly `wanted` from here on: a form already followed keeps its place, and
+    /// each new one is also looked for in the held tail.
+    fn follow(&mut self, wanted: Vec<Spelling>) {
+        let same = |left: &Spelling, right: &Spelling| left.parts() == right.parts();
+        self.forms
+            .retain(|form| wanted.iter().any(|kept| same(kept, &form.needle)));
+        for needle in wanted {
+            if self.forms.iter().any(|form| same(&form.needle, &needle)) {
+                continue;
+            }
+            let mut form = Form::new(needle);
+            let length = form.needle.text.len();
+            for (index, &byte) in self.pending.iter().enumerate() {
+                if !form.step(byte) {
+                    continue;
+                }
+                let (start, end) = (index + 1 - length, index + 1);
+                let byte_at = |index: usize| self.pending[start + index];
+                let (text, hex_after_percent) = form.needle.parts();
+                if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
+                    let offset = self.released;
+                    self.covered
+                        .push((offset + start as u64, offset + end as u64));
+                }
+            }
+            self.forms.push(form);
+        }
+        self.hold = Self::hold_for(&self.forms);
+    }
+
+    /// The tail held for `forms`: the longest one's length less one byte, and none without a form.
+    fn hold_for(forms: &[Form]) -> usize {
+        let longest = forms.iter().map(|form| form.needle.text.len()).max();
+        longest.unwrap_or(1) - 1
     }
 
     /// Scan `chunk`, then release all but the fixed tail.
@@ -196,12 +270,30 @@ impl ResponseRedactor {
         if crate::legs::scans_forms_together(inject) {
             return Self::joint(crate::legs::spellings(inject, secret.as_str()));
         }
-        let forms = crate::legs::wire_forms(inject, secret.as_str());
-        Self::from_forms(forms, Vec::new()).expect("a credential always has its literal form")
+        let nodes = crate::legs::wire_forms(inject, secret.as_str())
+            .into_iter()
+            .map(|form| Self::for_form(form.text, false, form.in_names, None));
+        Self::link(nodes.collect()).expect("a credential always has its literal form")
     }
 
-    /// One scrubber that scans every one of `forms` together. None is empty: a credential is
-    /// never empty, and neither is an encoding of it.
+    /// Chain the scrubbers for each of `secrets` under `inject`, in order, or `None` without one.
+    fn for_credentials(secrets: &[Arc<Secret>], inject: &InjectMode) -> Option<Self> {
+        let nodes = secrets
+            .iter()
+            .flat_map(|secret| {
+                let mut nodes = Self::unlink(Self::new(secret, inject));
+                for node in &mut nodes {
+                    node.token = Some(Arc::clone(secret));
+                }
+                nodes
+            })
+            .collect();
+        Self::link(nodes)
+    }
+
+    /// One scrubber that scans every one of `forms` together, and passes every byte on when
+    /// there is none. No form is empty: a credential is never empty, and neither is an encoding
+    /// of it.
     fn joint(forms: Vec<Spelling>) -> Self {
         Self {
             secret: Zeroizing::new(String::new()),
@@ -209,9 +301,120 @@ impl ResponseRedactor {
             matched: 0,
             pending: Zeroizing::new(Vec::new()),
             error_only: false,
+            in_names: true,
             next: None,
             joint: Some(Box::new(JointScan::new(forms))),
+            rotation: None,
+            token: None,
         }
+    }
+
+    /// Scan for `attached` and every token `token` still redacts, and for each token it reads
+    /// later while the response streams, also when it has no token to scan for yet.
+    pub(crate) fn rotating(
+        token: &Arc<RotatingToken>,
+        inject: &InjectMode,
+        attached: Option<&Arc<Secret>>,
+    ) -> Self {
+        // The generation is read before the tokens, so a read between the two is followed again.
+        let rotation = Rotation {
+            token: std::panic::AssertUnwindSafe(Arc::clone(token)),
+            inject: inject.clone(),
+            generation: token.generation(),
+            carried: attached.cloned(),
+        };
+        let secrets = rotation.wanted();
+        let mut redactor = if crate::legs::scans_tokens_together(inject) {
+            Self::joint(Self::spellings_of(&secrets, inject))
+        } else {
+            // A first scrubber with no form, so the scrubbers of every token can be removed.
+            let mut nodes = vec![Self::joint(Vec::new())];
+            if let Some(chain) = Self::for_credentials(&secrets, inject) {
+                nodes.extend(Self::unlink(chain));
+            }
+            Self::link(nodes).expect("the first scrubber is there")
+        };
+        redactor.rotation = Some(Box::new(rotation));
+        redactor
+    }
+
+    /// Every spelling of every one of `secrets` under `inject`, in order.
+    fn spellings_of(secrets: &[Arc<Secret>], inject: &InjectMode) -> Vec<Spelling> {
+        secrets
+            .iter()
+            .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+            .collect()
+    }
+
+    /// After the followed token was read again, stop scanning for each token it no longer redacts
+    /// and scan for each new one, returning the bytes a chain released.
+    ///
+    /// The token the request carried stays. Every byte still held is scanned for every token
+    /// kept: one joint scan looks through its tail for each new form, and in a chain a removed
+    /// scrubber's held bytes pass through the scrubbers after it.
+    fn follow_rotation(&mut self) -> Vec<u8> {
+        let Some(rotation) = self.rotation.as_mut() else {
+            return Vec::new();
+        };
+        let generation = rotation.token.generation();
+        if generation == rotation.generation {
+            return Vec::new();
+        }
+        rotation.generation = generation;
+        let inject = rotation.inject.clone();
+        let wanted = rotation.wanted();
+        if crate::legs::scans_tokens_together(&inject) {
+            if let Some(joint) = &mut self.joint {
+                joint.follow(Self::spellings_of(&wanted, &inject));
+            }
+            return Vec::new();
+        }
+        // The new scrubbers go on first, at the end of the chain, so the bytes a removed scrubber
+        // held pass through them too.
+        let mut nodes = self
+            .next
+            .take()
+            .map(|rest| Self::unlink(*rest))
+            .unwrap_or_default();
+        // A token is known by its own scrubbers: one that equals another token's base64 or
+        // password form still gets a scrubber for each of its forms.
+        let scanned = |nodes: &[Self], secret: &str| {
+            nodes
+                .iter()
+                .filter_map(|node| node.token.as_ref())
+                .any(|token| token.as_str() == secret)
+        };
+        let added: Vec<Arc<Secret>> = wanted
+            .iter()
+            .filter(|secret| !scanned(&nodes, secret.as_str()))
+            .cloned()
+            .collect();
+        if let Some(added) = Self::for_credentials(&added, &inject) {
+            nodes.extend(Self::unlink(added));
+        }
+        let mut released = Vec::new();
+        // Later scrubbers hold earlier bytes, so the chain is walked from its end: each removed
+        // scrubber's bytes then reach the kept ones after it in stream order.
+        let mut kept: Option<Box<Self>> = None;
+        for mut node in nodes.into_iter().rev() {
+            let dropped = node.token.as_ref().is_some_and(|token| {
+                !wanted
+                    .iter()
+                    .any(|secret| secret.as_str() == token.as_str())
+            });
+            if !dropped {
+                node.next = kept;
+                kept = Some(Box::new(node));
+                continue;
+            }
+            let held = Zeroizing::new(node.finish());
+            match &mut kept {
+                Some(later) => released.extend(later.push(&held)),
+                None => released.extend_from_slice(&held),
+            }
+        }
+        self.next = kept;
+        released
     }
 
     /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
@@ -224,7 +427,7 @@ impl ResponseRedactor {
             .map(|form| (form, false))
             .chain(error_forms.into_iter().map(|form| (form, true)))
             .filter(|(form, _)| !form.is_empty())
-            .map(|(form, error_only)| Self::for_form(form, error_only, None));
+            .map(|(form, error_only)| Self::for_form(form, error_only, true, None));
         Self::link(tagged.collect())
     }
 
@@ -232,7 +435,7 @@ impl ResponseRedactor {
     pub(crate) fn followed_by(self, later: Self) -> Self {
         let mut nodes = Self::unlink(self);
         nodes.extend(Self::unlink(later));
-        Self::link(nodes).expect("both chains hold a form")
+        Self::link(nodes).expect("both chains hold a scrubber")
     }
 
     /// Keep the error-only forms for an error `status` (400 or above), and drop them otherwise.
@@ -274,7 +477,12 @@ impl ResponseRedactor {
         })
     }
 
-    fn for_form(secret: Zeroizing<String>, error_only: bool, next: Option<Box<Self>>) -> Self {
+    fn for_form(
+        secret: Zeroizing<String>,
+        error_only: bool,
+        in_names: bool,
+        next: Option<Box<Self>>,
+    ) -> Self {
         let needle = secret.as_bytes();
         let mut fallback = Zeroizing::new(vec![0; needle.len()]);
         for index in 1..needle.len() {
@@ -293,8 +501,11 @@ impl ResponseRedactor {
             fallback,
             matched: 0,
             error_only,
+            in_names,
             next,
             joint: None,
+            rotation: None,
+            token: None,
         }
     }
 
@@ -306,7 +517,93 @@ impl ResponseRedactor {
     /// Mask every wire form of every scrubber in `redactors` in one header value at once, returning
     /// `None` when it needs no edit.
     pub fn redact_header_all(redactors: &[Self], value: &str) -> Option<String> {
-        mask_in_str(value, redactors.iter().flat_map(Self::forms))
+        // A header is masked before the first body chunk, so a token read since the request is
+        // listed here rather than by `follow_rotation`.
+        let read_since: Vec<Spelling> = redactors.iter().flat_map(Self::followed_forms).collect();
+        let forms = redactors.iter().flat_map(Self::forms);
+        mask_in_str(value, forms.chain(read_since.iter().map(Spelling::parts)))
+    }
+
+    /// The wire forms of every token that a rotating token this chain follows now redacts.
+    fn followed_forms(&self) -> Vec<Spelling> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .filter_map(|redactor| redactor.rotation.as_deref())
+            .flat_map(|rotation| {
+                let redacted = rotation.token.redactable();
+                redacted
+                    .iter()
+                    .flat_map(|secret| crate::legs::spellings(&rotation.inject, secret.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The forms a header name is searched for on behalf of each rotating token this chain
+    /// follows: every form of the token the request carried and of each token kept now.
+    fn followed_name_forms(&self) -> Vec<Zeroizing<String>> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .filter_map(|redactor| redactor.rotation.as_deref())
+            .flat_map(|rotation| {
+                let together = crate::legs::scans_tokens_together(&rotation.inject);
+                let wanted = rotation.wanted();
+                wanted
+                    .iter()
+                    .flat_map(|secret| -> Vec<Zeroizing<String>> {
+                        if together {
+                            crate::legs::spellings(&rotation.inject, secret.as_str())
+                                .into_iter()
+                                .map(|spelling| spelling.text)
+                                .collect()
+                        } else {
+                            crate::legs::wire_forms(&rotation.inject, secret.as_str())
+                                .into_iter()
+                                .filter(|form| form.in_names)
+                                .map(|form| form.text)
+                                .collect()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Whether a header `name` holds a whole wire form of any scrubber in `redactors`, ignoring
+    /// ASCII case and counting the error-only forms [`Self::for_status`] would drop, but not the
+    /// password of a `basic_auth` pair whose user name is not empty. Every spelling of a
+    /// `query_param` credential that the values and the body are scanned for counts. A rotating
+    /// token adds the tokens it keeps when this is called to those the scrubber was made with,
+    /// which the header values are replaced for.
+    pub fn finds_in_header_name(redactors: &[Self], name: &str) -> bool {
+        // A header is checked before the first body chunk, so the tokens a rotating token keeps
+        // are listed here rather than by `follow_rotation`. They are added to the scrubber's own
+        // forms, so a name is never checked for fewer tokens than a header value is.
+        let followed: Vec<Zeroizing<String>> = redactors
+            .iter()
+            .flat_map(Self::followed_name_forms)
+            .collect();
+        // Compare in place, so no case-folded copy of a credential is made. An empty form is
+        // skipped: it would match every name, and `windows` refuses a width of zero. A scrubber
+        // that scans several forms together keeps them apart from its own, which is then empty.
+        let fixed_forms = redactors.iter().flat_map(|redactor| {
+            std::iter::successors(Some(redactor), |node| node.next.as_deref())
+                .filter(|node| node.in_names)
+                .flat_map(|node| {
+                    let joint = node.joint.as_deref().map(|joint| joint.forms.as_slice());
+                    let single = joint.is_none().then(|| node.secret.as_str());
+                    joint
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|form| form.needle.text.as_str())
+                        .chain(single)
+                })
+                .filter(|form| !form.is_empty())
+        });
+        let mut name_forms = fixed_forms.chain(followed.iter().map(|form| form.as_str()));
+        name_forms.any(|form| {
+            name.as_bytes()
+                .windows(form.len())
+                .any(|window| window.eq_ignore_ascii_case(form.as_bytes()))
+        })
     }
 
     /// The wire forms this scrubber and the ones it feeds search for, each with how many bytes
@@ -330,6 +627,16 @@ impl ResponseRedactor {
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut output = self.follow_rotation();
+        if output.is_empty() {
+            return self.scan(chunk);
+        }
+        output.extend(self.scan(chunk));
+        output
+    }
+
+    /// Scan `chunk` for this scrubber's forms and pass what it releases to the scrubbers it feeds.
+    fn scan(&mut self, chunk: &[u8]) -> Vec<u8> {
         if let Some(joint) = &mut self.joint {
             let output = joint.push(chunk);
             return match &mut self.next {
@@ -372,6 +679,7 @@ impl ResponseRedactor {
 
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
     pub fn finish(mut self) -> Vec<u8> {
+        let mut released = self.follow_rotation();
         let output = match &mut self.joint {
             Some(joint) => joint.finish(),
             None => {
@@ -383,12 +691,14 @@ impl ResponseRedactor {
         };
         match self.next {
             Some(mut next) => {
-                let mut scanned = next.push(&Zeroizing::new(output));
-                scanned.extend(next.finish());
-                scanned
+                released.extend(next.push(&Zeroizing::new(output)));
+                released.extend(next.finish());
             }
-            None => output,
+            None if released.is_empty() => released = output,
+            // The bytes can still hold a token of a scrubber that follows this one's chain.
+            None => released.extend_from_slice(&Zeroizing::new(output)),
         }
+        released
     }
 }
 
@@ -914,6 +1224,14 @@ mod tests {
         assert_eq!(redactor.finish(), received[released..]);
     }
 
+    /// A scrubber, including one that follows a rotating token, is `UnwindSafe` and
+    /// `RefUnwindSafe`.
+    #[test]
+    fn a_scrubber_is_unwind_safe() {
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<ResponseRedactor>();
+    }
+
     /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
     #[test]
     fn every_partition_of_a_basic_auth_body_matches_whole_body_redaction() {
@@ -1070,6 +1388,230 @@ mod tests {
             Some("echo [REDACTED] end")
         );
         assert_eq!(ResponseRedactor::redact_header_all(&[], value), None);
+    }
+
+    #[test]
+    fn a_header_name_is_searched_without_letter_case() {
+        let redactors = [ResponseRedactor::new(&secret("fake_Token42"), &bearer())];
+        for name in ["fake_Token42", "FAKE_TOKEN42", "x-fake_token42-echo"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["fake_Token4", "x-echo", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_name_is_not_searched_for_one_part_of_a_basic_auth_pair() {
+        let redactors = [ResponseRedactor::new(
+            &secret("fake-key-0123456789:X"),
+            &InjectMode::basic_auth(),
+        )];
+        // The password alone is one letter that `x-request-id` holds in another case, and the
+        // user name alone is not the credential.
+        for name in ["x-request-id", "X", "x-fake-key-0123456789"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // `ZmFrZS1rZXktMDEyMzQ1Njc4OTpY`, the base64 value of the pair, has no `=` padding.
+        assert!(ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-zmfrzs1rzxktmdeymzq1njc4otpy"
+        ));
+        // The value scrub still masks the password alone.
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "X").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// With an empty password the user name is the whole credential, and the pair and its base64
+    /// value hold `:` or `=`, which a header name cannot.
+    #[test]
+    fn a_header_name_is_searched_for_a_basic_auth_user_name_with_an_empty_password() {
+        let redactors = [ResponseRedactor::new(
+            &secret("fake-key-0123456789:"),
+            &InjectMode::basic_auth(),
+        )];
+        for name in [
+            "fake-key-0123456789",
+            "x-fake-key-0123456789",
+            "X-FAKE-KEY-0123456789-echo",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-key-012345678", "x-request-id"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// With an empty user name the password is the whole credential, as for `:<key>`.
+    #[test]
+    fn a_header_name_is_searched_for_a_basic_auth_password_with_an_empty_user_name() {
+        let redactors = [ResponseRedactor::new(
+            &secret(":fake-key-0123456789"),
+            &InjectMode::basic_auth(),
+        )];
+        for name in [
+            "fake-key-0123456789",
+            "x-fake-key-0123456789",
+            "X-FAKE-KEY-0123456789-echo",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-key-012345678", "x-request-id"] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&redactors, "fake-key-0123456789").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// A scrubber never holds an empty form today. One that did must not match every name.
+    #[test]
+    fn a_header_name_is_not_searched_for_an_empty_form() {
+        let empty = ResponseRedactor {
+            secret: Zeroizing::new(String::new()),
+            fallback: Zeroizing::new(Vec::new()),
+            matched: 0,
+            pending: Zeroizing::new(Vec::new()),
+            error_only: false,
+            in_names: true,
+            next: Some(Box::new(ResponseRedactor::new(
+                &secret("fake_Token42"),
+                &bearer(),
+            ))),
+            joint: None,
+            rotation: None,
+            token: None,
+        };
+        // The same holds for an empty form among those a scrubber scans together.
+        let spelling = |text: &str| Spelling {
+            text: Zeroizing::new(text.to_owned()),
+            hex_after_percent: 0,
+        };
+        let together = ResponseRedactor::joint(vec![spelling(""), spelling("fake-joint-value")]);
+        let redactors = [empty, together];
+        for name in ["x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // The forms after an empty one are still searched for.
+        for name in ["x-fake_token42", "x-fake-joint-value"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+    }
+
+    /// A `query_param` scrubber scans its spellings together and keeps no form of its own. A
+    /// name is searched for each spelling, with the hex digits of an encoded one in either case.
+    #[test]
+    fn a_header_name_is_searched_for_each_query_param_spelling() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let redactors = [ResponseRedactor::new(
+            &secret("fake-query-value-0123"),
+            &inject,
+        )];
+        for name in ["x-fake-query-value-0123", "FAKE-QUERY-VALUE-0123"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake-query-value-012", "x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        // The literal holds `/`, which a name cannot, so only its encoded spellings can match:
+        // percent-encoded in either hex case, and encoded once more.
+        let redactors = [ResponseRedactor::new(
+            &secret("fake/query+value 0123"),
+            &inject,
+        )];
+        for name in [
+            "x-fake%2Fquery%2Bvalue%200123",
+            "x-fake%2fquery%2bvalue%200123",
+            "x-fake%2Fquery%2Bvalue+0123",
+            "x-fake%252Fquery%252Bvalue%25200123",
+        ] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        for name in ["x-fake%2Fquery%2Bvalue%20012", "x-request-id", ""] {
+            assert!(
+                !ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+    }
+
+    /// A name is searched for every scrubber passed, not only the first.
+    #[test]
+    fn a_header_name_is_searched_for_every_scrubber() {
+        let redactors = [
+            ResponseRedactor::new(&secret("fake-first-value"), &bearer()),
+            ResponseRedactor::new(&secret("fake-second-value"), &bearer()),
+        ];
+        for name in ["x-fake-first-value", "x-fake-second-value"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors,
+            "x-fake-third-value"
+        ));
+    }
+
+    /// A name is searched for the error-only forms whatever the status, so the search runs on the
+    /// scrubber before `for_status` drops them.
+    #[test]
+    fn a_header_name_is_searched_for_the_error_only_forms_too() {
+        let redactors =
+            [ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap()];
+        for name in ["x-text", "x-HEXED"] {
+            assert!(
+                ResponseRedactor::finds_in_header_name(&redactors, name),
+                "{name}"
+            );
+        }
+        assert!(!ResponseRedactor::finds_in_header_name(
+            &redactors, "x-hexe"
+        ));
     }
 
     #[test]
