@@ -91,7 +91,12 @@ reads to the end sees the end of the file there and works on the first part. `cp
 copy, and `sha256sum` prints the hash of the first part. With `shell.max_output` of 1 MiB or more,
 or `0`, `source` and `sh` run only the first part of such a script. The call then exits `1` where
 it would have exited `0`, and stderr names the file with `error[B1204]`. A command that stopped
-reading before that point, such as `head -c 10 f`, keeps its status.
+reading with data still waiting, such as `head -c 10 f`, keeps its status. A command that stopped
+within the last 16 KiB before the early end can get either status.
+
+The call that ends next reports the early end. For a command that still reads in the background
+when its call ends, such as `wc -c < f &`, that is the next call of the same invocation, and
+nothing reports it if the invocation ends first.
 
 The command itself doesn't see the failure, so a later command in the same call still runs, as
 `rm f` does in `cp f g && rm f`.
