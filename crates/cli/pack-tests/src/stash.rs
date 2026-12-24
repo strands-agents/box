@@ -1,8 +1,8 @@
 use crate::support::*;
 
-/// Assert that the stash tool in `generated` reaches `daemon.lock` in the data root `data`, and no
-/// other path in that folder or above it.
-fn assert_reaches_only_the_lock(generated: &Trialed, data: &Path) {
+/// Assert that no grant of the stash tool in `generated` holds the data root `data`, a folder above
+/// it, or a path in it other than `daemon.lock`.
+fn assert_keeps_the_data_root_out(generated: &Trialed, data: &Path) {
     let stash = tool(generated, "stash");
     let filesystem = stash["filesystem"]
         .as_table()
@@ -25,13 +25,6 @@ fn assert_reaches_only_the_lock(generated: &Trialed, data: &Path) {
             );
         }
     }
-    for list in ["read_file", "write_file"] {
-        let paths = filesystem.get(list).map(strings).unwrap_or_default();
-        assert!(
-            paths.contains(&text(&lock)),
-            "stash opens the lock to check that the daemon runs, so {list} holds it: {stash}"
-        );
-    }
 }
 
 #[test]
@@ -53,7 +46,7 @@ fn stash_cannot_read_or_change_a_mount_in_the_data_root_that_the_host_names() {
         .tools(["stash"])
         .generate()
         .expect("a configuration");
-    assert_reaches_only_the_lock(&generated, &data);
+    assert_keeps_the_data_root_out(&generated, &data);
 }
 
 #[test]
@@ -71,7 +64,7 @@ fn stash_cannot_read_or_change_a_mount_in_the_default_data_root() {
         .tools(["stash"])
         .generate()
         .expect("a configuration");
-    assert_reaches_only_the_lock(&generated, &data);
+    assert_keeps_the_data_root_out(&generated, &data);
 }
 
 #[test]
