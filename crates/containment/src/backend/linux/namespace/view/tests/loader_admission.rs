@@ -859,8 +859,9 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
         image[offset] = value;
         planted_image(&home, name, &image)
     };
-    // Byte 4 holds the word size and byte 16 the object type.
+    // Byte 4 holds the word size, byte 5 the byte order, and byte 16 the object type.
     let narrow = altered("first/libreal.so", 4, 1);
+    let swapped = altered("vendor/libswapped.so", 5, 2);
     let program_image = altered("vendor/program", 16, 2);
 
     // A search passes over a library of another word size and takes the next directory's.
@@ -891,6 +892,7 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
         (&note, None, "not a shared library"),
         (&note, Some(&note), "not a shared library"),
         (&narrow, None, "not a shared library"),
+        (&swapped, None, "not a shared library"),
         (&program_image, None, "not a shared library"),
         (&note_link, Some(&note), "not a shared library"),
         (&note_link, None, "leaves its directory"),
@@ -968,11 +970,14 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
     let json = written.to_json().unwrap();
     refusal(&ContainmentConfig::from_json(&json).unwrap());
     let project = home.join("project");
-    let relative = json.replace(project.to_str().unwrap(), "project");
-    assert!(
-        ContainmentConfig::from_json(&relative).is_err(),
-        "{relative}"
-    );
+    // Only the stated write becomes relative: no grant of the process names the notes.
+    let json = elsewhere.to_json().unwrap();
+    let relative = json.replace(home.join("notes").to_str().unwrap(), "notes");
+    assert_ne!(relative, json);
+    let error = ContainmentConfig::from_json(&relative)
+        .expect_err("a relative stated write is refused")
+        .to_string();
+    assert!(error.contains("notes"), "{error}");
     assert!(
         own()
             .state_workload_write("project", Scope::Root, "[agent]")

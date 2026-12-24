@@ -373,15 +373,14 @@ Box keeps automatic dependency discovery and derives bounded runtime read roots.
 change a dependency branch, that branch requires existing content-read authority or trusted
 system-library allowances. The floors still apply. That restriction includes replaceable resolution
 paths and follows indirect dependencies. With a writable directory, Box also restricts multiply
-linked files because path checks cannot exclude a writable alias. For a tool or a local MCP server,
-the workload's write reach is every process table's write grants: the agent and its tools are one
-workload, and a tool starts after the others have written. The agent's sandbox is judged on its own
-grants, because Box builds it before any tool runs. Other chains outside the
+linked files because path checks cannot exclude a writable alias. The workload's write reach is
+every process table's write grants: the agent, its tools, and its local MCP servers are one
+workload, and each can start after another has written. Other chains outside the
 workload's write reach retain automatic derived reads of shared libraries. On every chain, Box
 refuses a dependency that is not a shared library, and a dependency link that leaves its directory
 for a file that no system library directory or stated grant reaches. Box derives no exec permission from a
 dependency graph because it could authorize general-purpose helpers without an operator decision.
-The cost is additional Read entries for writable programs, for a tool whose libraries another
+The cost is additional Read entries for writable programs, for a process whose libraries another
 table can write, and for hard-linked files whose other names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
 remain outside this restriction. The [dependency startup
 design](containment.md#dependency-read-startup-design) states the operator experience and the limits

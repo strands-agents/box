@@ -606,24 +606,17 @@ impl Boundary {
             }
             None => {
                 judged = DirectReach {
-                    other_writes: if launch.runtime_reach == RuntimeReach::Leaf {
-                        other_writes(table, stored, site.protected_sources)?
-                    } else {
-                        Vec::new()
-                    },
+                    other_writes: other_writes(table, stored, site.protected_sources)?,
                     ..judge_filesystem(spec, table, stored, site.protected_sources)?
                 };
                 &judged
             }
         };
-        // A leaf is built at each spawn, after another table may have written its dependencies, so
-        // a chain that table can write gains no read on its own word. The agent's boundary is
-        // built once, before any tool runs, and stays the same whatever a tool is granted.
-        if launch.runtime_reach == RuntimeReach::Leaf {
-            for write in &reach.other_writes {
-                containment =
-                    containment.state_workload_write(&write.path, write.scope, &write.table)?;
-            }
+        // Every table is one workload: a dependency chain another table can write gains no read
+        // on its own word. A stated write grants this process nothing.
+        for write in &reach.other_writes {
+            containment =
+                containment.state_workload_write(&write.path, write.scope, &write.table)?;
         }
         let installation = match &reach.installation {
             Some(installation) => std::sync::Arc::clone(installation),
@@ -5961,10 +5954,10 @@ write = ["/Users/example/box-demo/aws-tmp"]
             .expect("only a kept folder holds the program");
     }
 
-    /// A tool's boundary states what each other table writes, at startup and at a later judgement,
-    /// and the agent's states none.
+    /// Each table's boundary states what every other table writes, at startup and at a later
+    /// judgement, and never its own writes.
     #[test]
-    fn a_leaf_boundary_states_what_each_other_table_writes() {
+    fn a_boundary_states_what_each_other_table_writes() {
         let mut fixture = Fixture::new();
         // Each table writes the `scratch` tree and the file `notes/api.md`, and reads `vendor`.
         let tool = fixture.spec();
@@ -6055,23 +6048,51 @@ write = ["/Users/example/box-demo/aws-tmp"]
                 "a tool's own writes are not another table's"
             );
         }
+        let mut expected = std::collections::BTreeSet::new();
+        for (holder, tree) in [("[tool.t]", None), ("[mcp.alpha]", Some("served"))] {
+            if let Some(tree) = tree {
+                expected.insert((holder.to_string(), at(tree), "root".to_string()));
+            }
+            expected.insert((holder.to_string(), at("scratch"), "root".to_string()));
+            expected.insert((holder.to_string(), at("notes/api.md"), "file".to_string()));
+        }
         for judged in [approved.table("[agent]"), None] {
             assert_eq!(
                 stated(translate(&agent, "[agent]", RuntimeReach::Agent, judged)),
-                None,
-                "the agent's boundary states no other table's writes"
+                Some(expected.clone()),
+                "the agent's boundary states the tool's and the server's writes, not its own"
             );
         }
     }
 
-    /// The agent's boundary ignores tool and MCP grants, and adds one alias per added MCP program.
+    /// The agent's boundary gains nothing from tool and MCP grants: it states their writes, which
+    /// grant nothing, and adds one alias per added MCP program.
     #[test]
-    fn the_agent_boundary_is_identical_with_and_without_tool_and_mcp_grants() {
+    fn the_agent_boundary_gains_nothing_from_tool_and_mcp_grants() {
         let mut fixture = Fixture::new();
         let spec = fixture.spec();
-        let before = fixture
-            .translate_with_reach(&spec, "[agent]", RuntimeReach::Agent)
-            .containment_config_text();
+        // The boundary's text without the other tables' stated writes, and those writes' holders.
+        let split = |boundary: Boundary| {
+            let mut config: serde_json::Value =
+                serde_json::from_str(&boundary.containment_config_text()).expect("the config");
+            let holders = config
+                .as_object_mut()
+                .expect("an object")
+                .remove("workload_writes")
+                .map(|writes| {
+                    writes
+                        .as_array()
+                        .expect("an array")
+                        .iter()
+                        .map(|write| write["holder"].as_str().expect("a holder").to_string())
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            (config, holders)
+        };
+        let (before, alone) =
+            split(fixture.translate_with_reach(&spec, "[agent]", RuntimeReach::Agent));
+        assert!(alone.is_empty(), "no other table writes: {alone:?}");
 
         let mut tool = fixture.spec();
         tool.filesystem.read.push(fixture.path("project"));
@@ -6088,12 +6109,16 @@ write = ["/Users/example/box-demo/aws-tmp"]
                 },
             },
         );
-        let granted = fixture
-            .translate_with_reach(&spec, "[agent]", RuntimeReach::Agent)
-            .containment_config_text();
+        let (granted, holders) =
+            split(fixture.translate_with_reach(&spec, "[agent]", RuntimeReach::Agent));
         assert_eq!(
             granted, before,
-            "a tool or MCP grant does not change the agent's boundary"
+            "a tool or MCP grant gives the agent's boundary nothing"
+        );
+        assert_eq!(
+            holders,
+            ["[mcp.alpha]", "[tool.sh]"].map(str::to_string).into(),
+            "the agent's boundary states which tables write"
         );
 
         let server = McpServer {
