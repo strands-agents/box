@@ -789,30 +789,22 @@ fn an_argument_asks_unless_only_the_same_profile_could_write_it() {
     assert_eq!(user(command, WRITES_PROJECT).len(), 1, "no name to read");
 }
 
-/// Two boxes can share a file that both write, such as a database, without a question at each run.
+/// The value of a variable is judged as an argument is.
 #[test]
-fn a_typed_argument_or_a_variable_asks_only_when_the_run_cannot_write_the_file() {
+fn a_variable_asks_unless_only_the_same_profile_could_write_it() {
     let host = FakeHost::new();
-    let file = host.project().join("dev.db");
-    let variable = format!("env.DATABASE = \"{}\"\n", file.display());
+    let file = host.project().join("start.sh");
+    write(&file, "v1");
+    let variable = format!("env.BASH_ENV = \"{}\"\n", file.display());
+    profile(&host, "user", &format!("{variable}{WRITES_PROJECT}"));
+    run(&host, "user");
+    run(&host, "user");
     profile(&host, "claude", WRITES_PROJECT);
     run(&host, "claude");
-    for (lines, argument) in [(variable.as_str(), "--serve"), ("", "dev.db")] {
-        for (access, expected) in [(WRITES_PROJECT, 0), ("", 1)] {
-            write(&file, &format!("{lines}{access}"));
-            profile(&host, "user", &format!("{lines}{access}"));
-            let mut questions = Vec::new();
-            host.launcher()
-                .agent_arguments(&[argument.into()])
-                .prepare_asking("user", &host.project(), None, |shared| {
-                    questions.push(shared.text.clone());
-                    Ok(())
-                })
-                .result
-                .expect("a run");
-            assert_eq!(questions.len(), expected, "{lines}{access}");
-        }
-    }
+    assert_eq!(asked(&host, "user").len(), 1, "another box");
+    write(&file, "v2");
+    profile(&host, "user", &variable);
+    assert_eq!(asked(&host, "user").len(), 1, "out of its reach now");
 }
 
 /// `box` takes no hook from a hooks file that leads into the project.

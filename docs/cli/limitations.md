@@ -187,9 +187,8 @@ doesn't ask about:
 - A box that ran with another `BOX_HOME`.
 - A file that a program loads by itself, such as a `package.json` script, a `Makefile`, a module that
   a script imports, or a program in an `exec` folder. A folder that a command names is one of these.
-- A file that the new box can write itself, such as a development database, when only a variable or an
-  argument after `--` names it. Any earlier box can have changed it.
-- A file that an argument in the profile names, when only an earlier box of the same profile could write
+- A version of a file that you said yes to before. A box that can write the file can put it back.
+- A file that an argument or a variable names, when only an earlier box of the same profile could write
   it and the new box can write it too.
   `box` compares the profile names, so a profile file that you run by its path counts as the same
   profile as an earlier one with its name.

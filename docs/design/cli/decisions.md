@@ -2001,10 +2001,8 @@ that file with each of those records. If one covers it, `box` names the file and
 for these contents, also after other contents were there, such as those of another branch ([profile
 language](profile-language.md#files-that-an-earlier-box-could-write)). Without a terminal a run that
 needs an answer stops, also with `--no-ask`, unless an earlier yes covers the contents. An argument
-in the profile does not ask about earlier boxes of the same profile when the run's own box can write
-the file too, because the profile already accepts that. The value of a variable or an argument after
-`--` then does not ask about any box: it is most often data that both boxes write, such as a
-development database, and a question at each run teaches the operator to say yes. The answer only starts or stops the run. It changes no grant, so two
+or a variable does not ask about earlier boxes of the same profile when the run's own box can write
+the file too, because the profile already accepts that. The answer only starts or stops the run. It changes no grant, so two
 runs of one profile still get the same ones ([a run sets no
 input](#box-run-takes-no-option-values)).
 
