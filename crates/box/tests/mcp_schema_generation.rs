@@ -197,11 +197,13 @@ fn install_failing_server(bin: &Path, program: &str) {
 
 /// The lists that a server needs to run a script of `bin` and to write in `directory`.
 fn script_grants(server: &str, bin: &Path, directory: &Path) -> String {
-    let resolved = |path: &str| Path::new(path).canonicalize().expect("a host shell");
+    // `/bin/sh` and `/bin/bash` are one file on some Linux systems
+    let shells: std::collections::BTreeSet<_> = ["/bin/sh", "/bin/bash"]
+        .map(|path| Path::new(path).canonicalize().expect("a host shell"))
+        .into();
+    let shells = Vec::from_iter(shells);
     format!(
-        "[mcp.{server}.filesystem]\nread = [{bin:?}]\nread_file = [{:?}, {:?}]\nwrite = [{directory:?}]\n",
-        resolved("/bin/sh"),
-        resolved("/bin/bash"),
+        "[mcp.{server}.filesystem]\nread = [{bin:?}]\nread_file = {shells:?}\nwrite = [{directory:?}]\n"
     )
 }
 
