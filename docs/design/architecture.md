@@ -309,11 +309,13 @@ interpreters are part of the code the operator must trust.
    Rules for `shell:spawn` do not apply to a spawn of those programs by the bound name.
    Box also prints, for each bare name a `[tool]` answers to, the file the Shell runs for it.
 5. It runs the programs of the declared secret sources to read every other secret, and records
-   each read. It resolves bound secrets, raises its own open-file limit, and starts the gateway
+   each read. Box prints which telemetry endpoints receive the workload's own spans, log records,
+   and metrics. It resolves bound secrets, raises its own open-file limit, and starts the gateway
    with its own certificate authority.
    The gateway reads the host's trusted roots once, and Box prints how many it added on stderr.
-   It refuses a write grant that covers the program of a configured tool, a secret source, or a
-   stdio MCP server, unless `deny_write` keeps the server's program.
+   It refuses a write grant that covers the program of a configured tool or a secret source, a file
+   of an AWS `credential_process` helper, or the program of a stdio MCP server, unless `deny_write`
+   keeps the server's program.
    It checks each process specification's filesystem grants, then binds the broker socket.
    A grant it cannot check stops startup, and so does a writable grant over the host trust that
    `SSL_CERT_FILE` or `SSL_CERT_DIR` names.

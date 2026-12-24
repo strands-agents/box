@@ -108,10 +108,10 @@ impl DirectGrant {
             }
     }
 
-    /// The folder to list in `deny_write` so that this grant can't change `place` on the search
-    /// path: the one that holds `place`, because a program in `.venv/bin` also loads files of
+    /// The folder to list in `deny_write` so that this grant can't change a program in the folder
+    /// `place`: the one that holds `place`, because a program in `.venv/bin` also loads files of
     /// `.venv`, or `place` itself when the grant is on that one.
-    fn kept_by<'a>(&self, place: &'a Path) -> Option<&'a Path> {
+    pub(crate) fn kept_by<'a>(&self, place: &'a Path) -> Option<&'a Path> {
         let below = |folder: &&Path| {
             self.scope != Scope::File
                 && *folder != self.resolved
@@ -218,8 +218,19 @@ pub(crate) struct SearchPath {
     /// Each entry on the way to a directory, which leads elsewhere once replaced.
     pub(crate) names: Vec<PathBuf>,
     pub(crate) directories: Vec<PathBuf>,
-    /// Which programs this box finds there, as a refusal says it.
-    pub(crate) programs: String,
+}
+
+impl SearchPath {
+    /// The first of these places that `grant` lets its process change, where no tree of `kept` holds it.
+    pub(crate) fn change(&self, grant: &DirectGrant, kept: &[&Path]) -> Option<&PathBuf> {
+        let replaced = self.names.iter().find(|name| grant.can_replace(name, kept));
+        let filled = || {
+            self.directories
+                .iter()
+                .find(|held| grant.can_fill(held, kept))
+        };
+        replaced.or_else(filled)
+    }
 }
 
 /// What the paths in one spec are judged against.
@@ -667,15 +678,8 @@ fn require_no_writable_search_directory(
     kept: &[&Path],
     context: &FilesystemContext<'_>,
 ) -> Result<(), ConfigError> {
-    let SearchPath {
-        names,
-        directories,
-        programs,
-    } = &context.search_path;
     for grant in grants {
-        let replaced = names.iter().find(|name| grant.can_replace(name, kept));
-        let filled = || directories.iter().find(|held| grant.can_fill(held, kept));
-        let Some(place) = replaced.or_else(filled) else {
+        let Some(place) = context.search_path.change(grant, kept) else {
             continue;
         };
         let or_keep = grant.kept_by(place).map_or_else(String::new, |folder| {
@@ -686,7 +690,7 @@ fn require_no_writable_search_directory(
             &grant.authored,
             &format!(
                 "`{}` lets a process change {}, which is on the search path, so the process chooses \
-                 which program this box finds there by name: {programs}. Leave that directory out of \
+                 which program this box finds there by name: the program of an MCP server. Leave that directory out of \
                  `PATH`, or keep it outside every write grant{or_keep}",
                 grant.kind.key(),
                 place.display()
@@ -2488,7 +2492,6 @@ mod tests {
             search_path: SearchPath {
                 names: names.iter().map(|name| (*name).clone()).collect(),
                 directories: vec![directory.clone()],
-                programs: "a helper".to_string(),
             },
             ..fixture.context()
         };
@@ -2502,7 +2505,10 @@ mod tests {
             let refusal = fixture.refusal(context, &lists(entries));
             let place = format!("{}, which is on the search path", at.display());
             assert!(refusal.contains(&place), "{entries:?}: {refusal}");
-            assert!(refusal.contains("by name: a helper."), "{refusal}");
+            assert!(
+                refusal.contains("by name: the program of an MCP server."),
+                "{refusal}"
+            );
             refusal
         };
         let direct = context(&[], &bin);

@@ -14,6 +14,7 @@ pub mod lang;
 pub mod locate;
 pub mod mcp;
 pub mod mcp_config;
+pub mod npx;
 pub mod plugin;
 pub mod profile;
 mod program;

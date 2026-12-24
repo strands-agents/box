@@ -170,9 +170,8 @@ when { context.input.path like "~/*" };
 
 With this rule, the box's shell can change an agent's settings in your home, such as
 `~/.claude.json`, or another folder on your `PATH`, such as `~/bin`, and a program you run later
-outside the box then runs what it wrote. Only a box that signs with `aws://` or starts an MCP server
-keeps its shell out of every folder on your `PATH`. Permit the folders the agent needs by name
-instead, as [Give the agent another directory](profiles.md#give-the-agent-another-directory) shows.
+outside the box then runs what it wrote. Only a box that starts an MCP server keeps its shell out of
+every folder on your `PATH`. Permit the folders the agent needs by name instead, as [Give the agent another directory](profiles.md#give-the-agent-another-directory) shows.
 If a rule must stay broad, add a `forbid` for each place it must not reach, because a `forbid` wins
 over every `permit`:
 

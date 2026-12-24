@@ -633,7 +633,7 @@ impl AwsSource {
     }
 
     /// Extract the optional scoped `profile` from either locator form.
-    fn parse_profile(loc: &Locator) -> Result<Option<String>> {
+    pub(super) fn parse_profile(loc: &Locator) -> Result<Option<String>> {
         match loc {
             Locator::Uri(uri) => {
                 // The scheme is checked, not discarded. Without this, `split_once("://")` handed back
