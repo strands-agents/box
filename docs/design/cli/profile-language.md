@@ -1747,7 +1747,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | --- | --- |
 | A value breaks out of its quotes | Each destination encodes the value. No placeholder in `policy.dw`, in a key, or in an `[options]` value, and no shell text. |
 | A value changes what a program parses, or a route's host | The input needs `pattern` or `values` ([Bounds](#bounds)). |
-| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
+| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable or take one saved `login`. Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
 | A pack reads a secret into the box | No `from = "env:<NAME>"`, on an input or an `env` entry, for a variable that an `env://` credential reads, a `secret.env` names, or a secret source passes to its program as a credential. A downloaded pack needs more limits, listed under [Not built](#not-built). |
 | A pack widens the policy | A pack holds no `policies`, even an empty list. |
 | A pack opens a host | A route with only `destinations` permits only lowercase host names with an optional port, and only `net:connect` and `http:request` ([routes with only `destinations`](#routes-with-only-destinations)). |

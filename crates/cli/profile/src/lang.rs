@@ -3490,11 +3490,13 @@ fn is_agent(table: &toml::Table) -> bool {
 #[derive(Default)]
 struct RouteOwners {
     routes: BTreeMap<String, String>,
-    variables: BTreeMap<String, (String, String)>,
+    /// Each key that a route reads, as a refusal names it, with its pack and route.
+    keys: BTreeMap<String, (String, String)>,
 }
 
 /// Refuse a pack that declares an `[egress.<name>]` route that an earlier pack declared, or a route
-/// whose `env://` variable a route of an earlier pack reads, and record what each pack declares.
+/// whose `env://` variable or saved login a route of an earlier pack reads, and record what each pack
+/// declares.
 fn refuse_route_merge(
     owners: &mut RouteOwners,
     pack: &str,
@@ -3525,21 +3527,25 @@ fn refuse_route_merge(
                 .get("ref")
                 .map(unwrapped)
                 .and_then(toml::Value::as_str)
-                .and_then(|reference| reference.strip_prefix("env://"))
+                .filter(|reference| reference.starts_with("env://"))
+                .map(str::to_string)
         });
-        for variable in variables {
-            match owners.variables.get(variable) {
+        let login = route_table
+            .get(crate::optional_routes::LOGIN)
+            .map(unwrapped)
+            .and_then(toml::Value::as_str)
+            .map(|login| format!("the saved login {login:?}"));
+        for key in variables.chain(login) {
+            match owners.keys.get(&key) {
                 Some((first, route)) if first != pack => {
                     return Err(format!(
-                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
-                     in {first} reads, and two packs cannot read one key"
+                        "`[egress.{name}]` in {pack} reads {key}, which `[egress.{route}]` in {first} \
+                         reads, and two packs cannot read one key"
                     ));
                 }
                 Some(_) => {}
                 None => {
-                    owners
-                        .variables
-                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
+                    owners.keys.insert(key, (pack.to_string(), name.clone()));
                 }
             }
         }
@@ -8788,6 +8794,27 @@ mod tests {
                 "{pack}: {refused}"
             );
         }
+        for pack in ["saved", "saved-too"] {
+            shelf.share(
+                pack,
+                &format!(
+                    "[egress.{pack}]\noptional = true\nlogin = \"acme\"\n\
+                     destinations = [\"{pack}.example.com\"]\nsecret.ref = \"env://{pack}\"\n\
+                     [egress.{pack}-again]\noptional = true\nlogin = \"acme\"\n\
+                     destinations = [\"again.example.com\"]\nsecret.ref = \"env://{pack}\""
+                ),
+            );
+        }
+        let layers = shelf
+            .chain("packs = [\"@box/saved\", \"@box/saved-too\"]")
+            .expect("a chain");
+        let refused = reason(merge(&layers).err().expect("one saved key from two packs"));
+        assert!(
+            refused.contains("in @box/saved-too reads the saved login \"acme\", which"),
+            "{refused}"
+        );
+        let layers = shelf.chain("packs = [\"@box/saved\"]").expect("a chain");
+        merge(&layers).expect("one pack takes one saved login on two routes");
         let layers = shelf.chain("packs = [\"@box/model\"]").expect("a chain");
         merge(&layers).expect("one pack reads one key from two routes");
         let layers = shelf
