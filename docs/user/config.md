@@ -756,7 +756,8 @@ A process also needs read grants for a library that another table can write, suc
 library folder inside an `[agent.filesystem]` `write` entry. Box reads a program's library list on
 its own only while no table's `write` or `write_file` entry reaches the program, a library, or a
 link on the way to one. Otherwise the process fails with `dependencies lack read access`: the
-agent at startup, and a tool or a local server when it starts. The message names each library and
+agent at startup, and a tool or a local server when it starts. A library that has a second hard
+link counts as reached by any table's `write` directory. The message names each library and
 lists the other tables' write grants. Add the named files to `read_file` in the affected table, or
 keep its libraries outside every table's write entries.
 
@@ -1162,9 +1163,11 @@ Their filesystem tables reject `exec`; only `[agent.filesystem]` accepts that li
 
 Box grants an automatically discovered dependency only when the file is a shared library.
 Linux accepts a 64-bit little-endian ELF shared object, and macOS accepts a 64-bit Mach-O dynamic library.
-For any other file, startup fails with `<program> needs <path>, which is not a shared library` on Linux
+For any other file, the process is refused with `<program> needs <path>, which is not a shared library` on Linux
 or `<program> loads <path>, which is not a shared library` on macOS.
 A `read` or `read_file` entry does not resolve this error.
+On a library chain that a table can write, `dependencies lack read access` is reported first;
+check that each file it names is a library before granting it.
 Correct the program's library list or its search path.
 
 A dependency found through a symbolic link must resolve inside the directory that holds the link.

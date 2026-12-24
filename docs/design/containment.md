@@ -552,7 +552,7 @@ earlier one. `strands-box` states each other table's write grants to containment
 receiving process nothing and restrict a branch they reach. For the agent, startup fails. For a
 tool or a server, the box starts and the tool or server is refused when it starts. The refusal
 lists the other tables' write grants that hold a named file, each beside its table, or all of them
-when a link or a second name leads there. A tool's or a server's grants therefore give the agent's
+when none does, as when a link or a second name leads there. A tool's or a server's grants therefore give the agent's
 sandbox no access, and can only add this restriction to it.
 
 Two limits remain. Another table's `deny` and `deny_write` entries are not subtracted, so a
@@ -594,7 +594,8 @@ a stated grant reaches: any Read, Write, or Exec grant on Linux, and a Read gran
 refuses startup otherwise. A package manager that fills one library directory with links into
 per-package directories therefore needs a Read grant over those directories. Linked directories
 earlier in the path do not count, because the search path can name their targets directly. On a
-restricted branch, the missing-read report above takes precedence over this refusal.
+restricted branch, the missing-read report above takes precedence over this refusal and over the
+shared-library refusal.
 
 A read-only dependency mount does not freeze the file's contents through another writable mount. The
 retained descriptor fixes the file identity, while the execution check prevents implicit admission

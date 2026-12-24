@@ -1885,8 +1885,9 @@ in workload output. The workload controls those bytes.
 
 Box starts a separate sandbox for each operator-declared host program: a toolchain binary that a
 `shell:spawn` permit admits, or a stdio MCP server. Each is contained separately from the agent's
-sandbox, and each exception below applies to that sandbox alone. The configuration and rendered
-profile of the agent's sandbox stay byte-identical whether or not any such sandbox exists.
+sandbox, and each exception below applies to that sandbox alone. The agent's sandbox gains no
+grant from any such sandbox: its configuration differs only by stating what those tables may
+write, which can restrict the agent's automatic dependency reads and can grant nothing.
 
 <a id="a-leaf-discovers-existence-and-metadata-content-stays-gated"></a>
 #### A tool or MCP server discovers existence and metadata across the operator home, and content stays gated
