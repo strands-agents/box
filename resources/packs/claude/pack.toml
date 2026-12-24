@@ -304,9 +304,9 @@ target = "config/projects/${{ workspace.dashed }}/memory"
 optional = true
 when = { variable = "inputs.claude.import-memory", equals = "true" }
 
-# A file or a folder at each path that the `deny` list below names, on the profile's first run:
-# on Linux a path has to be there when the box starts for the box to refuse it. A path that an
-# earlier run already holds stays as it is.
+# A file or a folder at each path that the `deny` list below names, on a run that finds nothing
+# there: on Linux a path has to be there when the box starts for the box to refuse it. A path that
+# an earlier run already holds stays as it is.
 [[storage.files]]
 source = "${{ pack }}/placeholder/file.json"
 target = "config/remote-settings.json"

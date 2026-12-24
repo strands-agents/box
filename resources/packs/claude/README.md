@@ -331,11 +331,12 @@ another project does, so the box keeps these from the agent, and the agent is Cl
 | `jobs`, `daemon`, `daemon.json` | Restarts a background session from its record, with the folder, the prompt, and the flags the record names. | Background sessions: `claude --bg`, `claude agents`, `claude respawn`, and the agents view. |
 | `session-env` | Runs the variable file a hook wrote, before each command of that session. | A hook that writes `CLAUDE_ENV_FILE` sets nothing for later commands. Claude Code still runs your commands. |
 
-On a profile's first run, `box` puts an empty file or a folder with one note at each of these
-paths, because on Linux a path has to be there for the box to refuse it. `box profile show` lists
-each one as a `copy` line from the pack's `placeholder` folder. A file that an earlier run of the
-profile left there stays on disk, where Claude Code in the box no longer reads it, and `box`
-deletes nothing.
+On a run that finds nothing at one of these paths, `box` puts a placeholder there: a file that
+holds `{}`, or a folder with one note. On Linux a path has to be there for the box to refuse it.
+`box profile show` lists each one as a `copy` line from the pack's `placeholder` folder. A file or
+a folder that an earlier run of the profile left there stays on disk as it was, where Claude Code
+in the box no longer reads it, and `box` deletes nothing. A link at one of these paths stops the
+run: delete the link.
 
 Two options give records back. Set either under `[options]` in the profile:
 
