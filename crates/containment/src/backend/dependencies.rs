@@ -168,8 +168,17 @@ fn another_process_writes(
         })?;
         for write in writes {
             match write.scope {
-                // A name in another process's tree can be a second link to this file.
-                Scope::Root if identity.nlink() > 1 => return Ok(true),
+                // A name in another process's tree can be a second link to this file, which a
+                // tree on another filesystem cannot hold. A tree that is gone holds no name.
+                Scope::Root
+                    if identity.nlink() > 1
+                        && std::fs::metadata(&write.path).map_or_else(
+                            |error| error.kind() != std::io::ErrorKind::NotFound,
+                            |tree| tree.dev() == identity.dev(),
+                        ) =>
+                {
+                    return Ok(true);
+                }
                 // A grant whose file is gone writes nothing.
                 Scope::File
                     if std::fs::metadata(&write.path).is_ok_and(|writable| {

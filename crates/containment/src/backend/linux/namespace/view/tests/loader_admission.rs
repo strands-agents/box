@@ -1047,7 +1047,15 @@ fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
     let alias = home.join("aliases/libdep.so");
     std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
     std::fs::hard_link(&library, &alias).unwrap();
+    std::fs::create_dir(home.join("notes")).unwrap();
     refusal(&elsewhere);
+    // A tree on another filesystem, or one that is gone, cannot hold a second name.
+    for tree in [Path::new("/proc"), &home.join("absent")] {
+        let apart = own()
+            .state_workload_write(tree, Scope::Root, "[agent]")
+            .unwrap();
+        assert!(plans(&apart), "{tree:?} holds no second name");
+    }
     refusal(
         &own()
             .state_workload_write(&alias, Scope::File, "[agent]")

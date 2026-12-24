@@ -552,7 +552,8 @@ earlier one. `strands-box` states each other table's write grants to containment
 receiving process nothing and restrict a branch they reach. For the agent, startup fails. For a
 tool or a server, the box starts and the tool or server is refused when it starts. The refusal
 lists the other tables' write grants that hold a named file, each beside its table, or all of them
-when none does, as when a link or a second name leads there. A tool's or a server's grants therefore give the agent's
+when none does, as when a link or a second name leads there. A multiply linked file is restricted by another
+table's write directory only on the same filesystem, since a hard link cannot cross one. A tool's or a server's grants therefore give the agent's
 sandbox no access, and can only add this restriction to it.
 
 Two limits remain. Another table's `deny` and `deny_write` entries are not subtracted, so a

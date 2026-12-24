@@ -757,7 +757,7 @@ library folder inside an `[agent.filesystem]` `write` entry. Box reads a program
 its own only while no table's `write` or `write_file` entry reaches the program, a library, or a
 link on the way to one. Otherwise the process fails with `dependencies lack read access`: the
 agent at startup, and a tool or a local server when it starts. A library that has a second hard
-link counts as reached by any table's `write` directory. The message names each library and
+link counts as reached by any table's `write` directory on the same filesystem. The message names each library and
 lists the other tables' write grants. Add the named files to `read_file` in the affected table, or
 keep its libraries outside every table's write entries.
 
