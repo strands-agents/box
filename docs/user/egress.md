@@ -223,8 +223,10 @@ strands-box: warning[B0602]: api.example.com: a request to a host and port a cre
 ```
 
 Both lines name the host as a route writes it, such as `*.example.com` for a wildcard route, so
-the hosts under a wildcard route share its line. Box prints each line once for the host it names.
-When both lines would name the same host, it prints only the first.
+the hosts under a wildcard route share its line. When several routes name the host of a request
+that no route matches, the line names the exact host if a route writes it, and otherwise the
+longest wildcard. Box prints each line once for the host it names. When both lines would name the
+same host, it prints only the first.
 
 What this costs on a credential route:
 

@@ -190,10 +190,14 @@ fn named_host(target: &Target) -> Target {
     host
 }
 
-/// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
+/// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`
+/// and an IPv6 address its brackets.
 fn written_host(pattern: &credentials::DestinationPattern) -> String {
     let written = pattern.as_written();
-    let end = written.find([':', '/']).unwrap_or(written.len());
+    let end = match written.find(']') {
+        Some(bracket) if written.starts_with('[') => bracket + 1,
+        _ => written.find([':', '/']).unwrap_or(written.len()),
+    };
     written[..end].to_string()
 }
 
@@ -372,7 +376,8 @@ impl CapabilitySet {
                 .into_iter()
                 .filter(|name| req.headers.contains(name))
                 .collect();
-            if let Some(written) = self.scanning_route_host(target)
+            if !removed.is_empty()
+                && let Some(written) = self.scanning_route_host(target)
                 && let Some(line) = self.host_range_notice(&written, false, &removed)
             {
                 print_notice(&line);
@@ -384,19 +389,18 @@ impl CapabilitySet {
         true
     }
 
-    /// The host, as its route writes it, of a credential that scans `target`'s host and port: the
-    /// first whose route names that host, so the hosts reported are those the routes write.
+    /// The host, as its route writes it, of a credential that scans `target`'s host and port and
+    /// whose route names that host, so the hosts reported are those the routes write: the exact
+    /// host before a wildcard and the longer wildcard before the shorter, in any set order, and
+    /// none when a vault is registered only on routes that do not name the host.
     fn scanning_route_host(&self, target: &Target) -> Option<String> {
         let host = named_host(target);
-        let written = || {
-            self.credentials
-                .iter()
-                .filter(|credential| credential.scans_host(&host))
-                .map(|credential| written_host(credential.pattern()))
-        };
-        written()
-            .find(|written| writes_host(written, &host.host))
-            .or_else(|| written().next())
+        self.credentials
+            .iter()
+            .filter(|credential| credential.scans_host(&host))
+            .map(|credential| written_host(credential.pattern()))
+            .filter(|written| writes_host(written, &host.host))
+            .max_by_key(|written| (!written.starts_with('*'), written.len()))
     }
 
     /// Whether a signer is among the credentials whose route matches `target`.
@@ -1651,7 +1655,7 @@ mod tests {
     }
 
     /// A request off the route is reported under the host of the route that names its host, and
-    /// under the first route of a vault that scans it when no registered route names it.
+    /// is not reported when the vault that scans it is registered on no route that names it.
     #[test]
     fn a_request_off_the_route_is_reported_under_a_host_a_route_writes() {
         let hosts = ["a.shared.example/v1/", "b.shared.example/v1/"];
@@ -1667,15 +1671,60 @@ mod tests {
         let (mut both, _) = shared_vault(&hosts, "fake-value-0005");
         both.truncate(1);
         let set = CapabilitySet::new(both);
-        assert_eq!(
-            set.scanning_route_host(&target).as_deref(),
-            Some("a.shared.example")
-        );
+        assert_eq!(set.scanning_route_host(&target), None);
         // No route names another port, so nothing scans it.
         assert_eq!(
             set.scanning_route_host(&Target::new("b.shared.example", 8443)),
             None
         );
+    }
+
+    /// When several routes name the host of a request off the route, it is reported under the
+    /// exact host before a wildcard, and under the longer wildcard before the shorter, whatever
+    /// the order of the set.
+    #[test]
+    fn a_request_off_the_route_is_reported_under_the_most_exact_host_in_any_order() {
+        let routes = [
+            "*.example.net/v1/",
+            "api.eu.example.net/v1/",
+            "*.eu.example.net/v1/",
+        ];
+        let reported = |order: [usize; 3], host: &str| {
+            // One vault for each route, so each scans only the hosts its own route names.
+            let ordered = order
+                .into_iter()
+                .map(|index| header_capability(routes[index], "fake-value-0006").0)
+                .collect();
+            let mut target = Target::new(host, 443);
+            target.path = "/other".to_string();
+            CapabilitySet::new(ordered).scanning_route_host(&target)
+        };
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+            for (host, written) in [
+                ("api.eu.example.net", "api.eu.example.net"),
+                ("b.eu.example.net", "*.eu.example.net"),
+                ("b.us.example.net", "*.example.net"),
+            ] {
+                assert_eq!(
+                    reported(order, host).as_deref(),
+                    Some(written),
+                    "{order:?} {host}"
+                );
+            }
+        }
+    }
+
+    /// A route's host is written without its port or path, with the `*` of a wildcard and the
+    /// brackets of an IPv6 address.
+    #[test]
+    fn a_routes_host_is_written_without_its_port_or_path() {
+        let written = |route: &str| written_host(&DestinationPattern::parse(route).unwrap());
+        assert_eq!(written("api.example.com:8443/v1/"), "api.example.com");
+        assert_eq!(written("*.example.net/v1/"), "*.example.net");
+        assert_eq!(written("*"), "*");
+        let v6 = DestinationPattern::ipv6(std::net::Ipv6Addr::LOCALHOST, 4318);
+        assert_eq!(written_host(&v6), "[::1]");
+        assert!(writes_host(&written_host(&v6), "[::1]"));
     }
 
     /// A route's written host names itself in any letter case and each host under a wildcard,
@@ -1978,25 +2027,6 @@ mod tests {
         /// however many hosts under it they name, and share that line with a request on the route.
         #[test]
         fn requests_off_a_wildcard_route_are_reported_once_under_the_host_the_route_writes() {
-            let (exact, _) = header_capability("api.wild.example/v1/", "fake-value-0003");
-            let (wild, phantom) = header_capability("*.wild.example/v1/", "fake-value-0004");
-            let set = CapabilitySet::new(vec![exact, wild]);
-            PRINTED_NOTICES.with(|printed| printed.borrow_mut().clear());
-            let send = |host: &str, path: &str| {
-                let mut headers = HeaderMap::new();
-                headers.append("Range", "bytes=0-9");
-                headers.append("Authorization", format!("Bearer {phantom}"));
-                let mut req = request(host, headers);
-                req.target = Target::new(host, 443);
-                req.target.path = path.to_string();
-                set.apply_to_request(&mut req).unwrap();
-                assert!(!req.headers.contains("range"), "{host}{path}");
-            };
-            for host in ["a.wild.example", "b.wild.example", "C.Wild.Example."] {
-                send(host, "/other");
-                send(host, "/v1/items");
-            }
-            send("api.wild.example", "/other");
             let notice = |host: &str| {
                 format!(
                     "strands-box: warning[B0602]: {host}: a request to a host and port a \
@@ -2005,10 +2035,37 @@ mod tests {
                      fetches the whole body. Reported once for this host.\n"
                 )
             };
-            assert_eq!(
-                PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut())),
-                [notice("*.wild.example"), notice("api.wild.example")]
-            );
+            // In either order of the set, the exact route's host is reported under its own name.
+            for exact_first in [true, false] {
+                let (exact, _) = header_capability("api.wild.example/v1/", "fake-value-0003");
+                let (wild, phantom) = header_capability("*.wild.example/v1/", "fake-value-0004");
+                let set = CapabilitySet::new(if exact_first {
+                    vec![exact, wild]
+                } else {
+                    vec![wild, exact]
+                });
+                PRINTED_NOTICES.with(|printed| printed.borrow_mut().clear());
+                let send = |host: &str, path: &str| {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Range", "bytes=0-9");
+                    headers.append("Authorization", format!("Bearer {phantom}"));
+                    let mut req = request(host, headers);
+                    req.target = Target::new(host, 443);
+                    req.target.path = path.to_string();
+                    set.apply_to_request(&mut req).unwrap();
+                    assert!(!req.headers.contains("range"), "{host}{path}");
+                };
+                for host in ["a.wild.example", "b.wild.example", "C.Wild.Example."] {
+                    send(host, "/other");
+                    send(host, "/v1/items");
+                }
+                send("api.wild.example", "/other");
+                assert_eq!(
+                    PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut())),
+                    [notice("*.wild.example"), notice("api.wild.example")],
+                    "exact first: {exact_first}"
+                );
+            }
         }
 
         // Build the response state without the request fold, which refuses two attachments as a
