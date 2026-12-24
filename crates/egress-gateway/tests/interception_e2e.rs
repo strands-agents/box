@@ -3091,7 +3091,7 @@ fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
             .collect(),
     )
     .unwrap();
-    // The request spells the route's `@` as an escape.
+    // The request spells the route's `@` percent-encoded.
     let signed = DestinationPattern::parse(&format!("{host}:{port}/@bucket/")).unwrap();
     let signer = Arc::new(
         Vault::open(

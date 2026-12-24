@@ -2552,11 +2552,11 @@ mod tests {
             assert_eq!(headers, baseline.headers);
         }
 
-        /// A request whose path spells a route's characters as escapes is matched to that route
+        /// A request whose path spells a route's characters percent-encoded is matched to that route
         /// when the host's scrubbers are listed, so its response holds one scrubber for the
         /// route's secret and not a second from the host's list.
         #[test]
-        fn a_request_on_an_escaped_spelling_of_its_route_gets_one_scrubber() {
+        fn a_request_on_a_percent_encoded_spelling_of_its_route_gets_one_scrubber() {
             let (credentials, phantoms) =
                 shared_vault(&["api.github.com/@octo/", "api.stripe.com"], "real-secret");
             let set = CapabilitySet::new(credentials);
@@ -2574,10 +2574,10 @@ mod tests {
             }
         }
 
-        /// A compressed response on an escaped spelling of a route's path is refused like one on
+        /// A compressed response on a percent-encoded spelling of a route's path is refused like one on
         /// the path as written, where the route's vault holds no fixed secret for the host.
         #[test]
-        fn an_encoded_response_on_an_escaped_spelling_of_a_route_is_refused() {
+        fn an_encoded_response_on_a_percent_encoded_spelling_of_a_route_is_refused() {
             let vault = Vault::open(VaultConfig::new(Backend::local(), "tenant"))
                 .unwrap()
                 .into_vault();
