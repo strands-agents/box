@@ -3,6 +3,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
@@ -17,7 +19,13 @@ use crate::shared::{Grants, SharedFiles, Used, places};
 /// where no box can write.
 const ANSWERS: &str = ".shared-files.json";
 
+/// The largest file whose contents `box` reads to tell its versions apart, in bytes.
+const HASHED: u64 = 64 << 20;
+
 pub(super) const STILL_RUNNING: &str = "Still running:";
+
+/// The [`version`] of each file that the operator said yes to, by real path.
+type Answers = BTreeMap<String, BTreeSet<String>>;
 
 /// What the earlier boxes could write, and what the operator answered.
 #[derive(Debug)]
@@ -33,8 +41,7 @@ pub(crate) struct Shared {
     current: String,
     /// The box ID of each box, with what one of its processes could write.
     boxes: Vec<(String, Grants)>,
-    /// The SHA-256 of each version of a file that the operator said yes to, by real path.
-    answers: BTreeMap<String, BTreeSet<String>>,
+    answers: Answers,
 }
 
 impl Shared {
@@ -66,7 +73,7 @@ impl Shared {
             }
             let read = match used.text {
                 Some(text) => format!("{:x}", Sha256::digest(text)),
-                None => sha256(&places[0])?,
+                None => version(&places[0])?,
             };
             let approved = answers.entry(places[0].display().to_string()).or_default();
             let changed = match approved.is_empty() {
@@ -119,12 +126,28 @@ impl Shared {
     }
 }
 
-fn sha256(path: &Path) -> Result<String, Error> {
-    let mut hash = Sha256::new();
-    open_regular(path)
-        .and_then(|mut file| std::io::copy(&mut file, &mut hash))
-        .map_err(|source| io_error("read", path, source))?;
-    Ok(format!("{:x}", hash.finalize()))
+/// What changes with each write to the file `path`: its SHA-256, or the metadata of a large file.
+fn version(path: &Path) -> Result<String, Error> {
+    let read = || {
+        let file = open_regular(path)?;
+        let data = file.metadata()?;
+        if data.len() > HASHED {
+            // the kernel sets the change time, so no box can set it back
+            let changed = (data.ctime(), data.ctime_nsec());
+            return Ok(format!("{} {} {changed:?}", data.ino(), data.len()));
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file.take(HASHED), &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    };
+    read().map_err(|source| io_error("read", path, source))
+}
+
+/// The answers in the record `path`, where an absent or unreadable one holds none.
+fn answers(path: &Path) -> Answers {
+    let text = std::fs::read_to_string(path).ok();
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 impl Launcher {
@@ -150,8 +173,6 @@ impl Launcher {
             }
         }
         let arguments = self.agent_arguments.iter();
-        // an absent or unreadable record holds no answer
-        let answers = std::fs::read_to_string(self.storage_folder(name).join(ANSWERS)).ok();
         Ok(Shared {
             profile: name.to_string(),
             arguments: arguments.map(|it| it.to_string_lossy().into()).collect(),
@@ -160,9 +181,7 @@ impl Launcher {
             runs: self.runs_root(),
             current: instance.name.clone(),
             boxes,
-            answers: answers
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default(),
+            answers: answers(&self.storage_folder(name).join(ANSWERS)),
         })
     }
 
@@ -191,11 +210,18 @@ impl Launcher {
         }
     }
 
-    /// Record the operator's yes to `shared`.
+    /// Add the operator's yes to `shared` to the record, which another run can have changed.
     pub(super) fn allow(&self, shared: &SharedFiles) -> Result<(), Error> {
         let folder = self.storage_folder(&shared.profile);
         create_real_directory(&folder, box_home_base(&self.host.home, &self.host.box_home))?;
-        let text = serde_json::to_string_pretty(&shared.answers).expect("maps of strings");
-        replace(&folder.join(ANSWERS), &text)
+        let record = folder.join(ANSWERS);
+        let mut all = answers(&record);
+        for (file, versions) in &shared.answers {
+            all.entry(file.clone())
+                .or_default()
+                .extend(versions.clone());
+        }
+        let text = serde_json::to_string_pretty(&all).expect("maps of strings");
+        replace(&record, &text)
     }
 }

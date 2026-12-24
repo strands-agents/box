@@ -233,6 +233,39 @@ fn a_script_that_changes_during_the_question_asks_again() {
     assert_eq!(questions, 2);
 }
 
+#[test]
+fn a_yes_in_another_terminal_during_the_question_is_kept() {
+    let host = FakeHost::new();
+    let file = shared_script(&host);
+    host.launcher()
+        .prepare_asking("release", &host.project(), None, |_| {
+            script(&file, "echo v2");
+            assert_eq!(asked(&host, "release").len(), 1);
+            script(&file, "echo v1");
+            Ok(())
+        })
+        .result
+        .expect("a run");
+    run(&host, "release");
+    script(&file, "echo v2");
+    run(&host, "release");
+}
+
+/// A file of one TiB, whose contents would take most of an hour to read.
+#[test]
+fn a_large_file_asks_after_each_write_and_is_not_read() {
+    let host = FakeHost::new();
+    let file = shared_script(&host);
+    let open = std::fs::OpenOptions::new().write(true).open(&file);
+    let mut open = open.expect("a script");
+    open.set_len(1 << 40).expect("a file with a hole");
+    assert_eq!(asked(&host, "release").len(), 1);
+    run(&host, "release");
+    open.write_all(b"#").expect("a write that keeps the length");
+    let again = asked(&host, "release");
+    assert!(again[0].ends_with(CHANGED), "{again:?}");
+}
+
 /// What the record of the earlier box says about a script decides, whatever its profile says now.
 #[test]
 fn only_a_box_that_could_write_the_script_asks() {
