@@ -196,19 +196,20 @@ fn on_a_file_cut_short(script: &str, left: u64) -> (strands_shell::Output, Vec<S
     let folder = support::Folder::standard();
     let file = folder.ws.join("f");
     std::fs::write(&file, vec![b'a'; 4 * AT_OPEN]).expect("a file");
+    let cut = file.clone();
     let hook = support::Hook(move |effect: &box_shell::EffectAttempt<'_>| {
         if let box_shell::EffectAttempt::Filesystem { path, .. } = effect
             && *path == "/workspace/t"
         {
             std::fs::OpenOptions::new()
                 .write(true)
-                .open(&file)
+                .open(&cut)
                 .and_then(|file| file.set_len(left))
                 .expect("the file is cut short");
         }
     });
     let source = folder.ws.to_str().expect("UTF-8").to_string();
-    support::run(async {
+    let ran = support::run(async {
         let (mut shell, kernel) = support::builder()
             .bind_direct(source, "/workspace")
             .effect_interceptor(std::sync::Arc::new(hook))
@@ -217,7 +218,15 @@ fn on_a_file_cut_short(script: &str, left: u64) -> (strands_shell::Output, Vec<S
         shell.proc.cwd = std::path::PathBuf::from("/workspace");
         let out = shell.run(script).await;
         (out, kernel.settle().await)
-    })
+    });
+    if script.contains("touch t") {
+        let after = std::fs::metadata(&file).expect("the file").len();
+        assert_eq!(
+            after, left,
+            "{script}: the file was cut while the script ran"
+        );
+    }
+    ran
 }
 
 #[test]

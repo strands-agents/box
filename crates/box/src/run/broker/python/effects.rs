@@ -2467,6 +2467,20 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         }
     }
 
+    /// The largest limit there is reads a file whole.
+    #[test]
+    fn a_read_within_the_largest_limit_returns_the_file() {
+        let (root, _reach) = fixture();
+        std::fs::write(home(&root).join("small.bin"), b"all of it").expect("a file");
+        let Ok(held) = HeldPath::reach(&home(&root).join("small.bin")) else {
+            panic!("the file is reachable");
+        };
+        match read_within(&held, usize::MAX) {
+            Ok(bytes) => assert_eq!(bytes, b"all of it"),
+            Err(_) => panic!("a read within the largest limit raised"),
+        }
+    }
+
     /// A file that holds more than the size it reports raises `MemoryError` once the read passes
     /// the limit, and the supervisor reads no further.
     #[test]

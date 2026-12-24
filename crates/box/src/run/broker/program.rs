@@ -557,6 +557,8 @@ mod tests {
                     stderr.push_str(&String::from_utf8_lossy(&chunk.data));
                 }
             }
+            let left = std::fs::metadata(format!("{dir}/f")).unwrap().len();
+            assert_eq!(left, 3 * 512 * 1024, "the file was cut while the call ran");
             (outcome.status, stderr.replace(&dir, "{dir}"))
         })
     }
