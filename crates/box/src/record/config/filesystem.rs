@@ -20,7 +20,7 @@ use crate::error::{BoxError, ConfigError};
 use crate::record::config::process::{Filesystem, Grant};
 use crate::record::config::secret_source::{ProtectedPath, Spelled};
 use crate::record::layout::{
-    lies_within, resolved_through_links, resolved_to_its_deepest_existing_ancestor, respelled_under,
+    lies_within, resolved_to_its_deepest_existing_ancestor, respelled_under,
 };
 
 /// One host path a process's own syscalls reach, with no policy decision in the path.
@@ -466,87 +466,37 @@ pub(crate) fn require_judged_identities(
 }
 
 /// The write entry of `reach` that lets its process replace `link`, spelled as the resolved folder
-/// that holds it and its own name.
+/// that holds it and its own name. A `deny` or `deny_write` entry on that folder does not change
+/// the answer.
 pub(crate) fn write_grant_that_changes<'a>(
     reach: &'a DirectReach,
     link: &Path,
 ) -> Option<&'a DirectGrant> {
     // A change to a link needs a write to its folder. A `write_file` entry gives none.
     let folder = link.parent()?;
-    // A denied or write-protected tree stays in place inside a write grant, with each folder above
-    // it. The folder is resolved, so a tree that holds it by name is not reached through a link.
-    let keeps = |name: &Path| {
-        let denied = reach.refusals.iter();
-        denied
-            .filter(|refusal| refusal.scope == Scope::Root)
-            .map(|refusal| &refusal.path)
-            .chain(&reach.write_protections)
-            .any(|tree| name.starts_with(tree))
-    };
-    let kept = keeps(folder);
-    // A separate entry can name a kept folder, or a folder above it, by another name. It counts,
-    // unless a tree keeps the folder under the name that this entry gives it.
     reach.grants.iter().find(|grant| {
         grant.operation == Operation::Write
             && grant.scope == Scope::Root
-            && respelled_under(folder, &grant.resolved).is_some_and(|name| !(kept && keeps(&name)))
+            && lies_within(folder, &grant.resolved)
     })
 }
 
 /// The write entry of `reach` that lets its process write or replace the file at the resolved path
-/// `file`.
+/// `file`, which no `deny` or `deny_write` entry closes under the name that this entry gives it.
 pub(crate) fn write_grant_that_covers<'a>(
     reach: &'a DirectReach,
     file: &Path,
 ) -> Option<&'a DirectGrant> {
-    let denies = |name: &Path| reach.refusals.iter().any(|refusal| refusal.path == name);
-    let denied = denies(file);
-    // A `deny` entry on the file takes out each entry that gives the file a denied name.
-    let counts = |grant: &DirectGrant| {
-        !(denied && respelled_under(file, &grant.resolved).is_some_and(|name| denies(&name)))
+    let closed = |name: &Path| {
+        let denied = reach.refusals.iter().map(|refusal| &refusal.path);
+        denied
+            .chain(&reach.write_protections)
+            .any(|tree| name.starts_with(tree))
     };
-    let tree = write_grant_that_changes(reach, file).filter(|grant| counts(grant));
-    tree.or_else(|| {
-        reach.grants.iter().find(|grant| {
-            grant.operation == Operation::Write
-                && counts(grant)
-                && (grant.resolved == file
-                    || (denied || grant.scope == Scope::File) && lies_within(file, &grant.resolved))
-        })
+    reach.grants.iter().find(|grant| {
+        grant.operation == Operation::Write
+            && respelled_under(file, &grant.resolved).is_some_and(|name| !closed(&name))
     })
-}
-
-/// The place that each path of `denied` closes, in the same order, or `None` when its symbolic links
-/// cannot be inspected or a process can change one, so that the path can name another place at the
-/// next start.
-///
-/// `tables` holds every process table of the box. An answer counts only for the table that states the
-/// path, and only for a check of links: the stored [`Refusal`] keeps its path as written.
-pub(crate) fn closed_paths(denied: &[PathBuf], tables: &[&DirectReach]) -> Vec<Option<PathBuf>> {
-    // Without the `deny` entries, so that two of them cannot vouch for each other. A `deny_write`
-    // entry is accepted only as a real path, so it counts.
-    let undenied: Vec<DirectReach> = tables
-        .iter()
-        .map(|reach| DirectReach {
-            command: None,
-            installation: None,
-            grants: reach.grants.clone(),
-            refusals: Vec::new(),
-            write_protections: reach.write_protections.clone(),
-            write_protection_identities: Vec::new(),
-        })
-        .collect();
-    let changes = |link: &PathBuf| {
-        let mut tables = undenied.iter();
-        tables.any(|reach| write_grant_that_changes(reach, link).is_some())
-    };
-    denied
-        .iter()
-        .map(|path| {
-            let (resolved, links) = resolved_through_links(path).ok()?;
-            (!links.iter().any(changes)).then_some(resolved)
-        })
-        .collect()
 }
 
 /// What the `write`, `write_file`, `deny`, and `deny_write` entries of `lists` let a process write,
@@ -568,9 +518,9 @@ pub(crate) fn write_reach(
         write_protections: Vec::new(),
         write_protection_identities: Vec::new(),
     };
-    let refusal = |path: PathBuf, scope| Refusal {
+    let refusal = |path: PathBuf| Refusal {
         path,
-        scope,
+        scope: Scope::Root,
         judged: None,
     };
     for (kind, entry) in lists.entries() {
@@ -583,8 +533,10 @@ pub(crate) fn write_reach(
             continue;
         };
         match kind {
-            Grant::Deny if is_file(&lexical) => reach.refusals.push(refusal(lexical, Scope::File)),
-            Grant::Deny => reach.refusals.push(refusal(lexical, Scope::Root)),
+            Grant::Deny => {
+                let resolved = resolved_to_its_deepest_existing_ancestor(&lexical);
+                reach.refusals.push(refusal(resolved));
+            }
             Grant::DenyWrite => reach.write_protections.push(lexical),
             Grant::Write | Grant::WriteFile => {
                 let resolved = resolved_to_its_deepest_existing_ancestor(&lexical);
@@ -611,7 +563,7 @@ pub(crate) fn write_reach(
                 && directory != &grant.resolved
                 && directory.starts_with(&grant.resolved)
         }) {
-            reach.refusals.push(refusal(directory.clone(), Scope::Root));
+            reach.refusals.push(refusal(directory.clone()));
         }
     }
     reach
@@ -1851,8 +1803,8 @@ mod tests {
         }
     }
 
-    /// **A `write` tree covers each name in it, except in a `deny` or `deny_write` tree**, and a
-    /// `write_file` entry covers its file and no other name in the folder.
+    /// **A `write` tree covers each name in it, except a file in a `deny` or `deny_write` tree**, and
+    /// a `write_file` entry covers its file and no other name in the folder.
     #[test]
     fn a_write_entry_covers_the_names_that_its_process_can_replace() {
         let fixture = Fixture::new();
@@ -1871,7 +1823,7 @@ mod tests {
             (
                 with("deny_write = ['~/scratch/kept']"),
                 "scratch/kept/a",
-                false,
+                true,
                 false,
             ),
             (
@@ -1883,7 +1835,7 @@ mod tests {
             (
                 with("deny = ['~/scratch/kept']"),
                 "scratch/kept/a",
-                false,
+                true,
                 false,
             ),
             (
@@ -1915,53 +1867,27 @@ mod tests {
         }
     }
 
-    /// **A separate `write` entry that reaches a kept folder or file under another name counts.**
+    /// **An entry covers no file that is closed under each name that the entries give it.**
     #[test]
-    fn a_write_entry_that_reaches_a_kept_folder_under_another_name_counts() {
+    fn a_file_closed_under_both_names_is_covered_by_no_entry() {
         let fixture = Fixture::new();
         let home = &fixture.home;
         std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
         std::fs::write(home.join("scratch/kept/a"), "").expect("a file in it");
-        std::os::unix::fs::symlink("scratch/kept", home.join("other")).expect("another name");
-        for kept in [
-            "deny = ['~/scratch/kept']",
-            "deny_write = ['~/scratch/kept']",
-            "deny = ['~/scratch/kept/a']",
-        ] {
-            // The second entry is `None`, inside the kept folder, or the folder under another name.
-            for (second, counts) in [
-                (None, false),
-                (Some("scratch/kept"), false),
-                (Some("other"), true),
-            ] {
-                let body = format!("write = ['~/scratch', '~/vendor']\n{kept}");
-                let mut reach = write_reach(&lists(&body), home, &[]);
-                let file = kept.ends_with("/a']");
-                if let Some(name) = second {
-                    reach.grants[1].resolved = home.join(name);
-                }
-                let path = home.join("scratch/kept/a");
-                assert_eq!(
-                    write_grant_that_covers(&reach, &path).is_some(),
-                    counts,
-                    "{second:?} {kept}"
-                );
-                let changes = write_grant_that_changes(&reach, &path).is_some();
-                assert_eq!(changes, counts || file, "{second:?} {kept}");
-            }
-        }
-        // The box refuses a `write` entry inside a denied folder, so it is right not to count it.
-        let refused = fixture.refusal(
-            &fixture.context(),
-            "write = ['~/scratch/kept']\ndeny = ['~/scratch']",
-        );
-        assert!(refused.contains("which no grant reaches"), "{refused}");
+        std::os::unix::fs::symlink("scratch", home.join("above")).expect("another name");
+        let body = "write = ['~/scratch', '~/vendor']\ndeny = ['~/scratch/kept', '~/vendor']";
+        let mut reach = write_reach(&lists(body), home, &[]);
+        reach.grants[1].resolved = home.join("above");
+        // The other name is a link here, so its closed place is set by hand.
+        reach.refusals[1].path = home.join("above/kept");
+        let covers = write_grant_that_covers(&reach, &home.join("scratch/kept/a"));
+        assert!(covers.is_none(), "{covers:?}");
     }
 
-    /// **An entry does not count when the folder or the file is closed under the name that the entry
-    /// gives it**, and it counts when only the first name is closed.
+    /// **An entry covers a file unless the file is closed under the name that this entry gives it.**
+    /// A `deny` path through a link closes the place that it resolves to.
     #[test]
-    fn a_write_entry_under_another_name_counts_unless_that_name_is_closed_too() {
+    fn a_write_entry_covers_a_file_that_is_open_under_its_own_name() {
         let fixture = Fixture::new();
         let home = &fixture.home;
         std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
@@ -1969,87 +1895,32 @@ mod tests {
         for (target, name) in [("scratch/kept", "other"), ("scratch", "above")] {
             std::os::unix::fs::symlink(target, home.join(name)).expect("another name");
         }
-        let path = home.join("scratch/kept/a");
-        for (list, closed) in [("deny", ""), ("deny_write", ""), ("deny", "/a")] {
-            // The second entry, and the kept folder under the name that this entry gives it.
-            for (second, name) in [("other", "other"), ("above", "above/kept")] {
-                for both in [true, false] {
-                    let first = format!("'~/scratch/kept{closed}'");
-                    let more = format!(", '~/{name}{closed}'");
-                    let more = if both { more } else { String::new() };
-                    let body =
-                        format!("write = ['~/scratch', '~/vendor']\n{list} = [{first}{more}]");
-                    let mut reach = write_reach(&lists(&body), home, &[]);
-                    reach.grants[1].resolved = home.join(second);
-                    let covers = write_grant_that_covers(&reach, &path).is_some();
-                    assert_eq!(covers, !both, "a file, {second} {body}");
-                    // A `deny` entry on the file alone does not close its folder.
-                    let changes = write_grant_that_changes(&reach, &path).is_some();
-                    assert_eq!(
-                        changes,
-                        !both || !closed.is_empty(),
-                        "a link, {second} {body}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// **A closed second name takes out no entry while the first name is open.**
-    #[test]
-    fn a_write_entry_counts_when_only_its_own_name_is_closed() {
-        let fixture = Fixture::new();
-        let home = &fixture.home;
-        std::fs::create_dir(home.join("scratch/kept")).expect("a folder in the write tree");
-        std::fs::write(home.join("scratch/kept/a"), "").expect("a file in it");
-        std::os::unix::fs::symlink("scratch", home.join("above")).expect("another name");
-        for closed in ["deny = ['~/above/kept']", "deny = ['~/above/kept/a']"] {
-            let body = format!("write = ['~/vendor']\n{closed}");
+        // The path of the second entry, if any, and whether an entry covers the file.
+        for (closed, second, covers) in [
+            ("deny = ['~/scratch/kept']", None, false),
+            ("deny = ['~/scratch/kept/a']", None, false),
+            ("deny_write = ['~/scratch/kept']", None, false),
+            ("deny = ['~/above/kept']", None, false),
+            ("deny = ['~/other/a']", None, false),
+            ("deny = ['~/scratch/kept']", Some("scratch/kept"), false),
+            ("deny = ['~/scratch/kept']", Some("other"), true),
+            ("deny_write = ['~/scratch/kept']", Some("above"), true),
+            ("deny = ['~/scratch/kept/a']", Some("other"), true),
+        ] {
+            let body = format!("write = ['~/scratch', '~/vendor']\n{closed}");
             let mut reach = write_reach(&lists(&body), home, &[]);
-            reach.grants[0].resolved = home.join("above");
-            let covers = write_grant_that_covers(&reach, &home.join("scratch/kept/a"));
-            assert!(covers.is_some(), "{closed}");
-        }
-    }
-
-    /// **A `deny` path closes the place that it resolves to**, unless a process of any table can
-    /// change a link on it.
-    #[test]
-    fn a_denied_path_closes_its_real_place_when_no_process_can_change_its_links() {
-        use std::os::unix::fs::symlink;
-        let fixture = Fixture::new();
-        let home = &fixture.home;
-        for folder in ["scratch/kept", "scratch/fixed", "vendor/ways"] {
-            std::fs::create_dir(home.join(folder)).expect("a folder");
-        }
-        for (target, link) in [
-            (home.clone(), "alias"),
-            (home.join("scratch/kept"), "scratch/way"),
-            (home.join("scratch/kept"), "scratch/fixed/way"),
-            (home.join("scratch/kept"), "vendor/ways/kept"),
-            (home.join("loop"), "loop"),
-        ] {
-            symlink(target, home.join(link)).expect("a link");
-        }
-        let agent = "write = ['~/scratch']\ndeny_write = ['~/scratch/fixed']\n\
-                     deny = ['~/scratch', '~/vendor/ways']";
-        let tables =
-            [agent, "write = ['~/vendor/ways']"].map(|body| write_reach(&lists(body), home, &[]));
-        for (denied, closes) in [
-            ("scratch/kept", Some("scratch/kept")),
-            ("alias/scratch/kept", Some("scratch/kept")),
-            ("alias/scratch/absent", Some("scratch/absent")),
-            // The agent can change this link, and its own `deny` entries do not vouch for it.
-            ("scratch/way", None),
-            ("scratch/fixed/way", Some("scratch/kept")),
-            // The second table can change this one.
-            ("vendor/ways/kept", None),
-            ("loop", None),
-        ] {
+            if let Some(name) = second {
+                reach.grants[1].resolved = home.join(name);
+            }
+            let path = home.join("scratch/kept/a");
             assert_eq!(
-                closed_paths(&[home.join(denied)], &tables.each_ref()),
-                [closes.map(|path| home.join(path))],
-                "{denied}"
+                write_grant_that_covers(&reach, &path).is_some(),
+                covers,
+                "{second:?} {closed}"
+            );
+            assert!(
+                write_grant_that_changes(&reach, &path).is_some(),
+                "a closed folder still counts for a link: {second:?} {closed}"
             );
         }
     }

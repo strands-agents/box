@@ -137,22 +137,21 @@ destination inside the box directory but outside its private tree. It also refus
 
 At startup, Box compares each declared file with the write grants of every process table: the agent,
 each tool, and each stdio MCP server. It refuses a destination whose path passes through a symbolic
-link in a folder that a write grant covers, because that process can change the link. A folder that
-the same process holds under `deny` or `deny_write` does not count, unless a separate write grant of
-that process names that folder, or a folder above it, by another name, and the folder is not closed
-under the name that this grant gives it. A `deny` path through a symbolic link counts at the place
-that it resolves to, unless a process of the box can change one of its links. A box whose
-destination a write grant covers still starts, with a `B0219` warning, because that process can
-truncate or replace the records.
+link in a folder that a write grant covers, because that process can change the link. A `deny` or
+`deny_write` entry on that folder does not lift the refusal, because the operator can name the file
+by its real path. A box whose destination a write grant covers still starts, with a `B0219` warning,
+because that process can truncate or replace the records. A `deny` or
+`deny_write` entry that closes the file under the name that the write grant gives it lifts the
+warning.
 
 Box follows each other link on the path one time, during that check. It then opens the path that it
 checked, one folder at a time and with no link followed, and creates each missing folder. If a
 folder on that path is a link by then, startup stops.
 
 When a write grant covers the folder of the file, Box opens the file without waiting and refuses it
-unless it is a regular file. Without this rule, a start can wait with no message. A `deny` entry on
-the file alone does not exempt it, because only the folder decides. Outside those folders the
-operator can name a FIFO, and the start waits for its reader.
+unless it is a regular file. Without this rule, a start can wait with no message. A `deny` or
+`deny_write` entry does not lift this refusal either. Outside those folders the operator can name a
+FIFO, and the start waits for its reader.
 
 A target can select Box denials, Box permits, relayed workload spans, and MCP routing diagnostics.
 See [a target names a set](decisions.md#a-target-names-a-set-of-signals). The `trace` selector also

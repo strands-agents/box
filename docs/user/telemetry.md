@@ -66,23 +66,21 @@ the operator's home. These destinations are refused:
 
 **Name a destination outside every path a process may write.** Box compares each `file` destination
 with the `write` and `write_file` entries of `[agent]`, each `[tool.<name>]`, and each stdio
-`[mcp.<name>]`. A folder that the same table lists in `deny` or `deny_write` does not count, and
-neither does a record file that it lists in `deny`. Both count when a separate entry of that table
-names them, or a folder above them, by another name, unless the table also lists the name that this
-entry gives them. Name the real path in `deny`. An entry does not take out a folder or a file when
-its path passes through a symbolic link that a process can change. A process can truncate or replace
-a file that one of its entries covers, so the box starts with a warning:
+`[mcp.<name>]`. A process can truncate or replace a file that one of its entries covers, so the box
+starts with a warning:
 `strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>; name a destination outside every write grant`.
+An entry gives no warning when the same table closes the file, or a folder above it, with `deny` or
+`deny_write` under the name that this entry gives it.
 The default destination needs no such care, because it sits in the box's private tree, which no
 process can reach.
 
 Box refuses a destination whose path passes through a symbolic link in a folder that a `write` grant
 covers, because that process can change the link. If you made the link, name the file you intend by a
-path with no symbolic link. Otherwise, remove the link. Box follows each other link on the path when
-the box starts.
+path with no symbolic link. Otherwise, remove the link. A `deny` or `deny_write` entry on the folder
+does not change this. Box follows each other link on the path when the box starts.
 
 In a folder that a `write` grant covers, the destination must be a regular file or a new one. A `deny`
-entry on the file alone does not change this. If you made the special file, move it outside every
+or `deny_write` entry does not change this. If you made the special file, move it outside every
 `write` grant and name it there. Otherwise, remove it. Outside those folders, a FIFO is accepted, and
 the start waits until a program reads from it. When the run ends, Box reports each export to a FIFO as
 failed, although the program can have received the records.

@@ -443,7 +443,7 @@ pub(crate) fn file_destination(entry: &TelemetryEntry, home: Option<&Path>) -> O
 }
 
 /// The file of the target `name` at the path that the run checked, opened to append with no link
-/// followed, and refused when a process can write its folder and it is not a regular file.
+/// followed, and refused when a write grant covers its folder and it is not a regular file.
 fn opened_declared_file(
     name: &str,
     checked: &CheckedFile,

@@ -5,15 +5,17 @@
 //! |---|---|
 //! | The destination itself is a symbolic link | Refusal |
 //! | A symbolic link on the path is in a folder that a write grant covers | Refusal |
-//! | A write grant covers the file or its folder | `B0219` warning |
 //! | A write grant covers the folder of the file | The open refuses a file that is not a regular file |
+//! | A write grant covers the file, and no `deny` or `deny_write` entry closes it | `B0219` warning |
+//!
+//! A `deny` or `deny_write` entry lifts the warning and no refusal.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::filesystem::{
-    DirectReach, closed_paths, write_grant_that_changes, write_grant_that_covers, write_reach,
+    write_grant_that_changes, write_grant_that_covers, write_reach,
 };
 use crate::record::config::telemetry::file_destination;
 use crate::record::config::{AuthoritySource, Record};
@@ -28,13 +30,13 @@ const LINK_ADVICE: &str = "If you made this link, name the file you intend by a 
 pub(crate) struct CheckedFile {
     /// The path that the destination resolves to.
     pub(crate) path: PathBuf,
-    /// The process that can write the folder of `path`, and its write grant.
+    /// The process whose write grant covers the folder of `path`, and that grant.
     pub(crate) replacer: Option<(String, PathBuf)>,
 }
 
 /// Each declared `file` target of `record` as checked, keyed by label, after a refusal of each one
-/// whose path passes a symbolic link that a process table can change and a warning on
-/// `output` of each one that a process table can write.
+/// whose path passes a symbolic link in a folder that a write grant covers and a warning on
+/// `output` of each one that a write grant covers.
 pub(crate) fn judge(
     record: &Record,
     home: &Path,
@@ -59,7 +61,7 @@ pub(crate) fn judge(
         .filter_map(|source| source.path().parent().map(Path::to_path_buf))
         .collect();
     let tables = record.process_tables();
-    let mut reaches: Vec<_> = tables
+    let reaches: Vec<_> = tables
         .tables
         .iter()
         .map(|table| {
@@ -68,7 +70,6 @@ pub(crate) fn judge(
             (table.name.as_str(), reach)
         })
         .collect();
-    settle_denials(&mut reaches);
     for (label, destination) in targets {
         let refuse = |reason: String| -> BoxError {
             ConfigError::Telemetry {
@@ -118,8 +119,8 @@ pub(crate) fn judge(
             )
             .map_err(|source| ConfigError::Disclosure { source })?;
         }
-        // The folder alone decides here, so a `deny` entry on the file does not exempt it. That can
-        // refuse a special file that the process did not make, which is the safe side.
+        // The write grant alone decides here, so a `deny` or `deny_write` entry exempts no file. That
+        // can refuse a special file that the process did not make, which is the safe side.
         let replacer = reaches.iter().find_map(|(table, reach)| {
             write_grant_that_changes(reach, &resolved)
                 .map(|grant| (table.to_string(), grant.resolved.clone()))
@@ -133,25 +134,4 @@ pub(crate) fn judge(
         );
     }
     Ok(judged)
-}
-
-/// Put each `deny` path of `reaches` at the place that it closes, and take out each one that does not
-/// count.
-fn settle_denials(reaches: &mut [(&str, DirectReach)]) {
-    // The folders of the loaded sources pass through here too. They are canonical, so they stay.
-    let tables: Vec<&DirectReach> = reaches.iter().map(|(_, reach)| reach).collect();
-    let closed: Vec<_> = tables
-        .iter()
-        .map(|reach| {
-            let denied = reach.refusals.iter().map(|refusal| refusal.path.clone());
-            closed_paths(&denied.collect::<Vec<_>>(), &tables)
-        })
-        .collect();
-    for ((_, reach), closed) in reaches.iter_mut().zip(closed) {
-        let mut closed = closed.into_iter();
-        reach.refusals.retain_mut(|refusal| {
-            let place = closed.next().flatten();
-            place.map(|place| refusal.path = place).is_some()
-        });
-    }
 }
