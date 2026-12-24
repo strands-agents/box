@@ -25,7 +25,7 @@ Box and the host share the work. Box carries bytes to the agent. The host decide
 | Binds each `listen` address before the agent starts, and refuses a setting it cannot honour. | Make `listen` reachable only by callers it trusts: an authenticating front such as AgentCore Runtime, a reverse proxy that checks identity, a firewall, or a loopback address on a host where it trusts every local user. |
 | Relays each caller to the agent's port, up to a limit that Box sets from its open-file limit. A further caller waits until one closes. | Rate-limit and authorize callers, if the agent needs it. |
 | Keeps the agent in its sandbox while it serves callers. | Expect Box to admit every caller that reaches `listen`. Box does not refuse one. |
-| On macOS, lets the agent listen only on its `workload_port`s. | On macOS, accept that local processes can reach the agent directly, or not run an agent server there. See [Who can reach the agent](#who-can-reach-the-agent). |
+| On macOS, lets the agent listen only on its `workload_port`s and its [`loopback_ports`](../user/config.md#loopback_ports), which no relay reaches. | On macOS, accept that local processes can reach the agent directly, or not run an agent server there. See [Who can reach the agent](#who-can-reach-the-agent). |
 
 A `listen` of `0.0.0.0` accepts a caller from any address that can reach the host on that port.
 Use it only when something in front of the host authenticates callers.
@@ -70,8 +70,9 @@ is the only way in.
 ### macOS
 
 macOS has no network namespaces, so the agent shares the Mac's network. Box adds a Seatbelt rule
-that lets the agent listen on each `workload_port` and on no other port. The relay connects to
-`127.0.0.1:workload_port` on the Mac's loopback. Seatbelt limits which port the agent listens on,
+that lets the agent listen on each `workload_port` and each of its `loopback_ports`, and on no
+other port. The relay connects to `127.0.0.1:workload_port` on the Mac's loopback, and to no
+`loopback_ports` entry. Seatbelt limits which port the agent listens on,
 not who connects to it, so the relay is the supported way in but not the only one.
 
 ## Who can reach the agent

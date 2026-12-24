@@ -906,7 +906,11 @@ pub(crate) fn render_profile_with_streams(
     }
 
     match config.network() {
-        Network::Localhost { connect, listen } => {
+        Network::Localhost {
+            connect,
+            listen,
+            own,
+        } => {
             for port in connect {
                 cells.entry(CONNECT_PORTS).or_default().push_str(&format!(
                     "(allow network-outbound\n    (remote tcp \"localhost:{port}\"))\n"
@@ -917,6 +921,25 @@ pub(crate) fn render_profile_with_streams(
                     "(allow network-bind\n    (local tcp \"localhost:{port}\"))\n\
                      (allow network-inbound\n    (local tcp \"localhost:{port}\"))\n"
                 ));
+            }
+            // `localhost` in a bind rule is every address of the Mac, so the caller holds the port on
+            // each address but 127.0.0.1. `tcp4` leaves no IPv6 address to hold.
+            for port in own {
+                cells.entry(CONNECT_PORTS).or_default().push_str(&format!(
+                    "(allow network-outbound\n    (remote tcp4 \"localhost:{port}\"))\n\
+                     (allow network-bind\n    (local tcp4 \"localhost:{port}\"))\n\
+                     (allow network-inbound\n    (local tcp4 \"localhost:{port}\"))\n"
+                ));
+            }
+            // With either option a bind could share a held port. Scoped to `SOL_SOCKET`: option 4 at
+            // another level is TCP_NOPUSH, IP_TTL or IPV6_UNICAST_HOPS.
+            if !own.is_empty() {
+                cells.entry(CONNECT_PORTS).or_default().push_str(
+                    "(deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
+                     (socket-option-name SO_REUSEADDR)))\n\
+                     (deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
+                     (socket-option-name SO_REUSEPORT)))\n",
+                );
             }
         }
         // Native egress: any IP host and the system resolver, and no other pathname socket.
@@ -1554,6 +1577,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1591,6 +1615,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1626,6 +1651,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1679,6 +1705,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&program, Operation::Exec, Scope::File)
@@ -1746,6 +1773,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(root.join("venv/bin/python3"), Operation::Exec, Scope::File)

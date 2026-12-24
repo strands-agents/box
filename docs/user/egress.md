@@ -701,7 +701,8 @@ secret.ref   = "env://LOCAL_LLM_KEY"
 A secret rides a plain request only when every route that matches names `host.box.internal`
 exactly, with a port, and no backend re-routes it. Plain HTTP doesn't check who answers, so the
 secret goes to whatever process holds that port: start the service before the agent. The route
-can't use an `[[agent.ingress]]` port, because that port leads back to the agent.
+can't use an `[[agent.ingress]]` port, which leads back to the agent, or one of
+`[agent] loopback_ports`, which on macOS is the agent's own server.
 
 - Use `http://`. An `https://` request fails the gateway's certificate check, because a local
   service seldom has a trusted certificate for `host.box.internal`.
@@ -881,7 +882,7 @@ itself was not measured.
 | Two routes hold a placeholder in one variable with a different `phantom_prefix` | Set the same `phantom_prefix` on both. One variable holds one placeholder. |
 | A `[gateway] upgrade_http` entry names a scheme, a port, a path, a `*` wildcard, or an IP address, or holds another character | Write the host name alone, such as `static.rust-lang.org`. |
 | A `write` or `write_file` entry reaches a path that `SSL_CERT_FILE` or `SSL_CERT_DIR` names | Remove the write, subtract the path with a `deny` entry, or run `box run` without that variable. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
-| A secret on `host.box.internal` names no port, or an `[[agent.ingress]]` port | Name the service's own port, such as `host.box.internal:4259`. |
+| A secret on `host.box.internal` names no port, an `[[agent.ingress]]` port, or one of `[agent] loopback_ports` | Name the service's own port, such as `host.box.internal:4259`. |
 
 A request the gateway refuses while the box runs gets an HTTP 403 with the header
 `x-strands-box-egress: refused`. The body says why:

@@ -1506,6 +1506,7 @@ mod tests {
         Network::Localhost {
             connect: vec![8080],
             listen: Vec::new(),
+            own: Vec::new(),
         }
     }
 

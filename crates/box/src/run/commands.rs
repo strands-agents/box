@@ -768,6 +768,7 @@ mod tests {
                     network: None,
                     grammar: None,
                     ingress: Vec::new(),
+                    loopback_ports: Vec::new(),
                 },
             )]),
             egress: Default::default(),
@@ -1758,6 +1759,7 @@ mod tests {
                 .expect("a grammar table")
             }),
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         }
     }
 
@@ -2076,6 +2078,7 @@ mod left_out_tests {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         }
     }
 

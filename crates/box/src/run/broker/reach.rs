@@ -1393,6 +1393,7 @@ mod linked_command_mutation_tests {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         let server = |command: &Path| ContainedMcp {
             spec: spec(command, &home.join("search").display().to_string()),

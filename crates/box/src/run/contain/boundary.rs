@@ -384,6 +384,9 @@ pub(crate) struct Boundary {
     /// Where the box listens for the agent, and the agent's own port, one pair per
     /// `[[agent.ingress]]` entry.
     ingress: Vec<(std::net::SocketAddr, u16)>,
+
+    /// The agent's `loopback_ports`, which the box holds for it.
+    loopback_ports: Vec<u16>,
 }
 
 /// The places that decide which program a bare name finds in the absolute directories of `path`.
@@ -421,6 +424,7 @@ impl Boundary {
         // Only the agent is reached from outside.
         let ingress: &[crate::record::config::ingress::Ingress] =
             if mediated { &spec.ingress } else { &[] };
+        let loopback_ports: &[u16] = if mediated { &spec.loopback_ports } else { &[] };
         // A leaf resolves its shebang hops on the search path its own `PATH` holds.
         let interpreter_search_path: OsString = if mediated {
             declared_search_path.clone()
@@ -524,6 +528,7 @@ impl Boundary {
                     .iter()
                     .map(|ingress| ingress.workload_port)
                     .collect(),
+                own: loopback_ports.to_vec(),
             },
         };
         let mut containment = ContainmentConfig::new().set_network(network)?;
@@ -948,6 +953,7 @@ impl Boundary {
                 .iter()
                 .filter_map(|ingress| Some((ingress.listen_address()?, ingress.workload_port)))
                 .collect(),
+            loopback_ports: loopback_ports.to_vec(),
         })
     }
 
@@ -1039,6 +1045,11 @@ impl Boundary {
     /// Where the box listens for the agent, and the agent's own port, one pair per entry.
     pub(crate) fn ingress(&self) -> &[(std::net::SocketAddr, u16)] {
         &self.ingress
+    }
+
+    /// The loopback ports the agent serves for itself.
+    pub(crate) fn loopback_ports(&self) -> &[u16] {
+        &self.loopback_ports
     }
 
     /// Every port the Linux relay must receive a descriptor for, in grant order.
@@ -2333,6 +2344,7 @@ mod tests {
                 network: None,
                 grammar: None,
                 ingress: Vec::new(),
+                loopback_ports: Vec::new(),
             }
         }
 
@@ -3532,6 +3544,37 @@ mod tests {
             "a leaf ignores an ingress in its spec"
         );
         assert!(listening(&tool).is_empty(), "a tool listens on nothing");
+    }
+
+    /// **The agent's `loopback_ports` are its own ports, which no relay reaches and no tool gets.**
+    #[test]
+    fn loopback_ports_reach_the_agent_and_no_tool() {
+        let fixture = Fixture::new();
+        let mut declared = fixture.spec();
+        declared.loopback_ports = vec![30123];
+        let named = |table: &str, reach| {
+            let boundary = fixture.translate_with_reach(&declared, table, reach);
+            let config = ContainmentConfig::from_json(&boundary.containment_config_text())
+                .expect("the translated config");
+            let Network::Localhost {
+                connect,
+                listen,
+                own,
+            } = config.network().clone()
+            else {
+                panic!("the boundary routes through the gateway: {config:?}");
+            };
+            assert!(!connect.contains(&30123) && listen.is_empty(), "{table}");
+            assert!(boundary.ingress().is_empty(), "no relay reaches the port");
+            assert_eq!(
+                boundary.loopback_ports(),
+                own,
+                "the box holds what it grants"
+            );
+            own
+        };
+        assert_eq!(named("[agent]", RuntimeReach::Agent), [30123]);
+        assert!(named("[tool.git]", RuntimeReach::Leaf).is_empty());
     }
 
     /// **The alias directory's existence allow renders beneath the home deny and reaches no other

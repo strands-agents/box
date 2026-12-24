@@ -86,6 +86,53 @@ A local MCP server can have `[mcp.<name>.network].contain_egress = false`. This 
 
 A native-egress profile also allows `(allow mach-lookup (global-name "com.apple.trustd.agent"))` and `(allow mach-lookup (global-name "com.apple.SecurityServer"))`, the services Apple's certificate check asks. Box sets no CA file for that program. A gateway profile and the agent get neither service. `SecurityServer` also serves the keychain: a login-keychain generic password stayed unreadable with both services allowed, because the profile refuses the keychain files. Data-protection and iCloud keychain items were not tested, and their service, `secd`, stays denied. See [a native-egress process keeps its own proxy and trust settings](decisions.md#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).
 
+<a id="the-agents-own-port-on-every-address"></a>
+#### The agent's own port on every address
+
+A [`loopback_ports`](../user/config.md#loopback_ports) entry gives the agent one port that it serves
+and calls itself, through three rules such as `(allow network-bind (local tcp4 "localhost:<port>"))`.
+In Seatbelt `localhost` is every address of the Mac, so the rule also lets a bind of
+`0.0.0.0:<port>` or of the Mac's network address through, where another machine connects. `tcp4`
+keeps IPv6 out: a bind or a call of the port at `[::1]`, at `[::]`, at a link-local address or at an
+IPv4-mapped one fails with `EPERM`. For the IPv4 addresses, Box binds the port itself, with sockets
+that never listen:
+
+| When | What Box binds | What a bind of the agent's then meets |
+| --- | --- | --- |
+| Before the agent starts | the port on each IPv4 address beyond the loopback | a conflict on each of those addresses, and so on `0.0.0.0` |
+| When an address appears, until the server listens | the port on the new address | a conflict there too |
+| Once the server listens on `127.0.0.1` | `0.0.0.0`, then the port on each address once more, with `SO_REUSEADDR` | a conflict on every address, a new one too |
+
+Three kernel rules make this work. They were measured on macOS 26:
+
+1. A bind with no reuse option conflicts with each IPv4 socket on the port at the same address or at
+   a wildcard, and a bind of `0.0.0.0` with no option conflicts with every IPv4 socket on the port.
+   Before the
+   agent starts, such a bind of `0.0.0.0` finds a port that is in use, a dual-stack `[::]` listener
+   and a closed connection that still waits included. With `SO_REUSEADDR`, only the same address
+   conflicts. So Box binds the wildcard only after the server holds `127.0.0.1`. The wildcard then
+   lets stand a bind of the agent's on an address that appeared after Box's last look, so Box binds
+   the port on each address once more, and stops the box with `B0707` when one of them is taken.
+2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
+   of `127.0.0.1:<port>` reach the server.
+3. A connection attempt to a socket that does not listen gets no answer, so a caller from another
+   machine reaches nothing.
+
+A client of `localhost:<port>` that tries `[::1]` first is refused at once and goes on to
+`127.0.0.1`: curl, Node, Python's `urllib` and Bun reached the server with no added wait.
+
+The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `SOL_SOCKET`, so no
+bind of the agent's shares a port that Box holds, and a server that sets either option fails to
+listen. A server sets the option before it binds, when its socket has no port, so the refusal covers
+every socket of the agent: a server on an ingress `workload_port` that sets either option fails too.
+When Box cannot hold the port, it refuses the start with `B0705`, or stops the box with
+`B0707` and kills its processes at once. On a Mac with no address beyond the loopback, the agent can
+bind `0.0.0.0:<port>` first; Box then cannot hold the wildcard, and stops the box. Three gaps remain.
+An address that appears before the server listens is open between a bind of the agent's there and
+Box's next look. A program that the agent starts in a session of its own leaves the box's process
+group, so it outlives the run and can bind the port once Box's holds close. When Box itself is killed
+with `SIGKILL`, its holds close and the agent lives on, as it does on macOS without an own port.
+
 <a id="how-a-leaf-boxs-profile-differs"></a>
 ### How the profile for a tool or local MCP server differs
 

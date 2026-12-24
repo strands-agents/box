@@ -1657,23 +1657,55 @@ for it.
 The configuration type serializes and deserializes directly. Each field revalidates its invariants
 on load. A path grant reruns its validated constructor and refuses a changed resolved path. The
 network field reruns the builder's port checks. Unknown keys are refused at every level, and a
-missing key is an error except for one additive field that only a tool's or MCP server's sandbox
-sets. Its default is the closed value. An older trampoline reading a newer configuration therefore
-applies the agent restrictions rather than the wider tool and server grants. We rejected parallel
+missing key is an error except for an additive field with an explicit default. A field that grants
+defaults to its closed value, so a configuration that omits it grants nothing more. A field that
+also refuses something, such as the loopback mode's `own`, is written only when it is not empty, so
+an older trampoline refuses the whole configuration as an unknown key and never runs without the
+refusal. We rejected parallel
 spec types because they would duplicate the model and could silently drift from it. A refusal
 reaches the operator as the serializer's parse-error text, reported verbatim.
 
 <a id="localhost-names-the-ports-the-workload-reaches"></a>
 ### Loopback network access names the ports the workload reaches, and no count bounds them
 
-The loopback network mode carries two lists, one for outbound connect and one for listen. Both
-render: Seatbelt port rules on macOS, and sockets from the namespace's PID 1 on Linux
-([ingress relay design](../../team/designs/0003-ingress-relay.md)). Box refuses an empty connect
-list because it would select loopback access without
-granting any. It also refuses repeated entries. No count bounds the lists, because a limit there
-would refuse a composition the caller authorized, at a layer that cannot see what was asked for.
-Every entry is loopback and policy still decides each request, so this list cannot become a
-destination allowlist.
+The loopback network mode carries a connect list and a listen list. They render as Seatbelt port
+rules on macOS and as sockets from the namespace's PID 1 on Linux
+([ingress relay design](../../team/designs/0003-ingress-relay.md)). A third list,
+[the agent's own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address), names
+ports that the agent both serves and calls: IPv4 rules on macOS, and nothing on Linux, whose
+namespace has a loopback of its own. An own port is in no other list. Each is a
+port that the box's configuration names, not a destination the workload picks, so the lists cannot
+become a destination allowlist; an own port can still reach a program that takes `127.0.0.1` at it,
+as that entry's cost says. Box refuses an empty connect list, which would select loopback access
+without granting any, and a repeated entry.
+
+**Rejected.** A count bound on the lists: it would refuse a composition the caller authorized, at a
+layer that cannot see what was asked for.
+
+<a id="the-agents-own-loopback-ports-are-held-for-it-on-every-address"></a>
+### The agent's own loopback ports are ports that Box holds for it on every IPv4 address of the Mac
+
+An `[agent] loopback_ports` entry is a port that the agent serves and calls itself on `127.0.0.1`,
+which no relay and no policy reaches. On Linux the agent's network namespace has its own loopback. On
+macOS the agent shares the Mac's loopback, and a Seatbelt bind rule names a port on every address. So
+Box refuses a start while the port is in use, binds each IPv4 address beyond the loopback itself, and
+refuses the agent `SO_REUSEADDR` and `SO_REUSEPORT`
+([the mechanism](macos-enforcement.md#the-agents-own-port-on-every-address)). The port is IPv4 alone,
+as every socket of a Linux box is, so the kernel refuses each IPv6 address and Box holds none.
+
+**Rejected.** Letting the agent bind any port: another machine reaches it. OpenCode's shared
+service port, a Unix socket, a socket that Box hands over, or a port granted after the start:
+OpenCode takes no socket, and a Seatbelt profile is fixed at the start. An IPv6 grant with Box's own
+hold on `[::1]`: a client of `localhost` then waits for its fallback, 8 seconds in Python. Holding
+`0.0.0.0` before the start and allowing `SO_REUSEADDR`: an IPv4 server that sets it then works, but
+for the whole run a program of the agent's can take the port on an address that appears before Box
+does.
+
+**Cost.** On macOS the agent reaches a program that takes `127.0.0.1:<port>` before its server or
+after it closes. A server that sets a reuse option, as Node, Python, Java, Go and Rust's standard
+library do, or that binds `[::1]`, fails; an agent on such a runtime needs the last rejected form.
+The refusal covers every socket of the agent, so an ingress server that sets an option fails too, and
+one that sets neither works.
 
 <a id="a-denial-is-an-operation-not-a-second-list"></a>
 ### A denial is an operation, not a second list
@@ -2405,10 +2437,14 @@ that the box carries cleartext to a permitted host, so anything on that path can
 <a id="host-box-internal-names-the-surrounding-oss-loopback"></a>
 ### `host.box.internal` names the surrounding OS's loopback, and policy grants it per port
 
-Inside a box, `localhost` stays the box's own loopback. The reserved name `host.box.internal` is the
-surrounding OS's loopback: the gateway decides the name, maps it to `127.0.0.1` with no DNS lookup,
-and decides that address before it dials. No starter policy permits it. The `box` label avoids a
-real machine named `host.internal`.
+Inside a box, `localhost` reaches the box's own servers: Box's listeners, and the agent's
+[own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address), which on macOS are
+ports of the Mac's loopback that Box keeps for the agent's own server. The reserved name
+`host.box.internal` is the surrounding OS's loopback: the gateway decides the name, maps it to
+`127.0.0.1` with no DNS lookup, and decides that address before it dials. No starter policy permits
+it. A secret on it at an ingress port, or at one of the agent's own ports, is refused, because each
+can lead to the agent: an own port does on macOS. The `box` label avoids a real machine named
+`host.internal`.
 
 **Rejected.** Letting an operator clear `NO_PROXY`: it sends all loopback traffic to the host,
 which breaks the agent's own servers, and it cannot name one port.

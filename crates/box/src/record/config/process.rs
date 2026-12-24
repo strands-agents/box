@@ -72,6 +72,9 @@ pub(crate) struct ProcessSpec {
     /// Where callers reach the agent's servers, from `[[agent.ingress]]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) ingress: Vec<super::ingress::Ingress>,
+    /// The loopback ports the agent binds and connects to itself, which no relay reaches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) loopback_ports: Vec<u16>,
 }
 
 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy",))]
@@ -293,6 +296,46 @@ impl ProcessSpec {
         Ok(())
     }
 
+    /// Refuse a `loopback_ports` list outside `[agent]`, a port of 0 or one named twice, and a port
+    /// that an `[[agent.ingress]]` entry relays or listens on.
+    fn validate_loopback_ports(&self, table: &str) -> Result<(), ConfigError> {
+        let refuse = |reason: String| ConfigError::Process {
+            table: table.to_string(),
+            reason,
+        };
+        if self.loopback_ports.is_empty() {
+            return Ok(());
+        }
+        if table != "[agent]" {
+            return Err(refuse(
+                "`loopback_ports` is supported on `[agent]` only: a tool or a stdio MCP server \
+                 reaches its own loopback through its own sandbox"
+                    .into(),
+            ));
+        }
+        for (index, port) in self.loopback_ports.iter().enumerate() {
+            if *port == 0 {
+                return Err(refuse("a `loopback_ports` port must not be 0".into()));
+            }
+            if self.loopback_ports[..index].contains(port) {
+                return Err(refuse(format!("`loopback_ports` names port {port} twice")));
+            }
+            let relayed = self.ingress.iter().any(|entry| {
+                entry.workload_port == *port
+                    || entry
+                        .listen_address()
+                        .is_some_and(|address| address.port() == *port)
+            });
+            if relayed {
+                return Err(refuse(format!(
+                    "`loopback_ports` port {port} is also an `[[agent.ingress]]` port; a relay \
+                     carries callers to an ingress port, and none may reach a loopback port"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_native_policy(
         &self,
         table: &str,
@@ -339,6 +382,7 @@ impl ProcessSpec {
             }
             super::ingress::validate_all(&self.ingress, table)?;
         }
+        self.validate_loopback_ports(table)?;
         if table == "[agent]" && self.network.is_some() {
             return Err(refuse(
                 "`network` is refused on `[agent]`: the agent always reaches the network through \
@@ -535,6 +579,36 @@ mod tests {
                     .validate(table)
                     .unwrap_or_else(|error| panic!("{table} env.{name} must load: {error}"));
             }
+        }
+    }
+
+    /// **`loopback_ports` loads on `[agent]` only, and refuses 0, a repeat, and an ingress port.**
+    /// A relay carries callers to an ingress port, so an ingress port the agent also calls its own
+    /// would bring a caller to the agent's own server.
+    #[test]
+    fn loopback_ports_load_on_the_agent_and_refuse_a_port_a_relay_reaches() {
+        let agent = spec("command = [\"x\"]\nloopback_ports = [50123, 50124]");
+        agent.validate("[agent]").expect("two loopback ports load");
+        for table in ["[tool.x]", "[mcp.x]"] {
+            let refused = agent
+                .validate(table)
+                .expect_err("only the agent takes them");
+            assert!(
+                refused.to_string().contains("`[agent]` only"),
+                "{table}: {refused}"
+            );
+        }
+        for (ports, said) in [
+            ("[0]", "must not be 0"),
+            ("[50123, 50123]", "port 50123 twice"),
+            ("[8081]", "port 8081 is also an `[[agent.ingress]]` port"),
+            ("[8080]", "port 8080 is also an `[[agent.ingress]]` port"),
+        ] {
+            let message = refusal(&format!(
+                "command = [\"x\"]\nloopback_ports = {ports}\n\
+                 [[ingress]]\nlisten = \"127.0.0.1:8080\"\nworkload_port = 8081"
+            ));
+            assert!(message.contains(said), "{ports}: {message}");
         }
     }
 
