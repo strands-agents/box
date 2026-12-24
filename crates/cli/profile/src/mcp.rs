@@ -101,24 +101,36 @@ fn named_as_path(name: &str) -> bool {
         .any(|ending| upper.ends_with(ending))
 }
 
-/// The variables that tell `uv` where to get a package: a folder, a file, or a URL, or a list of them.
-const PACKAGE_SOURCES: [&str; 6] = [
+/// The variables that tell `uv` where to get a package or what to run it with: a folder, a file,
+/// or a URL, or a list of them.
+const PACKAGE_SOURCES: [&str; 11] = [
+    "UV_BUILD_CONSTRAINT",
     "UV_CONFIG_FILE",
+    "UV_CONSTRAINT",
     "UV_DEFAULT_INDEX",
+    "UV_ENV_FILE",
     "UV_EXTRA_INDEX_URL",
     "UV_FIND_LINKS",
     "UV_INDEX",
     "UV_INDEX_URL",
+    "UV_OVERRIDE",
+    "UV_PYTHON",
 ];
 
 /// The variables of `PACKAGE_SOURCES` in which a part can open with the name of an index and `=`.
 const NAMED_SOURCES: [&str; 2] = ["UV_DEFAULT_INDEX", "UV_INDEX"];
 
-/// Whether `name` tells `uv` where to get a package and a part of `value`, between white space or
-/// `,` and after the name of an index, is neither a full path nor an `http`, `https`, or `file` URL.
+/// The variables of `PACKAGE_SOURCES` that `uv` reads as the path of a file and never as a URL.
+const FILE_SOURCES: [&str; 2] = ["UV_CONFIG_FILE", "UV_ENV_FILE"];
+
+/// Whether `name` is in `PACKAGE_SOURCES` and a part of `value`, between white space or `,` and
+/// after the name of an index, is neither a full path nor an `http`, `https`, or `file` URL.
 fn relative_source(name: &str, value: &str) -> bool {
     if !PACKAGE_SOURCES.contains(&name) || value.is_empty() {
         return false;
+    }
+    if name == "UV_PYTHON" {
+        return !Path::new(value).is_absolute() && !names_version(value);
     }
     value
         .split(|separator: char| separator.is_whitespace() || separator == ',')
@@ -129,12 +141,21 @@ fn relative_source(name: &str, value: &str) -> bool {
                 }
                 _ => part,
             };
-            let url = name != "UV_CONFIG_FILE"
+            let url = !FILE_SOURCES.contains(&name)
                 && ["http://", "https://", "file:/"]
                     .iter()
                     .any(|scheme| source.starts_with(scheme));
             !url && !Path::new(source).is_absolute()
         })
+}
+
+/// Whether `text` is written as a version of Python: one to three numbers with `.` between them.
+fn names_version(text: &str) -> bool {
+    let numbers: Vec<&str> = text.split('.').collect();
+    numbers.len() <= 3
+        && numbers
+            .iter()
+            .all(|number| !number.is_empty() && number.chars().all(|digit| digit.is_ascii_digit()))
 }
 
 /// Whether `text` is written as the name of an index: letters, digits, `-`, `_`, and `.`.
@@ -9196,6 +9217,28 @@ mod tests {
                 "UV_CONFIG_FILE",
                 "file:///etc/uv.toml",
             ),
+            ("override", "UV_OVERRIDE", "overrides.txt"),
+            ("constraint", "UV_CONSTRAINT", "constraints.txt"),
+            ("build-constraint", "UV_BUILD_CONSTRAINT", "constraints.txt"),
+            (
+                "second-constraint",
+                "UV_CONSTRAINT",
+                "/usr/share/uv/constraints.txt constraints.txt",
+            ),
+            ("env-file", "UV_ENV_FILE", "uv.env"),
+            (
+                "url-of-an-env-file",
+                "UV_ENV_FILE",
+                "https://example.com/uv.env",
+            ),
+            ("python-path", "UV_PYTHON", "venv/bin/python3"),
+            ("python-folder", "UV_PYTHON", "venv"),
+            // `uv` looks for a folder of each of these names in the project before anything else.
+            ("python-word", "UV_PYTHON", "python"),
+            ("python-letter", "UV_PYTHON", "3x"),
+            ("python-pattern", "UV_PYTHON", "3.*"),
+            ("python-open-end", "UV_PYTHON", "3."),
+            ("python-four-numbers", "UV_PYTHON", "3.12.1.0"),
         ];
         let by_place = [
             (
@@ -9207,6 +9250,16 @@ mod tests {
                 "url-in-the-project",
                 "UV_INDEX_URL",
                 format!("file://{workspace}/wheels"),
+            ),
+            (
+                "constraint-in-the-project",
+                "UV_CONSTRAINT",
+                format!("{workspace}/wheels"),
+            ),
+            (
+                "python-in-the-project",
+                "UV_PYTHON",
+                format!("{workspace}/wheels"),
             ),
         ];
         let envs: Vec<(&str, String)> = by_name
@@ -9275,6 +9328,28 @@ mod tests {
             ("default-named", "UV_DEFAULT_INDEX", "team=/usr/share/index"),
             ("empty", "UV_INDEX_URL", ""),
             ("other-name", "NOTES_INDEX", "wheels/simple"),
+            (
+                "constraint",
+                "UV_CONSTRAINT",
+                "/usr/share/uv/constraints.txt",
+            ),
+            (
+                "override-url",
+                "UV_OVERRIDE",
+                "https://example.com/overrides.txt",
+            ),
+            (
+                "build-constraints",
+                "UV_BUILD_CONSTRAINT",
+                "/usr/share/uv/build.txt file:///usr/share/uv/more.txt",
+            ),
+            ("env-file", "UV_ENV_FILE", "/usr/share/uv/uv.env"),
+            ("python", "UV_PYTHON", "/usr/bin/python3"),
+            ("python-version", "UV_PYTHON", "3.12"),
+            ("python-major", "UV_PYTHON", "3"),
+            ("python-patch", "UV_PYTHON", "3.12.1"),
+            ("python-no-python", "UV_PYTHON", ""),
+            ("other-python", "NOTES_PYTHON", "venv"),
         ];
         let envs =
             kept.map(|(server, name, value)| (server, format!(r#"{{"{name}": "{value}"}}"#)));
