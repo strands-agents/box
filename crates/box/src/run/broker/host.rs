@@ -287,7 +287,6 @@ impl ShellSpec {
         &self,
         server: &crate::record::config::mcp::McpServer,
     ) -> Option<Vec<String>> {
-        #[cfg(unix)]
         if let Some(launcher) = self.mcp_leaf_launcher.as_deref()
             && launcher.contains(&server.name)
         {
@@ -400,8 +399,7 @@ async fn start_mcp_server(
     // confined and (unless it opted into native egress) with its egress forced to the parent
     // gateway. Its containment is confirmed to have reached `exec` before its streams are returned.
     // The uncontained child below is reached only when no leaf launcher is present (a box with no
-    // stdio servers) or on a non-unix build, and by the tests that exercise that start directly.
-    #[cfg(unix)]
+    // stdio servers), and by the tests that exercise that start directly.
     if let Some(launcher) = spec.mcp_leaf_launcher.as_deref()
         && launcher.contains(&server.name)
     {
@@ -5272,7 +5270,6 @@ while test ! -e "$1"; do sleep 0.01; done"#;
         }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn broker_shutdown_joins_a_live_mcp_exchange_and_reaps_its_process_group() {
         let (runtime, local) = runtime();
@@ -5351,7 +5348,6 @@ while test ! -e "$1"; do sleep 0.01; done"#;
         }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_protocol_error_reaps_the_open_mcp_process_group() {
         let (runtime, local) = runtime();

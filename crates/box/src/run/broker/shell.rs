@@ -1169,7 +1169,6 @@ mod tests {
     }
 
     /// The Shell had no canonicity check, and now has the same one Monty has.
-    #[cfg(unix)]
     #[test]
     fn the_floor_refuses_a_symlink_leading_out_of_the_reachable_set() {
         let (root, reach) = fixture();

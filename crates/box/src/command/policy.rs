@@ -207,7 +207,7 @@ fn write_schema(directory: &Path, path: &Path, schema: &[u8]) -> Result<(), McpS
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt as _;
 

@@ -2197,15 +2197,9 @@ mod tests {
             std::fs::write(home.join("notes/api.md"), "").expect("a file");
             for script in ["tools/run", "bin/run"] {
                 std::fs::write(home.join(script), "#!/bin/sh\n").expect("a script");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        home.join(script),
-                        std::fs::Permissions::from_mode(0o755),
-                    )
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(home.join(script), std::fs::Permissions::from_mode(0o755))
                     .expect("an executable script");
-                }
             }
             let root = crate::record::layout::testing::box_root(operator.path(), "codex");
             let mcp = vec![
@@ -2230,14 +2224,11 @@ mod tests {
                     command: vec!["github-mcp-server".to_string()],
                 },
             ];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                for alias in root.all_aliases(&mcp) {
-                    std::fs::write(&alias, []).expect("the alias placeholder is written");
-                    std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o500))
-                        .expect("the alias placeholder is executable");
-                }
+            use std::os::unix::fs::PermissionsExt as _;
+            for alias in root.all_aliases(&mcp) {
+                std::fs::write(&alias, []).expect("the alias placeholder is written");
+                std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o500))
+                    .expect("the alias placeholder is executable");
             }
             let record = Record {
                 enforcement: Default::default(),
@@ -2706,7 +2697,6 @@ mod tests {
 
     /// **A spawn refuses a grant whose path changed identity after the judgement**: the directory
     /// itself replaced by a link, and an ancestor replaced by a link.
-    #[cfg(unix)]
     #[test]
     fn a_spawn_refuses_a_grant_whose_identity_changed_after_judgement() {
         let fixture = Fixture::new();
@@ -4465,7 +4455,6 @@ mod tests {
 
     /// **A linked command keeps its route when an `exec` entry names its target**: the profile
     /// carries the spelling the box execs.
-    #[cfg(unix)]
     #[test]
     fn a_linked_command_keeps_its_route_when_an_exec_entry_names_its_target() {
         let fixture = Fixture::new();
@@ -4504,7 +4493,6 @@ mod tests {
 
     /// **A workload-authored command may not bring an interpreter no `exec` entry covers**: the
     /// caller-boundary launch refuses the shebang hop by name, and an entry covering it lets it run.
-    #[cfg(unix)]
     #[test]
     fn a_fallback_program_may_not_bring_an_unlisted_interpreter() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4671,15 +4659,12 @@ mod tests {
                 "opt/aws-cli/v2/current/bin/aws",
             ] {
                 std::fs::write(root.join(program), "#!/bin/sh\n").expect("a program");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        root.join(program),
-                        std::fs::Permissions::from_mode(0o755),
-                    )
-                    .expect("an executable program");
-                }
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    root.join(program),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .expect("an executable program");
             }
             let (localtime, localtime_is_real) = match Path::new("/etc/localtime").canonicalize() {
                 Ok(real) => (real, true),

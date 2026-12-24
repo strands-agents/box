@@ -341,9 +341,7 @@ fn names_host_loopback(host: &str) -> bool {
 pub(crate) struct AuthoritySource {
     path: PathBuf,
     opened: Arc<std::fs::File>,
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
@@ -379,17 +377,14 @@ impl AuthoritySource {
                 ),
             });
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if metadata.nlink() != 1 {
-                return Err(ConfigError::Contract {
-                    reason: format!(
-                        "{kind} source {} has more than one filesystem name",
-                        canonical.display()
-                    ),
-                });
-            }
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(ConfigError::Contract {
+                reason: format!(
+                    "{kind} source {} has more than one filesystem name",
+                    canonical.display()
+                ),
+            });
         }
         let mut text = String::new();
         file.read_to_string(&mut text)
@@ -401,12 +396,10 @@ impl AuthoritySource {
         let source = Self {
             path: canonical,
             opened: Arc::new(file),
-            #[cfg(unix)]
             device: {
                 use std::os::unix::fs::MetadataExt as _;
                 metadata.dev()
             },
-            #[cfg(unix)]
             inode: {
                 use std::os::unix::fs::MetadataExt as _;
                 metadata.ino()
@@ -425,21 +418,13 @@ impl AuthoritySource {
     }
 
     pub(crate) fn matches(&self, candidate: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            std::fs::metadata(candidate)
-                .map(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
-                .unwrap_or(false)
-        }
-        #[cfg(not(unix))]
-        {
-            self.path == candidate
-        }
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(candidate)
+            .map(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
+            .unwrap_or(false)
     }
 
     pub(crate) fn verify(&self, kind: &'static str) -> Result<(), ConfigError> {
-        #[cfg(unix)]
         let has_one_name = {
             use std::os::unix::fs::MetadataExt as _;
             self.opened
@@ -447,8 +432,6 @@ impl AuthoritySource {
                 .map(|metadata| metadata.nlink() == 1)
                 .unwrap_or(false)
         };
-        #[cfg(not(unix))]
-        let has_one_name = true;
         if has_one_name && self.matches(&self.path) {
             return Ok(());
         }
@@ -3376,13 +3359,10 @@ native-filesystem-policy = false
             ["exec", "--json"]
         );
         assert!(trailing_arguments(&[]).unwrap().is_empty());
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt as _;
-            let error = trailing_arguments(&[OsString::from_vec(vec![0xff, 0xfe])])
-                .expect_err("a non-UTF-8 argument is refused");
-            assert!(matches!(error, ConfigError::NotUtf8 { .. }));
-        }
+        use std::os::unix::ffi::OsStringExt as _;
+        let error = trailing_arguments(&[OsString::from_vec(vec![0xff, 0xfe])])
+            .expect_err("a non-UTF-8 argument is refused");
+        assert!(matches!(error, ConfigError::NotUtf8 { .. }));
     }
 
     /// Unknown keys remain errors when experimental enforcement is available.
@@ -3600,7 +3580,6 @@ native-filesystem-policy = false
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_authority_source_refuses_more_than_one_filesystem_name() {
         let directory = tempfile::tempdir().expect("authority directory");
@@ -3620,7 +3599,6 @@ native-filesystem-policy = false
         assert_eq!(std::fs::read_to_string(hard_link).unwrap(), "first");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_authority_source_refuses_a_hard_link_added_after_load() {
         let directory = tempfile::tempdir().expect("authority directory");
@@ -4591,12 +4569,9 @@ env = {}
             let box_directory = directory.path().join("box");
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
@@ -4676,12 +4651,9 @@ env = {}
             let box_directory = directory.path().join("box");
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
@@ -4742,12 +4714,9 @@ env = {}
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
             std::fs::create_dir(&agent_home).expect("agent home");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
@@ -4826,12 +4795,9 @@ env = {}
             let box_directory = directory.path().join("box");
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             std::fs::write(
                 &policy_path,

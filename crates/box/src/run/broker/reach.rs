@@ -765,7 +765,6 @@ mod tests {
 
     /// A symlink is refused, because the path policy judged is not the path the effect would
     /// touch.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_whose_spelling_is_not_its_identity_is_refused() {
         let (root, reach) = fixture();
@@ -825,7 +824,6 @@ mod tests {
     }
 
     /// An ancestor symlink may spell the visible home, while effects use its canonical identity.
-    #[cfg(unix)]
     #[test]
     fn an_ancestor_symlink_spelling_binds_to_the_canonical_home_identity() {
         let root = tempfile::tempdir().expect("a fixture root");
@@ -860,7 +858,6 @@ mod tests {
     /// A non-canonical spelling of the box home, offered as the workspace, is
     /// refused rather than silently corrected, so the interpreters cannot name one directory two
     /// ways.
-    #[cfg(unix)]
     #[test]
     fn a_non_canonical_workspace_spelling_of_the_home_is_refused() {
         let root = tempfile::tempdir().expect("a fixture root");
@@ -1295,7 +1292,6 @@ mod private_tree_mutation_tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn ancestor_mutation_through_a_second_spelling_is_refused() {
         let (temporary, reach, box_root) = fixture();
