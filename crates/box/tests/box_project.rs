@@ -1322,6 +1322,60 @@ fn a_box_directory_rebuilt_under_new_inodes_continues_the_same_history() {
     }
 }
 
+/// **A box whose stored record has an entry that this build refuses is refused with the name of
+/// the stored record and the remedy**, though the configuration no longer has that entry.
+#[test]
+fn a_stored_record_with_a_refused_entry_names_the_record_and_the_remedy() {
+    let name = "stored_second_slash";
+    let (home, workspace) = workspace();
+    seed(&workspace, name, "/bin/bash", &["-c", "printf started"]);
+    let config = workspace.join(".strands-box/box.toml");
+    let seeded = std::fs::read_to_string(&config).expect("the seeded config");
+    std::fs::write(
+        &config,
+        format!("{seeded}\n[agent.filesystem]\nread = [\"~/workspace/service/src\"]\n"),
+    )
+    .expect("the config with one read entry");
+    let first = run_in(home.path(), &workspace, &[]);
+    let record = box_directory(home.path(), name).join("private/box.toml");
+    let stored = std::fs::read_to_string(&record).expect("the first run stores a record");
+    assert!(
+        stored.contains("\"~/workspace/service/src\""),
+        "the record must hold the entry as written: {stored}\n{}",
+        text(&first)
+    );
+    // The record that an earlier build stored for `~//workspace/service/src`.
+    let earlier = stored.replace(
+        "\"~/workspace/service/src\"",
+        "\"~//workspace/service/src\"",
+    );
+    std::fs::write(&record, &earlier).expect("the record of an earlier build");
+
+    let second = run_in(home.path(), &workspace, &[]);
+    let reported = text(&second);
+    assert!(
+        !second.status.success() && !reported.contains("starting workload"),
+        "the box must not start: {reported}"
+    );
+    assert!(
+        reported.lines().any(|line| {
+            line.starts_with("strands-box: error[B0101]: ")
+                && line.contains("\"~//workspace/service/src\" has a second `/` after `~`")
+                && line.contains("This table is in the stored box record ")
+                && line.contains("private/box.toml")
+                && line.contains(
+                    "select an empty `box_dir`, or remove the stale box state before the next run",
+                )
+        }),
+        "the refusal must name the stored record and the remedy: {reported}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&record).expect("the record remains"),
+        earlier,
+        "the refused run must leave the stored record as it found it"
+    );
+}
+
 /// **A record edited in place refuses the next run, names the stored and the found identity, and
 /// starts no workload.**
 #[test]
