@@ -1,4 +1,5 @@
-//! The box's own open-file limit, raised for the ingress relay and put back in every child it spawns.
+//! The box's own open-file limit, raised for the gateway and the relays and put back in every child
+//! it spawns.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -60,11 +61,38 @@ pub(crate) fn restore_in_child(command: &mut tokio::process::Command) {
     }
 }
 
+/// A test's own child process: its run, and its soft limit, read and lowered.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testing {
+    /// Run one `#[ignore]`d test of this binary in a child process, require that it passes, and
+    /// print its `skipping:` line when it has one.
+    pub(crate) fn run_child(test: &str) {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                test,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A child that skips still reports `1 passed`, so its reason goes to this test's output.
+        for line in stdout.lines() {
+            if let Some((_, reason)) = line.split_once("skipping:") {
+                println!("skipping:{reason}");
+            }
+        }
+    }
 
-    fn soft_limit() -> u64 {
+    /// This process's soft limit.
+    pub(crate) fn soft_limit() -> u64 {
         // SAFETY: `getrlimit` writes one local `rlimit`.
         unsafe {
             let mut limit: libc::rlimit = std::mem::zeroed();
@@ -73,17 +101,28 @@ mod tests {
         }
     }
 
+    /// Lower this process's soft limit to `limit`, or to its hard limit when that is lower.
+    pub(crate) fn lower_soft_limit(limit: libc::rlim_t) {
+        // SAFETY: `getrlimit` and `setrlimit` read and write one local `rlimit`.
+        unsafe {
+            let mut current: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut current), 0);
+            current.rlim_cur = limit.min(current.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &current), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{lower_soft_limit, run_child, soft_limit};
+    use super::*;
+
     /// Run in a child process, so raising the limit leaves the test binary's own limit alone.
     #[tokio::test]
     #[ignore = "run by a_child_starts_with_the_limit_the_box_had_before_it_raised_it"]
     async fn raised_limit_child() {
-        // SAFETY: `setrlimit` reads one local `rlimit`; this process is the test's child.
-        unsafe {
-            let mut limit: libc::rlimit = std::mem::zeroed();
-            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-            limit.rlim_cur = 256.min(limit.rlim_max);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
-        }
+        lower_soft_limit(256);
         let before = soft_limit();
         let raised = raise().expect("the limit is read");
         if raised == before {
@@ -106,21 +145,6 @@ mod tests {
 
     #[test]
     fn a_child_starts_with_the_limit_the_box_had_before_it_raised_it() {
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "run::descriptor_limit::tests::raised_limit_child",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .output()
-            .expect("the child runs");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_child("run::descriptor_limit::tests::raised_limit_child");
     }
 }

@@ -1,6 +1,6 @@
 //! Exercises idle persistence through Box's real policy facade and killed child processes.
 
-#![cfg(all(feature = "experimental-idle-flush", unix))]
+#![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -205,12 +205,22 @@ fn subprocess_entrypoint() {
         HISTORY_POLICY
     };
     let policy = open_policy(&directory, source);
-    policy
-        .set_periodic_history(u32::MAX, Duration::from_secs(3600))
-        .expect("the child selects periodic persistence without submission-triggered flushes");
+    if !matches!(mode.as_str(), "after-request" | "after-outcome") {
+        policy
+            .set_periodic_history(u32::MAX, Duration::from_secs(3600))
+            .expect("the child selects periodic persistence without submission-triggered flushes");
+    }
     let started = Instant::now();
     let mut held_flusher = None;
     let report = match mode.as_str() {
+        "after-request" => {
+            assert!(write_allowed(&policy, &directory));
+            json!({"mode": mode})
+        }
+        "after-outcome" => {
+            write_file(&policy, &directory, "target.txt");
+            json!({"mode": mode})
+        }
         "timer-off" => {
             history_burst(&policy, &directory);
             // This wait is the behavior under test: no submissions arrive during idle time.
@@ -456,6 +466,21 @@ fn save_result(directory: &Path, report: Json) {
         "IDLE_FLUSH_RESULT {}",
         json!({"evidence": directory, "result": report})
     );
+}
+
+#[test]
+fn opening_the_standalone_engine_persists_each_event_before_returning() {
+    for (mode, expected) in [
+        ("after-request", &["request"][..]),
+        ("after-outcome", &["request", "response"][..]),
+    ] {
+        let (directory, _) = killed_child(mode);
+        let kinds: Vec<_> = stored_events(directory.path())
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(kinds, expected, "persisted history {mode}");
+    }
 }
 
 #[test]

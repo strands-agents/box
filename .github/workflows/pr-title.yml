@@ -4,6 +4,9 @@ on:
   pull_request:
     branches: [main]
     types: [opened, edited, synchronize, reopened]
+  # A merge group has no title to check; the pull request's run already checked it.
+  merge_group:
+    types: [checks_requested]
 
 jobs:
   validate-pr-title:
@@ -12,7 +15,11 @@ jobs:
     permissions:
       pull-requests: read
     steps:
+      - name: Pass in a merge queue
+        if: github.event_name == 'merge_group'
+        run: echo "The pull request's run checked its title."
       - name: Check PR title follows conventional commits
+        if: github.event_name != 'merge_group'
         uses: amannn/action-semantic-pull-request@48f256284bd46cdaab1048c3721360e808335d50 # v6.1.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

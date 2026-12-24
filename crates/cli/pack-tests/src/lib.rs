@@ -17,4 +17,5 @@ mod pi;
 mod pnpm;
 mod pnpx;
 mod rg;
+mod stash;
 mod uvx;

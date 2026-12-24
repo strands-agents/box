@@ -996,14 +996,17 @@ pub(crate) fn compose(resolved: &mut Resolved, tools: &mut Tools, workspace: &Pa
         kept.retain(|entry| !targets.contains(entry));
         // A `read_file` that a kept `read` covers, as for a helper's Python.
         // A helper read names a link, so a `read_file` of its real file is the same grant.
-        process.filesystem.read_file.retain(|file| {
-            !targets.iter().any(|target| target == Path::new(file))
-                && !kept.iter().any(|root| {
-                    Path::new(file) == root
-                        || (Path::new(file).starts_with(root)
-                            && crate::host::resolved(Path::new(file)).starts_with(root))
-                })
-        });
+        process
+            .filesystem
+            .read_file
+            .retain(|file| !targets.iter().any(|target| target == Path::new(file)));
+        let folders: Vec<String> = kept.iter().map(|root| root.display().to_string()).collect();
+        crate::host::drop_files_in_folders(
+            &mut process.filesystem.read_file,
+            &folders,
+            Path::new("/"),
+            &|file: &str| crate::host::resolved(Path::new(file)),
+        );
         found.read = kept.clone();
         process.filesystem.read = kept.iter().map(|path| path.display().to_string()).collect();
         if access.writes() && !process.filesystem.write.contains(&workspace) {

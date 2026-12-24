@@ -219,7 +219,8 @@ when temporal {
   count. Pending exchanges do not count yet, so several requests can pass before earlier exchanges
   end. Those requests can make the total exceed the limit.
 - The `when` clause scopes the `forbid` to the one host, so a request to any other host is
-  unaffected. The same shape on `net:connect` limits connections rather than requests.
+  unaffected. The same shape on `net:connect` limits connections rather than requests. A
+  connect that failed counts too, so the limit holds against an agent that probes closed ports.
 - The agent receives a `403` whose body names the rule, as `[policy: github_rate_limit]`, and its
   description. [How a denial reads](#how-a-denial-reads) shows the form.
 
@@ -520,11 +521,10 @@ credentials you care about.
 
 ## History persistence and process crashes
 
-Box batches policy-history writes by default. Accepted events affect decisions during
-the run before those events necessarily reach disk. The engine checks persistence
-thresholds of 1,000 events or one second when an event arrives. A separate one-second
-timer also persists pending history while Box is idle. This interval is a polling
-target, not a maximum persistence delay.
+Box batches policy-history writes in every build. Accepted events affect decisions during
+the run before those events necessarily reach disk. On each submission, Dogwood flushes if 1,000 events are pending or the oldest
+pending event has waited at least one second. A separate timer attempts a flush every
+second, including while Box is idle. A delayed or failed flush can leave older events pending.
 
 If the box's trusted process crashes or is killed before a completed flush, recent
 requests and outcomes can be lost. After restart, a count-based limit can admit
@@ -533,20 +533,12 @@ and joins event producers before the final history flush. A recorded timer failu
 stops the workload, and a final-flush failure makes the run fail. Shutdown has no
 fixed completion deadline; an [active upstream exchange](egress.md#errors-and-exit-codes) can delay it.
 
-To use per-event persistence, build Box and its helpers from the repository root with
-the default `experimental-idle-flush` Cargo feature disabled:
-
-```sh
-cargo build --release --locked -p strands-box -p strands-box-containment --no-default-features
-```
-
-The resulting build waits for persistence when submitting each event. An operation can
-still finish before its outcome is recorded. To retain the native filesystem policy build
-feature, also pass `--features native-filesystem-policy`;
-[its runtime selection](native-filesystem-policy.md) remains separate.
-`--all-features` or `--features experimental-idle-flush` enables batching again.
-This selection happens when Box is built; there is no `box.toml` setting for it.
-See [getting started](getting-started.md#step-1-download-box) for the source checkout and helper installation.
+Earlier builds with `--no-default-features` waited for each event to reach disk. The same
+build command now batches writes. After a crash, recovered history can omit a request that
+Box already permitted or an outcome it already used in a decision. Box has no per-event
+persistence setting.
+If a build command or Cargo dependency lists `experimental-idle-flush`, remove that feature name.
+Cargo rejects builds that request the retired feature.
 
 ## Start with fresh history after a Dogwood upgrade
 
@@ -726,6 +718,18 @@ when temporal { formerly within 1h ( Box::Action::"mcp:call"::error{ input.serve
 policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"mcp:call"::error; Box records every MCP outcome as `::response`, so the predicate cannot match; name `::response` instead
 ```
 
+A connect always records `::response` as well, with `output.connected` set to `false` when the
+connect failed. A predicate on `net:connect::error` can't match:
+
+```text
+forbid (principal, action == Box::Action::"net:connect", resource)
+when temporal { formerly within 1h ( Box::Action::"net:connect"::error{ input.host: _ } ) };
+```
+
+```text
+policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"net:connect"::error; Box records every connect outcome as `::response`, so the predicate cannot match; name `::response{ output.connected: false }` for a connect that failed
+```
+
 ### A literal that nothing can match
 
 A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
@@ -767,6 +771,78 @@ when { context.input.path == "secret.env" };
 policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
+The operator's home is recognised under each name it has: as written in `box.toml`, with its
+symlinks resolved, and, on macOS only, through the `/System/Volumes/Data` prefix that names the same
+files. On other platforms that prefix is an ordinary directory beside the home, so a literal under
+it is not the home, and a path reached through it is reported by its full spelling, never as `~/…`.
+On macOS, a path reached through the prefix is reported as `~/…` as well, so the rule the refusal
+asks for is the rule that fires. A literal such as `"/System/Volumes/Data/Users/dev/.ssh/*"` is refused with `write "~/.ssh/*"`,
+as `"/Users/dev/.ssh/*"` is. A path beside the home, or elsewhere on the data volume, loads.
+
+The check reads the literal wherever a rule compares it with the attribute: in `==`, `like`, or a
+set's `.contains`, `.containsAny`, or `.containsAll`, and around a record or a set that holds both
+sides, as in `[context.input.path] == ["/Users/dev/project/notes.md"]`. A rule that reads a path,
+program, or host attribute in a shape the check cannot read, such as comparing it with another
+attribute, does not load:
+
+```text
+policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
+```
+
+A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
+`"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for
+the operator's home. The rule still matches paths outside the home, so it loads, whether it permits
+or forbids, and Box warns that it may leave the home out. A `forbid` over `"/Users/*"` still blocks
+other users' homes, and a `permit` over `"/*"` still leaves the operator's home denied. To cover the
+home as well, compare with the home-relative form of the pattern, which also clears the warning:
+`~` followed by the rest of the pattern after the home, so `like "~/project/*"` for
+`like "/Users/*/project/*"` and `like "~/.ssh/*"` for `like "/*/.ssh/*"`. A `*` also matches across
+`/`, so each of those patterns reaches a directory one level further down too, and the warning
+lists `like "~/*/project/*"` and `like "~/*/.ssh/*"` beside the first form. The warning names
+every form, so following it keeps the scope you chose. When the pattern reaches the whole home, as `"/*"`
+and `"/Users/*"` do, compare with `"~"` and `like "~/*"` instead. Don't start the pattern with a
+wildcard to silence it: that widens a `permit` to the home.
+
+The warning clears only when the rule reaches what the pattern reaches under the home:
+
+- `like "~*"`, or `like "~/*"` together with `== "~"`.
+- Every home-relative form the warning lists: `~` followed by the rest of the pattern after the
+  home, such as `like "~/.ssh/*"` and `like "~/*/.ssh/*"` beside `like "/*/.ssh/*"`, or `like "~/*.pem"`
+  beside `like "/*.pem"`, where the wildcard reaches past the end of the home. A rule that carries only some
+  of the forms keeps the warning.
+- An `unless` clause that leaves the home out, `unless { context.input.path like "~/*" }`.
+
+A comparison with only part of what the pattern reaches, such as `like "~/project/*"` beside
+`like "/*/.ssh/*"`, `like "~/.ssh/*"` without `like "~/*/.ssh/*"`, or `== "~"` on its own, leaves the gap open and the warning stays.
+
+A `permit` over `"/*"` warns because it leaves the home denied. If that is what you mean, say so and
+silence the warning:
+
+```text
+permit (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "/*" }
+unless { context.input.path == "~" || context.input.path like "~/*" };
+```
+
+The warning stays for both effects: a `forbid` that leaves the home out is the more dangerous case,
+and the `unless` form is the one way to say the omission is deliberate.
+
+```text
+policy: warning[P0104]: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover the home, also compare with "~" and like "~/*" in the same rule
+```
+
+```text
+policy: warning[P0104]: rule @id("project_read") compares context.input.path with the pattern "/Users/*/project/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover what the pattern reaches under the home, also compare with like "~/*/project/*" and like "~/project/*" in the same rule
+```
+
+A pattern that can end at the home in more than one place lists one form for each, and the rule
+needs all of them. A wildcard that runs past the end of the home gives `~/*` and what follows it, so
+`like "/*.pem"` lists `like "~/*.pem"` and not the whole home. Patterns are judged against the home
+as stated and as canonical. On macOS the `/System/Volumes/Data` firmlink is not one of them, so a
+rule about `/System/*` does not warn; a literal that spells the firmlink form is refused on its own.
+
+A pattern that cannot match the home, such as `"/etc/*"`, loads.
+
 A host reaches policy in lowercase and without a trailing dot:
 
 ```text
@@ -785,6 +861,31 @@ Two other host spellings each get their own refusal:
   `context.input.port` for the port.
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
+
+An MCP resource URI reaches policy in its
+[normalized form](../design/mcp.md#policy-levels), so an `mcp:call` rule spells its
+`uri` literal that way:
+
+```text
+@id("no_secret")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when { context.input has uri && context.input.uri == "file:/data/secret.txt" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_secret") compares context.input.uri with "file:/data/secret.txt", and a decision reads a resource uri in its canonical spelling; write "file:///data/secret.txt"
+```
+
+A URI that Box refuses to read, such as a `file:` URI with a query, is refused as a literal too. A
+`like` pattern is judged by its text before the first `*`, up to the last `/`: `"file:/data/*"` is
+refused, and the refusal names `"file:///data/*"`. A pattern that names its scheme before the
+first `*` and holds a space, a control character, or a backslash anywhere is refused too, because
+Box reads no such URI; write a space as `%20`. Nothing else after the first `*` is judged.
+
+The normalized spelling makes the rule match, but an exact `file:///…` literal names one host
+spelling. A `forbid` on a `file:` resource needs the pattern form in
+[the MCP design page](../design/mcp.md#policy-levels), `like "file://*/data/secret.txt"`, to cover a
+server that ignores the host.
 
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
@@ -1087,8 +1188,7 @@ record says it has not run but the history holds events:
 strands-box: error[B0105]: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
 ```
 
-A first run that stops after Box stores the record and before it opens the history leaves the box
-in this state too.
+A first run that is killed right after Box stores the record, before it opens the history, leaves the box in this state too.
 
 The text varies: the record `is committed` or `is not committed`, and the history `is absent`,
 `is empty`, or `holds <n> bytes`. The run also refuses when the engine cannot read the history
@@ -1114,10 +1214,9 @@ after the record is saved. If the run ends while the clock
 is still more than five minutes behind, or the process is killed, that action doesn't count toward
 any limit after a restart. A time-zone change does not move this clock.
 
-In the default build, the background history timer also retries the kept record after
-the clock recovers. With batching disabled, retry occurs on a later request, another completed
-outcome, or shutdown. The timer does not stop the run for this clock delay. Each timer call still
-persists events the engine already accepted while it waits to record the completed action.
+The background history timer also retries the kept record after the clock recovers.
+Box continues to run while it waits for the clock. Each timer call still persists events
+the engine already accepted while it waits to record the completed action.
 Storage failures still stop the run. Shutdown reports an error if a completed action remains
 unrecorded after its final attempt.
 

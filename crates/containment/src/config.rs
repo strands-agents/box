@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ContainmentError;
+use crate::mach::MachService;
 use crate::model::{
     BackendOverride, CommandIdentity, IpcMode, Network, Operation, PathGrant,
     PreparedFilesystemPath, ProcessInfoMode, Scope, SignalMode, WriteProtection,
@@ -66,14 +67,21 @@ pub struct ContainmentConfig {
     file_attributes: bool,
     /// Whether the process may reach the host services a bundled JS/Node runtime touches at startup:
     /// `getifaddrs` (the `net.*` sysctls it reads and the routing socket it opens) and `getpwuid`
-    /// (identity resolution via `opendirectoryd`). Leaf-only; the agent box never sets it. It grants
-    /// read-only host information, identity lookup, and a routing socket — never egress (the profile's
-    /// `(deny network*)` still stands and AF_INET/AF_UNIX are unaffected).
+    /// (identity resolution via `opendirectoryd`), plus the OS version and memory size Chromium
+    /// reads. Leaf-only; the agent box never sets it. It grants read-only host information,
+    /// identity lookup, and a routing socket — never egress (the profile's `(deny network*)` still
+    /// stands and AF_INET/AF_UNIX are unaffected).
     #[serde(default)]
     runtime_services: bool,
     /// Whether macOS FSEvents is permitted. [`Self::allow_file_watching`] states its reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     file_watching: bool,
+    /// Mach services the process may register on macOS. [`Self::allow_mach_register`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_register: Vec<MachService>,
+    /// Mach services the process may look up on macOS. [`Self::allow_mach_lookup`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_lookup: Vec<MachService>,
 }
 
 /// One credential-store floor exception, tied to its matching path grant.
@@ -117,6 +125,8 @@ impl ContainmentConfig {
             file_attributes: false,
             runtime_services: false,
             file_watching: false,
+            mach_register: Vec::new(),
+            mach_lookup: Vec::new(),
         }
     }
 
@@ -173,9 +183,10 @@ impl ContainmentConfig {
     /// Let the process reach the host services a bundled JS/Node runtime touches at startup:
     /// `getifaddrs` (the `net.*` sysctls and a routing socket) and `getpwuid` (identity resolution
     /// via `opendirectoryd`). A contained leaf running such a runtime calls both
-    /// before any workload code and dies with no diagnostic without them. Leaf-only; the agent box
-    /// never calls this. Read-only host info, identity lookup, and a routing socket — never egress.
-    /// macOS renders it; Linux defers.
+    /// before any workload code and dies with no diagnostic without them. On macOS it also grants
+    /// the `kern.osproductversion` and `hw.memsize` sysctls that Chromium's browser process reads
+    /// at startup. Leaf-only; the agent box never calls this. Read-only host info, identity lookup,
+    /// and a routing socket — never egress. macOS renders it; Linux defers.
     #[must_use]
     pub fn allow_runtime_services(mut self) -> Self {
         self.runtime_services = true;
@@ -198,6 +209,29 @@ impl ContainmentConfig {
 
     pub(crate) fn file_watching(&self) -> bool {
         self.file_watching
+    }
+
+    /// Let the process register the macOS Mach service `name`, or every name under a prefix written
+    /// with a trailing `*`. Refuses a bare `*`, a prefix of fewer than two segments, and any
+    /// `com.apple.` name or prefix. Linux ignores this setting.
+    pub fn allow_mach_register(mut self, name: &str) -> Result<Self> {
+        self.mach_register.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    /// Let the process look up the macOS Mach service `name`, under the rules of
+    /// [`Self::allow_mach_register`]. Linux ignores this setting.
+    pub fn allow_mach_lookup(mut self, name: &str) -> Result<Self> {
+        self.mach_lookup.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    pub(crate) fn mach_register(&self) -> &[MachService] {
+        &self.mach_register
+    }
+
+    pub(crate) fn mach_lookup(&self) -> &[MachService] {
+        &self.mach_lookup
     }
 
     /// Resolve one existing filesystem path before an authorization decision.

@@ -109,6 +109,7 @@ fixes keeps them in a README, linked here.
 - [`@box/pnpm`](../../resources/packs/pnpm/README.md)
 - [`@box/pnpx`](../../resources/packs/pnpx/README.md)
 - [`@box/rg`](../../resources/packs/rg/README.md)
+- [`@box/stash`](../../resources/packs/stash/README.md)
 - [`@box/uv`](../../resources/packs/uv/README.md)
 - [`@box/uvx`](../../resources/packs/uvx/README.md)
 - [`@box/yarn`](../../resources/packs/yarn/README.md)

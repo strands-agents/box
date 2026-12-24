@@ -1,4 +1,5 @@
-//! Production-path proof for I4, no inherited handles, on macOS and Linux.
+//! Production-path proof for I4, no inherited handles, on macOS and Linux, and for the open-file
+//! limit the workload starts with.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -88,6 +89,66 @@ fn production_launch_passes_only_standard_streams_to_the_workload() {
         String::from_utf8_lossy(&output.stdout)
             .contains("only standard streams survived launch and re-exec"),
         "the probe did not complete its post-reexec census: {output:?}"
+    );
+}
+
+/// **The agent starts with the open-file limit that `strands-box run` started with.** The box raises
+/// its own limit for the gateway, and the trampoline's command puts the old one back.
+#[test]
+fn the_agent_starts_with_the_open_file_limit_the_box_started_with() {
+    use std::os::unix::process::CommandExt as _;
+
+    /// A soft limit below what every supported host lets the box raise to.
+    const STARTED_WITH: libc::rlim_t = 256;
+
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this host cannot build a namespace mount view");
+        return;
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live local the call writes through.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
+    if limit.rlim_max <= STARTED_WITH {
+        println!(
+            "skipping: the hard limit is {}, so the box cannot raise its own",
+            limit.rlim_max
+        );
+        return;
+    }
+
+    let box_ = Request::with_nothing("inherited-limit").expect();
+    let mut command = box_.command_for("/bin/bash");
+    command.args(["-c", "ulimit -Sn"]);
+    // SAFETY: the hook calls only `setrlimit` on a copied local before `exec`.
+    unsafe {
+        command.pre_exec(move || {
+            let lowered = libc::rlimit {
+                rlim_cur: STARTED_WITH,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().expect("spawn strands-box run");
+
+    assert!(
+        output.status.success(),
+        "the agent did not run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        STARTED_WITH.to_string(),
+        "the agent starts with the limit `strands-box run` started with, not the raised one"
     );
 }
 

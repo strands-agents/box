@@ -476,6 +476,9 @@ re-routes to one:
 
 A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
 the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
+When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
+box prints the resolver's error on stderr:
+`strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and
@@ -507,8 +510,7 @@ The later telemetry drain has a separate ten-second timeout and runs after Box r
 the signal handlers saved before these stages.
 
 Without forced termination, Box waits for active upstream exchanges and other work that
-produces policy records to finish before its final history flush. This also applies in
-default builds. An unfinished response can keep cleanup waiting until the remaining part
+produces policy records to finish before its final history flush. An unfinished response can keep cleanup waiting until the remaining part
 of the 300-second exchange deadline expires. That deadline limits the upstream exchange,
 not the whole shutdown: policy callbacks, history writes, and other shutdown work have no
 shared completion deadline.

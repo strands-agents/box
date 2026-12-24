@@ -156,11 +156,13 @@ Each plugin is a folder in [`resources/plugins/`](../../../resources/plugins/) w
 declares one source, as the [file](#the-file) describes:
 
 - [`@box/1password`](../../../resources/plugins/1password/plugin.toml): `op://` references, which
-  `op read` reads as text. It protects `op`'s two settings folders and, on macOS, the 1Password
-  app's group container, which holds its settings and its sockets.
+  `op read` reads as text. It protects `op`'s two settings folders, the 1Password app's group
+  container on macOS, which holds its settings and its sockets, and `~/.1password`, where the
+  app keeps the socket of its SSH agent on Linux.
 - [`@box/aws-secrets-manager`](../../../resources/plugins/aws-secrets-manager/plugin.toml):
   `aws-secretsmanager://` references, which `aws secretsmanager get-secret-value` reads as one
-  JSON string. It passes the variables of each identity that a bare `aws://` route can use.
+  JSON string. It passes the variables of each identity that a bare `aws://` route can use, and
+  `AWS_DEFAULT_PROFILE`, which `aws` reads and such a route does not.
 
 ## Who declares and who refers
 

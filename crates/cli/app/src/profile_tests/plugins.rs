@@ -1282,17 +1282,19 @@ fn the_shipped_plugins_write_their_sources_into_box_toml() {
         [op]
         protocol = "box.secret-source.v1"
         command = ["{bin}/op", "read", "op://{{ref}}"]
-        pass-env = ["OP_ACCOUNT", "OP_CONNECT_HOST", "TMPDIR"]
+        pass-env = ["OP_ACCOUNT", "OP_BIOMETRIC_UNLOCK_ENABLED", "OP_CONNECT_HOST", "TMPDIR"]
         pass-secret-env = ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN"]
-        deny = ["~/.config/op", "~/.op", "~/Library/Group Containers/2BUA8C4S2C.com.1password"]
+        deny = ["~/.config/op", "~/.op", "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+                "~/.1password"]
 
         [aws-secretsmanager]
         protocol = "box.secret-source.v1"
         command = ["{bin}/aws", "secretsmanager", "get-secret-value", "--secret-id", "{{ref}}",
                    "--query", "SecretString", "--output", "json"]
         output = "json"
-        pass-env = ["AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ROLE_ARN",
-                    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        pass-env = ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
+                    "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+                    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
                     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
                     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "AWS_EC2_METADATA_DISABLED"]
         pass-secret-env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
@@ -1400,7 +1402,12 @@ fn a_copy_of_the_1password_plugin_names_a_session_variable_as_a_credential() {
     );
     assert_eq!(
         source["pass-env"],
-        toml::Value::from(vec!["OP_ACCOUNT", "OP_CONNECT_HOST", "TMPDIR"]),
+        toml::Value::from(vec![
+            "OP_ACCOUNT",
+            "OP_BIOMETRIC_UNLOCK_ENABLED",
+            "OP_CONNECT_HOST",
+            "TMPDIR"
+        ]),
         "the copy passes TMPDIR, where op keeps the file of the session"
     );
     assert_eq!(

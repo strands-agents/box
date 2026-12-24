@@ -1029,7 +1029,8 @@ Callers must retain each token until its effect ends, and existing unlabeled eve
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
 
 <a id="history-is-durable-per-box-and-has-no-rewind"></a>
-### Box batches history by default and accepts loss before a completed flush
+<a id="box-batches-history-by-default-and-accepts-loss-before-a-completed-flush"></a>
+### Box batches history and accepts loss before a completed flush
 
 One box owns one engine, one policy source set, and one history file, and a restart reuses that
 file. `open` recovers decision-equivalent state from the saved history before returning an authority. If recovery
@@ -1048,19 +1049,16 @@ identity that still matches keeps its state, and an unmatched identity starts em
 excludes checkpoint, rewind, branch, tamper evidence, an audit record, atomic commit across an
 external effect, and any history shared between boxes.
 
-Box enables the `experimental-idle-flush` Cargo feature by default to reduce per-event
-persistence work. Hosted `run` selects Dogwood's periodic durability interface and starts an
-independent timer on the existing policy engine, so pending history can be flushed even when
-events stop arriving. It checks thresholds of 1,000 events or one second when an event arrives
-and uses a separate one-second timer. A build with `--no-default-features` retains per-event
-persistence. The default accepts the loss of recent
-requests and outcomes if the process crashes before a successful flush; after restart, a history
-rule can admit requests that those missing events would have denied. The timer's interval is a
-polling cadence, not a maximum persistence delay. After successful startup, explicit hosted
-shutdown stops the workload and
+Hosted `run` selects Dogwood's periodic persistence and starts a timer on the same engine.
+Box uses this policy in every build so operators can tell what survives a crash without
+knowing which Cargo features the binary was built with.
+The [operator guide](../user/policy.md#history-persistence-and-process-crashes) specifies the flush
+thresholds. Box accepts the loss of requests and outcomes since the last successful flush. After
+restart, a rule can admit requests that those missing events would have denied. After successful
+startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
 the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
-workers after their existing outcome handling finishes, in both persistence modes. Recorded timer
+workers after their existing outcome handling finishes. Recorded timer
 failures stop the workload; final-flush failures make the run fail. Each flush retries completed
 outcomes retained after a recording failure, then persists events the engine has already accepted.
 Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
@@ -1072,17 +1070,16 @@ stop failure can leave callbacks active while the timer destructor attempts a fl
 still returns an error; this path does not certify that all producers stopped. Destruction
 remains a fallback that reports failures to stderr.
 
-The policy crate's matching feature exposes `PolicyEngine::set_periodic_history` to select
+The policy crate exposes `PolicyEngine::set_periodic_history` to select
 persistence thresholds, `PolicyEngine::flush_history` to persist submitted history explicitly,
 and `PolicyEngine::start_history_flusher` to start one owned timer for that engine.
 `HistoryFlusher` owns the timer: `HistoryFlusher::snapshot` observes completed calls, and
 `HistoryFlusher::shutdown` joins the worker, attempts a final flush, and returns observed errors.
 `HistoryFlusher::stop` joins without that final flush when producers cannot stop.
 `HistoryFlushSnapshot` carries call counts, elapsed time, and retained errors, not a count of
-persisted events. These interfaces keep Dogwood's engine-library types private. The policy
-crate's feature alone does not change `PolicyEngine::open`: it uses per-event persistence until
-its caller selects periodic persistence. Box makes that selection in its default composition. See the
-[policy persistence interface](../../crates/policy/README.md#experimental-idle-history-flushing)
+persisted events. These interfaces keep Dogwood's engine-library types private. `PolicyEngine::open`
+uses per-event persistence until its caller selects periodic persistence. Box selects periodic persistence
+for each hosted run. See the [policy persistence interface](../../crates/policy/README.md#experimental-idle-history-flushing)
 for the caller contract.
 
 `a_timer_calls_flush_without_event_submissions` pins idle timer calls, and
@@ -1157,8 +1154,8 @@ reserved keyword. That namespace holds the server's generated actions and its in
 entity types. Tool arguments stay typed under `context.input`. Staging refuses a fragment whose
 declarations reach outside its own namespace, and refuses any fragment that claims `Box`, which is
 reserved for the built-in schema. Two different server names can normalize to the same namespace, so
-generation and composition refuse the collision. The authored server name and its namespace can
-differ in punctuation.
+loading `box.toml`, generation, and composition refuse the collision. The authored server name and
+its namespace can differ in punctuation.
 
 <a id="generated-argument-types-are-lowered-so-a-rule-compares-plain-values"></a>
 ### Generated argument types are lowered, so a rule compares plain values

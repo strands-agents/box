@@ -40,7 +40,9 @@ const DIAGNOSTIC_SOURCE: ::diagnostics::Source = ::diagnostics::Source::StrandsB
 pub struct RunOptions<'a> {
     /// The workload's controlling terminal; `None` inherits the process's standard streams.
     pub terminal: Option<std::fs::File>,
-    /// Called after hardening and signal registration, before workload setup; an error aborts the run.
+    /// Called after hardening and signal registration, before workload setup; an error aborts the run,
+    /// and Linux native builds refuse a callback that enables native policy in a configuration that
+    /// previously disabled it.
     pub on_ready: Option<Box<dyn FnOnce() -> std::io::Result<()> + 'a>>,
     /// The box ID a new box takes; `None` generates one, a configured box refuses any other ID, and a
     /// malformed ID is refused before `run` uses the process's one attempt.
@@ -53,7 +55,8 @@ pub struct RunOptions<'a> {
     pub events: Option<RunEventSender>,
 }
 
-/// Run the existing Box command with a configuration.
+/// Run the existing Box command with a configuration; the run raises the soft open-file limit of
+/// the calling process as far as the system allows and does not put it back.
 pub fn run(config: PathBuf, workload: Vec<OsString>, options: RunOptions<'_>) -> ExitCode {
     if let Some(found) = options.box_id.as_deref()
         && !record::config::valid_box_identity(found)

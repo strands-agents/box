@@ -261,6 +261,7 @@ fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
     assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
     assert!(guidance.contains(RESTART_NOTE), "{guidance}");
     assert!(guidance.contains(DNS_NOTE), "{guidance}");
+    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
     assert_eq!(
         std::fs::read_to_string(
             storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/AGENTS.md")

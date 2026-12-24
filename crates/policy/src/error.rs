@@ -41,7 +41,8 @@ pub enum PolicyError {
     #[error("policy writes a cap as a permit: {0}")]
     InertTemporalPermit(String),
 
-    /// A temporal predicate names an action group, which no recorded event matches.
+    /// A temporal predicate names an action group, which no recorded event matches, or a rule reads
+    /// a path, program, or host attribute in a shape the spelling check cannot read.
     #[error("policy uses an unsupported clause: {0}")]
     UnsupportedClause(String),
 

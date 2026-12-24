@@ -5,6 +5,7 @@
 //! | A box that declares nothing records every effective decision | `a_box_that_declares_no_target_records_every_effective_decision` |
 //! | A declared target replaces the default | `a_declared_file_target_is_where_the_records_go` |
 //! | A target naming only `deny` keeps only refusals | `a_policy_denied_target_keeps_only_the_refusals` |
+//! | A permitted host that fails to resolve records the permit, not a deny | `a_permitted_host_that_fails_to_resolve_records_its_permit` |
 //! | The workload can neither read nor remove the record | `the_workload_can_neither_read_nor_remove_the_record` |
 //! | Two boxes share no record | `two_boxes_share_no_record` |
 //! | A misspelled signal refuses before the box exists | `a_misspelled_signal_refuses_before_the_box_exists` |
@@ -1269,6 +1270,62 @@ fn a_policy_denied_target_keeps_only_the_refusals() {
         !text.contains("\"permit\""),
         "a permit must not reach a refusals-only target: {text}"
     );
+}
+
+/// **A permitted host that fails to resolve records the operator's permit, not a deny.** The
+/// lookup failing is the connect's outcome, as for an address that refuses the dial, so the record
+/// names the rule that permitted the host and the workload still gets the 502. A permit carries no
+/// reason, so the resolver's error goes to stderr as a failed egress request.
+#[test]
+fn a_permitted_host_that_fails_to_resolve_records_its_permit() {
+    needs_a_box!("a_permitted_host_that_fails_to_resolve_records_its_permit");
+    // `.invalid` is reserved to never resolve (RFC 2606), so this is deterministic and offline.
+    let host = "no-such-host-370.invalid";
+    let configured = Request::with_policy(
+        "telemetry-unresolved",
+        r#"
+@id("connect_anywhere")
+permit(principal, action == Box::Action::"net:connect", resource);
+"#,
+    )
+    .expect();
+    let output = configured.bash(&format!(
+        r#"
+exec 3<>/dev/tcp/127.0.0.1/${{HTTPS_PROXY##*:}}
+printf 'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n' >&3
+read -r status <&3
+printf '%s\n' "$status"
+"#
+    ));
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "warning[B0501]: egress request to {host}:443 failed: upstream connect failed: resolving {host}"
+        )),
+        "the resolver's error reaches stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("HTTP/1.1 502"),
+        "the failed lookup still answers 502: {output:?}"
+    );
+
+    let records = std::fs::read_to_string(default_records(&configured.root())).unwrap();
+    let decisions = decisions_on(&records, &format!("{host}:443"));
+    assert_eq!(decisions.len(), 1, "one connection decision: {decisions:?}");
+    for expected in [
+        "strands.box.policy.action=net:connect",
+        "strands.box.policy.verdict=permit",
+        "strands.box.policy.cause=permitted",
+        "strands.box.policy.rule=connect_anywhere",
+    ] {
+        assert!(
+            decisions[0].iter().any(|pair| pair == expected),
+            "{expected} in {:?}",
+            decisions[0]
+        );
+    }
 }
 
 /// **A target narrowed to refusals still receives the agent's own log records and metrics.**

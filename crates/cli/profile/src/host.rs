@@ -31,6 +31,8 @@ pub struct Host {
     pub box_home: PathBuf,
     /// The OS that a `when` tests.
     pub os: &'static str,
+    /// The CPU architecture, as `std::env::consts::ARCH` names it.
+    pub arch: &'static str,
     /// The variables a run reads in place of the environment of `box`.
     pub variables: Option<Vec<(String, String)>>,
     /// Command outputs that stand in for running the command.
@@ -54,6 +56,7 @@ impl Host {
             home,
             box_home,
             os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
             variables: None,
             answers: Vec::new(),
             root: nix::unistd::geteuid().is_root(),
@@ -276,6 +279,30 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 /// Whether `path` is `directory` or lies below it.
 pub fn within(path: &Path, directory: &Path) -> bool {
     path.starts_with(directory)
+}
+
+/// `files` without each existing entry that a `folders` entry names too, or that lies inside one of
+/// them by its name and its target.
+pub(crate) fn drop_files_in_folders(
+    files: &mut Vec<String>,
+    folders: &[String],
+    home: &Path,
+    resolve: &impl Fn(&str) -> PathBuf,
+) {
+    let folders: Vec<(PathBuf, PathBuf)> = folders
+        .iter()
+        .map(|folder| (expand_home(home, Path::new(folder)), resolve(folder)))
+        .collect();
+    files.retain(|file| {
+        let name = expand_home(home, Path::new(file));
+        if std::fs::metadata(&name).is_err() {
+            return true;
+        }
+        let target = resolve(file);
+        !folders.iter().any(|(spelled, folder)| {
+            &name == spelled || (within(&name, folder) && within(&target, folder))
+        })
+    });
 }
 
 pub(crate) fn utf8(path: &Path) -> Result<String, Error> {

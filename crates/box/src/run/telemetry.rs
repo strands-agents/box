@@ -1300,7 +1300,8 @@ mod tests {
                 &policy::Operator::unanchored(),
                 vec![Policy {
                     origin: PathBuf::from("left-out.dw"),
-                    text: r#"permit(principal, action == Box::Action::"mcp:call", resource);"#
+                    text: r#"permit(principal, action == Box::Action::"http:request", resource);
+                            permit(principal, action == Box::Action::"mcp:call", resource);"#
                         .to_string(),
                 }],
                 &history.path().join("dogwood.redb"),
@@ -1335,17 +1336,23 @@ mod tests {
             .stage_mcp_catalog(
                 "demo",
                 egress_gateway::McpListReply {
+                    endpoint: [1; 32],
+                    request_id: "1",
                     session: None,
                     cursor: None,
                     body: body.as_bytes(),
                 },
             )
             .expect("the list stages without its unreadable tool");
-        assert_eq!(catalogs.require_listed("demo", "read"), Ok(()));
-        assert_eq!(
-            catalogs.require_listed("demo", "create_account"),
-            Err(policy::CatalogRefusal::NotListed)
-        );
+        interceptor
+            .intercept(&remote_named_tool_attempt("read", "{}"))
+            .expect("the accepted source admits its listed tool")
+            .mark_indeterminate();
+        let refusal = interceptor
+            .intercept(&remote_named_tool_attempt("create_account", "{}"))
+            .err()
+            .expect("the source refuses its omitted tool");
+        assert!(refusal.to_string().contains("mcp-catalog"), "{refusal}");
         assert!(
             catalogs.take_omitted("demo").is_empty(),
             "the box took the left-out tool to report it"
@@ -1876,6 +1883,7 @@ mod tests {
                 intercepted: true,
                 websocket: false,
                 mcp: None,
+                mcp_source: None,
             })
             .expect("ordinary HTTP is admitted")
             .mark_indeterminate();
@@ -1966,6 +1974,7 @@ mod tests {
                 intercepted: true,
                 websocket: false,
                 mcp: None,
+                mcp_source: None,
             })
             .err()
             .expect("no permit matches a GET");
@@ -1988,6 +1997,7 @@ mod tests {
                 intercepted: true,
                 websocket: true,
                 mcp: None,
+                mcp_source: None,
             })
             .err()
             .expect("no permit names websocket:connect");
@@ -2076,6 +2086,7 @@ mod tests {
                 intercepted: true,
                 websocket: false,
                 mcp: None,
+                mcp_source: None,
             })
             .expect("log-only mode lets the request through")
             .mark_indeterminate();
@@ -2143,6 +2154,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 intercepted: true,
                 websocket: true,
                 mcp: None,
+                mcp_source: None,
             })
             .expect("log-only mode lets the handshake through")
             .mark_indeterminate();
@@ -2239,6 +2251,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             path,
             body_bytes: 0,
             intercepted: true,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2766,6 +2779,13 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
     }
 
     fn remote_tool_attempt(arguments: &'static str) -> EgressEffectAttempt<'static> {
+        remote_named_tool_attempt("add", arguments)
+    }
+
+    fn remote_named_tool_attempt(
+        tool: &'static str,
+        arguments: &'static str,
+    ) -> EgressEffectAttempt<'static> {
         EgressEffectAttempt::HttpRequest {
             host: "mcp-fixture.demo",
             port: 8931,
@@ -2773,10 +2793,14 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             path: "/mcp",
             body_bytes: arguments.len(),
             intercepted: false,
+            mcp_source: Some(egress_gateway::McpSource {
+                endpoint: [1; 32],
+                session: None,
+            }),
             websocket: false,
             mcp: Some(McpFrame::ToolCall {
                 server: "demo",
-                tool: "add",
+                tool,
                 arguments,
             }),
         }

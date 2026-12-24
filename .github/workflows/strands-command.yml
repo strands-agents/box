@@ -75,6 +75,8 @@ jobs:
 
   setup-and-process:
     needs: [authorization-check]
+    outputs:
+      risk-head: ${{ steps.risk-target.outputs.head }}
     environment:
       name: ${{ needs.authorization-check.outputs.approval-env }}
       deployment: false
@@ -97,16 +99,38 @@ jobs:
           ref: ${{ github.sha }}
           path: trusted-prompt
           persist-credentials: false
-          sparse-checkout: .github/strands/reviewer-system-prompt.md
+          sparse-checkout: |
+            .github/strands/reviewer-system-prompt.md
+            .github/strands/change-view-prompt.md
+            .github/strands/pr-risk.md
+            .agents/skills/change-view/SKILL.md
+            .agents/skills/change-view/references/model.md
           sparse-checkout-cone-mode: false
 
       - name: Read the reviewer prompt
         id: prompt
+        env:
+          # The keyword after /strands, or the dispatched command. Only a review gets the change view.
+          COMMAND: ${{ inputs.command || github.event.comment.body }}
         run: |
           delimiter="PROMPT_$(openssl rand -hex 16)"
           {
             echo "suffix<<$delimiter"
             cat trusted-prompt/.github/strands/reviewer-system-prompt.md
+            if [[ "$COMMAND" =~ ^(/strands[[:space:]]*)?review ]]; then
+              echo
+              cat trusted-prompt/.github/strands/pr-risk.md
+              echo
+              cat trusted-prompt/.github/strands/change-view-prompt.md
+              echo
+              echo '## The change-view skill (.agents/skills/change-view/SKILL.md)'
+              echo
+              cat trusted-prompt/.agents/skills/change-view/SKILL.md
+              echo
+              echo '## The change-view model (.agents/skills/change-view/references/model.md)'
+              echo
+              cat trusted-prompt/.agents/skills/change-view/references/model.md
+            fi
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
@@ -128,6 +152,11 @@ jobs:
           head_repo: ${{ inputs.head_repo || needs.authorization-check.outputs.head-repo }}
           head_ref: ${{ inputs.head_ref || needs.authorization-check.outputs.head-ref }}
 
+      - name: Identify the pull request reviewed by this command
+        id: risk-target
+        run: |
+          jq -r 'select(.mode == "reviewer" and (.head_sha // "" | test("^[a-f0-9]{40}$"))) | "head=\(.head_sha)"' strands-parsed-input.json >> "$GITHUB_OUTPUT"
+
   execute-readonly-agent:
     needs: [setup-and-process]
     permissions:
@@ -137,10 +166,36 @@ jobs:
       id-token: write # Required for OIDC
     runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-latest' }}
     timeout-minutes: 60
+    outputs:
+      change-view-model: ${{ steps.change-view-model.outputs.artifact-id }}
     steps:
       # Add environment setup here if an agent needs it (a Rust toolchain, a
       # language runtime, ...). The reviewer runs read-only over the diff and
       # needs no build, so nothing is set up by default.
+
+      # The reviewer writes a change view model here (.github/strands/change-view-prompt.md).
+      # Start empty, so only this run's agent can put one there.
+      - name: Clear the change view directory
+        run: rm -rf "$RUNNER_TEMP/change-view" && mkdir -p "$RUNNER_TEMP/change-view"
+
+      # The agent checks its model with this copy, so a pull request's own scripts/change_view.py
+      # never runs in a job that holds credentials. The agent runner replaces the workspace with
+      # the pull request, so the copy lives in $RUNNER_TEMP.
+      - name: Check out the change view renderer
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-renderer
+          persist-credentials: false
+          sparse-checkout: scripts/change_view.py
+          sparse-checkout-cone-mode: false
+
+      - name: Keep the renderer outside the checkout
+        run: |
+          rm -rf "$RUNNER_TEMP/change-view-renderer" && mkdir -p "$RUNNER_TEMP/change-view-renderer"
+          cp trusted-renderer/scripts/change_view.py "$RUNNER_TEMP/change-view-renderer/change_view.py"
+          chmod a-w "$RUNNER_TEMP/change-view-renderer/change_view.py"
+          rm -rf trusted-renderer
 
       - name: Run Strands Agent
         id: agent-runner
@@ -152,6 +207,30 @@ jobs:
           # The role in AWS_ROLE_ARN must be allowed to invoke this model.
           model_id: global.anthropic.claude-opus-5-5
           reasoning_effort: high
+
+      # Only the model leaves this job. change-view.yml checks and renders it without credentials.
+      - name: Upload the change view model
+        id: change-view-model
+        uses: actions/upload-artifact@v7
+        with:
+          name: change-view-model
+          path: ${{ runner.temp }}/change-view/model.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  change-view:
+    name: Change view
+    needs: [authorization-check, execute-readonly-agent]
+    if: needs.execute-readonly-agent.outputs.change-view-model != ''
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/change-view.yml
+    with:
+      pr: ${{ fromJSON(inputs.issue_id || github.event.issue.number) }}
+      model-artifact: change-view-model
+      # The commit the reviewer reviewed; the model must describe exactly this head.
+      head: ${{ inputs.head_sha || needs.authorization-check.outputs.head-sha }}
 
   finalize:
     if: always() && (startsWith(github.event.comment.body, '/strands') || github.event_name == 'workflow_dispatch')
@@ -165,3 +244,33 @@ jobs:
     steps:
       - name: Execute write operations
         uses: strands-agents/devtools/strands-command/actions/strands-finalize@main
+
+  publish-risk:
+    needs: [setup-and-process, execute-readonly-agent, finalize]
+    if: github.ref == 'refs/heads/main' && needs.setup-and-process.outputs.risk-head != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pr-risk-${{ inputs.issue_id || github.event.issue.number }}
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/strands/pr-risk.cjs
+            scripts/review_publication.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.issue_id || github.event.issue.number }}
+        with:
+          script: |
+            const syncRisk = require('./.github/strands/pr-risk.cjs');
+            await syncRisk({ github, repo: context.repo, number: process.env.PR_NUMBER });

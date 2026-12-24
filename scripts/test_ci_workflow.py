@@ -239,6 +239,31 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("          allowed-skips: rust, cli, site-manifest, containment, verdict\n", gate)
         self.assertIn("        if: ${{ github.event.pull_request.draft == true }}\n", gate)
 
+    def test_a_merge_group_runs_every_job(self):
+        triggers = CI.read_text().split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("  merge_group:\n    types: [checks_requested]\n", triggers)
+        # Only a pull request reads the path filters; every other event reports each class as
+        # changed, so a merge group runs the CLI's `all` suite, the macOS jobs, and the package.
+        outputs = job(CI, "detect-changes").split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+        names = re.findall(r"(?m)^      ([a-z_]+):", outputs)
+        self.assertEqual(names, ["core", "cli", "site_manifest", "containment", "verdict", "release"])
+        for name, value in zip(names, re.split(r"(?m)^      [a-z_]+:", outputs)[1:]):
+            with self.subTest(output=name):
+                self.assertTrue(" ".join(value.split()).removeprefix(">- ").startswith(
+                    "${{ github.event_name != 'pull_request' || "), value)
+
+    def test_the_pull_request_checks_pass_in_a_merge_queue(self):
+        for workflow, step in [("pr-title.yml", "Check PR title follows conventional commits"),
+                               ("bot-pr-review-gate.yml",
+                                "Enforce maintainer reviews for bot/agent PRs")]:
+            with self.subTest(workflow=workflow):
+                text = (WORKFLOWS / workflow).read_text()
+                self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", text)
+                check = text.split(f"      - name: {step}\n", 1)[1]
+                self.assertTrue(check.startswith("        if: github.event_name != 'merge_group'\n"))
+                self.assertIn("      - name: Pass in a merge queue\n"
+                              "        if: github.event_name == 'merge_group'\n", text)
+
     def test_a_change_to_cli_test_runs_the_cli_checks(self):
         cli = CI.read_text().split("            cli:\n", 1)[1].split("            shared:\n", 1)[0]
         self.assertIn("              - '.github/workflows/cli-test.yml'\n", cli)

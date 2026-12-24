@@ -72,6 +72,13 @@ hosts through the box's proxy. On macOS, a tool that the profile lets connect di
 exception.
 ";
 
+/// How each agent pack handles a remote tool call refused for a missing list.
+pub(crate) const MCP_REFRESH_NOTE: &str =
+    "- If Box asks you to refresh a remote tool list, use `tools/list` at the same address with the
+  current session ID, if present. Fetch one complete list, up to 256 pages. If the tool is listed
+  and your inputs match its definition, retry the call once. If you cannot finish the list, the
+  tool or inputs no longer match, or the retry fails, stop and report the server and error.";
+
 /// What each agent pack tells its agent about when a change takes effect.
 pub(crate) const RESTART_NOTE: &str = "With the box banner on, a change to a policy
 file takes effect in this session: the banner says UPDATE READY, and the user presses Ctrl+Alt+R.
