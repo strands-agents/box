@@ -1232,6 +1232,38 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
     assert_eq!(stdout(&output), "saved|typed\n");
 }
 
+/// **An agent with its own server gets the port of its box in the variable that its pack names** on a
+/// Mac, and no variable on Linux, where the box has a loopback of its own.
+#[test]
+fn an_agents_own_server_gets_the_port_of_its_box() {
+    let scene = Scene::new();
+    let pack = r#"
+[pack]
+name = "served"
+version = 1
+kind = "agent"
+
+[run]
+command = ["/bin/bash", "-c", "echo \"port $ACME_PORT\""]
+
+[own-server]
+port-variable = "ACME_PORT"
+"#;
+    scene.pack("served", pack);
+    scene.profile("served", "packs = [\"served\"]", PROBE_POLICY);
+    let output = scene
+        .command(&scene.workspace(), "served", &[])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let text = std::fs::read_to_string(scene.runs()[0].join("box.toml")).expect("box.toml");
+    let file: toml::Table = toml::from_str(&text).expect("TOML");
+    let ports = file["agent"].get("loopback_ports");
+    let port = ports.map_or(String::new(), |ports| ports[0].to_string());
+    assert_eq!(stdout(&output), format!("port {port}\n"));
+    assert_eq!(port.is_empty(), cfg!(target_os = "linux"));
+}
+
 #[test]
 fn the_workloads_exit_status_and_streams_reach_the_caller() {
     let scene = Scene::new();
@@ -1818,6 +1850,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "sources",
         "policies",
         "storage",
+        "runnable",
         "project",
         "inputs",
         "skipped",

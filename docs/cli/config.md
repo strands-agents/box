@@ -76,7 +76,7 @@ default policy and names no `default`, Enter picks the first policy in the menu.
 ## `[starters]`
 
 The menu of starters that `box profile create` offers. Without it, the menu holds `@box/claude`,
-`@box/codex`, and `@box/kiro`, as each [collection](#collectiontoml) changes them.
+`@box/codex`, `@box/kiro`, and `@box/opencode`, as each [collection](#collectiontoml) changes them.
 
 | Key | What it does |
 | --- | --- |

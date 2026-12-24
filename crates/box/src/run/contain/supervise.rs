@@ -11,11 +11,12 @@ use tokio::process::Command;
 use crate::error::{BoxError, SuperviseError, TrampolineError};
 use crate::record::layout::BoxRoot;
 use crate::run::contain::boundary::Boundary;
+use crate::run::contain::own_ports::OwnPorts;
 use crate::run::contain::terminal::ForegroundTerminal;
 use crate::run::contain::trampoline::{self, Trampoline};
 
 /// How long a signalled group may take to leave before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// The most bytes kept from each of a captured program's stdout and stderr.
 const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -477,6 +478,9 @@ pub(crate) struct Contained {
     /// workload's lifetime.
     _ingress: Vec<ingress::Ingress>,
 
+    /// The box's holds of the agent's `loopback_ports`, for exactly the workload's lifetime.
+    own_ports: Option<OwnPorts>,
+
     /// This box's trusted half. It outlives the workload it decides for: dropping it unbinds the
     /// broker socket, joins the gateway's thread, withdraws the live record, and releases the box
     /// lock. [`Contained::wait`] also watches its broker, because a boundary that stopped serving
@@ -533,9 +537,16 @@ impl Contained {
             #[cfg(target_os = "linux")]
             _relays: Vec::new(),
             _ingress: Vec::new(),
+            own_ports: None,
             hosted,
             diagnostics: None,
         })
+    }
+
+    /// Give this test's workload `own_ports`, as a box with `loopback_ports` holds them.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn testing_set_own_ports(&mut self, own_ports: OwnPorts) {
+        self.own_ports = Some(own_ports);
     }
 
     /// The one spawn body.
@@ -554,6 +565,9 @@ impl Contained {
         #[cfg(target_os = "linux")]
         let (relay_box_side, relay_child_side) =
             crate::run::netns_relay::NetnsRelay::control_pair()?;
+
+        // Held before the spawn, so a port in use refuses the run before the agent starts.
+        let own_ports = OwnPorts::hold(boundary.loopback_ports())?;
 
         // Bound before the spawn, so a port that is in use refuses the run before the agent starts.
         let mut ingress = Vec::with_capacity(boundary.ingress().len());
@@ -760,6 +774,7 @@ impl Contained {
             #[cfg(target_os = "linux")]
             _relays: relays,
             _ingress: ingress,
+            own_ports,
             hosted,
             #[cfg(unix)]
             diagnostics,
@@ -778,15 +793,31 @@ impl Contained {
         enum Completion {
             Workload(Result<ExitStatus, BoxError>),
             Hosted(BoxError),
+            Unheld(BoxError),
         }
+        let unheld = async {
+            match self.own_ports.as_mut() {
+                Some(own_ports) => own_ports.breached().await,
+                None => std::future::pending().await,
+            }
+        };
         let completion = tokio::select! {
             status = self.signals.wait_forwarding(&mut self.group) => {
                 Completion::Workload(status)
             }
             failure = self.hosted.stopped() => Completion::Hosted(failure),
+            failure = unheld => Completion::Unheld(failure),
         };
-        if matches!(completion, Completion::Hosted(_)) {
-            let _ = self.group.stop().await;
+        match completion {
+            Completion::Workload(_) => {}
+            Completion::Hosted(_) => {
+                let _ = self.group.stop().await;
+            }
+            // No grace: a program on an address the box could not hold serves other machines.
+            Completion::Unheld(_) => {
+                let _ = self.group.terminate();
+                let _ = self.group.stop().await;
+            }
         }
         let termination_result = self.group.release().await;
         // A piped run never claimed the terminal, so there is nothing to give back.
@@ -818,7 +849,7 @@ impl Contained {
         let outcome = (|| {
             let status = match completion {
                 Completion::Workload(result) => result?,
-                Completion::Hosted(failure) => return Err(failure),
+                Completion::Hosted(failure) | Completion::Unheld(failure) => return Err(failure),
             };
             termination_result?;
             terminal_result?;

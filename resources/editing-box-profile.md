@@ -377,7 +377,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | File | Accepted contents |
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
-| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
+| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`, and `[own-server]`. `[own-server]` takes `port-variable`, for an agent that starts a server of its own: on a Mac `box` picks one port for the run and gives it to the agent in that variable, and the pack makes the server use it. On Linux the table does nothing, and any port works. It writes no `[agent]` table. |
 | Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
@@ -432,7 +432,7 @@ extends both instead.
 | Tables and scalar values | Tables merge by key, except for tool replacement below; a later scalar replaces the earlier value. A later table cannot remove an inherited key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces a pack's tool of that name that uses `program`, including its settings and grammar. Supply the command tool's own settings and policy permit. |
 | Operator commands | A command without `program` in an operator pack replaces a shipped program-form tool in either order. All shipped settings and grammar for that tool are omitted. Other tool tables and other pack settings keep the normal merge rules. |
-| Filesystem lists and `[storage] directories` | Append and deduplicate. An empty list does not revoke inherited entries. Change the owning pack or its controlling input to remove them. |
+| Filesystem lists, `[storage] directories`, and `[storage] runnable` | Append and deduplicate. An empty list does not revoke inherited entries. Change the owning pack or its controlling input to remove them. |
 | `[[storage.files]]` | Rows append. Active rows with equal or overlapping targets fail; see [Stored files](#stored-files-and-settings). |
 | `[[storage.hooks]]` | Rows append. Two rows with one target fail. |
 | `[[agent.ingress]]` | Rows append, packs before the profile. A profile row whose `when` holds replaces every pack row for its `workload_port`, so a profile can move or narrow a pack's listener; a row whose `when` is false replaces nothing. Two packs never replace each other's rows, so Box Core refuses two pack rows for one port. |
@@ -984,6 +984,14 @@ when { context.input.program_path == "/usr/bin/jq" };
 Each lives under `~/.strands/box/storage/<profile>/default/agent/` and is shared by all projects and runs of
 that profile. `${{ storage.config }}` names the example directory. Box creates it, rejects a
 symlink in its place, and supplies agent read/write grants and policy automatically.
+
+`[storage] runnable` lists declared directories whose files the agent may run as programs and load as
+libraries, such as `runnable = ["cache", "tmp"]`. Only an agent pack takes it, for an agent that
+unpacks or installs code and then runs it. A tool or MCP server that can write one of them stops the
+run. Every other folder that the agent can write stays not runnable. On Linux, a library or a program
+there also needs the system libraries that it links. Add a read of each folder that can hold them, as
+`{ path = "/usr/lib64", optional = true, when = "linux" }`: `/usr/lib64` on Amazon Linux, Fedora, and
+RHEL, and `/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu` on Debian and Ubuntu.
 
 Read the existing copy and its source before changing a `[[storage.files]]` row. Changing the
 host source alone does not update an existing ordinary copy.

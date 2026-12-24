@@ -1165,6 +1165,7 @@ mod tests {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         }
     }
 

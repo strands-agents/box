@@ -510,6 +510,10 @@ pub enum Network {
         connect: Vec<u16>,
         /// Ports the workload may bind, each reachable from the box. Empty by default.
         listen: Vec<u16>,
+        /// Ports the workload serves for itself on `127.0.0.1`; macOS grants each on every IPv4
+        /// address, so its caller holds the others, and Linux needs no grant behind its own loopback.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        own: Vec<u16>,
     },
 }
 
@@ -520,6 +524,7 @@ impl Network {
         Self::Localhost {
             connect: Vec::new(),
             listen: Vec::new(),
+            own: Vec::new(),
         }
     }
 
@@ -537,6 +542,15 @@ impl Network {
     pub fn listen(mut self, port: u16) -> Self {
         if let Self::Localhost { listen, .. } = &mut self {
             listen.push(port);
+        }
+        self
+    }
+
+    /// Add a port the workload both serves and calls on `127.0.0.1`.
+    #[must_use]
+    pub fn own(mut self, port: u16) -> Self {
+        if let Self::Localhost { own, .. } = &mut self {
+            own.push(port);
         }
         self
     }

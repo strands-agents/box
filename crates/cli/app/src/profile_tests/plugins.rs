@@ -2254,7 +2254,7 @@ fn a_storage_row_that_reaches_a_path_that_a_source_protects_is_refused() {
 }
 
 #[test]
-fn show_names_each_plugin_and_the_program_that_each_source_runs() {
+fn show_names_each_plugin_each_sources_program_and_each_runnable_folder() {
     let root = tempfile::tempdir().expect("a root");
     let home = root.path().canonicalize().expect("a canonical home");
     let workspace = home.join("project");
@@ -2298,6 +2298,16 @@ fn show_names_each_plugin_and_the_program_that_each_source_runs() {
          [egress.anthropic.secret]\nref = \"op://Private/Anthropic/credential\"\n\
          env = \"ANTHROPIC_API_KEY\"\n",
     );
+    let pack = home.join(".strands/box/packs/acme/pack.toml");
+    std::fs::create_dir_all(pack.parent().expect("a folder")).expect("a pack folder");
+    std::fs::write(
+        pack,
+        "[pack]\nname = \"acme\"\nversion = 1\nkind = \"agent\"\n\n\
+         [run]\ncommand = [\"/usr/bin/true\"]\n\n\
+         [storage]\ndirectories = [\"config\", \"cache\"]\nrunnable = [\"cache\"]\n",
+    )
+    .expect("a pack");
+    write("runnable", "packs = [\"acme\"]\n");
     let launcher = Launcher::from_host()
         .home(&home)
         .search_path(format!("{}:/usr/bin:/bin", bin.display()))
@@ -2344,6 +2354,18 @@ fn show_names_each_plugin_and_the_program_that_each_source_runs() {
         vec![
             ("packs", "@box/base 1".to_string()),
             ("storage", storage("plain")),
+            ("project", "none (no [project] in this profile)".to_string()),
+        ]
+    );
+    assert_eq!(
+        checked("runnable").overview(),
+        vec![
+            ("packs", "acme 1".to_string()),
+            ("storage", storage("runnable")),
+            (
+                "runnable",
+                "cache (the agent can run what it writes there)".to_string()
+            ),
             ("project", "none (no [project] in this profile)".to_string()),
         ]
     );

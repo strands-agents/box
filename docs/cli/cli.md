@@ -249,7 +249,7 @@ Options
 A line that starts with `!` is a note: the run goes on without what it names, and the note says
 why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
 shell, or `search` for a program `box` found. A profile that lists a
-[plugin](plugins.md) also gets a `plugins` line. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `copy` line is a file of yours that comes into the
+[plugin](plugins.md) also gets a `plugins` line. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `runnable` line names each storage folder where the agent can [run what it writes](packs-reference.md#let-the-agent-run-what-it-writes), when its pack asks for one. A `copy` line is a file of yours that comes into the
 profile's storage, and [Copy status](packs-reference.md#copy-status) explains each status.
 
 ### JSON output
@@ -276,6 +276,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `sources` | `scheme` (such as `op`), `program`, and `plugin` of each `source` line. `plugin` is `null` for a source that your profile declares. |
 | `policies` | Each file on the `policies` line. |
 | `storage` | The `storage` folder. |
+| `runnable` | Each folder on the `runnable` line. |
 | `project` | `access` from `[project]`: `none`, `read`, or `write`. It's `null` when the profile has no `[project]`. |
 | `inputs` | `name`, `value`, and `source` of each option and variable. |
 | `skipped` | `tool` (the toolchain and its pack) and `reason` of each `skipped tool` line. |
@@ -313,10 +314,11 @@ box: Profiles
     packs @box/claude, @box/bedrock, @box/cargo, @box/git, @box/node, @box/npm, @box/pnpm, @box/yarn
 
 Starters:
-  claude  Claude Code
-  codex   Codex
-  kiro    Kiro CLI
-  pi      pi
+  claude    Claude Code
+  codex     Codex
+  kiro      Kiro CLI
+  opencode  OpenCode
+  pi        pi
 ```
 
 A profile that `box` can't read shows `! invalid:` and the reason. The list doesn't read the packs,

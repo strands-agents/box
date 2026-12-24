@@ -3387,6 +3387,182 @@ fn an_exec_folder_that_holds_a_write_grant_is_refused() {
     }
 }
 
+/// An agent pack that keeps `home` and `cache`, and runs what it writes in `cache`; `rest` follows.
+fn runnable_pack(scene: &Scene, rest: &str) {
+    scene.share(
+        "agent",
+        &format!(
+            "[run]\ncommand = [\"/bin/agent\"]\n[storage]\ndirectories = [\"home\", \"cache\"]\n\
+             runnable = [\"cache\"]\n{rest}"
+        ),
+    );
+}
+
+/// **The agent runs what it writes in the storage folder that its pack's `[storage] runnable`
+/// names, and nowhere else**: the folder is an `exec` entry beside its write grant, the pack's
+/// other folders and the project are not, and no other process gets the entry.
+#[test]
+fn a_pack_lets_its_agent_run_what_it_writes_in_a_named_storage_folder() {
+    let scene = Scene::new();
+    runnable_pack(&scene, "[tool.t]\ncommand = [\"/usr/bin/true\"]");
+    let text = "packs = [\"@box/agent\"]\n[project]\naccess = \"write\"";
+    let compiled = scene.compile(&profile(text), None).expect("a config");
+    let file: toml::Table = toml::from_str(&compiled.box_toml).expect("TOML");
+    let list = |process: &toml::Value, key: &str| -> Vec<String> {
+        process["filesystem"]
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.as_str().expect("a path").to_string())
+            .collect()
+    };
+    let cache = compiled
+        .storage
+        .root
+        .join("agent/cache")
+        .display()
+        .to_string();
+    assert_eq!(list(&file["agent"], "exec"), std::slice::from_ref(&cache));
+    assert!(list(&file["agent"], "write").contains(&cache));
+    assert!(list(&file["agent"], "write").len() > 1);
+    assert_eq!(list(&file["tool"]["t"], "exec"), Vec::<String>::new());
+    // A pack that extends it names one more folder.
+    scene.share_raw(
+        "more",
+        "[pack]\nname = \"@box/more\"\nversion = 1\nkind = \"agent\"\nextend = [\"@box/agent\"]\n\
+         [storage]\nrunnable = [\"home\"]",
+    );
+    let resolved = scene
+        .resolve(&profile("packs = [\"@box/more\"]"))
+        .expect("a pack that extends another");
+    let names: Vec<_> = resolved
+        .storage
+        .runnable
+        .iter()
+        .filter_map(|folder| folder.file_name())
+        .collect();
+    assert_eq!(names, ["cache", "home"]);
+}
+
+/// **Only the agent writes a runnable folder**: a tool or an MCP server whose write grant is the
+/// folder or lies in it stops the run, which names the process and the grant, and so does a grant
+/// that holds the folder.
+#[test]
+fn another_process_that_writes_a_runnable_folder_is_refused() {
+    let scene = Scene::new();
+    runnable_pack(&scene, "");
+    for (table, kind, below) in [
+        ("tool.t", "", ""),
+        ("tool.t", "", "/bin"),
+        ("mcp.m", "type = \"stdio\"\n", ""),
+    ] {
+        let text = format!(
+            "packs = [\"@box/agent\"]\n[{table}]\n{kind}command = [\"/usr/bin/true\"]\n\
+             filesystem.write = [\"${{{{ storage.cache }}}}{below}\"]"
+        );
+        match scene.compile(&profile(&text), None).expect_err("a refusal") {
+            Error::WriteUnderRunnable {
+                folder,
+                writer,
+                grant,
+            } => {
+                assert!(folder.ends_with("agent/cache"), "{folder:?}");
+                assert_eq!(writer, table, "{text}");
+                assert_eq!(
+                    grant.display().to_string(),
+                    format!("{}{below}", folder.display())
+                );
+            }
+            other => panic!("{text}: {other}"),
+        }
+    }
+    let storage = scene.home().join(".strands/box/storage/test/default/agent");
+    let text = format!(
+        "packs = [\"@box/agent\"]\n[tool.t]\ncommand = [\"/usr/bin/true\"]\n\
+         filesystem.write = [\"{}\"]",
+        storage.display()
+    );
+    let error = scene.compile(&profile(&text), None).expect_err("a refusal");
+    assert!(matches!(error, Error::WriteOverProtected { .. }), "{error}");
+}
+
+/// **`[storage] runnable` changes nothing else that box runs**: a storage folder it does not name is
+/// still refused in `exec`, and a program that box resolves in the folder is still refused.
+#[test]
+fn a_runnable_folder_opens_no_other_exec_entry_and_no_program() {
+    let scene = Scene::new();
+    for (rest, exec) in [
+        ("[filesystem]\nexec = [\"${{ storage.home }}\"]", true),
+        ("[filesystem]\nexec = [\"${{ workspace }}\"]", true),
+        (
+            "[tool.t]\ncommand = [\"/usr/bin/true\"]\n\
+             filesystem.exec = [\"${{ storage.cache }}\"]",
+            true,
+        ),
+        ("[filesystem]\nexec = [\"${{ storage.cache }}/x\"]", false),
+        ("[env]\nPATH = \"${{ storage.cache }}/bin:/usr/bin\"", false),
+        ("[tool.t]\ncommand = [\"${{ storage.cache }}/x\"]", false),
+    ] {
+        runnable_pack(&scene, rest);
+        let text = "packs = [\"@box/agent\"]\n[project]\naccess = \"write\"";
+        let error = scene.compile(&profile(text), None).expect_err("a refusal");
+        assert_eq!(
+            matches!(error, Error::WriteUnderExec { .. }),
+            exec,
+            "{rest}: {error}"
+        );
+        assert_eq!(
+            matches!(error, Error::ProgramUnderWrite { .. }),
+            !exec,
+            "{rest}: {error}"
+        );
+    }
+}
+
+/// **`[storage] runnable` takes names of the pack's own `[storage] directories`, in an agent pack
+/// alone.**
+#[test]
+fn runnable_takes_a_storage_folders_name_in_an_agent_pack_alone() {
+    let scene = Scene::new();
+    let reason = |text: &str| match scene.resolve(&profile(text)) {
+        Err(Error::Profile { reason, .. }) => reason,
+        other => panic!("a refusal, not {other:?}"),
+    };
+    for runnable in [
+        "\"cache\"",
+        "[\"data\"]",
+        "[\"/tmp\"]",
+        "[\"cache/bin\"]",
+        "[1]",
+    ] {
+        scene.share(
+            "agent",
+            &format!(
+                "[run]\ncommand = [\"/bin/agent\"]\n[storage]\ndirectories = [\"cache\"]\n\
+                 runnable = {runnable}"
+            ),
+        );
+        let refused = reason("packs = [\"@box/agent\"]");
+        assert!(
+            refused.contains("`[storage] runnable` lists names of `[storage] directories`"),
+            "{runnable}: {refused}"
+        );
+    }
+    let storage = "[storage]\ndirectories = [\"cache\"]\nrunnable = [\"cache\"]";
+    scene.share("extra", storage);
+    for text in [
+        format!("{AGENT}\n{storage}"),
+        format!("packs = [\"@box/extra\"]\n{AGENT}"),
+    ] {
+        let refused = reason(&text);
+        assert!(
+            refused.contains("`[storage] runnable` belongs in an agent pack"),
+            "{text}: {refused}"
+        );
+    }
+}
+
 #[test]
 fn a_write_grant_over_box_state_is_refused() {
     let scene = Scene::new();
@@ -6690,8 +6866,8 @@ mod on_the_host {
                 "mine",
                 vec![
                     "isn't a starter, so box can't tell which agent it runs. Create the profile from one of these starters:",
-                    "  box profile create mine --with claude   Claude Code",
-                    "  box profile create mine --with codex    Codex",
+                    "  box profile create mine --with claude     Claude Code",
+                    "  box profile create mine --with codex      Codex",
                 ],
             ),
         ] {
@@ -6727,7 +6903,7 @@ mod on_the_host {
             .into_iter()
             .map(|starter| starter.name)
             .collect();
-        assert_eq!(names, ["claude", "@box/codex", "kiro"]);
+        assert_eq!(names, ["claude", "@box/codex", "kiro", "opencode"]);
         let text = host
             .launcher()
             .prepare("codex", &host.project(), None)
@@ -15976,6 +16152,64 @@ fn an_agent_pack_declares_no_ingress() {
         .compile(&profile("packs = [\"@box/srv\"]"), None)
         .expect_err("an agent pack's ingress is refused");
     assert!(error.to_string().contains("ingress"), "{error}");
+}
+
+/// **Only an agent pack holds `[own-server]`**, which is about the agent's own program: a support pack,
+/// a tool pack, and a profile are refused. No `env` sets its variable too.
+#[test]
+fn only_an_agent_pack_holds_an_own_server() {
+    const OWN: &str = "\n[own-server]\nport-variable = \"ACME_PORT\"\n";
+    let scene = Scene::new();
+    let pack = |name: &str, rest: &str| {
+        scene.share_raw(
+            name,
+            &format!("[pack]\nname = \"@box/{name}\"\nversion = 1\n{rest}{OWN}"),
+        );
+    };
+    pack(
+        "srv",
+        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n",
+    );
+    let own = scene
+        .resolve(&profile("packs = [\"@box/srv\"]"))
+        .expect("an agent pack with its own server")
+        .own_server
+        .expect("its own server");
+    assert_eq!(own.port_variable, "ACME_PORT");
+
+    pack("extra", "kind = \"support\"\n");
+    pack(
+        "t",
+        "kind = \"tool\"\n[inputs.t.path]\ntype = \"program\"\nprogram = \"t\"\n\
+         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.t.path }}\"]\n",
+    );
+    pack(
+        "twice",
+        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n[env]\nACME_PORT = \"8080\"\n",
+    );
+    let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
+    for (text, said) in [
+        (
+            "packs = [\"@box/twice\"]\n".to_string(),
+            "`[agent.env]` sets `ACME_PORT`",
+        ),
+        (
+            "packs = [\"@box/srv\"]\n[agent.env]\nACME_PORT = \"8080\"\n".to_string(),
+            "`[agent.env]` sets `ACME_PORT`",
+        ),
+        (
+            format!("packs = [\"@box/extra\"]\n{agent}"),
+            "`[own-server]` belongs in an agent pack",
+        ),
+        (
+            format!("packs = [\"@box/t\"]\n{agent}"),
+            "put `[own-server]` in another pack",
+        ),
+        (format!("{agent}{OWN}"), "`own-server`"),
+    ] {
+        let reason = scene.refusal(&text);
+        assert!(reason.contains(said), "{text}: {reason}");
+    }
 }
 
 /// **A profile's `[[agent.ingress]]` entries add to a pack's**, packs first, and an active profile

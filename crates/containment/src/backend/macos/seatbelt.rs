@@ -326,6 +326,35 @@ fn directories_between<'a>(
         .take_while(move |ancestor| *ancestor != root && ancestor.starts_with(root))
 }
 
+/// Each directory from `home` down that a granted tree lies in, `home` included.
+fn directories_above_grants<'a>(
+    config: &'a ContainmentConfig,
+    home: &'a std::path::Path,
+) -> std::collections::BTreeSet<&'a std::path::Path> {
+    config
+        .authorizations()
+        .into_iter()
+        .filter(|granted| granted.scope == Scope::Root)
+        .flat_map(|granted| granted.resolved.ancestors().skip(1))
+        .filter(|directory| directory.starts_with(home))
+        .collect()
+}
+
+/// The rule that a refused lookup of a folder that marks a repository in `directory` answers `ENOENT`,
+/// whether the folder is there or not, so that a tool which looks for its repository goes on as on Linux.
+///
+/// Every other name keeps `EPERM`: Node's recursive `mkdir` of `~/.npm` never ends while `~/.npm`
+/// answers `ENOENT` and `~` is there.
+fn no_repository_rule(directory: &std::path::Path) -> Result<String> {
+    let mut rule = String::from("(deny file-test-existence");
+    for marker in [".git", ".hg", ".svn", ".jj"] {
+        let path = escaped(&directory.join(marker))?;
+        rule.push_str(&format!(" (literal \"{path}\")"));
+    }
+    rule.push_str(" (with errno 2))\n");
+    Ok(rule)
+}
+
 /// The ancestor-metadata rule a lookup needs, or nothing for the root, which has none.
 fn ancestor_rule(path: &str) -> String {
     if path == "/" {
@@ -661,6 +690,12 @@ pub(crate) fn render_profile_with_streams(
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
             "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
         ));
+        for directory in directories_above_grants(config, home) {
+            cells
+                .entry(DENY_EXISTENCE)
+                .or_default()
+                .push_str(&no_repository_rule(directory)?);
+        }
     }
     // Leaf discovery
     // (docs/design/decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated):
@@ -894,7 +929,11 @@ pub(crate) fn render_profile_with_streams(
     }
 
     match config.network() {
-        Network::Localhost { connect, listen } => {
+        Network::Localhost {
+            connect,
+            listen,
+            own,
+        } => {
             for port in connect {
                 cells.entry(CONNECT_PORTS).or_default().push_str(&format!(
                     "(allow network-outbound\n    (remote tcp \"localhost:{port}\"))\n"
@@ -905,6 +944,25 @@ pub(crate) fn render_profile_with_streams(
                     "(allow network-bind\n    (local tcp \"localhost:{port}\"))\n\
                      (allow network-inbound\n    (local tcp \"localhost:{port}\"))\n"
                 ));
+            }
+            // `localhost` in a bind rule is every address of the Mac, so the caller holds the port on
+            // each address but 127.0.0.1. `tcp4` leaves no IPv6 address to hold.
+            for port in own {
+                cells.entry(CONNECT_PORTS).or_default().push_str(&format!(
+                    "(allow network-outbound\n    (remote tcp4 \"localhost:{port}\"))\n\
+                     (allow network-bind\n    (local tcp4 \"localhost:{port}\"))\n\
+                     (allow network-inbound\n    (local tcp4 \"localhost:{port}\"))\n"
+                ));
+            }
+            // With either option a bind could share a held port. Scoped to `SOL_SOCKET`: option 4 at
+            // another level is TCP_NOPUSH, IP_TTL or IPV6_UNICAST_HOPS.
+            if !own.is_empty() {
+                cells.entry(CONNECT_PORTS).or_default().push_str(
+                    "(deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
+                     (socket-option-name SO_REUSEADDR)))\n\
+                     (deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
+                     (socket-option-name SO_REUSEPORT)))\n",
+                );
             }
         }
         // Native egress: any IP host and the system resolver, and no other pathname socket.
@@ -1542,6 +1600,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1579,6 +1638,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1614,6 +1674,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1667,6 +1728,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(&program, Operation::Exec, Scope::File)
@@ -1734,6 +1796,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                own: Vec::new(),
             })
             .expect("localhost")
             .allow(root.join("venv/bin/python3"), Operation::Exec, Scope::File)

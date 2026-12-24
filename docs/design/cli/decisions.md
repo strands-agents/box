@@ -74,6 +74,7 @@ pull request that changes what an entry says fixes that entry.
   - [Each run gets its own box, unless the operator names an earlier run's box](#each-run-gets-its-own-box)
   - [Box Core uses the box ID that `box` mints](#box-core-uses-the-box-id)
   - [`box run` calls Box Core once](#box-run-replaces-itself-with-box-core)
+  - [An agent starts its own server as it does without a box, and `box` gives it the port](#an-agent-starts-its-own-server)
   - [The telemetry crate owns observation and payload construction](#telemetry-owns-observation-and-payload-construction)
   - [Installation identity survives changes to `BOX_HOME`](#installation-identity-survives-box-home-changes)
   - [Smoke telemetry follows the caller's installation identity](#smoke-telemetry-follows-the-callers-identity)
@@ -100,6 +101,7 @@ pull request that changes what an entry says fixes that entry.
   - [A run does not check the arguments of a detected server that no profile extends as programs](#a-detected-servers-arguments-are-not-programs)
   - [`box` guards what it runs and reads, and warns about a host tool that trusts what a box writes](#a-host-tool-that-trusts-the-workspace-gets-a-warning)
   - [A write grant never changes which program runs](#a-write-grant-never-picks-the-program)
+  - [An agent runs what it writes only in the storage folders that its pack names](#an-agent-runs-what-it-writes-only-where-its-pack-says)
   - [No file that the profile's box can write is read as an MCP source or a starter source](#no-file-a-box-can-write-is-an-input)
 - **Commands**
   - [A command that removes state never also starts a box](#removing-state-never-starts-a-box)
@@ -317,12 +319,17 @@ placeholder.
   folder, and Kiro CLI reads every file below `steering`. A copy holds no placeholder, so the pack
   sets `BOX_PROFILE` to `${{ profile }}` in the agent's environment, and the text names the
   variable.
+- `@box/opencode` names `${{ pack }}/box.md` in the `instructions` of a settings file of its own,
+  which each run writes and `OPENCODE_CONFIG` points at. OpenCode has no flag that adds text to its
+  prompt, so this row is an exception to the `command` rule too. The profile line is in a second file
+  that the row names, because the box's shell gets none of the agent's variables.
 
-Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. All four texts hold the same `## Your shell` section and the same sentences about when a change
-takes effect. The shell section tells the agent that its shell runs under a policy and is not a full
-bash, and to try a simpler, portable form when a result is unexpected or empty. It names no command
-and no task, and it leaves the refusal advice to "When the box refuses". Shorten or remove the shell
-section when the Shell gaps that it covers are fixed.
+Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. Every
+text holds the same `## Your shell` section and the same sentences about when a change takes effect.
+The shell section tells the agent that its shell runs under a policy and is not a full bash, and to try
+a simpler, portable form when a result is unexpected or empty. It names no command and no task, and it
+leaves the refusal advice to "When the box refuses". Shorten or remove the shell section when the Shell
+gaps that it covers are fixed.
 
 **Rejected.** A `[[storage.files]]` copy into `config/rules`, `config/CLAUDE.md`, or Codex's
 `AGENTS.md`: a copy is made once and then belongs to the box
@@ -1403,6 +1410,38 @@ status.
 **Cost.** Box Core applies process-wide hardening and signal handling inside `box`. It permits
 only one run attempt per process, even when that attempt fails.
 
+<a id="an-agent-starts-its-own-server"></a>
+### An agent starts its own server as it does without a box, and `box` gives it the port
+
+Some agents are a client of a server that is the same program, such as OpenCode. The agent starts that
+server, makes its password, and ends it, as it does without a box. `box` does one thing, on macOS
+alone: it picks one port for the run, and Box Core opens that port for the agent. The port must be known
+before the box starts, because a grant names it, and every process of a Mac shares one loopback. A box on
+Linux has a loopback of its own, where any port works.
+
+The agent gets the port in a variable that its pack names, and the pack gets it to the server. The
+server runs in the agent's sandbox with the agent's grants, so it gets no authority that the agent
+lacks. OpenCode always asks for port 0 and reads no variable, so its pack has Bun load a script of three
+lines that puts the port in its arguments.
+
+**Rejected.** `box` starts the server, waits for its address, and starts the agent with it: `box` then
+repeats what the agent already does, needs a list of the commands that take no address, and an agent
+that is given an address treats its server as one on another machine, as OpenCode does with its tabs. A
+grant for port 0 or for every loopback port: the agent then reaches each service of the host's user. The
+agent's background service: it outlives its client and serves the next one, so one run would use the
+grants and the policy of another. A Unix socket: OpenCode takes only a host and a port. A server outside
+the agent's sandbox: it reads and writes files and starts commands without the agent's limits. A
+script of `box` in the place of the agent's program, from the agent's first instruction on: it works for
+each compiled agent and needs no script in the pack, but it needs a link in a folder that the agent may
+run, a start that stops before the first instruction, and a parent that ends the agent, for one agent.
+
+**Cost.** Each run starts a server, and a run cannot join the server of another. A pack whose agent reads
+no variable depends on how its agent starts: OpenCode's script is loaded through `BUN_INSPECT_PRELOAD`,
+which Bun does not document, and every Bun program of the agent loads it too. When that stops, OpenCode
+ends before its first screen on macOS. When the server dies, an agent that calls the port again sends
+its password to a program that took the port, as it does without a box; `box` can't tell that from an
+agent that ends its server first.
+
 <a id="telemetry-owns-observation-and-payload-construction"></a>
 ### The telemetry crate owns observation and payload construction
 
@@ -1715,9 +1754,9 @@ the box.
 <a id="a-pack-reads-an-agents-unpacked-runtime-from-the-host"></a>
 ### A pack reads an agent's unpacked runtime from the host, and only that folder
 
-Kiro CLI unpacks the programs it runs, such as node and bun, into a runtime folder. The box cannot
-run them from storage ([trusted directories](#a-run-cannot-write-what-a-later-run-trusts)), so the
-Kiro pack reads and runs them from the host's folder. On Linux, that folder is the one Kiro CLI
+Kiro CLI unpacks the programs it runs, such as node and bun, into a runtime folder. The pack names no
+storage folder as [runnable](#an-agent-runs-what-it-writes-only-where-its-pack-says), so the box
+cannot run them from storage, and the Kiro pack reads and runs them from the host's folder. On Linux, that folder is the one Kiro CLI
 fills on the host, `~/.local/share/kiro-cli/runtime`, or the same folder under `XDG_DATA_HOME`.
 It sits in Kiro's own data folder, beside the sign-in, so this is the one part of an agent's folder
 that a pack grants, read and run only.
@@ -1870,7 +1909,8 @@ starts. A write grant over `~/.strands` covers the protected box home
 and is refused. Other Strands tools can receive write grants for their own subfolders.
 It also refuses programs under write grants: existing absolute `command` files (except the
 arguments of [a detected server that no profile extends](#a-detected-servers-arguments-are-not-programs)),
-`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
+`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant, except
+[a storage folder that the agent's pack runs code from](#an-agent-runs-what-it-writes-only-where-its-pack-says). Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
 A program inside a `deny_write` folder passes when every process that holds the write grant has that folder in its `deny_write`, as a profile's `[filesystem] deny_write` gives each of them ([below](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)), so a tool that can write it without one still refuses the run. `box` adds forbids on `fs:write`, `fs:delete`, and `fs:move` for each `deny_write` folder, as it does for `.box`, forbids moving or deleting each folder between it and its write grant, so its path cannot change, and drops a `deny_write` folder that no agent write grant reaches.
 
 **Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so only
@@ -1954,6 +1994,23 @@ which binary runs, and a warning at startup is easy to miss.
 
 **Cost.** A run stops even when a good copy comes later in the search order, until the operator
 removes the grant or sets the input.
+
+<a id="an-agent-runs-what-it-writes-only-where-its-pack-says"></a>
+### An agent runs what it writes only in the storage folders that its pack names
+
+An agent whose runtime compiles its own code, such as a Bun program, already runs machine code that it
+writes in memory ([Box Core](../decisions.md#a-jit-runtime-maps-executable-memory-on-linux)), so a
+refusal to run a file it wrote takes no authority from it. The refusal stops only the agent's own
+work: the libraries, helpers, and formatters that it unpacks or installs, and then runs. An agent pack
+names those storage folders in `[storage] runnable`. A program there has the agent's own grants,
+network, and system calls, and no other contained process may write the folder.
+
+**Rejected.** A folder that `box` fills from the agent's program file, and that the agent only reads:
+`box` then follows a file format that the runtime's next release can change, and what the agent
+installs still does not run. Every storage folder of every agent: a compiled agent needs none.
+
+**Cost.** A program that a run leaves there is there for the profile's later runs, as a plugin in the
+agent's settings is. Box Core warns about each folder when a box starts.
 
 <a id="no-file-a-box-can-write-is-an-input"></a>
 ### No file that the profile's box can write is read as an MCP source or a starter source

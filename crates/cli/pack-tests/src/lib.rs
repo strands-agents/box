@@ -13,6 +13,7 @@ mod go;
 mod kiro;
 mod node;
 mod npm;
+mod opencode;
 mod pi;
 mod playwright;
 mod pnpm;

@@ -1,0 +1,64 @@
+# OpenCode in a box (`@box/opencode`)
+
+The `@box/opencode` [pack](../../../docs/cli/how-box-works.md#packs) runs OpenCode in a box, with its
+model on Amazon Bedrock, the Anthropic API, or the OpenAI API. Use OpenCode 2.5 or later; OpenCode 1.x
+isn't tested. You also need git.
+
+This page covers what's specific to OpenCode. If you haven't used `box` before, start with
+[Get started](../../../docs/cli/getting-started.md), and for profiles in general, see
+[Profiles](../../../docs/cli/profiles.md).
+
+## Make a profile and run OpenCode
+
+```sh
+box profile create opencode
+```
+
+`box` asks which model provider to use, how to sign in to Bedrock if you pick it
+([Sign in](../bedrock/README.md#sign-in)), and which
+[policy](../../../docs/cli/how-box-works.md#policy) to use. For the Anthropic or OpenAI API, export
+`ANTHROPIC_API_KEY` or `OPENAI_API_KEY` in the terminal that runs `box run`. The box adds the key to
+each request, and OpenCode gets a stand-in value, never your key.
+
+Then start OpenCode from your project directory. Arguments after `--` go to OpenCode:
+
+```sh
+box run opencode
+box run opencode -- run "Explain this repository"
+```
+
+Each `box run` has an OpenCode server of its own, which ends with the run. Your sessions stay, so
+OpenCode lists them the next time you start the same profile.
+
+## What stays on your machine
+
+OpenCode in the box starts with its own defaults. Your settings, agents, commands, skills, MCP servers,
+and the keys that you saved with `opencode auth login` don't come in. OpenCode still reads your
+project's own `opencode.json`, `.opencode/` folder, and `AGENTS.md`. Your organization's managed
+settings apply too, except settings that it deploys for one user of a Mac.
+
+Don't sign in with `opencode auth login` in the box: it saves the key where the agent can read it.
+
+## Limitations
+
+- OpenCode's terminal panel doesn't open a shell. Shell commands that you start with `!` work.
+- `/editor` finds no editor, and Ctrl+Z doesn't suspend OpenCode.
+- OpenCode doesn't notice a settings file that changes while it runs. Start the box again after a
+  change.
+- A formatter that needs Node.js doesn't run, and on a Mac OpenCode can't install a plugin or a formatter
+  from npm.
+- A commit that OpenCode makes in a git worktree of its own lands on the branch of your project.
+- An MCP server that runs on your machine doesn't start from your project's `opencode.json`, such as one
+  on Node.js.
+- Start the box from your repository's root. In a folder below it, OpenCode doesn't see the
+  repository, and on a Mac it may not start.
+- The agent can change `opencode.json` and `.opencode/` in your project, and OpenCode on your machine
+  uses them the next time you start it there. Check them with `git status` and `git diff` first. See
+  [The agent can plant code that runs outside the box later](../../../docs/cli/limitations.md#the-agent-can-plant-code-that-runs-outside-the-box-later).
+
+## Troubleshooting
+
+`box` looks for `opencode` on your `PATH`. OpenCode's install script, `npm install -g @opencode/cli`, and
+Homebrew each put it there. If your `opencode` is a launcher script, such as one from pnpm or Volta, set
+`opencode.path` under `[options]` to the real program, `bin/opencode.exe` in the `@opencode/cli`
+package.

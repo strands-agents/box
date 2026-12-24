@@ -35,6 +35,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    crate::own_server::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -67,7 +68,14 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
+const NOT_IN_A_TOOL_PACK: &[&str] = &[
+    "agent",
+    "egress",
+    "mcp",
+    "tool",
+    "telemetry",
+    crate::own_server::TABLE,
+];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -207,7 +215,11 @@ const FILESYSTEM_KEYS: &[&str] = &[
 const NETWORK_KEYS: &[&str] = &["contain_egress"];
 
 /// The keys of `[storage]`.
-const STORAGE_KEYS: &[&str] = &["directories", "files", "hooks"];
+const STORAGE_KEYS: &[&str] = &["directories", "files", "hooks", RUNNABLE];
+
+/// The `[storage]` key that names the folders whose files the agent may run as programs and load as
+/// libraries.
+const RUNNABLE: &str = "runnable";
 
 /// The keys of `[pack]`.
 const HEADER_KEYS: &[&str] = &["name", "version", "kind"];
@@ -1401,7 +1413,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                crate::own_server::TABLE,
+            ],
         )
     } else {
         (
@@ -1437,6 +1457,32 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_project(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
+    }
+    if layer.shared
+        && crate::own_server::OwnServer::of(&layer.table)?.is_some()
+        && !is_agent_pack(&layer.table)
+    {
+        return Err(Refusal::at(
+            format!(
+                "`[{}]` belongs in an agent pack: it is about the agent's own server",
+                crate::own_server::TABLE
+            ),
+            &[crate::own_server::TABLE],
+        ));
+    }
+    if !is_agent_pack(&layer.table)
+        && layer
+            .table
+            .get("storage")
+            .is_some_and(|storage| storage.get(RUNNABLE).is_some())
+    {
+        return Err(Refusal::at(
+            format!(
+                "`[storage] {RUNNABLE}` belongs in an agent pack: it names the storage folders \
+                 that the agent's own program runs code from"
+            ),
+            &["storage", RUNNABLE],
+        ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
     if let Some(key) = layer
@@ -3802,12 +3848,13 @@ fn replace_pack_ingress(rows: &mut Vec<toml::Value>) {
 }
 
 /// Whether the list at `at` joins across profiles: a filesystem list, an MCP server's `mach` list,
-/// `dependency`, `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
+/// `dependency`, `[storage] directories`, `[storage] runnable`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
 fn joins(at: &[String]) -> bool {
     is_filesystem_list(at)
         || is_receive_mounts(at)
         || at.last().is_some_and(|key| key == "dependency")
         || at == ["storage", "directories"]
+        || at == ["storage", RUNNABLE]
         || matches!(at, [tool, _, storage, list] if tool == "tool" && storage == "storage" && (list == "directories" || list == "files"))
         || at == ["storage", "files"]
         || at == ["storage", "hooks"]
@@ -4097,6 +4144,9 @@ pub struct Inputs<'a> {
 pub struct Storage {
     pub root: PathBuf,
     pub directories: Vec<PathBuf>,
+    /// Each of `directories` whose files the agent may run as programs and load as libraries, from
+    /// `[storage] runnable`.
+    pub runnable: Vec<PathBuf>,
     /// Each tool's state in storage, which a tool's `storage.directories` names: a run creates
     /// it, and any write grant may reach it.
     pub tool_states: Vec<PathBuf>,
@@ -4244,6 +4294,8 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    /// How the agent's own server learns its port, from a pack's `[own-server]`.
+    pub(crate) own_server: Option<crate::own_server::OwnServer>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4339,6 +4391,7 @@ pub(crate) fn expand(
         .cloned()
         .unwrap_or_default();
     let storage = storage_directories(&storage_section, inputs.storage).map_err(refused)?;
+    let runnable = storage_runnable(&storage_section, &storage).map_err(refused)?;
     let rows = match storage_section.get("files") {
         None => Vec::new(),
         Some(toml::Value::Array(rows)) => rows.clone(),
@@ -4391,6 +4444,8 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
+    let own_server =
+        crate::own_server::OwnServer::of(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4505,6 +4560,7 @@ pub(crate) fn expand(
     let storage = Storage {
         root: inputs.storage.to_path_buf(),
         directories: resolver.storage.values().cloned().collect(),
+        runnable,
         tool_states: resolver.states.clone(),
         launcher_caches: Vec::new(),
         files,
@@ -4521,6 +4577,7 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
+        own_server,
     })
 }
 
@@ -4550,11 +4607,35 @@ fn storage_directories(
     }
     if let Some(key) = section
         .keys()
-        .find(|key| !matches!(key.as_str(), "directories" | "files" | "hooks"))
+        .find(|key| !STORAGE_KEYS.contains(&key.as_str()))
     {
         return Err(format!("`[storage]` holds the unknown key `{key}`"));
     }
     Ok(storage)
+}
+
+/// Each folder that `[storage] runnable` names, which is one of `directories`.
+fn storage_runnable(
+    section: &toml::Table,
+    directories: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let refused = |value: &toml::Value| {
+        format!("`[storage] {RUNNABLE}` lists names of `[storage] directories`, not {value}")
+    };
+    let Some(value) = section.get(RUNNABLE) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .ok_or_else(|| refused(value))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .and_then(|name| directories.get(name))
+                .cloned()
+                .ok_or_else(|| refused(item))
+        })
+        .collect()
 }
 
 /// Each directory that a tool's `[storage] directories` names, by name: one folder for each in

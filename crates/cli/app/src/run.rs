@@ -332,6 +332,8 @@ pub(crate) struct CompiledRun {
     pub(crate) resolved: Resolved,
     /// What each `[[storage.hooks]]` row imports for this run.
     pub(crate) hooks: Vec<crate::storage_hooks::Imported>,
+    /// The run's claim on the port of the agent's own server.
+    pub(crate) own_port: Option<std::net::UdpSocket>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) discovery: Discovery,
     pub(crate) packs: Vec<(String, String)>,
@@ -349,6 +351,9 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// The agent's own port of the running box, which a compile during the run keeps.
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
+    pub(crate) own_port: Option<u16>,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -425,6 +430,25 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
+    // On Linux the box has a loopback of its own, where any port works.
+    #[cfg(not(target_os = "macos"))]
+    let own_port = None;
+    #[cfg(target_os = "macos")]
+    let mut own_port = None;
+    #[cfg(target_os = "macos")]
+    if let Some(own) = resolved.own_server.clone() {
+        let port = match settings.own_port {
+            Some(port) => port,
+            None => {
+                let (port, claim) = crate::own_server::free_port()?;
+                own_port = Some(claim);
+                port
+            }
+        };
+        let agent = &mut resolved.agent;
+        agent.env.insert(own.port_variable, port.to_string());
+        agent.loopback_ports = vec![port];
+    }
     let declared = plugin::sources(&layers)
         .into_iter()
         .map(|(scheme, plugin)| {
@@ -464,6 +488,7 @@ pub(crate) fn compile_run(
         compiled,
         resolved,
         hooks,
+        own_port,
         #[cfg(any(test, feature = "test-support"))]
         discovery: sources.discovery,
         packs,
@@ -549,6 +574,7 @@ pub struct Launch {
     display: Display,
     policy: policy::ProfilePolicy,
     _claim: Arc<RunClaim>,
+    _own_port: Option<Arc<std::net::UdpSocket>>,
 }
 
 /// A run's lock on its run folder, shared with the telemetry journal.
@@ -1209,6 +1235,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    own_port: None,
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1225,6 +1252,7 @@ impl Launcher {
                 compiled,
                 resolved,
                 hooks,
+                own_port,
                 ..
             } = run;
             let moved = if reused {
@@ -1337,6 +1365,7 @@ impl Launcher {
                 display: launcher.display,
                 policy: refresh,
                 _claim: Arc::new(RunClaim(claim)),
+                _own_port: own_port.map(Arc::new),
             })
         })();
         if prepared.is_err() && !reused {
@@ -1644,6 +1673,8 @@ pub struct Preview {
     pub policies: Vec<String>,
     /// The storage directory of this profile.
     pub storage: PathBuf,
+    /// Each storage folder whose files the agent may run, as `[storage] runnable` names it.
+    pub runnable: Vec<String>,
     /// The profile's `[project]`, or `None` when it has none.
     pub project: Option<Project>,
     /// Each tool the run leaves out, as `(tool, reason)`, where `tool` names its pack too.
@@ -1739,6 +1770,7 @@ impl Preview {
             }),
             "policies": self.policies,
             "storage": self.storage.display().to_string(),
+            "runnable": self.runnable,
             "project": self.project,
             "inputs": rows(&self.inputs, |(name, value, source)| {
                 json!({"name": name, "value": value, "source": source})
@@ -1791,8 +1823,8 @@ impl Preview {
     }
 
     /// The lines that `box profile show` prints first, as `(label, text)`: the packs, the
-    /// plugins, each declared secret source and the program it runs, the policies, storage, and
-    /// project access.
+    /// plugins, each declared secret source and the program it runs, the policies, storage,
+    /// each runnable folder in it, and project access.
     pub fn overview(&self) -> Vec<(&'static str, String)> {
         let mut lines = vec![("packs", self.pack_list())];
         if !self.plugins.is_empty() {
@@ -1806,6 +1838,13 @@ impl Preview {
             lines.push(("policies", self.policies.join(", ")));
         }
         lines.push(("storage", self.storage.display().to_string()));
+        if !self.runnable.is_empty() {
+            let folders = self.runnable.join(", ");
+            lines.push((
+                "runnable",
+                format!("{folders} (the agent can run what it writes there)"),
+            ));
+        }
         lines.push(("project", self.project_row().to_string()));
         lines
     }
@@ -1905,6 +1944,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                own_port: None,
             },
         )?;
         let CopyLines {
@@ -1938,6 +1978,13 @@ impl Launcher {
                 .inputs
                 .into_iter()
                 .map(|input| (input.name, input.value, input.source))
+                .collect(),
+            runnable: compiled
+                .storage
+                .runnable
+                .iter()
+                .filter_map(|folder| folder.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
                 .collect(),
             storage: compiled.storage.root,
             project: resolved.project,
@@ -2999,6 +3046,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    own_port: None,
                 },
             )
             .unwrap()
@@ -3038,6 +3086,7 @@ mod tests {
             ],
             policies: vec![text("policy.dw")],
             storage: PathBuf::from("/home/.strands/box/storage/probe/default"),
+            runnable: vec![text("cache")],
             project: Some(Project {
                 access: ProjectAccess::Read,
             }),
@@ -3117,6 +3166,7 @@ mod tests {
             ],
             "policies": ["policy.dw"],
             "storage": "/home/.strands/box/storage/probe/default",
+            "runnable": ["cache"],
             "project": {"access": "read"},
             "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],

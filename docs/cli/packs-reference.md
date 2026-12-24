@@ -18,6 +18,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
+| `[own-server]` | Agent packs. | The variable that gives the agent the port of the server that it starts for itself. See [The agent's own server](#the-agents-own-server). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
@@ -67,6 +68,36 @@ A pack can select [incoming storage mounts](profiles-reference.md#incoming-stora
 in its process's `[filesystem] receive_mounts` list. These selections add to the profile's list
 for that process and grant no access. Guard the setting with `when = "linux"` when the pack
 also runs on macOS.
+
+### The agent's own server
+
+Some agents are a client of their own server: the agent starts its own program a second time, as a
+server on a loopback port that the kernel picks. On Linux that works in a box as it is. On a Mac every
+program shares one loopback, so the box opens one port for the agent, and `[own-server]` tells `box`
+which variable the port goes in:
+
+```toml
+[own-server]
+port-variable = "ACME_PORT"
+```
+
+| Key | What it does |
+| --- | --- |
+| `port-variable` | The variable of the agent that holds the run's port on a Mac. On Linux `box` doesn't set it, and the server can take any port. An `env` that sets it too is an error. |
+
+Each run gets a free port of its own. The pack has to get it to the server: when the agent reads its
+port from a variable, name that one. Otherwise the pack can bring a small script that the agent's
+runtime loads first and that puts the port where the agent looks for it.
+
+The agent keeps the rest: when its server starts and ends, and the password between the two. Each run
+needs a server of its own, because no other run's port is open in its box. Turn off a background
+service that outlives the agent in the agent's own settings.
+
+On a Mac another program can call the port, so the server needs a password. It must listen on
+`127.0.0.1`. A server in Node, Python, Go or Java sets a socket option that the box refuses there, and
+fails with `Operation not permitted` until its code stops that. One that Bun runs works, unless its
+code insists on the option. Box Core's [`loopback_ports`](../user/config.md#loopback_ports) has the
+whole rule.
 
 ## `[pack]`
 
@@ -264,11 +295,46 @@ your project. Each profile gets one storage folder, which every project it runs 
 | Key | What it does |
 | --- | --- |
 | `[storage] directories` | The names of the storage directories. Each name is one folder name, with no `/`. |
+| `[storage] runnable` | Optional, in an agent pack only. The names of the `directories` whose files the agent may run as programs and load as libraries, such as `["cache", "tmp"]`. See [Let the agent run what it writes](#let-the-agent-run-what-it-writes). |
 
 - Each directory is `~/.strands/box/storage/<profile>/default/agent/<dir>/`, and `${{ storage.<dir> }}`
   names it. `box profile show` prints the folder on its `storage` line.
 - `box run` creates each directory and gives the agent read and write on it, so do not add that
   access yourself.
+
+### Let the agent run what it writes
+
+By default, the agent can't run a program, or load a library, from a folder it can write. Some agents
+do that in normal use: they unpack native libraries from their own program file, or install a helper
+or a formatter, and then run it. Name the storage directories where the agent does this:
+
+```toml
+[storage]
+directories = ["config", "cache", "tmp"]
+runnable = ["cache", "tmp"]
+```
+
+A program there runs inside the agent's own sandbox, with the agent's files and network and nothing
+more. It stays in storage, so a later run of the same profile can start it too. Name only the
+directories that the agent needs, and leave the key out for an agent that runs nothing it writes.
+
+- `box run` stops when a tool or an MCP server can write one of these directories.
+- When the box starts, Box Core prints a warning for each one: `<folder> is both writable and
+  executable`. `box profile show` lists these directories on its `runnable` line.
+- On Linux, a library or a program there also needs each system library that it links. Let the agent read
+  the folder that holds them on each distribution, in `[filesystem] read`:
+
+  ```toml
+  read = [
+    # Amazon Linux, Fedora, and RHEL
+    { path = "/usr/lib64", optional = true, when = "linux" },
+    # Debian and Ubuntu, on Intel and on Arm
+    { path = "/usr/lib/x86_64-linux-gnu", optional = true, when = "linux" },
+    { path = "/usr/lib/aarch64-linux-gnu", optional = true, when = "linux" },
+  ]
+  ```
+
+- `box` still finds no program of its own there, such as a tool or the value of a `program` input.
 
 ### Copy files into storage
 
