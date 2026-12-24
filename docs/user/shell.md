@@ -74,10 +74,17 @@ The Shell reads the first 1 MiB at the open and the rest as the command reads.
 
 While a command still has more of a file to read, the Shell refuses to open that file in a way that
 would empty or overwrite it. So `tr a b < f > f` and `cp f f` on a file larger than 1 MiB fail with
-`this file is still being read`, exit `1`, and leave the file as it was. A file of up to 1 MiB is
-rewritten whole, `cat f >> f` appends one copy, and `head -c 3 f; echo x > f` works, because the
-first command has closed the file. The refusal covers one invocation of the alias. It doesn't cover
-a second invocation that runs at the same time, or another program that changes the file.
+`this file is still being read; write to another file, then rename it over this one`, exit `1`, and
+leave the file as it was. bash empties the file for `tr a b < f > f`.
+
+A file of up to 1 MiB is rewritten whole. A file only slightly larger can be rewritten whole
+instead of refused, when the Shell has read all of it before the write opens. `cat f >> f` appends
+one copy, and `head -c 3 f; echo x > f` works, because the first command has closed the file. A
+command that opens the file for writing before it reads it, such as `cat f > f` or
+`tr a b > f < f`, empties the file first, as in bash.
+
+The refusal covers one invocation of the alias. It doesn't cover a second invocation that runs at
+the same time, or another program that changes the file.
 
 If another program makes the file shorter, or a read past the first 1 MiB fails, a command that
 reads to the end sees the end of the file there and works on the first part. `cp` leaves a shorter
