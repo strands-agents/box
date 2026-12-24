@@ -167,6 +167,16 @@ git apply --stat ~/agent.patch
 Read the whole patch, as in step 3, then run `git apply ~/agent.patch` in your project. To leave out
 a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
+## The agent writes to your terminal
+
+When the agent puts text on your clipboard (OSC 52), `box` passes it to your terminal and prints
+nothing about it. The text can hold a command, so read a copied command before you paste it into a
+shell.
+
+With the activity banner off, your terminal also decides whether the agent can read your clipboard.
+Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
+set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
