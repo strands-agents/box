@@ -380,12 +380,20 @@ action permit when a tool grammar binds the file, and `program` is still the nam
 `curl` sends each request through the egress gateway, which decides `net:connect` and
 `http:request` ([how Box controls outbound traffic](../design/egress.md)). A request the gateway
 refuses makes `curl` exit `1` and print the reason, even with `-s`. A request the gateway doesn't
-refuse but can't complete makes `curl` exit `6` and print `curl: (6)` and the reason, unless `-s`
-hides errors.
+refuse but can't complete makes `curl` exit `6` and print `curl: (6)`, the step that failed, the
+host and port, and the [failure's category](egress.md#errors-and-exit-codes), unless `-s` hides errors:
+
+```text
+curl: (6) the egress gateway could not complete the request to docs.example.com:443: the host did not resolve
+```
+
+The failure message is built from fixed text and never carries the failure's own text, so no word
+a server chose reaches the agent through it. The full reason is on the box's stderr as `warning[B0501]`.
 
 A response body is at most [`limits.shell.max_output`](config.md#limits) bytes, 1 MiB by default.
 Past it, `curl` exits with status `6`, writes none of the body, and prints
-`curl: (6) response body too large` unless `-s` hides errors. The request was already sent, so
+`curl: (6) reading the response from <host>:<port> failed: the response was too large` unless
+`-s` hides errors. The request was already sent, so
 its effect at the server stays.
 
 ## Exit statuses

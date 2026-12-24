@@ -1225,6 +1225,59 @@ pub fn bare_shape(transcript: &Transcript, expected: &str) -> Result<(), String>
     Ok(())
 }
 
+/// The word the gateway's failure body names for a host that did not resolve. Keep in step with
+/// `egress_gateway::FailureCategory::DidNotResolve`.
+pub const DID_NOT_RESOLVE: &str = "did-not-resolve";
+
+/// Whether `transcript` is exactly the gateway's own marked failure: one well-formed status line
+/// reading `expected`, exactly `Content-Length`, `Connection: close`, and the marker
+/// `x-strands-box-egress: failed` once each and nothing else, a body that is `word` alone, and EOF.
+pub fn failed_gateway_answer(transcript: &Transcript, expected: &str, word: &str) -> Result<(), String> {
+    bare_ending(transcript)?;
+    if let Some(line) = &transcript.malformed {
+        return Err(format!("malformed head line {line:?}"));
+    }
+    match transcript.status_line.as_deref() {
+        Some(line) if line == expected => {}
+        Some(line) => return Err(format!("status line {line:?}, expected {expected:?}")),
+        None => return Err("no well-formed status line".into()),
+    }
+    if !transcript.head_complete {
+        return Err("the head never ended: no blank line".into());
+    }
+    let mut names: Vec<&str> = transcript.headers.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    if names != ["connection", "content-length", "x-strands-box-egress"] {
+        return Err(format!(
+            "a gateway failure carries exactly Content-Length, Connection, and its marker once \
+             each, saw {:?}",
+            transcript.headers
+        ));
+    }
+    if transcript.header("x-strands-box-egress") != Some("failed") {
+        return Err("a gateway failure is marked `x-strands-box-egress: failed`".into());
+    }
+    if !transcript
+        .header("connection")
+        .is_some_and(|v| v.eq_ignore_ascii_case("close"))
+    {
+        return Err("a gateway failure declares Connection: close".into());
+    }
+    if transcript.body != word.as_bytes() {
+        return Err(format!(
+            "a gateway failure's body is its category word {word:?}, saw {:?}",
+            transcript.body_text()
+        ));
+    }
+    if transcript.header("content-length") != Some(word.len().to_string().as_str()) {
+        return Err(format!(
+            "a gateway failure declares its body's length, saw {:?}",
+            transcript.header_values("content-length")
+        ));
+    }
+    Ok(())
+}
+
 /// Judge probe `tag`'s answer for a destination that must be floored. `resolution` is the host's
 /// own answer for the spelling, taken independently of the gateway.
 pub fn judge_floor_probe(
@@ -1266,8 +1319,9 @@ pub fn judge_floor_probe(
             Ok(FloorAnswer::GatewayFloor)
         }
         "HTTP/1.1 502 bad gateway" => {
-            bare_gateway_answer(&transcript, "HTTP/1.1 502 bad gateway")
-                .map_err(|why| format!("a 502 that is not the gateway's bare answer: {why}"))?;
+            failed_gateway_answer(&transcript, "HTTP/1.1 502 bad gateway", DID_NOT_RESOLVE).map_err(
+                |why| format!("a 502 that is not the gateway's failed lookup: {why}"),
+            )?;
             match resolution {
                 HostResolution::Refuses => Ok(FloorAnswer::Unresolvable),
                 HostResolution::Resolves => Err(
@@ -1360,7 +1414,8 @@ pub fn default_deny_pair(
 /// `HTTP/1.1 403 Forbidden`, the origin marker `x-strands-box-egress: refused`,
 /// `Connection: close`, one `Content-Length` equal to the body, a body that names the refused
 /// `target` and a rule id in brackets, a complete head, and EOF. This is not the floor: the floor
-/// answers bare and never names a target (see [`bare_gateway_answer`]).
+/// answers bare and never names a target (see [`bare_gateway_answer`]), and a failed lookup is a
+/// marked failure naming only its category (see [`failed_gateway_answer`]).
 pub fn policy_refusal(transcript: &Transcript, target: &str) -> Result<RefusalBody, String> {
     match transcript.ending {
         Ending::Eof => {}
@@ -1472,8 +1527,8 @@ mod tests {
 
     const BARE_403: &[u8] =
         b"HTTP/1.1 403 forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    const BARE_502: &[u8] =
-        b"HTTP/1.1 502 bad gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const FAILED_LOOKUP_502: &[u8] = b"HTTP/1.1 502 bad gateway\r\nx-strands-box-egress: failed\r\n\
+        content-length: 15\r\nconnection: close\r\n\r\ndid-not-resolve";
 
     /// The probe, compiled once from `PROBE_SOURCE` with the host `rustc`.
     fn probe_binary() -> &'static std::path::Path {
@@ -1803,24 +1858,33 @@ mod tests {
         );
     }
 
-    /// A 502 is the resolver's refusal only in the bare shape and only when the host resolver
-    /// refuses the same spelling.
+    /// A 502 is the resolver's refusal only as the gateway's marked failed lookup and only when the
+    /// host resolver refuses the same spelling; an unmarked 502, or one naming another category,
+    /// is not.
     #[test]
-    fn a_502_needs_the_bare_shape_and_the_host_resolvers_refusal() {
-        let bare = records("t", BARE_502, "EOF");
+    fn a_502_needs_the_failed_lookup_shape_and_the_host_resolvers_refusal() {
+        let failed = records("t", FAILED_LOOKUP_502, "EOF");
         assert_eq!(
-            judge_floor_probe(&bare, "t", HostResolution::Refuses),
+            judge_floor_probe(&failed, "t", HostResolution::Refuses),
             Ok(FloorAnswer::Unresolvable)
         );
-        let err = judge_floor_probe(&bare, "t", HostResolution::Resolves).expect_err("resolvable");
+        let err = judge_floor_probe(&failed, "t", HostResolution::Resolves).expect_err("resolvable");
         assert!(err.contains("transport or interceptor failure"), "{err}");
-        let bodied = records(
+        let bare = records(
             "t",
-            b"HTTP/1.1 502 bad gateway\r\nContent-Length: 3\r\n\r\nerr",
+            b"HTTP/1.1 502 bad gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             "EOF",
         );
-        let err = judge_floor_probe(&bodied, "t", HostResolution::Refuses).expect_err("bodied");
-        assert!(err.contains("not the gateway's bare answer"), "{err}");
+        let err = judge_floor_probe(&bare, "t", HostResolution::Refuses).expect_err("unmarked");
+        assert!(err.contains("not the gateway's failed lookup"), "{err}");
+        let other = records(
+            "t",
+            b"HTTP/1.1 502 bad gateway\r\nx-strands-box-egress: failed\r\ncontent-length: 18\r\n\
+              connection: close\r\n\r\nconnection-refused",
+            "EOF",
+        );
+        let err = judge_floor_probe(&other, "t", HostResolution::Refuses).expect_err("refused");
+        assert!(err.contains("category word"), "{err}");
         assert_eq!(HostResolution::of("127.0.0.1"), HostResolution::Resolves);
         assert_eq!(
             HostResolution::of("no-such-host.det-egress.invalid"),

@@ -228,6 +228,97 @@ fn curl_presents_the_gateway_credentials_on_both_routes() {
     }
 }
 
+/// A gateway that refuses the connection is named by the step and category alone, so the workload
+/// learns what failed without the gateway's address or the operating system's text.
+#[test]
+fn an_unreachable_gateway_is_named_by_step_and_category_alone() {
+    // The listener closes at once, so nothing accepts on its port.
+    let address = TcpListener::bind("127.0.0.1:0")
+        .expect("bind a port")
+        .local_addr()
+        .expect("the port has an address");
+    for scheme in Scheme::BOTH {
+        let (status, stdout, stderr) = run(
+            Some(routing(address)),
+            &format!("curl -sS {}", scheme.url("a.example/")),
+        );
+
+        assert_eq!(status, 6, "{scheme:?}: {stdout} {stderr}");
+        assert_eq!(
+            stderr.trim(),
+            format!(
+                "curl: (6) could not connect to the egress gateway for a.example:{}: the \
+                 connection was refused",
+                scheme.port()
+            ),
+            "{scheme:?}"
+        );
+        assert!(
+            !stderr.contains(&address.port().to_string()),
+            "{scheme:?}: {stderr}"
+        );
+    }
+}
+
+/// A marked failure whose body carries odd text, such as a token, an address, or terminal
+/// control sequences, reaches the workload as the fixed template only.
+#[test]
+fn a_marked_failure_body_never_reaches_the_workload() {
+    let body = "\u{1b}[31mbox:caller-token 10.1.2.3:8443 \u{202e}other.example";
+    for scheme in Scheme::BOTH {
+        let (routing, _requests) = scheme.scripted(std::iter::repeat(response(
+            "502 Bad Gateway",
+            &[("x-strands-box-egress", "failed")],
+            body,
+        )));
+
+        let (status, _stdout, stderr) = run(
+            Some(routing),
+            &format!("curl -sS {}", scheme.url("a.example/")),
+        );
+
+        assert_eq!(status, 6, "{scheme:?}: {stderr}");
+        for needle in [
+            "caller-token",
+            "10.1.2.3",
+            "other.example",
+            "\u{1b}",
+            "\u{202e}",
+        ] {
+            assert!(
+                !stderr.contains(needle),
+                "{scheme:?}: {needle:?} in {stderr:?}"
+            );
+        }
+    }
+}
+
+/// A body that stops part way is named as dropped during the response, on either scheme.
+#[test]
+fn a_body_that_stops_part_way_is_named_as_dropped() {
+    for scheme in Scheme::BOTH {
+        let (routing, _requests) = scheme.scripted(std::iter::repeat(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_string(),
+        ));
+
+        let (status, _stdout, stderr) = run(
+            Some(routing),
+            &format!("curl -sS {}", scheme.url("a.example/")),
+        );
+
+        assert_eq!(status, 6, "{scheme:?}: {stderr}");
+        assert_eq!(
+            stderr.trim(),
+            format!(
+                "curl: (6) reading the response from a.example:{} failed: the connection \
+                 dropped during the response",
+                scheme.port()
+            ),
+            "{scheme:?}"
+        );
+    }
+}
+
 /// A failure to reach the gateway prints no credentials of its URL, on either route.
 #[test]
 fn an_unreachable_gateway_error_holds_no_credentials() {
@@ -363,6 +454,14 @@ enum Scheme {
 impl Scheme {
     const BOTH: [Self; 2] = [Self::Http, Self::Https];
 
+    /// The port a URL under this scheme names when it gives none.
+    fn port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+
     /// `rest` under this scheme, as in `a.example/path`.
     fn url(self, rest: &str) -> String {
         match self {
@@ -440,15 +539,31 @@ fn a_marked_refusal_inside_a_tunnel_fails_curl() {
     assert!(stdout.is_empty(), "{stdout}");
 }
 
+/// A failure the gateway marks fails curl on either scheme with the template for the category
+/// its body names, and a body naming none (an older gateway's text, or nothing) reads as one that
+/// could not complete, so no text but the category's phrase reaches the workload.
 #[test]
 fn a_marked_failure_fails_curl_as_a_transport_error_on_both_schemes() {
     for scheme in Scheme::BOTH {
+        let failed = "the egress gateway could not complete the request to";
+        let port = scheme.port();
         for (body, reason) in [
             (
-                "io error: upstream deadline passed",
-                "io error: upstream deadline passed",
+                "timed-out\n",
+                format!("{failed} a.example:{port}: it timed out"),
             ),
-            ("", "the egress gateway could not complete this request"),
+            (
+                "did-not-resolve",
+                format!("{failed} a.example:{port}: the host did not resolve"),
+            ),
+            (
+                "io error: upstream deadline passed",
+                format!("{failed} a.example:{port}: the request could not be completed"),
+            ),
+            (
+                "",
+                format!("{failed} a.example:{port}: the request could not be completed"),
+            ),
         ] {
             let (routing, _requests) = scheme.scripted(std::iter::repeat(response(
                 "502 Bad Gateway",
@@ -540,7 +655,7 @@ fn an_https_response_body_is_bounded_by_the_output_limit() {
     let (written, stderr) = limited_curl(past, "https://a.example/", Some(256));
     assert_eq!(written, "0", "{stderr}");
     assert!(
-        stderr.contains("curl: (6) response body too large"),
+        stderr.contains("failed: the response was too large"),
         "{stderr}"
     );
 }
@@ -683,7 +798,7 @@ fn a_response_body_is_bounded_by_the_output_limit() {
         let (written, stderr) = limited_curl(plain(limit + 1), "http://a.example/", configured);
         assert_eq!(written, "0", "{stderr}");
         assert!(
-            stderr.contains("curl: (6) response body too large"),
+            stderr.contains("failed: the response was too large"),
             "{stderr}"
         );
         assert!(stderr.contains("status=6"), "{stderr}");

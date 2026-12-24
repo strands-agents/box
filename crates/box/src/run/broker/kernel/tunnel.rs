@@ -11,6 +11,9 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use strands_shell::os::{HttpRequest, HttpResponse};
 use tokio::net::TcpStream;
 
+use egress_gateway::FailureCategory;
+
+use super::failure::{self, Step};
 use crate::run::broker::shell::EgressRouting;
 
 /// A TLS client that trusts only the gateway's intercept CA.
@@ -59,10 +62,16 @@ pub(super) async fn send(
     let tls = connector
         .connect(server_name, TokioIo::new(tunnel))
         .await
-        .map_err(refused_connection)?;
+        .map_err(|error| {
+            let category = match FailureCategory::of_kind(error.kind()) {
+                FailureCategory::CouldNotComplete => FailureCategory::TlsHandshake,
+                category => category,
+            };
+            failure::transport(Step::Tls, &authority, category, error)
+        })?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
-        .map_err(refused_connection)?;
+        .map_err(|error| lost(Step::Request, &authority, error))?;
     drop(tokio::spawn(connection));
 
     let target = &url[url::Position::BeforePath..url::Position::AfterQuery];
@@ -105,8 +114,8 @@ pub(super) async fn send(
     let response = sender
         .send_request(request)
         .await
-        .map_err(refused_connection)?;
-    super::shell_response(response, req.max_response).await
+        .map_err(|error| lost(Step::Request, &authority, error))?;
+    super::shell_response(response, req.max_response, &authority).await
 }
 
 /// Open a CONNECT tunnel to `authority`; a refusal the gateway wrote keeps its reason.
@@ -117,12 +126,13 @@ async fn open(egress: &EgressRouting, authority: &str) -> io::Result<hyper::upgr
         proxy.host_str().unwrap_or("127.0.0.1"),
         proxy.port_or_known_default().unwrap_or(80)
     );
-    let stream = TcpStream::connect(address)
-        .await
-        .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error))?;
+    let stream = TcpStream::connect(address).await.map_err(|error| {
+        let category = FailureCategory::of_kind(error.kind());
+        failure::transport(Step::Connect, authority, category, error)
+    })?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(refused_connection)?;
+        .map_err(|error| lost(Step::Tunnel, authority, error))?;
     drop(tokio::spawn(connection.with_upgrades()));
 
     let mut connect = hyper::Request::builder()
@@ -139,20 +149,26 @@ async fn open(egress: &EgressRouting, authority: &str) -> io::Result<hyper::upgr
     let response = sender
         .send_request(connect)
         .await
-        .map_err(refused_connection)?;
+        .map_err(|error| lost(Step::Tunnel, authority, error))?;
     if response.status().is_success() {
         return hyper::upgrade::on(response)
             .await
-            .map_err(refused_connection);
+            .map_err(|error| lost(Step::Tunnel, authority, error));
     }
     let kind = super::gateway_error_kind(response.headers());
     let status = response.status();
     if let Some(kind) = kind {
-        return Err(super::read_gateway_error(kind, response.into_body()).await);
+        return Err(super::read_gateway_error(kind, response.into_body(), authority).await);
     }
+    // Only the gateway answers on its listener, so an unmarked refusal is a gateway fault: the
+    // operator gets the status, the workload the template.
+    ::diagnostics::diag!(
+        B0501,
+        "shell request to {authority} failed at Tunnel: the egress gateway answered {status} without its marker"
+    );
     Err(io::Error::new(
         io::ErrorKind::ConnectionRefused,
-        format!("the egress gateway did not open a tunnel to {authority}: {status}"),
+        failure::message(Step::Tunnel, FailureCategory::CouldNotComplete, authority),
     ))
 }
 
@@ -177,6 +193,8 @@ fn basic_credentials(url: &url::Url) -> Option<String> {
     ))
 }
 
-fn refused_connection(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string())
+/// A failed hyper exchange at `step`, in its category.
+fn lost(step: Step, authority: &str, error: hyper::Error) -> io::Error {
+    let category = failure::category_of(&error);
+    failure::transport(step, authority, category, error)
 }

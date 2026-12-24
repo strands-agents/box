@@ -865,25 +865,34 @@ token separates.
 Chromium and the JDK's HTTP clients.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
-`x-strands-box-egress: failed`. The body says why, for example:
+`x-strands-box-egress: failed`. The body is one word naming the category of the failure, never the
+failure's own text, which can carry words the server chose:
 
 | Body | Cause |
 |---|---|
-| `io error: upstream TLS handshake: <reason>` | The server's certificate chains to no root the gateway trusts, or the TLS handshake failed. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
-| `io error: upstream exchange: <reason>` | The server closed the connection before it replied. |
-| `io error: upstream deadline passed` | The request wasn't sent, or the server didn't reply, within the upstream deadline. A large upload shares the deadline with the reply. |
-| `effect interceptor unavailable` | The box's policy check failed. |
+| `did-not-resolve` | The host's name did not resolve. |
+| `connection-refused` | The host refused the connection. |
+| `unreachable` | The network or host was unreachable. |
+| `timed-out` | The connection, or the reply within the upstream deadline, took too long. A large upload shares the deadline with the reply. |
+| `certificate-expired` | The server's certificate has expired. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
+| `certificate-wrong-name` | The server's certificate is for a different name. |
+| `certificate-unknown-issuer` | The server's certificate chains to no root the gateway trusts. |
+| `certificate-refused` | The server's certificate was refused for another reason. |
+| `tls-handshake-failed` | The TLS handshake with the server failed. |
+| `closed-without-reply` | The server closed the connection before it replied. |
+| `dropped-mid-response` | The connection dropped part way through a reply the gateway had to read whole before relaying, such as an encoded reply on a credential route. When the reply is already on its way, Shell `curl` reports this itself. |
+| `response-too-large` | The reply broke one of the gateway's limits. |
+| `could-not-complete` | Any other failure, including the box's policy check failing. |
 
-Except for `effect interceptor unavailable`, policy permitted the request, so it may have reached
-the server. The box also prints the reason on stderr, naming the backend when the destination
-re-routes to one:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`.
+When several addresses of a host fail, the body names how the first one failed. Policy permitted
+the request, so it may have reached the server; `could-not-complete` may also mean the policy
+check itself failed. The box prints the full reason on stderr, naming the backend when the
+destination re-routes to one:
+`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`. When the host
+doesn't resolve, the record is the permit, because policy permitted the host, and the reason is the
+resolver's error: `upstream connect failed: resolving <host>: <reason>`.
 
-A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
-the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
-When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
-box prints the resolver's error on stderr:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
+A 502 without the `x-strands-box-egress` header comes from the server.
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and
