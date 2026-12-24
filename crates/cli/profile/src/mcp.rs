@@ -6944,7 +6944,7 @@ mod tests {
         ] {
             let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
             let own = match declared {
-                true => "[t]\ntype = \"stdio\"\ncommand = [\"tool\"]",
+                true => "[t]\ntype = \"stdio\"\ncommand = [\"npx\", \"tickets\"]",
                 false => "",
             };
             let reason = host.unclear(&entry, own);
