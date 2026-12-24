@@ -812,7 +812,7 @@ fn a_writable_hard_link_restricts_an_image_selected_through_another_path() {
 }
 
 #[test]
-fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_it() {
+fn a_dependency_is_planned_only_as_a_shared_library() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().canonicalize().unwrap();
     let note = planted_image(&home, "notes/operator.txt", b"synthetic operator bytes\n");
@@ -850,8 +850,9 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
         std::slice::from_ref(&library)
     );
     assert_eq!(
-        plan(&library_link, Some(&library)).unwrap(),
-        std::slice::from_ref(&library_link)
+        plan(&library_link, None).unwrap(),
+        std::slice::from_ref(&library_link),
+        "a link to a shared library elsewhere is followed"
     );
 
     let altered = |name: &str, offset: usize, value: u8| {
@@ -911,8 +912,7 @@ fn a_dependency_is_planned_only_as_a_shared_library_in_the_directory_that_names_
         (&executable, None, "not a shared library"),
         (&program_image, None, "not a shared library"),
         (&note_link, Some(&note), "not a shared library"),
-        (&note_link, None, "leaves its directory"),
-        (&library_link, None, "leaves its directory"),
+        (&note_link, None, "not a shared library"),
     ] {
         let error = plan(needed, read.map(PathBuf::as_path))
             .expect_err("the dependency must be refused")

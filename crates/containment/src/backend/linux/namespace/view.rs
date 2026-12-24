@@ -12,7 +12,7 @@ use crate::model::{ObjectIdentity, ObjectPin, Operation, Scope};
 
 use super::MECHANISM;
 use crate::backend::dependencies::{
-    MissingReads, folded, link_leaves_its_directory, require_not_refused, workload_writable,
+    MissingReads, folded, require_not_refused, workload_writable,
     workload_writable_with_alias_check,
 };
 
@@ -2012,17 +2012,6 @@ fn require_loadable(
     if restricted && !reached {
         missing.add(&granted.resolved, image);
         return Ok(None);
-    }
-    // A library found in one directory may link elsewhere only where the loader or a grant reaches.
-    if !reached && link_leaves_its_directory(library, &granted.resolved) {
-        return Err(refusal(format!(
-            "'{}' needs '{}', a link that leaves its directory for {:?}. \
-             No system library directory or filesystem grant reaches that file. \
-             Install the library in the directory that names it, or grant read access to the file.",
-            image.display(),
-            library.display(),
-            granted.resolved
-        )));
     }
     let file = Rc::new(open_dependency(&granted.resolved)?);
     require_shared_object(image, &granted.resolved, &file)?;

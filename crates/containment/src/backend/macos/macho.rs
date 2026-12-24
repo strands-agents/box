@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::seatbelt::MECHANISM;
-use crate::backend::dependencies::{
-    MissingReads, link_leaves_its_directory, require_not_refused, workload_writable,
-};
+use crate::backend::dependencies::{MissingReads, require_not_refused, workload_writable};
 use crate::error::ContainmentError;
 use crate::model::PathGrant;
 use crate::{ContainmentConfig, Operation, Scope};
@@ -139,17 +137,6 @@ pub(super) fn collect_dylibs(
             if next_restricted && !reached {
                 missing.add(&granted.resolved, &image);
                 continue;
-            }
-            // A library found in one directory may link elsewhere only where the system images or
-            // a read grant reach.
-            if !reached && link_leaves_its_directory(&found, &granted.resolved) {
-                return Err(refusal(format!(
-                    "{image:?} loads {found:?}, a link that leaves its directory for {:?}. \
-                     No system image directory or read grant reaches that file. \
-                     Install the library in the directory that names it, or grant read access to \
-                     the file.",
-                    granted.resolved
-                )));
             }
             if !seen.insert((granted.resolved.clone(), next_restricted)) {
                 continue;
@@ -931,7 +918,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_dependency_is_read_only_as_a_dynamic_library_in_the_directory_that_names_it() {
+    fn a_dependency_is_read_only_as_a_dynamic_library() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let note = planted_image(&root, "notes/operator.txt", b"synthetic operator bytes\n");
@@ -965,8 +952,9 @@ pub(crate) mod tests {
             std::slice::from_ref(&library)
         );
         assert_eq!(
-            load(&library_link, Some(&library)).unwrap(),
-            std::slice::from_ref(&library)
+            load(&library_link, None).unwrap(),
+            std::slice::from_ref(&library),
+            "a link to a dynamic library elsewhere is followed"
         );
 
         // Byte 12 holds the Mach-O file type; 2 is an executable.
@@ -1005,8 +993,7 @@ pub(crate) mod tests {
             (&note, Some(&note), "not a shared library"),
             (&program_image, None, "not a shared library"),
             (&note_link, Some(&note), "not a shared library"),
-            (&note_link, None, "leaves its directory"),
-            (&library_link, None, "leaves its directory"),
+            (&note_link, None, "not a shared library"),
         ] {
             let error = load(needed, read.map(PathBuf::as_path))
                 .expect_err("the dependency must be refused")

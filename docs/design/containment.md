@@ -590,14 +590,10 @@ exempt, so a script or a static binary still starts. The refusal reads the heade
 has opened for the grant, after the read checks above pass. It does not validate the remaining
 contents, and it accepts a library for another processor architecture.
 
-A dependency reached through a symbolic link must resolve inside the canonical directory that
-holds the link. A link can leave that directory only for a system library directory or a file that
-a stated grant reaches: any Read, Write, or Exec grant on Linux, and a Read grant on macOS. Box
-refuses startup otherwise. A package manager that fills one library directory with links into
-per-package directories therefore needs a Read grant over those directories. Linked directories
-earlier in the path do not count, because the search path can name their targets directly. On a
-restricted branch, the missing-read report above takes precedence over this refusal and over the
-shared-library refusal.
+A dependency reached through a symbolic link is judged as the file the link resolves to, so a
+library directory filled with links into per-package directories keeps its automatic reads. Who can
+change such a link is covered by the write reach above. On a restricted branch, the missing-read
+report above takes precedence over the shared-library refusal.
 
 A read-only dependency mount does not freeze the file's contents through another writable mount. The
 retained descriptor fixes the file identity, while the execution check prevents implicit admission

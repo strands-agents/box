@@ -1171,13 +1171,6 @@ On a library chain that a table can write, `dependencies lack read access` is re
 check that each file it names is a library before granting it.
 Correct the program's library list or its search path.
 
-A dependency found through a symbolic link must resolve inside the directory that holds the link.
-A link can also resolve to a system library directory or to a file that a filesystem grant already reaches.
-On macOS, that grant must be a `read` or `read_file` entry.
-Otherwise, startup fails with `a link that leaves its directory for <path>`.
-Install the library in the directory that names it, or add the reported path to `read_file`.
-When a package manager links one library directory into per-package directories, add a `read` entry for the directory that holds the packages.
-
 ## `[tool.<name>]` selection
 
 A tool table applies when a program the agent's shell starts begins with the tool's `command`: the
