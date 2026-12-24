@@ -96,7 +96,7 @@ impl Internal {
                     Code::B0112.into()
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
-                SuperviseError::Outlived { .. } => Code::B1009.into(),
+                SuperviseError::Outlived { .. } => Code::B1010.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
                 | SuperviseError::Wait { .. }
@@ -1021,7 +1021,7 @@ mod tests {
                     reason: "3 of the run's processes still run".into(),
                 }
                 .into(),
-                Code::B1009.into(),
+                Code::B1010.into(),
             ),
             (
                 SuperviseError::NativeDuringRun {

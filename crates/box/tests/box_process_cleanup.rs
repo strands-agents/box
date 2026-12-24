@@ -321,7 +321,7 @@ fn cleanup_case(kind: &str, trigger: &str) {
     let text = messages.text();
     // Linux ends the two with their process namespace, and has nothing to say.
     assert_eq!(
-        text.contains("note[B1008]: 2 programs that this run started left the process group")
+        text.contains("note[B1009]: 2 programs that this run started left the process group")
             && text.contains("\"box-exit-probe\" (2)"),
         cfg!(target_os = "macos"),
         "the box names the programs it had to end"

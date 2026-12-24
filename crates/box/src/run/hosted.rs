@@ -1382,7 +1382,7 @@ impl Outlived {
     /// Name the programs to the operator, which can wait for as long as nobody reads stderr.
     pub(crate) fn report(self) {
         if !self.0.is_empty() {
-            ::diagnostics::diag!(B1008, "{}", outlived_note(&self.0));
+            ::diagnostics::diag!(B1009, "{}", outlived_note(&self.0));
         }
     }
 }
@@ -2726,7 +2726,7 @@ when temporal {
             .await
             .expect("the run ends before its agent")
             .expect_err("the run fails");
-        assert_eq!(error.code(), ::diagnostics::Code::B1009.into(), "{error}");
+        assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
         assert!(
             error.to_string().contains("does not find the run's mark"),
             "{error}"
@@ -2809,7 +2809,7 @@ when temporal {
         let mut left = left.expect("the program");
         let _ = left.kill();
         left.wait().expect("the program is collected");
-        assert_eq!(error.code(), ::diagnostics::Code::B1009.into(), "{error}");
+        assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
     }
 
     #[test]

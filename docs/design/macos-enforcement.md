@@ -153,15 +153,15 @@ matters for a program of another app whose sandbox lets it start a helper outsid
 the first question from inside that sandbox and the second one from outside. When a number differs,
 Box asks that process again at once. A program can fork while Box looks, so Box
 looks again until eight looks in a row find nothing. When Box had to end a program this way, it
-names the program in `B1008`. When processes remain after about two seconds, the run ends with
-`B1009`, which names them and their PIDs.
+names the program in `B1009`. When processes remain after about two seconds, the run ends with
+`B1010`, which names them and their PIDs.
 
 Five limits apply:
 
 - Box asks through `sandbox_check`, which macOS's sandbox library exports and Apple doesn't
   document. Each launch asks it about itself before its program starts, and Box asks about the agent
   from outside when the agent starts. A macOS where the mark doesn't work stops the run there. An
-  answer that isn't yes or no ends the run with `B1009`.
+  answer that isn't yes or no ends the run with `B1010`.
 - When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends `strands-box run` itself,
   nothing ends a program that left its process group. It keeps its sandbox until it exits. `SIGINT`,
   `SIGTERM`, and `SIGHUP` don't cut the end of the programs short: Box holds them back until the
