@@ -9,6 +9,7 @@ use crate::model::PathGrant;
 use crate::{ContainmentConfig, Operation, Scope};
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
+const MH_DYLIB: u32 = 6;
 const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_MAGIC_64: u32 = 0xcafe_babf;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -28,6 +29,8 @@ const SYSTEM_IMAGE_PREFIXES: &[&str] = &["/usr/lib/", "/System/", "/Library/Appl
 /// What one image asks dyld for.
 #[derive(Default)]
 struct ImageLoads {
+    /// The Mach-O file type, absent when the file is not a complete 64-bit Mach-O.
+    file_type: Option<u32>,
     /// Each install name the image loads, and whether the load is weak.
     dylibs: Vec<(String, bool)>,
     rpaths: Vec<String>,
@@ -46,7 +49,7 @@ fn refusal(reason: String) -> ContainmentError {
 fn dylib_closure(executable: &Path) -> Result<Vec<PathBuf>, ContainmentError> {
     let mut missing = MissingReads::default();
     let images = collect_dylibs(executable, &ContainmentConfig::new(), &mut missing)?;
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(&ContainmentConfig::new(), MECHANISM)?;
     Ok(images.into_iter().map(|grant| grant.resolved).collect())
 }
 
@@ -122,17 +125,16 @@ pub(super) fn collect_dylibs(
             )?;
             require_not_refused(config, &granted, MECHANISM)?;
             let next_restricted = restricted || workload_writable(config, &found, MECHANISM)?;
-            if next_restricted
-                && !is_system_image(&granted.resolved.to_string_lossy())
-                && !config.authorizations().iter().any(|grant| {
+            let reached = is_system_image(&granted.resolved.to_string_lossy())
+                || config.authorizations().iter().any(|grant| {
                     grant.operation == Operation::Read
                         && match grant.scope {
                             Scope::Root => granted.resolved.starts_with(&grant.resolved),
                             Scope::File => granted.resolved == grant.resolved,
                             Scope::Dir => false,
                         }
-                })
-            {
+                });
+            if next_restricted && !reached {
                 missing.add(&granted.resolved, &image);
                 continue;
             }
@@ -140,6 +142,14 @@ pub(super) fn collect_dylibs(
                 continue;
             }
             let inner = image_loads(&granted.resolved)?;
+            if inner.file_type != Some(MH_DYLIB) {
+                return Err(refusal(format!(
+                    "{image:?} loads {:?}, which is not a shared library. \
+                     Only a 64-bit Mach-O dynamic library is readable as a dependency. \
+                     Correct the program's load commands or run-path entries.",
+                    granted.resolved
+                )));
+            }
             granted.validate_live_identity()?;
             pending.push((granted.resolved.clone(), inner, next_restricted));
             requested.push(granted);
@@ -196,7 +206,15 @@ fn resolve_install_name(
             )
             .filter_map(|(entry, owner)| expand(entry, owner))
             .map(|directory| directory.join(rest))
-            .find(|candidate| candidate.is_file());
+            // dyld passes over a run-path candidate it cannot load as a dynamic library.
+            .find(|candidate| {
+                candidate.is_file()
+                    && candidate
+                        .canonicalize()
+                        .ok()
+                        .and_then(|identity| image_loads(&identity).ok())
+                        .is_some_and(|loads| loads.file_type == Some(MH_DYLIB))
+            });
     }
     expand(name, loader_directory).filter(|candidate| candidate.is_file())
 }
@@ -331,7 +349,12 @@ fn image_loads(path: &Path) -> Result<ImageLoads, ContainmentError> {
         return Ok(ImageLoads::default());
     }
 
-    let mut loads = ImageLoads::default();
+    let mut loads = ImageLoads {
+        file_type: Some(u32::from_le_bytes(
+            header[12..16].try_into().unwrap_or_default(),
+        )),
+        ..ImageLoads::default()
+    };
     let mut cursor = 0usize;
     for _ in 0..command_count {
         let Some(head) = commands.get(cursor..cursor + 8) else {
@@ -415,7 +438,7 @@ pub(crate) mod tests {
         image.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
         image.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
         image.extend_from_slice(&0u32.to_le_bytes());
-        image.extend_from_slice(&2u32.to_le_bytes());
+        image.extend_from_slice(&MH_DYLIB.to_le_bytes());
         image.extend_from_slice(&count.to_le_bytes());
         image.extend_from_slice(&u32::try_from(commands.len()).expect("small").to_le_bytes());
         image.extend_from_slice(&0u32.to_le_bytes());
@@ -639,7 +662,7 @@ pub(crate) mod tests {
     fn checked(app: &Path, config: &ContainmentConfig) -> Result<Vec<PathGrant>, ContainmentError> {
         let mut missing = MissingReads::default();
         let result = collect_dylibs(app, config, &mut missing)?;
-        missing.require_complete(MECHANISM)?;
+        missing.require_complete(config, MECHANISM)?;
         Ok(result)
     }
 
@@ -647,13 +670,13 @@ pub(crate) mod tests {
     fn writable_chains_report_siblings_and_stop_before_unreadable_children() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let hidden = planted_image(&root, "outside/hidden", b"private marker");
+        let hidden = planted_image(&root, "outside/hidden", &synthetic_macho(&[], &[]));
         let first = planted_image(
             &root,
             "outside/codec",
             &synthetic_macho(&[(hidden.to_str().unwrap(), false)], &[]),
         );
-        let second = planted_image(&root, "outside/storage", b"private marker");
+        let second = planted_image(&root, "outside/storage", &synthetic_macho(&[], &[]));
         let app = planted_image(
             &root,
             "project/app",
@@ -695,7 +718,7 @@ pub(crate) mod tests {
     fn a_read_grant_on_an_intermediate_image_does_not_reset_writable_provenance() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let leaf = planted_image(&root, "outside/note", b"private bytes");
+        let leaf = planted_image(&root, "outside/note", &synthetic_macho(&[], &[]));
         let middle = planted_image(
             &root,
             "project/middle",
@@ -788,7 +811,7 @@ pub(crate) mod tests {
     fn writable_link_routes_cannot_import_ungranted_contents() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let leaf = planted_image(&root, "outside/note", b"private bytes");
+        let leaf = planted_image(&root, "outside/note", &synthetic_macho(&[], &[]));
         std::fs::create_dir(root.join("project")).unwrap();
         let link = root.join("project/hop");
         std::os::unix::fs::symlink(root.join("outside"), &link).unwrap();
@@ -834,7 +857,7 @@ pub(crate) mod tests {
     fn a_prior_unrestricted_visit_does_not_hide_a_restricted_branch() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let leaf = planted_image(&root, "outside/note", b"private bytes");
+        let leaf = planted_image(&root, "outside/note", &synthetic_macho(&[], &[]));
         let shared = planted_image(
             &root,
             "installed/shared",
@@ -891,5 +914,157 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("lack read access")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dependency_is_read_only_as_a_dynamic_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let note = planted_image(&root, "notes/operator.txt", b"synthetic operator bytes\n");
+        let library = planted_image(&root, "vendor/libreal.dylib", &synthetic_macho(&[], &[]));
+        let note_link = root.join("bin/libnote.dylib");
+        let library_link = root.join("bin/libreal.dylib");
+        std::fs::create_dir(root.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&note, &note_link).unwrap();
+        std::os::unix::fs::symlink(&library, &library_link).unwrap();
+        let load = |needed: &Path, read: Option<&Path>| {
+            let app = planted_image(
+                &root,
+                "bin/app",
+                &synthetic_macho(&[(needed.to_str().unwrap(), false)], &[]),
+            );
+            let mut config = ContainmentConfig::new();
+            if let Some(read) = read {
+                config = config.allow(read, Operation::Read, Scope::File).unwrap();
+            }
+            checked(&app, &config).map(|grants| {
+                grants
+                    .into_iter()
+                    .map(|grant| grant.resolved)
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // The control: a dynamic library where the program names it is readable.
+        assert_eq!(
+            load(&library, None).unwrap(),
+            std::slice::from_ref(&library)
+        );
+        assert_eq!(
+            load(&library_link, None).unwrap(),
+            std::slice::from_ref(&library),
+            "a link to a dynamic library elsewhere is followed"
+        );
+
+        // Byte 12 holds the Mach-O file type; 2 is an executable.
+        let mut program_image = synthetic_macho(&[], &[]);
+        program_image[12] = 2;
+        let program_image = planted_image(&root, "vendor/program", &program_image);
+        // A universal file with one slice, placed directly after its 28-byte table.
+        let mut universal = Vec::new();
+        for field in [FAT_MAGIC, 1, CPU_TYPE_ARM64, 0, 28, 0, 0] {
+            universal.extend_from_slice(&field.to_be_bytes());
+        }
+        universal.extend_from_slice(&synthetic_macho(&[], &[]));
+        let universal = planted_image(&root, "vendor/libuniversal.dylib", &universal);
+        assert_eq!(
+            load(&universal, None).unwrap(),
+            std::slice::from_ref(&universal)
+        );
+
+        // A run-path search passes over a file that is not a dynamic library.
+        planted_image(&root, "first/libreal.dylib", b"synthetic operator bytes\n");
+        let searching = planted_image(
+            &root,
+            "bin/searching",
+            &synthetic_macho(
+                &[("@rpath/libreal.dylib", false)],
+                &["@loader_path/../first", "@loader_path/../vendor"],
+            ),
+        );
+        assert_eq!(
+            dylib_closure(&searching).unwrap(),
+            std::slice::from_ref(&library)
+        );
+
+        for (needed, read, expected) in [
+            (&note, None, "not a shared library"),
+            (&note, Some(&note), "not a shared library"),
+            (&program_image, None, "not a shared library"),
+            (&note_link, Some(&note), "not a shared library"),
+            (&note_link, None, "not a shared library"),
+        ] {
+            let error = load(needed, read.map(PathBuf::as_path))
+                .expect_err("the dependency must be refused")
+                .to_string();
+            assert!(error.contains(expected), "{needed:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let library = planted_image(&root, "vendor/libdep.dylib", &synthetic_macho(&[], &[]));
+        let app = planted_image(
+            &root,
+            "project/app",
+            &synthetic_macho(&[(library.to_str().unwrap(), false)], &[]),
+        );
+        let reads = |config: &ContainmentConfig| {
+            checked(&app, config)
+                .unwrap_or_else(|error| panic!("{error}"))
+                .iter()
+                .any(|grant| grant.resolved == library)
+        };
+        let refusal = |config: &ContainmentConfig| {
+            let error = checked(&app, config)
+                .expect_err("the dependency needs a stated grant")
+                .to_string();
+            assert!(error.contains("1 dependencies lack read access"), "{error}");
+            error
+        };
+
+        // A process with no write grant of its own, as a tool's table gives.
+        let own = ContainmentConfig::new;
+        assert!(reads(&own()), "a chain no process writes keeps its reads");
+        let elsewhere = own()
+            .state_workload_write(root.join("notes"), Scope::Root, "[agent]", &[])
+            .unwrap();
+        assert!(reads(&elsewhere), "a write elsewhere changes nothing");
+
+        let written = own()
+            .state_workload_write(root.join("project"), Scope::Root, "[agent]", &[])
+            .unwrap();
+        let error = refusal(&written);
+        assert!(
+            error.contains("[agent]") && error.contains(root.join("project").to_str().unwrap()),
+            "the refusal names the other process's grant: {error}"
+        );
+        refusal(
+            &own()
+                .state_workload_write(root.join("vendor"), Scope::Root, "[tool.other]", &[])
+                .unwrap(),
+        );
+        let rendered = crate::backend::macos::seatbelt::render_profile(
+            &written
+                .clone()
+                .allow(&app, Operation::Exec, Scope::File)
+                .unwrap()
+                .set_network(crate::Network::localhost().connect(8080))
+                .unwrap(),
+        )
+        .expect_err("the profile needs a stated grant")
+        .to_string();
+        assert!(
+            rendered.contains("lack read access") && rendered.contains("[agent]"),
+            "{rendered}"
+        );
+
+        let stated = written
+            .allow(&library, Operation::Read, Scope::File)
+            .unwrap();
+        assert!(reads(&stated), "a stated read admits the dependency");
     }
 }

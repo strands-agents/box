@@ -761,6 +761,18 @@ Apply the same interpreter grants under `[mcp.<name>.filesystem]` for a local se
 A tool interpreter granted through `read` or `read_file` can still need separate read grants for
 non-system libraries. Interpreter discovery does not automatically grant those libraries.
 
+<a id="libraries-another-table-can-write"></a>
+
+A process also needs read grants for a library that another table can write, such as a tool's
+library folder inside an `[agent.filesystem]` `write` entry. Box reads a program's library list on
+its own only while no table's `write` or `write_file` entry reaches the program, a library, or a
+link on the way to one. Otherwise the process fails with `dependencies lack read access`: the
+agent at startup, and a tool or a local server when it starts. A library that has a second hard
+link counts as reached by any table's `write` directory on the same filesystem. The message names each library and
+lists the other tables' write grants. Add the named files to `read_file` in the affected table, or
+keep its libraries outside every table's write entries or inside a directory that table lists in
+`deny_write`.
+
 Alternatively, put the native interpreter in `command[0]` and grant read access to the script:
 
 ```toml
@@ -1220,6 +1232,18 @@ Ordinary local mounts can retain this exception when their ownership rules agree
 Remapped ownership, nested mounts, unrecognized filesystem types, and inconclusive checks can still require explicit execution permission.
 Tools and local MCP servers retain their broader execution permission for their own filesystem grants.
 Their filesystem tables reject `exec`; only `[agent.filesystem]` accepts that list.
+
+<a id="dependency-must-be-a-library"></a>
+
+Box grants an automatically discovered dependency only when the file is a shared library.
+Linux accepts a 64-bit little-endian ELF shared object, and macOS accepts a 64-bit Mach-O dynamic library.
+A position-independent executable such as `/usr/bin/git` is not a shared library.
+For any other file, the process is refused with `<program> needs <path>, which is not a shared library` on Linux
+or `<program> loads <path>, which is not a shared library` on macOS.
+A `read` or `read_file` entry does not resolve this error.
+On a library chain that a table can write, `dependencies lack read access` is reported first;
+check that each file it names is a library before granting it.
+Correct the program's library list or its search path.
 
 ## `[tool.<name>]` selection
 
