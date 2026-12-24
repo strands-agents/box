@@ -6,10 +6,16 @@ with `stash attach <mount> --no-mcp`.
 
 ## What stash can reach
 
-`stash` reaches the Stash daemon on your machine, outside the box, through the data root and the
-control socket's folder. It uses the `STASH_DATA_ROOT` and `STASH_CONTROL_ROOT` of the terminal you
-run `box run` from, or `~/.stash` and `/tmp/stash-control`. It reads your project, as
+`stash` reaches the Stash daemon on your machine, outside the box, through the control socket's
+folder, which it reads and writes. In the data root it reads and writes one file, `daemon.lock`,
+which it opens to check that the daemon runs. It can't read or change the rest of the data root:
+the daemon's state, and each mount's config, notes, queues, and logs. It uses the
+`STASH_DATA_ROOT` and `STASH_CONTROL_ROOT` of the terminal you run `box run` from, or `~/.stash`
+and `/tmp/stash-control`. It reads your project, as
 [Project access](../../../docs/cli/profiles-reference.md#project-access) allows.
+
+Start the daemon on your machine before `box run`, so that `daemon.lock` and the socket exist when
+the box starts.
 
 The daemon runs outside the box, and by default the box lets the agent run any `stash` command. For
 example, the agent can write a config with an MCP source whose `command` is any program, and run
@@ -37,4 +43,11 @@ reaches the tools of every mount, with the credentials of their sources.
   };
   ```
 
+- The rule above limits the commands that the agent runs. The agent still reaches the daemon
+  through those commands, and `stash tool call` runs the tools of the mount with the credentials
+  of its sources.
+- `stash search` prints its results and warns that it could not open the mount's search log,
+  because that log is in the data root. The daemon still serves the search.
+- `stash daemon start`, `stash daemon stop`, `stash delete`, and `stash redrive` work on files in
+  the data root, so they fail in the box. Run them on your machine.
 - This pack supports only the `stash` CLI, not the MCP server of `stash`.
