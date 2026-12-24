@@ -615,6 +615,15 @@ impl Vault {
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
     }
 
+    /// Report a per-request condition the first time it is seen, not on every request: the same
+    /// caveat on every leg of one `git` push is noise, and the first line is the one that is read.
+    pub(crate) fn warn_once(&self, message: &str) {
+        if !first_warning(message) {
+            return;
+        }
+        self.warn(message);
+    }
+
     /// Warn, once per line in this process, when a fixed `basic_auth` credential is short.
     fn warn_on_short_password(&self, route: &RouteSpec, inject: &InjectMode, secret: &Secret) {
         // Only `basic_auth` is checked, and the route opens either way.
