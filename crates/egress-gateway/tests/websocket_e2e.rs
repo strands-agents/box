@@ -28,7 +28,15 @@ const ENDED: Frame = (true, 0xF, Vec::new());
 #[derive(Default)]
 struct Decisions(Arc<Mutex<Vec<String>>>);
 
+/// Every permit asks to label a response of at most this many bytes, so a test shows that the
+/// gateway never holds or labels what it relays as a WebSocket.
+const LABEL_LIMIT: usize = 1024;
+
 impl EffectInterceptor for Decisions {
+    fn labels_responses(&self, _host: &str) -> bool {
+        true
+    }
+
     fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
         let EffectAttempt::HttpRequest { websocket, .. } = attempt else {
             return Ok(Box::new(Logged(None)));
@@ -50,6 +58,18 @@ impl EffectPermit for Logged {
     }
 
     fn mark_indeterminate(self: Box<Self>) {}
+
+    fn response_limit(&self) -> Option<usize> {
+        self.0.as_ref().map(|_| LABEL_LIMIT)
+    }
+
+    fn label_response(&mut self, content: egress_gateway::RequestContent<'_>) {
+        if let Some((entry, log)) = &self.0 {
+            log.lock()
+                .unwrap()
+                .push(format!("{entry} labelled {content:?}"));
+        }
+    }
 }
 
 const WORKLOAD_KEY: [u8; 4] = [1, 2, 3, 4];

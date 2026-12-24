@@ -16,7 +16,10 @@ use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
 use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
-use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
+use crate::effect::{
+    ClaimedEffectPermit, EffectAttempt, EffectOutcome, McpFrame, McpListReply, McpSource,
+    RequestContent,
+};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, compared_path,
@@ -113,6 +116,32 @@ fn backend_host_header(dial: &BackendDial) -> String {
     }
 }
 
+/// Whether `headers` name a `Content-Encoding` other than `identity`, so the body's bytes are not
+/// its content.
+fn declares_content_coding(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|coding| {
+            let coding = coding.trim();
+            !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+        })
+}
+
+/// Whether `headers` name an event stream, which the gateway never holds for a label.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .any(|(_, value)| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
 /// Run the request and response legs, and return the response for the workload. `revalidate`
 /// re-checks the CONNECT binding after the credential edit; plain HTTP passes a no-op.
 #[allow(clippy::too_many_arguments)]
@@ -166,6 +195,8 @@ async fn run_l7_legs(
     // value instead, so an attempt or a durable record never carries credential material.
     let method = req.method.clone();
     let workload_path = compared_path(&req.target.path);
+    // Whether the workload's body declares a content coding.
+    let encoded = declares_content_coding(&req.headers);
     let refuse = |reason: &str, refusal: WorkloadResponse| {
         let request = (method.as_str(), workload_path.as_str());
         deny(
@@ -316,6 +347,11 @@ async fn run_l7_legs(
     if mcp_target.is_some() {
         req.headers.set("Accept-Encoding", "identity");
     }
+    // A response that policy may label is read whole by the helper, so ask for it uncompressed too;
+    // otherwise the workload could leave its reply unlabelled by asking for a compressed one.
+    if !websocket && state.effect_interceptor.labels_responses(&connect.host) {
+        req.headers.set("Accept-Encoding", "identity");
+    }
 
     let list_request = if mcp_target
         .as_ref()
@@ -400,6 +436,12 @@ async fn run_l7_legs(
         method: &method,
         path: &workload_path,
         body_bytes: body_bytes(forwarded_body.len()),
+        // The workload's own bytes, not the canonical MCP frame: no credential edit changes a body.
+        body: match (&streamed, encoded) {
+            (Some(_), _) => RequestContent::Unread,
+            (None, true) => RequestContent::Encoded,
+            (None, false) => RequestContent::Held(&req.body),
+        },
         intercepted,
         websocket,
         mcp: mcp_target.as_ref().map(|(server, target)| {
@@ -476,8 +518,25 @@ async fn run_l7_legs(
     let relay = response.relay;
     let mut head = response.head;
     let mut body = response.body;
-    body.track_request(request_permit, outcome)
-        .map_err(|error| ProxyError::Io(error.to_string()))?;
+    // A permit that labels the response records its outcome only once the response is labelled,
+    // which is before the workload receives any of it.
+    let upstream = body.clone();
+    let labelling = match request_permit.response_limit().filter(|_| relay.is_none()) {
+        Some(limit) => Some((limit, request_permit, outcome)),
+        None => {
+            body.track_request(request_permit, outcome)
+                .map_err(|error| ProxyError::Io(error.to_string()))?;
+            None
+        }
+    };
+    let settle = |mut upstream: crate::client::http::UpstreamBody,
+                  (_, mut permit, outcome): (usize, ClaimedEffectPermit, EffectOutcome),
+                  content: RequestContent<'_>| {
+        permit.label_response(content);
+        upstream
+            .track_request(permit, outcome)
+            .map_err(|error| ProxyError::Io(error.to_string()))
+    };
     // Only the gateway claims a refusal, so a relayed response never carries the marker. An origin
     // that set it would otherwise make a permitted answer read as a denial, with its own first body
     // line as the reason.
@@ -486,7 +545,12 @@ async fn run_l7_legs(
     let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
         // The request has been sent; the workload gets the rule that refused the response.
-        Err(refusal) => return Ok(WorkloadResponse::refusal(403, refusal.body())),
+        Err(refusal) => {
+            if let Some(labelling) = labelling {
+                settle(upstream, labelling, RequestContent::Unread)?;
+            }
+            return Ok(WorkloadResponse::refusal(403, refusal.body()));
+        }
     };
     if controls.requires_empty_body {
         while let Some(frame) = body.frame().await {
@@ -501,6 +565,38 @@ async fn run_l7_legs(
     }
     let mut progress = Some(body.progress());
     let mut body = ResponseBody::streaming(body, controls.redactors);
+    // The helper reads what the workload would receive, after redaction. Box holds up to the limit
+    // whatever the framing; past it, the held part and the rest stream on, unlabelled. An event
+    // stream is never held, since it can stay open long after each event the workload awaits.
+    if let Some(labelling) = labelling {
+        let limit = labelling.0;
+        let early = if declares_content_coding(&head.headers) {
+            Some(RequestContent::Encoded)
+        } else if is_event_stream(&head.headers) {
+            Some(RequestContent::Streamed)
+        } else if hyper::body::Body::size_hint(&upstream).lower() > limit as u64 {
+            Some(RequestContent::Unread)
+        } else {
+            None
+        };
+        match early {
+            Some(content) => settle(upstream, labelling, content)?,
+            None => match body.held(limit).await {
+                Ok((replayed, Some(captured))) => {
+                    settle(upstream, labelling, RequestContent::Held(&captured))?;
+                    body = replayed;
+                }
+                Ok((replayed, None)) => {
+                    settle(upstream, labelling, RequestContent::Unread)?;
+                    body = replayed;
+                }
+                Err(error) => {
+                    settle(upstream, labelling, RequestContent::Unread)?;
+                    return Err(ProxyError::Io(format!("upstream body: {error}")));
+                }
+            },
+        }
+    }
     if let Some(observer) = reply_observer {
         body = body.observed(
             observer,

@@ -104,6 +104,32 @@ impl std::fmt::Debug for McpSource<'_> {
     }
 }
 
+/// What the gateway holds of a request body when policy decides the request, or of a response
+/// body before it reaches the workload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestContent<'a> {
+    /// The whole body, as the workload sent it or as it would receive it.
+    Held(&'a [u8]),
+    /// The body declares a content coding, so its bytes are not its content.
+    Encoded,
+    /// The body is over the gateway's read limit, so it streams unread.
+    Unread,
+    /// The response is an event stream, which holding would stall; it streams unread.
+    Streamed,
+}
+
+impl std::fmt::Debug for RequestContent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held(body) => write!(f, "Held(<{} bytes>)", body.len()),
+            Self::Encoded => f.write_str("Encoded"),
+            Self::Unread => f.write_str("Unread"),
+            Self::Streamed => f.write_str("Streamed"),
+        }
+    }
+}
+
 /// An outbound operation presented immediately before its external effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -137,8 +163,11 @@ pub enum EffectAttempt<'a> {
         method: &'a str,
         /// The request path after request controls have run, without its query.
         path: &'a str,
-        /// The request body length, without exposing body content.
+        /// The request body length.
         body_bytes: usize,
+        /// The request body as the workload sent it, lent for this decision only; no credential edit
+        /// changes a request body, so it holds no secret of the box.
+        body: RequestContent<'a>,
         /// Whether the plaintext was seen through TLS interception. A CONNECT/TLS route terminates
         /// TLS to inspect the request, so it is `true`; a plain-HTTP route was never encrypted, so it
         /// is `false`. Feeds the policy's `intercepted` input, so a rule can distinguish the two.
@@ -273,6 +302,12 @@ pub trait EffectInterceptor: Send + Sync {
     fn stage_mcp_catalog(&self, _server: &str, _reply: McpListReply<'_>) -> io::Result<()> {
         Ok(())
     }
+
+    /// Whether a permit for an HTTP request to `host` may label its response, so the gateway asks
+    /// the upstream for an uncompressed one before it signs and sends the request.
+    fn labels_responses(&self, _host: &str) -> bool {
+        false
+    }
 }
 
 /// Correlates one admitted outbound effect with its eventual outcome.
@@ -287,6 +322,16 @@ pub trait EffectPermit: Send {
     fn reply_observer(&mut self, _request_id: Option<&str>) -> Option<Box<dyn ReplyObserver>> {
         None
     }
+
+    /// The longest response body this request's permit labels before its outcome records, or
+    /// `None` when it labels none, so the gateway holds the response only when this asks.
+    fn response_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// Label the response body `content` before this permit's outcome records it, and before the
+    /// workload receives any of it.
+    fn label_response(&mut self, _content: RequestContent<'_>) {}
 }
 
 /// Receives a copy of one request's reply body, after redaction, as it passes to the workload.
@@ -322,6 +367,16 @@ impl ClaimedEffectPermit {
         request_id: Option<&str>,
     ) -> Option<Box<dyn ReplyObserver>> {
         self.permit.as_mut()?.reply_observer(request_id)
+    }
+
+    pub(crate) fn response_limit(&self) -> Option<usize> {
+        self.permit.as_ref()?.response_limit()
+    }
+
+    pub(crate) fn label_response(&mut self, content: RequestContent<'_>) {
+        if let Some(permit) = self.permit.as_mut() {
+            permit.label_response(content);
+        }
     }
 
     pub(crate) fn record_outcome(mut self, outcome: EffectOutcome) -> io::Result<()> {
