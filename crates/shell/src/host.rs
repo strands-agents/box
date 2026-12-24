@@ -3,10 +3,10 @@
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -365,6 +365,10 @@ fn open_file(
     if flags.create {
         open_flags |= libc::O_CREAT;
     }
+    // The kernel finds the end at each write, so it never lands on what another writer added.
+    if flags.append {
+        open_flags |= libc::O_APPEND;
+    }
     match expected {
         HostIdentity::Present { .. } => {}
         HostIdentity::Missing { .. } => {
@@ -392,11 +396,18 @@ fn open_file(
     }
     // SAFETY: openat returned this owned descriptor and File closes it once.
     let file = unsafe { File::from_raw_fd(descriptor) };
-    if let HostIdentity::Present { device, inode, .. } = expected {
-        let metadata = file.metadata()?;
-        if metadata.dev() != *device || metadata.ino() != *inode {
-            return Err(stale_resolution());
-        }
+    let metadata = file.metadata()?;
+    if let HostIdentity::Present { device, inode, .. } = expected
+        && (metadata.dev() != *device || metadata.ino() != *inode)
+    {
+        return Err(stale_resolution());
+    }
+    // An append opens both ends of a pipe, which takes the bytes and loses them at the close.
+    if flags.append && metadata.file_type().is_fifo() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a pipe has no end to append to",
+        ));
     }
     if flags.truncate {
         file.set_len(0)?;
@@ -433,9 +444,6 @@ pub(super) async fn open(
             "invalid open flags",
         ));
     }
-    if flags.append {
-        file.seek(SeekFrom::End(0))?;
-    }
     let (tx, rx) = strands_shell::os::pipe(HOST_WRITER_DEPTH);
     let sender = tx.downgrade();
     let failed = Arc::new(AtomicBool::new(false));
@@ -443,8 +451,8 @@ pub(super) async fn open(
         tx,
         error_flag: Some(Arc::clone(&failed)),
     })?;
-    let drain = Box::pin(drain(rx, file, flags.append, failed));
-    // The drain sets the length to what it wrote on every close that is not an append.
+    let drain = Box::pin(drain(rx, file, failed));
+    // A `<>` counts as a write of the file at its close, as a `>` does.
     let truncated = !flags.append;
     Ok((
         fd,
@@ -461,7 +469,6 @@ pub(super) async fn open(
 async fn drain(
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     mut file: File,
-    append: bool,
     failed: Arc<AtomicBool>,
 ) -> io::Result<u64> {
     let mut written = 0_u64;
@@ -471,10 +478,6 @@ async fn drain(
             return Err(error);
         }
         written += chunk.len() as u64;
-    }
-    if !append && let Err(error) = file.set_len(written) {
-        failed.store(true, Ordering::Relaxed);
-        return Err(error);
     }
     Ok(written)
 }
