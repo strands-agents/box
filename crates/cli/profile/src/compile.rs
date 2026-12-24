@@ -386,7 +386,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     );
     let (generated, unstarted) = generated_policy(&profile, run)?;
     let path_dropped = inherit_path(&mut profile.mcp, &profile.servers, run.search_path);
-    let around = project_rules(&tilde(run.home, run.workspace), access);
+    let around = project_rules(run, access);
     let with_parents = |entry: &String| {
         let folder = resolve(entry);
         let mut parents: Vec<String> = Vec::new();
@@ -1735,9 +1735,10 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
     .map(|(_, what)| what)
 }
 
-/// The permits that `access` gives on the project `workspace`, and the project configuration
-/// forbids.
-fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
+/// The permits that `access` gives on the project folder, and the forbids on changes to its
+/// configuration and on moving or deleting the project folder or a folder above it.
+fn project_rules(run: &Run<'_>, access: ProjectAccess) -> Rules {
+    let workspace = tilde(run.home, run.workspace);
     let within = |path: &str| {
         format!(
             "context.input.path == {} || context.input.path like {}",
@@ -1745,7 +1746,15 @@ fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
             pattern_below(path),
         )
     };
-    let configuration = format!("{workspace}/{PROJECT_CONFIGURATION}");
+    let configuration = within(&format!("{workspace}/{PROJECT_CONFIGURATION}"));
+    let folders = any_of(
+        &run.workspace
+            .ancestors()
+            .take_while(|folder| *folder != run.home && folder.parent().is_some())
+            .map(|folder| tilde(run.home, folder))
+            .map(|folder| format!("context.input.path == {}", literal(&folder)))
+            .collect::<Vec<_>>(),
+    );
     let mut rules = Rules::default();
     let permits: &[(&str, &str)] = match access {
         ProjectAccess::None => &[],
@@ -1762,23 +1771,24 @@ fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
             id,
             &format!(
                 "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
-                within(workspace)
+                within(&workspace)
             ),
         );
     }
     if !permits.is_empty() {
         rules.gap();
     }
-    for (action, id) in [
-        ("fs:write", "project_configuration_write"),
-        ("fs:delete", "project_configuration_delete"),
-        ("fs:move", "project_configuration_move"),
+    for (action, id, paths) in [
+        ("fs:write", "project_configuration_write", &configuration),
+        ("fs:delete", "project_configuration_delete", &configuration),
+        ("fs:move", "project_configuration_move", &configuration),
+        ("fs:move", "project_configuration_folder_move", &folders),
+        ("fs:delete", "project_configuration_folder_delete", &folders),
     ] {
         rules.forbid(
             id,
             &format!(
-                "(principal, action == Box::Action::{action:?}, resource) when {{ {} }};",
-                within(&configuration)
+                "(principal, action == Box::Action::{action:?}, resource) when {{ {paths} }};"
             ),
         );
     }

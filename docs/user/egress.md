@@ -17,8 +17,18 @@ so it uses its own defaults and verifies the real server's certificate. Its tabl
 `HTTPS_PROXY`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO` and the other proxy and CA names, for a company
 proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the program may ask the
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
-On Linux, if the default bundle is a link outside `/etc/ssl`, such as into `/etc/pki`, add a `read`
-entry for it. The startup report shows a `native trust:` line for the program. See
+On Linux, a tool reads these paths where the machine has them, and nothing else under `/etc/ssl`:
+
+- the files `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf`. Where one is a link, the tool also
+  reads the one file it points to.
+- the folders `/etc/ssl/openssl.conf.d`, `/etc/ssl/engines3.d` and `/etc/ssl/engdef3.d`.
+- the folder `/etc/ssl/certs`, only where it is a folder of its own. Where it is a link, as on
+  Fedora, Red Hat Enterprise Linux, Amazon Linux and openSUSE, a tool reads neither the link nor
+  the folder it points to.
+
+If the program reads its certificates from another path, add an entry for it: a `read_file` entry
+for a file such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, or a `read` entry
+for `/etc/ssl/certs` itself where it is a link, which also grants the folder it points to. The startup report shows a `native trust:` line for the program. See
 [a native-egress process keeps its own proxy and trust settings](../design/decisions.md#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).
 
 ## Example
@@ -114,6 +124,99 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+
+### A credential in a response header name
+
+The gateway replaces a credential in a response's header values and body. A header name can't hold
+`[REDACTED]`, so a response whose header name holds a credential the response is scanned for is
+refused with `403`. The name matches in any letter case, with or without other text around the
+credential. The body is `response blocked by egress control: a header name holds a credential`,
+and it does not name the header.
+
+The request has already been sent when the response is refused. A `POST` has taken effect on the
+server, and a retry sends it again.
+
+Names are checked for the same credentials as the values and the body of that response, in these
+forms:
+
+| Route | Forms a name is checked for |
+|---|---|
+| `basic_auth` | The whole `user:password` text and its base64 value. Not the password or the user name alone, which can be one letter. |
+| `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
+| `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
+| `query_param` | The credential as stored and each encoded spelling that [Placement](#placement) lists for the values and the body: percent-encoded, with a space written as `+`, and encoded once more. |
+| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
+| Any other | The credential as stored. |
+
+Names are not checked for any other spelling of a credential, such as a percent-encoded, base64url,
+or hex form of a `header` credential, a spelling of a `query_param` credential that Placement does
+not list, or for a credential the response is not scanned for.
+
+A credential that holds a character a header name can't, such as `:`, `/`, `=`, or a space, matches
+a name only in an encoded form from the table. The whole `user:password` text holds `:`, so a name
+never matches it, and a base64 value that ends in `=` never matches either.
+
+A response that splits a credential across two header names, or across a name and its value, is
+delivered.
+
+A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
+response on its route with such a name is refused. That includes a short key stored as `<key>:`
+or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
+
+## Ranged requests on a credential route
+
+The gateway scans a response on a credential route as one whole body. So on these routes a `GET`
+or `HEAD` asks the server for the whole response, and the gateway refuses a response to any
+request that is only a range of its bytes. The rows below apply to every method, except that the
+gateway removes headers only from a `GET` or `HEAD`. Any other request, such as a `PUT` that
+writes a range of a blob with `x-ms-range`, keeps all four headers.
+
+| Request | What the gateway does |
+|---|---|
+| A route matches it, and it gets a credential or an [optional credential skips it](#a-credential-that-some-requests-skip) | Removes the `Range`, `If-Range`, `Request-Range`, and `x-ms-range` headers from a `GET` or `HEAD` before the request leaves. The server then answers `200` with the whole response. |
+| The same request, when the server still answers with a range of bytes | Refuses the response with `response blocked by egress control`. A response is a range of bytes when a `Content-Range` header gives its range in `bytes`, when its `Content-Type` is `multipart/byteranges`, or when its status is `206` and it has no `Content-Range` header. This applies whether or not the request carried one of the four headers. The request has already reached the server. A response that also has [a credential in a header name](#a-credential-in-a-response-header-name) gets that refusal's text instead. |
+| The same request, when the response has a `Content-Range` in another unit or with no unit, such as `items 0-24/319` or `0-24/*` | Delivers the response, with status `200` or `206`. The gateway takes such a range to count rows of a listing, not bytes, and scans the body as one. |
+| Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
+| An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
+| A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
+| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
+| No route matches it | Changes nothing. |
+
+The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the
+route's host. It names the headers and never a value:
+
+```text
+strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
+```
+
+What this costs on a credential route:
+
+- A resumed download, such as `curl -C -` or `wget -c`, starts again from the first byte: curl
+  stops with exit code 33, and wget downloads the whole file again.
+- A download tool that fetches one file in parallel ranges gets the whole file for each range.
+- A tool that reads part of a remote file with a token, such as fsspec, DuckDB `httpfs`, pyarrow,
+  zarr, or a media or PDF reader, gets the whole file for each read. Some of these tools stop with
+  an error instead.
+- A large download with a token, such as a model file, a container registry layer, or a Git LFS
+  object, can't resume. An interrupted download starts again.
+- On a route with a header credential beside an `aws://` signer, an S3 ranged read gets the whole
+  object.
+- An API that pages a listing with a `Range` header, such as `Range: 0-24` with
+  `Range-Unit: items`, returns the whole listing, up to the server's own limit. Page with the
+  API's query parameters instead, such as `limit` and `offset`.
+
+A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
+that an API redirects a download to.
+
+What this does not cover:
+
+- A request that only an `aws://` route signs. The gateway scans each response to it as it
+  arrives, one part at a time.
+- A server that returns part of a resource chosen by a query or body parameter, by a header
+  other than the four above, or by one of the four on a request other than a `GET` or `HEAD`,
+  and marks the response in none of the three ways above. That includes a response whose
+  `Content-Range` names a unit other than `bytes`, or no unit. The gateway can't tell that
+  response from a whole one.
 
 ## Several credentials on one route
 
@@ -673,7 +776,8 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.

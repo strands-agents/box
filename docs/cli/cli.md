@@ -135,7 +135,9 @@ name = "weather-agent"
 ```
 
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
-run in, or in the project's `.box` folder, and outside every write grant.
+run in, or in the project's `.box` folder, and outside every write grant. `box` also refuses a file
+in `~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own.
+With `BOX_HOME` set, it checks those two folders in both places.
 
 After the first run, a box of your other profiles can't change those files either, even with a write
 grant above them, such as `~/projects`. Files in a `.box` folder stay readable there. Files anywhere

@@ -2434,11 +2434,20 @@ fn a_profile_file_in_the_project_is_refused_unless_it_is_in_the_projects_box_fol
         .strip_prefix(host.home())
         .expect("the project is in the home");
     let file = profile_file(&host, &inside.display().to_string(), Some("weather"));
-    let error = host
-        .launcher()
-        .preview(&argument(&file), &project)
-        .expect_err("the agent can write the project");
-    assert!(matches!(error, Error::ProfileInWorkspace { .. }), "{error}");
+    // a macOS disk finds `.BOX` as `.box`, and the agent can make it
+    let capitals = profile_file(
+        &host,
+        &inside.join(".BOX").display().to_string(),
+        Some("weather"),
+    );
+    for file in [&file, &other_real_path(&file), &capitals] {
+        let error = host
+            .launcher()
+            .preview(&argument(file), &project)
+            .expect_err("the agent can write the project");
+        assert!(matches!(error, Error::ProfileInWorkspace { .. }), "{error}");
+    }
+    std::fs::remove_dir_all(project.join(".BOX")).expect("the folder goes");
 
     let file = profile_file(
         &host,
@@ -2448,6 +2457,109 @@ fn a_profile_file_in_the_project_is_refused_unless_it_is_in_the_projects_box_fol
     host.launcher()
         .preview(&argument(&file), &project)
         .expect("the agent cannot reach the project's .box folder");
+}
+
+/// The second real path that macOS gives the existing `path`, or its one real path on another system.
+fn other_real_path(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).expect("a real path");
+    if cfg!(target_os = "macos") {
+        let other = Path::new("/System/Volumes/Data").join(path.strip_prefix("/").expect("a root"));
+        assert_eq!(std::fs::canonicalize(&other).expect("the same file"), other);
+        other
+    } else {
+        path
+    }
+}
+
+/// **A real path goes through no link**: a file below a link in `/`, such as `/Network`, keeps the
+/// long path, because the short one leads back to it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_below_a_link_in_the_root_keeps_its_long_real_path() {
+    let servers = Path::new("/Network/Servers");
+    let Ok(real) = std::fs::canonicalize(servers) else {
+        eprintln!("skipping: this Mac has no {}", servers.display());
+        return;
+    };
+    assert_eq!(real, Path::new("/System/Volumes/Data/Network/Servers"));
+    assert_eq!(crate::host::canonical(servers), Some(real));
+}
+
+/// **An MCP server's program runs by each real path that it has.**
+#[test]
+fn an_mcp_program_runs_by_its_other_real_path() {
+    let host = FakeHost::new();
+    let program = host.home().join("tools/server");
+    std::fs::create_dir_all(host.home().join("tools")).expect("a tool folder");
+    std::fs::copy("/usr/bin/true", &program).expect("a program");
+    let command = other_real_path(&program);
+    let file = profile_file(&host, "repo/box", Some("weather"));
+    let text = std::fs::read_to_string(&file).expect("a profile file");
+    std::fs::write(
+        &file,
+        format!("{text}\n[mcp.server]\ntype = \"stdio\"\ncommand = [{command:?}]\n"),
+    )
+    .expect("a profile file with a server");
+    host.launcher()
+        .preview(&argument(&file), &host.project())
+        .expect("the program is outside every folder that the box can write");
+}
+
+/// **A profile file and its policy files stay out of each box home's storage and run folders**,
+/// where agents and tools write.
+#[test]
+fn a_profile_file_or_its_policy_in_the_storage_or_runs_of_a_box_home_is_refused() {
+    let host = FakeHost::new();
+    std::fs::create_dir(host.home().join("bx")).expect("a box home");
+    std::os::unix::fs::symlink("bx", host.home().join("moved")).expect("a link to the box home");
+    let launcher = host.launcher().box_home(host.home().join("moved"));
+    let refused = |file: &Path, place: &Path, folder: &Path| {
+        let error = launcher
+            .preview(&argument(file), &host.project())
+            .expect_err("agents and tools write that folder");
+        let real = |path: &Path| std::fs::canonicalize(path).expect("a real path");
+        assert!(
+            matches!(
+                &error,
+                Error::ProfileInBoxStorage { path, folder: found }
+                    if *path == real(place) && *found == real(folder)
+            ),
+            "{}: {error}",
+            file.display()
+        );
+    };
+    for home in ["bx", ".strands/box"] {
+        for (folder, inner) in [
+            ("storage", "claude/default/agent/setup"),
+            ("r", "b-0123456789/tool-tmp/notes"),
+        ] {
+            let folder = Path::new(home).join(folder);
+            let inside = folder.join(inner);
+            let folder = host.home().join(folder);
+            let file = profile_file(&host, &inside.display().to_string(), Some("weather"));
+            refused(&file, &file, &folder);
+            refused(&other_real_path(&file), &file, &folder);
+
+            let links = host.home().join("links");
+            std::fs::create_dir_all(&links).expect("a folder for a link");
+            let link = links.join("profile.toml");
+            std::os::unix::fs::symlink(&file, &link).expect("a link to the profile file");
+            refused(&link, &file, &folder);
+            std::fs::remove_file(&link).expect("the link goes");
+
+            std::fs::write(host.home().join(&inside).join("policy.dw"), "").expect("a policy file");
+            let above = profile_file(&host, "", Some("weather"));
+            let text = std::fs::read_to_string(&above).expect("a profile file");
+            let policy = inside.join("policy.dw");
+            std::fs::write(&above, format!("policies = [{policy:?}]\n{text}"))
+                .expect("a profile file above its policy");
+            refused(&above, &host.home().join(policy), &folder);
+        }
+    }
+    let beside = profile_file(&host, "bx/storage-notes", Some("weather"));
+    launcher
+        .preview(&argument(&beside), &host.project())
+        .expect("another folder of the box home is allowed");
 }
 
 /// **A write grant may not reach a profile file or its policy files**, wherever the file lives,
@@ -2477,14 +2589,16 @@ fn a_write_grant_over_a_profile_file_or_its_policy_is_refused() {
         ("~/repo/box/policies", "policies = [\"policies/policy.dw\"]"),
     ] {
         write(grant, policies);
-        let error = host
-            .launcher()
-            .preview(&argument(&file), &host.project())
-            .expect_err("the grant reaches the profile file");
-        assert!(
-            matches!(error, Error::WriteOverProtected { .. }),
-            "{grant}: {error}"
-        );
+        for file in [&file, &other_real_path(&file)] {
+            let error = host
+                .launcher()
+                .preview(&argument(file), &host.project())
+                .expect_err("the grant reaches the profile file");
+            assert!(
+                matches!(error, Error::WriteOverProtected { .. }),
+                "{grant}: {error}"
+            );
+        }
     }
     write("~/scratch", "policies = [\"policies/policy.dw\"]");
     host.launcher()
@@ -2604,9 +2718,16 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
         matches!(error, Error::WorkspaceHoldsProfile { .. }),
         "{error}"
     );
-    host.launcher()
-        .prepare("claude", &host.home().join("repo/box/.."), None)
-        .expect_err("a spelling of the same folder is refused too");
+    for repo in [&host.home().join("repo/box/.."), &other_real_path(&repo)] {
+        let error = host
+            .launcher()
+            .prepare("claude", repo, None)
+            .expect_err("a spelling of the same folder is refused too");
+        assert!(
+            matches!(error, Error::WorkspaceHoldsProfile { .. }),
+            "{error}"
+        );
+    }
 
     let boxed = profile_file(&host, "other/.box", Some("other"));
     host.launcher()

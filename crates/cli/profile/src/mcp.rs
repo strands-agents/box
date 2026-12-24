@@ -2969,7 +2969,7 @@ pub(crate) fn check_links(
         }
         remaining = rest;
     }
-    if current != real {
+    if crate::host::canonical(&current).as_deref() != Some(real) {
         return Err(changed());
     }
     Ok(())

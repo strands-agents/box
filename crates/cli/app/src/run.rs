@@ -19,7 +19,9 @@ use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
 use crate::files::{create_real_directory, io_error, remove_if_present};
-use crate::host::{Host, box_home_base, canonical, default_box_home, resolved, tilde};
+use crate::host::{
+    Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
+};
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
@@ -308,6 +310,23 @@ fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Refuse `path` in the storage or run folder of a box home, where agents and tools write.
+fn refuse_in_box_storage(path: &Path, host: &Host) -> Result<(), Error> {
+    let folder = host
+        .box_homes()
+        .iter()
+        .flat_map(|home| [home.join("storage"), runs_root(home)])
+        .map(|folder| resolved(&folder))
+        .find(|folder| crate::host::within(path, folder));
+    match folder {
+        Some(folder) => Err(Error::ProfileInBoxStorage {
+            path: path.to_path_buf(),
+            folder,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
@@ -766,7 +785,7 @@ impl Launcher {
             path: PathBuf::from(argument),
             source,
         };
-        let file = std::fs::canonicalize(argument).map_err(unreadable)?;
+        let file = canonicalize(Path::new(argument)).map_err(unreadable)?;
         let text = std::fs::read_to_string(&file).map_err(unreadable)?;
         observe(text.as_bytes());
         let profile = Profile::parse(&text, &file, crate::VERSION)?;
@@ -798,9 +817,11 @@ impl Launcher {
             }
         }
         refuse_in_workspace(&file, workspace)?;
+        refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
             refuse_in_workspace(&policy, workspace)?;
+            refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
         let policy = profile.load_policies()?;
