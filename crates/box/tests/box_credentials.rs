@@ -915,8 +915,9 @@ fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
     let policy = permit_egress_to("api.example.test", 443);
     for (name, kept) in [("aws-path", false), ("aws-path-kept", true)] {
         let upstream = RecordingUpstream::start();
-        let profiles = "[default]\ncredential_process = aws-helper ~/argument\n";
+        let profiles = "[default]\ncredential_process = aws-helper exec dev ~/argument\n";
         let it = BesideHelper::new(name, &policy, &signed_route_to(&upstream), profiles);
+        std::fs::write(it.bin.join("dev"), "").expect("a program with the name of an argument");
         let home = it.request.operator_home().to_path_buf();
         std::fs::write(home.join("argument"), "").expect("a file in the arguments");
         let programs = home.join("programs");

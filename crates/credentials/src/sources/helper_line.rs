@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 /// Each character that a shell gives a meaning of its own, beside quotes and `\`.
-const SYNTAX: &str = "|&;<>()$`*?[{!#\n";
+const SYNTAX: &str = "|&;<>()$`*?[{!#";
 
 /// Each file that `line` can start or open for a helper that starts in `/` with the folders of
 /// `search_path`, or `None` when the line is more than a program with its arguments.
@@ -32,47 +32,64 @@ pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<Pat
     Some(files)
 }
 
-/// The first name in `line` that no folder of `search_path` holds and one of `left_out` does, with that
+/// The program of `line` when no folder of `search_path` holds it and one of `left_out` does, with that
 /// folder and the reason beside it.
 pub(super) fn found_only_in<'a>(
     line: &str,
     search_path: &[PathBuf],
     left_out: &'a [(PathBuf, String)],
 ) -> Option<(String, &'a (PathBuf, String))> {
-    let holds = |folder: &Path, name: &str| folder.join(name).is_file();
-    names(line)?
-        .into_iter()
-        .filter(|name| !name.is_empty() && !name.contains('/'))
-        .filter(|name| !search_path.iter().any(|folder| holds(folder, name)))
-        .find_map(|name| {
-            let found = left_out.iter().find(|(folder, _)| holds(folder, &name))?;
-            Some((name, found))
-        })
+    let program = words(line)?.into_iter().next()?;
+    let holds = |folder: &PathBuf| !program.contains('/') && folder.join(&program).is_file();
+    if search_path.iter().any(holds) {
+        return None;
+    }
+    let found = left_out.iter().find(|(folder, _)| holds(folder))?;
+    Some((program, found))
 }
 
-/// Each part of `line` that can name a file: a whole word, and what a space, a quote, `=` or `:` inside
-/// it separates, as in `sh -c 'exec /a/file'`, `--config=/a/file` and `file:///a/file`.
+/// Each part of `line` that can name a file: a whole word, a path after `=` or an option, each word of a
+/// line inside a word, as in `sh -c 'exec /a/file'`, and what `=` or `:` separates, as in
+/// `file:///a/file`. A line that sets a variable before the program, or `PATH` anywhere, gives `None`.
 fn names(line: &str) -> Option<Vec<String>> {
-    let words = words(line)?;
+    let mut words = words(line)?;
+    let before_equals = words.first().and_then(|word| word.split_once('='));
+    let sets_variable = before_equals.is_some_and(|(name, _)| !name.contains('/'));
     let is_unknown = |name: &str| {
         let other_home = name.starts_with('~') && name != "~" && !name.starts_with("~/");
         name.starts_with("./") || name.starts_with("../") || other_home
     };
     let mut names = Vec::new();
-    for word in &words {
-        let parts = word.split(|next: char| next.is_whitespace() || "\"'\\=:".contains(next));
-        names.extend(parts.map(String::from));
-        if word.starts_with('/') || word.starts_with("~/") {
-            names.push(word.clone());
+    while let Some(word) = words.pop() {
+        if sets_variable || word.starts_with("PATH=") {
+            return None;
+        }
+        names.extend(
+            word.split([' ', '\t', '"', '\'', '\\', '=', ':'])
+                .map(String::from),
+        );
+        // a path can hold a space
+        match word.find('/').map(|at| word.split_at(at)) {
+            Some(("" | "~", _)) => names.push(word.clone()),
+            Some((before, path)) if before.starts_with('-') || before.ends_with('=') => {
+                names.push(path.to_string());
+            }
+            _ => {}
+        }
+        if word.contains([' ', '\t', '"', '\'', '\\']) {
+            words.extend(self::words(&word).unwrap_or_default());
         }
     }
     (!names.iter().any(|name| is_unknown(name))).then_some(names)
 }
 
 /// The words of `line`, or `None` when it holds shell syntax, also inside quotes, where another shell can
-/// read it, or when it sets a variable before the program.
+/// read it.
 fn words(line: &str) -> Option<Vec<String>> {
-    if line.contains(|next| SYNTAX.contains(next)) {
+    // shells differ on any other blank
+    let is_syntax =
+        |next: char| SYNTAX.contains(next) || next.is_whitespace() && !matches!(next, ' ' | '\t');
+    if line.contains(is_syntax) {
         return None;
     }
     let mut words = Vec::new();
@@ -86,7 +103,7 @@ fn words(line: &str) -> Option<Vec<String>> {
                 quote = Some(next);
                 word.get_or_insert_default();
             }
-            (None, _) if next.is_whitespace() => words.extend(word.take()),
+            (None, ' ' | '\t') => words.extend(word.take()),
             (None, '\\') => word.get_or_insert_default().extend(rest.next()),
             (Some('"'), '\\') if matches!(rest.peek(), Some('"' | '\\')) => {
                 word.get_or_insert_default().extend(rest.next());
@@ -95,9 +112,7 @@ fn words(line: &str) -> Option<Vec<String>> {
         }
     }
     words.extend(word);
-    let before_equals = words.first().and_then(|word| word.split_once('='));
-    let sets_variable = before_equals.is_some_and(|(name, _)| !name.contains('/'));
-    (quote.is_none() && !sets_variable).then_some(words)
+    quote.is_none().then_some(words)
 }
 
 #[cfg(test)]
@@ -128,7 +143,7 @@ mod tests {
             (r#""/a b/helper" x"#, vec!["/a b/helper", "/a", "/b/helper"]),
             (r"/a\ b/helper", vec!["/a b/helper", "/a", "/b/helper"]),
             (r"'/a'/\h\elper", vec!["/a/helper"]),
-            (r#""/a/\"b\"" x"#, vec!["/a/\"b\"", "/a"]),
+            (r#""/a/\"b\"" x"#, vec!["/a/\"b\"", "/a", "/a/b"]),
             ("~/absent/helper", vec![below_home.as_str()]),
             ("/a/python /a/helper.py", vec!["/a/helper.py", "/a/python"]),
             ("/a/helper --config=/a/c", vec!["/a/c", "/a/helper"]),
@@ -142,6 +157,15 @@ mod tests {
             ("env KEY=/a/key /a/helper", vec!["/a/helper", "/a/key"]),
             ("sh -c 'exec /a/helper'", vec!["/a/helper"]),
             (r#"sh -c "sh -c 'exec /a/helper'""#, vec!["/a/helper"]),
+            (
+                r#"/a/helper --config="/b c/d""#,
+                vec!["/a/helper", "/b", "/b c/d", "/c/d"],
+            ),
+            ("/a/helper -c/b", vec!["/a/helper", "/b", "/-c/b"]),
+            (
+                r#"sh -c 'exec "/b c/helper"'"#,
+                vec!["/b", "/b c/helper", "/c/helper"],
+            ),
         ] {
             let files = named_files(line, &path).unwrap_or_else(|| panic!("{line} is read"));
             let mut expected: Vec<PathBuf> = expected.into_iter().map(PathBuf::from).collect();
@@ -165,6 +189,9 @@ mod tests {
             "~root/helper",
             "KEY=/a/key helper",
             "PATH=/a helper",
+            "env PATH=/a helper",
+            "sh -c 'PATH=/a helper'",
+            "/a/b\u{a0}c/helper",
             "env -C /a ./helper",
             "env -C /a sh --rcfile=../helper",
             "'/a/helper",

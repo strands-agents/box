@@ -1573,21 +1573,20 @@ mod tests {
         let scene = Scene::new("left-out");
         scene.helper("left-out/helper", "PLANTED");
         scene.helper("tools/helper", "KEPT");
-        let config = "[default]\ncredential_process = helper\n";
+        // the name of an argument is no program
+        scene.helper("left-out/another", "PLANTED");
+        let config = "[default]\ncredential_process = helper another\n";
         let (files, resolved) = scene.ask_then_resolve(config, config, "");
         let root = scene.root.display();
         assert_eq!(files, format!("default [\"{root}/tools/helper\"]"));
         assert!(resolved.starts_with("resolved KEPT "), "{resolved}");
-        for line in ["another --json", "exec another", "sh -c 'exec another'"] {
-            scene.helper("left-out/another", "PLANTED");
-            let config = format!("[default]\ncredential_process = {line}\n");
-            let (files, _) = scene.ask_then_resolve(&config, &config, "");
-            let named = format!("names \"another\", which only {root}/left-out holds");
-            assert!(
-                files.contains(&named) && files.contains("because the test says so"),
-                "{line}: {files}"
-            );
-        }
+        let config = "[default]\ncredential_process = another --json\n";
+        let (files, _) = scene.ask_then_resolve(config, config, "");
+        let named = format!("names \"another\", which only {root}/left-out holds");
+        assert!(
+            files.contains(&named) && files.contains("because the test says so"),
+            "{files}"
+        );
     }
 
     /// Once the files of a helper were asked for, a helper that the config gains or changes later does
