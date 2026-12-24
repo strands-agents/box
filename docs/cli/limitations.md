@@ -396,7 +396,7 @@ opens:
   finds in your agent's settings takes neither. One that your profile declares itself does, until
   you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. So
   does an entry that points `npx` into your project, such as one with `--prefix`.
-  `box` skips an `npx` server when the project has its own package of that name, or when only the
+  `box` skips an `npx` server when the project has a local package of that name, or when only the
   project's `.npmrc` names the registry. But the agent can remove or change what the project holds,
   such as that line, and then npx downloads what the entry says from the public registry, as it does
   outside the project. A version in the entry, or `-p` with a version, makes the choice of the package

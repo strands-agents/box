@@ -1587,8 +1587,8 @@ the command names, so `box` skips a server that would get another package than t
 
 - The project's `package.json` has that `name`, or the command has no `-p` and the file has a program
   of that name in `bin`, which `npx` runs from there outside the box.
-- `node_modules/<package>` leads to a folder of the project outside each `node_modules`, as a workspace
-  links its own packages. pnpm links into `node_modules/.pnpm`, so its packages count as installed.
+- `node_modules/<package>` leads to a folder outside each `node_modules`, as a workspace or `npm link`
+  links a package. pnpm links into `node_modules/.pnpm`, so its packages count as installed.
 - The command has no `-p`, `node_modules/.bin/<name>` exists, and `node_modules/<name>/package.json`
   does not, so the program comes from a package of another name.
 

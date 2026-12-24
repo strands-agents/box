@@ -46,8 +46,8 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
     ])
 }
 
-/// Why `box` doesn't start the server `table` with `npx`: without a version, the command names the
-/// project's own package, or a program that the project has from another package, and anyone can
+/// Why `box` doesn't start the server `table` with `npx`: without a version, the command names a
+/// local package of the project, or a program that the project has from another package, and anyone can
 /// publish a package of that name.
 pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
     let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
@@ -61,17 +61,17 @@ pub(crate) fn unclear_package(table: &toml::Table) -> Option<String> {
             return None;
         }
         let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
-        // a workspace links its packages there, and pnpm links to `node_modules/.pnpm`
-        let own = real.as_ref().is_some_and(|real| {
-            let mut below = real.strip_prefix(project).into_iter().flatten();
-            real.starts_with(project) && !below.any(|part| part == "node_modules")
+        // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
+        let linked = real.as_ref().is_some_and(|real| {
+            let mut below = real.strip_prefix(project).unwrap_or(real).iter();
+            !below.any(|part| part == "node_modules")
         });
-        let own = own
+        let local = linked
             || name.as_deref() == Some(package)
             || !options.iter().any(named) && programs.iter().any(|program| program == package);
-        if own {
+        if local {
             return Some(format!(
-                "runs {package} with `npx`, and the project has its own package of that name, so npx \
+                "runs {package} with `npx`, and the project has a local package of that name, so npx \
                  would download another one; write its version, such as `{package}@1.2.3`, to \
                  download it, or declare the server in your profile"
             ));
