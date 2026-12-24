@@ -44,11 +44,13 @@ Read [configuration](../../docs/user/config.md) for the surface, and the relevan
   preflights. Consume `RouteSecrets` to open vaults and close declared sources; do not add another
   backend or a way around those steps.
 - Add no step to `commit_record_and_open_history` in `command/run.rs`. It stores the record and, on a first run, opens the policy history. A refusal between the two leaves a box directory that no later run accepts (`a_first_run_that_an_unset_telemetry_secret_stops_leaves_a_box_directory_that_starts`). A box that has a history opens it after the collector (`a_later_run_that_stops_before_the_collector_leaves_the_history_as_it_was`).
-- Protect every symbolic link on the route to a secret-source program. Protecting only the final
-  inode lets the workload redirect the next run. Interpreter arguments and files a source loads
-  itself are outside that protection; do not claim the whole command is pinned.
+- Protect every symbolic link on the route to a secret-source program, to each path that a later
+  element of its `command` names, and to each `#!` interpreter. Protecting only the final inode lets
+  the workload redirect the next run. The same holds for the files that a `credential_process` line
+  names. Files that such a program loads by itself are outside that protection; do not claim
+  everything that it runs is pinned.
   Extending protection to intermediate links of ordinary tool commands or files named by later
-  `command` arguments needs explicit approval.
+  `command` arguments of a tool or an MCP server needs explicit approval.
 - Adding a runtime check comparing process-table `env` or `command` values with
   `pass-secret-env` values needs approval.
   That rejected check copied secrets into memory and missed values in other encodings.

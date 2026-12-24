@@ -77,7 +77,7 @@ A plugin's `[run]` takes no other key, and no element of `command` takes a `when
 
 ## `[env]`
 
-Each variable of your shell that the program gets when it is set. The program gets nothing else from your shell, except your `HOME` and a fixed `PATH`.
+Each variable of your shell that the program gets when it is set. The program gets nothing else from your shell, except your `HOME` and a fixed `PATH`. A program in Python loads no packages from `pip install --user`.
 
 ```toml
 [env]

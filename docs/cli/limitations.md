@@ -65,7 +65,7 @@ native filesystem policy will change.
 `~/.local/bin` and its own install folders, and its own rules keep the box's shell out of them.
 But it doesn't check the rules in your policy. A rule that permits writes across your home lets
 the shell change the rest of it, such as an agent's settings, with no warning. That includes another
-folder on your `PATH`, unless the box signs with `aws://` or starts an MCP server. Keep write rules
+folder on your `PATH`, unless the box starts an MCP server. Keep write rules
 to the folders the agent needs, or add a `forbid` beside a broad
 one ([Keep write rules narrow](policies.md#keep-write-rules-narrow)).
 
@@ -86,7 +86,7 @@ after a run:
 | `node_modules`, `.venv`, cargo's `target`, `.cache`, and other folders that a tool fills | `npm`, `pnpm`, `yarn`, and `bun` run programs from `node_modules`, and `uv` starts the Python in `.venv`. `cargo` can run what was built in `target`. The next box run reuses `.cache`. |
 | `.envrc` | `direnv`, as soon as you `cd` into the project. |
 | `.vscode/` (`tasks.json`, `settings.json`, `launch.json`) | VS Code. |
-| A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | `strands-box policy generate-schema`, if you run it to write MCP tool rules, because it starts each server outside the box, in the folder you run it from. |
+| A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | Your agent, the next time you run it outside the box, because it starts the server there. |
 | A program, its `#!` interpreter, or a file that a [secret source](plugins.md) of one of your profiles names | Box Core, outside the box, when a box with that profile starts in another folder. `box` refuses such a program only in the project of the run, so keep it outside every project. |
 
 The table isn't complete, and the check below can miss a change, such as one hidden in `.git`. If

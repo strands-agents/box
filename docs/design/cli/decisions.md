@@ -1933,16 +1933,11 @@ including a flag prefix. A literal `${VAR}` can reach the server unchanged.
 ([a run refuses write grants over `box`'s trusted directories](#a-run-cannot-write-what-a-later-run-trusts),
 [no file a box can write is an input](#no-file-a-box-can-write-is-an-input)). A host tool that
 later trusts files a box writes gets a warning in `docs/cli/limitations.md`, not a guard in `box`
-for each tool: `git` hooks, `npm`, `.mcp.json`, `direnv`, and Box Core's `strands-box policy
-generate-schema`, which starts stdio servers with concrete arguments from `box.toml` uncontained, in the caller's working
-directory, to list the tools that per-tool policy names. Such a tool reads files in many ways
+for each tool: `git` hooks, `npm`, `.mcp.json`, and `direnv`. Such a tool reads files in many ways
 `box` cannot see, so one review of the project covers them all and a guard for each does not.
 
-**Rejected.** A guard for `generate-schema`, such as a skip of each server whose argument names a
-file a box can write: the command also trusts the working directory, directory arguments, absent
-files, and `HOME`, so the guard covers one path, and it refuses valid servers such as
-`mcp-server-sqlite --db-path ./data.sqlite`. A contained `generate-schema`: it needs the policy it
-helps write, and it is Box Core's to change.
+**Rejected.** A guard for one of these tools: the tool also trusts its working directory, absent
+files, and `HOME`, so the guard covers one path.
 
 **Cost.** A host tool run in the project after a run, before review, runs what the box planted.
 

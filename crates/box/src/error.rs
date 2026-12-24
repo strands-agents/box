@@ -114,6 +114,7 @@ impl Internal {
             Self::McpSchema(error) => match error {
                 McpSchemaError::WorkingDirectory { .. }
                 | McpSchemaError::Discover { .. }
+                | McpSchemaError::Sandboxed { .. }
                 | McpSchemaError::Credential { .. }
                 | McpSchemaError::UnsupportedPlacement { .. }
                 | McpSchemaError::CredsdSecret { .. }
@@ -394,6 +395,18 @@ pub(crate) enum McpSchemaError {
 
     #[error("cannot discover MCP server {server:?}: {source}")]
     Discover {
+        server: String,
+        source: std::io::Error,
+    },
+
+    #[error(
+        "cannot list the tools of MCP server {server:?}: {source}. `policy generate-schema` starts \
+         a stdio server in its own sandbox, with the filesystem lists of its `[mcp.<name>]` table \
+         and no network. Add each file that the server needs to those lists, and install a server \
+         that its `command` downloads. If it can't start without the network, generate the schema \
+         from a box.toml without this server, and write its `mcp:call` rules by hand"
+    )]
+    Sandboxed {
         server: String,
         source: std::io::Error,
     },

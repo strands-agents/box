@@ -562,11 +562,12 @@ the project, and the `list` entry below is what lets the CLI see the names in it
 `env.PATH` contains full directory paths separated by `:`. Box uses these entries as written, so `~` stays literal.
 For example, use `/home/alex/.local/bin:/usr/bin:/bin` instead of `~/.local/bin:/usr/bin:/bin`.
 
-When the box declares an MCP server, or a secret that names `aws://`, it also protects directories on the `PATH` of the shell that starts Box.
+When the box declares a `stdio` MCP server, it also protects directories on the `PATH` of the shell that starts Box.
 Keep those directories, their parents, and each link on the way to them outside filesystem write grants, or list the directory itself, not a link to it, in `deny_write` or `deny`.
 A `write_file` grant for a file in such a directory is refused too, and the Shell and Monty can't change the directory, whatever policy permits.
 For example, a search directory `/work/tools/bin` prevents a write grant for `/work/tools` without `deny_write = ["/work/tools/bin"]`.
 Changing `env.PATH` in `box.toml` does not change this protection.
+An AWS `credential_process` helper needs no such grant change: Box leaves each directory that a process can write [out of the `PATH` of the helper](./egress.md#credential-sources).
 
 `env` is literal. Four kinds of name have their own rule:
 
@@ -1181,8 +1182,9 @@ happen after the box directory is created and before the workload starts.
 | A grant wholly inside a `deny` entry or the directory that holds `box.toml` and `policy.dw` | `<path> is at or inside <path>, which no grant reaches. The grant would render and reach nothing, so it is refused rather than left enforcing nothing` |
 | A writable grant that reaches the policy file without subtracting it | ``` `write` reaches this box's policy file, <path>. A grant may enclose it only when it is subtracted, and nothing subtracts it here``` |
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
-| A writable grant that reaches a directory on the operator's `PATH` | ``` `write` lets a process change <path>, which is on the search path, so the process chooses which program this box finds there by name: ...``` (excerpt). The message then says which programs those are, and which table uses `aws://`. A table that uses `aws://` counts even if its AWS profile names no `credential_process`. Leave the directory out of `PATH`, or keep it outside write grants. Under a `write` grant, `deny_write` keeps it too. List the folder that the message names, such as all of `.venv`. |
-| A writable grant that covers the program of a `stdio` MCP server, the place where a missing one would appear, or a symbolic link on the way to it | ``this write grant can change [mcp.<name>] command <command> or its path, at <path>`` (excerpt). Keep `<path>` outside write grants. Under a `write` grant, `deny_write` of the same table keeps it too, when it lists an existing folder that holds `<path>`. A `command` that is the full path of a program outside those grants also works. |
+| A writable grant that reaches a directory on the operator's `PATH`, when the box declares a `stdio` MCP server | ``` `write` lets a process change <path>, which is on the search path, so the process chooses which program this box finds there by name: ...``` (excerpt). Leave the directory out of `PATH`, or keep it outside write grants. Under a `write` grant, `deny_write` keeps it too. List the folder that the message names, such as all of `.venv`. |
+| A writable grant that covers the program of a `stdio` MCP server, the place where a missing one would appear, or a symbolic link on the way to it | ``this write grant can change [mcp.<name>] command <command> or its path, at <path>`` (excerpt). Keep `<path>` outside write grants. Under a `write` grant, `deny_write` of the same table keeps it too, when it lists an existing folder that holds `<path>`. List the folder that the message names, such as all of `.venv` or `node_modules`. A `command` that is the full path of a program outside those grants also works. |
+| A writable grant that covers a file that the `credential_process` of an AWS profile names, the interpreter in its `#!` line, the place where a missing one would appear, or a symbolic link on the way to one | ``this write grant can change <path>, and the `credential_process` helper of AWS profile "<profile>"`` (excerpt). Keep `<path>` outside write grants. `deny_write` and `deny` don't help here, because the helper runs outside every sandbox. See [credential sources](./egress.md#credential-sources). |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
 | With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes`, `limits.memory`, and `limits.cpu` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |
@@ -1295,7 +1297,9 @@ Box checks grants in `[agent]`, every `[tool.<name>]` it does not
 [leave out](#a-tool-whose-program-is-not-installed), and every local `[mcp.<name>]` table against
 those programs. The program of each [`[secret-source.<scheme>]`](#secret-sourcescheme) table gets
 the same checks. The write-grant refusal names that table. The hard-link refusals and the
-refusals through Strands Shell and Monty say `configured tool command` for it too.
+refusals through Strands Shell and Monty say `configured tool command` for it too. The hard-link
+checks also cover each file of an
+[AWS `credential_process` helper](./egress.md#credential-sources), with the same text.
 
 The program of each local `[mcp.<name>]` table gets the write-grant, Strands Shell, and Monty checks,
 with these differences:
@@ -1629,9 +1633,16 @@ reads the secrets of telemetry targets first and opens its records. Then it read
 keeps each secret in memory for the run and writes none to disk. It reads no secret again during
 the run, so a secret that changes in the vault takes effect at the next start.
 
-The program gets no stdin. Its environment is your `HOME`, the `PATH` `/usr/bin:/bin`, and each
-variable that `pass-env` and `pass-secret-env` name. It must exit with status 0 within 30 seconds
-and print at most 1 MiB. Box removes one trailing newline from what it prints.
+The program gets no stdin. Its environment is your `HOME`, the `PATH` `/usr/bin:/bin`,
+`PYTHONNOUSERSITE=1`, and each variable that `pass-env` and `pass-secret-env` name. It must exit with
+status 0 within 30 seconds and print at most 1 MiB. Box removes one trailing newline from what it
+prints.
+
+With `PYTHONNOUSERSITE=1`, a program in Python doesn't load the packages that `pip install --user` put
+under your home, because a workload can have a write grant there. If the program needs such a package, it
+stops with `ModuleNotFoundError`. Install the program in a virtual environment outside every write
+grant, and name the script in that environment. A script whose `#!` line starts Python with `-E` ignores
+the variable and still loads those packages.
 
 A program that keeps a file under your temporary folder needs `TMPDIR` in `pass-env`, because it
 gets no other variable. The example passes it for `op`, which keeps the session of
@@ -1640,8 +1651,9 @@ session is active. That folder is not in the `reads` of the example, so a worklo
 your temporary folder can reach it. To close that, add the full path of the folder to `deny`.
 
 `policy generate-schema` reads the secret of a remote MCP server in the same way. It checks the
-program files and prints the lines only when a server names a secret in a declared scheme. It
-does both before it starts a stdio MCP server.
+program files and prints the lines when a server names a secret in a declared scheme. When the file
+declares a stdio MCP server, it checks them too, with no line. It does both before it starts a stdio
+MCP server.
 
 Each of these stops the box before the workload starts:
 
@@ -1661,6 +1673,9 @@ Each of these stops the box before the workload starts:
   one of them: ``this write grant can change
   [secret-source.op] command /opt/homebrew/Caskroom/1password-cli/2.42.0/op or its path. Keep the
   program of each secret source outside every process's write grants``. Narrow the grant.
+- A write grant covers a file that a later element of `command` names, the interpreter in a `#!` line of
+  the program or of such a file, or a symbolic link on the way to one: ``this write grant can change
+  /Users/me/tools/vault.sh, and the `command` of [secret-source.op] uses it outside every sandbox``. Move the file or narrow the grant. `deny_write` and `deny` don't help here.
 - A `reads` or `deny` entry passes through symbolic links that don't end, or through a folder
   that Box can't search: ``invalid
   `[secret-source.op]` table: `deny` entry "~/.op/socket" cannot be inspected: the path passes
@@ -1688,14 +1703,15 @@ table names, in `[agent]`, each `[tool.<name>]` table that the run does not
 [leave out](#a-tool-whose-program-is-not-installed), and each local `[mcp.<name>]` table. It
 checks each one before it starts a program for the first time, in `box run` and in
 `policy generate-schema`, so a box that fails a check never runs the program.
-`policy generate-schema` leaves no tool out, so it checks each `[tool.<name>]` table.
+When a remote MCP server names a secret in a declared scheme, `policy generate-schema` leaves no tool
+out, so it checks each `[tool.<name>]` table.
 
 **The program file.** Box keeps the program file away from the workload as it does for a
 [configured tool program](#configured-command-integrity). The program file is element 0 of
 `command`. A write grant can't cover that path, the file that it resolves to, a symbolic link on
 the way, or a folder that holds one of them. The Shell and Monty can't change them.
 
-**The arguments.** The program file is the one file of `command` that Box protects. Box doesn't protect a file that a later element names, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. A workload that can write that script changes what runs outside the sandbox. So make a script the program: give it a `#!` line and the execute bit, and write `command = ["/Users/me/tools/vault.sh", "{ref}"]`. Box also doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file. Keep each of those outside every write grant yourself, or list it in `reads`.
+**The arguments.** Box keeps each file that a later element of `command` names from the workload too, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. It counts each path in an element, also after an `=` or an option, below `~/` or `$HOME/`, and inside a longer text, such as the script in `sh -c 'exec /Users/me/tools/vault.sh "$1"'`, whether the file exists or not. For a folder, it counts each file inside too. Box starts the program with no shell, so write a full path where the program doesn't read `~/` itself. The interpreter in a `#!` line of the program or of such a file counts, and so does each link on the way. `deny_write` and `deny` don't lift the refusal, because the program runs outside every sandbox. Box doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file, a file that an element holding `{ref}` names, a path inside a longer text that holds a space or another variable, or another hard link of a script. Keep each of those outside every write grant yourself, or list it in `reads`.
 
 **The `reads` and `deny` paths.** No grant can reach one of these paths. Box refuses a
 filesystem entry in any list except `deny` and `deny_write` that names the path, a path inside

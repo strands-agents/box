@@ -152,14 +152,14 @@ fn failed(reason: &str) -> String {
 // --- The environment --------------------------------------------------------------------------
 
 #[test]
-fn the_program_gets_only_home_the_fixed_path_and_the_passed_variables() {
+fn the_program_gets_only_home_the_fixed_variables_and_the_passed_variables() {
     let program = StandIn::new(
         "environment",
         "/usr/bin/env > \"$D/environment\"\nprintf ok",
     );
     let declaration = program
         .declaration("vault")
-        .pass_env(["OP_ACCOUNT", "OP_CONNECT_HOST", "PA*", "HO*"])
+        .pass_env(["OP_ACCOUNT", "OP_CONNECT_HOST", "PA*", "HO*", "PYTHON*"])
         .and_then(|declaration| {
             declaration.pass_secret_env(["OP_SERVICE_ACCOUNT_TOKEN", "OP_SESSION_*"])
         })
@@ -168,6 +168,7 @@ fn the_program_gets_only_home_the_fixed_path_and_the_passed_variables() {
         ("HOME", "/home/operator"),
         ("PATH", "/operator/bin"),
         ("PAGER", "less"),
+        ("PYTHONNOUSERSITE", ""),
         ("OP_ACCOUNT", "acme"),
         ("OP_SERVICE_ACCOUNT_TOKEN", "ops_token"),
         ("OP_SESSION_abc", "session-abc"),
@@ -201,6 +202,7 @@ fn the_program_gets_only_home_the_fixed_path_and_the_passed_variables() {
             "OP_SESSION_abc=session-abc",
             "PAGER=less",
             "PATH=/usr/bin:/bin",
+            "PYTHONNOUSERSITE=1",
         ]
     );
 }
@@ -232,6 +234,7 @@ fn the_composed_environment_marks_each_credential_and_adds_no_home() {
         composed,
         [
             ("PATH".to_string(), "/usr/bin:/bin".to_string(), false),
+            ("PYTHONNOUSERSITE".to_string(), "1".to_string(), false),
             ("TOKEN".to_string(), "t".to_string(), true),
             ("REGION".to_string(), "r".to_string(), false),
         ]
@@ -252,6 +255,7 @@ fn home_passes_with_no_entry_and_is_a_credential_only_when_pass_secret_env_match
         let operator = vec![(OsString::from("HOME"), OsString::from("/home/operator"))];
         compose(&declaration, operator)
             .iter()
+            .filter(|variable| variable.name != NO_USER_PACKAGES)
             .map(|variable| {
                 (
                     variable.name.clone(),
@@ -298,7 +302,7 @@ fn a_variable_with_a_name_that_is_not_utf8_does_not_pass() {
         .iter()
         .map(|variable| variable.name.clone())
         .collect();
-    assert_eq!(names, [OsString::from("PATH")]);
+    assert_eq!(names, ["PATH", NO_USER_PACKAGES]);
 }
 
 // --- The runner -------------------------------------------------------------------------------
