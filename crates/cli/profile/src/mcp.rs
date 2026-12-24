@@ -102,6 +102,115 @@ fn named_as_path(name: &str) -> bool {
         .any(|ending| upper.ends_with(ending))
 }
 
+/// The variables that tell `uv` where to get a package or what to run it with: a folder, a file,
+/// or a URL, or a list of them.
+const PACKAGE_SOURCES: [&str; 11] = [
+    "UV_BUILD_CONSTRAINT",
+    "UV_CONFIG_FILE",
+    "UV_CONSTRAINT",
+    "UV_DEFAULT_INDEX",
+    "UV_ENV_FILE",
+    "UV_EXTRA_INDEX_URL",
+    "UV_FIND_LINKS",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+    "UV_OVERRIDE",
+    "UV_PYTHON",
+];
+
+/// The variables of `PACKAGE_SOURCES` in which a part can open with the name of an index and `=`.
+const NAMED_SOURCES: [&str; 2] = ["UV_DEFAULT_INDEX", "UV_INDEX"];
+
+/// The variables of `PACKAGE_SOURCES` that `uv` reads as the path of a file and never as a URL.
+const FILE_SOURCES: [&str; 2] = ["UV_CONFIG_FILE", "UV_ENV_FILE"];
+
+/// Whether `name` is in `PACKAGE_SOURCES` and a part of `value`, between white space or `,` and
+/// after the name of an index, is neither a full path nor an `http`, `https`, or `file` URL.
+fn relative_source(name: &str, value: &str) -> bool {
+    if !PACKAGE_SOURCES.contains(&name) || value.is_empty() {
+        return false;
+    }
+    if name == "UV_PYTHON" {
+        return !Path::new(value).is_absolute() && !names_version(value);
+    }
+    value
+        .split(|separator: char| separator.is_whitespace() || separator == ',')
+        .any(|part| {
+            let source = match part.split_once('=') {
+                Some((index, source)) if NAMED_SOURCES.contains(&name) && names_index(index) => {
+                    source
+                }
+                _ => part,
+            };
+            let url = !FILE_SOURCES.contains(&name)
+                && ["http://", "https://", "file:/"]
+                    .iter()
+                    .any(|scheme| source.starts_with(scheme));
+            !url && !Path::new(source).is_absolute()
+        })
+}
+
+/// Whether `text` is written as a version of Python: one to three numbers of one or two digits
+/// with `.` between them.
+fn names_version(text: &str) -> bool {
+    let numbers: Vec<&str> = text.split('.').collect();
+    numbers.len() <= 3
+        && numbers.iter().all(|number| {
+            (1..=2).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
+        })
+}
+
+/// Whether `text` is written as the name of an index: letters, digits, `-`, `_`, and `.`.
+fn names_index(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "-_.".contains(letter))
+}
+
+/// The signs that end a `file:` URL in a value, or the path in it.
+const URL_ENDS: [char; 6] = [',', ';', '"', '\'', '?', '#'];
+
+/// The path of each `file:` URL in `value`, in either case: the text after the host, if the URL
+/// names one, whole and to each place where the URL can end, with each `%XX` read as its byte.
+fn file_url_paths(value: &str) -> Vec<String> {
+    const SCHEME: &str = "file:";
+    let lower = value.to_ascii_lowercase();
+    lower
+        .match_indices(SCHEME)
+        .filter_map(|(at, _)| {
+            let rest = &value[at + SCHEME.len()..];
+            match rest.strip_prefix("//") {
+                Some(after) => Some(&after[after.find('/')?..]),
+                None => Some(rest),
+            }
+        })
+        .flat_map(|path| {
+            let ends = path
+                .match_indices(|end: char| end.is_whitespace() || URL_ENDS.contains(&end))
+                .map(|(end, _)| end);
+            ends.chain([path.len()])
+                .map(|end| percent_unescaped(&path[..end]))
+        })
+        .collect()
+}
+
+/// `path` with each `.` taken out and each `..` taken out with the name before it, as a URL and
+/// some programs read a path, whether or not the folders exist.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
+}
+
 /// Whether `value` is a number or a word for on or off, which names no path.
 fn is_switch(value: &str) -> bool {
     value.parse::<f64>().is_ok_and(f64::is_finite)
@@ -137,13 +246,15 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
         .iter()
         .all(|part| matches!(*part, "" | "." | "..") || written_as_path(part))
         && listed.iter().any(|part| written_as_path(part));
-    if !value.is_empty()
-        && !options
-        && !url
-        && (named || written)
-        && listed.iter().any(|part| !Path::new(part).is_absolute())
+    let sourced = relative_source(name, value);
+    if sourced
+        || !value.is_empty()
+            && !options
+            && !url
+            && (named || written)
+            && listed.iter().any(|part| !Path::new(part).is_absolute())
     {
-        let read = if written {
+        let read = if written && !sourced {
             ""
         } else {
             ", which box reads as a path by its name,"
@@ -154,10 +265,12 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
              automatically"
         ));
     }
+    let urls = file_url_paths(value);
     let parts = value
         .split(|separator: char| separator.is_whitespace() || PART_SEPARATORS.contains(&separator))
         .chain(listed.iter().copied())
-        .chain([value]);
+        .chain([value])
+        .chain(urls.iter().map(String::as_str));
     for part in parts {
         if ["./", "../", "~/"]
             .iter()
@@ -172,7 +285,11 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
         if !path.is_absolute() {
             continue;
         }
-        if let Some(reason) = context.refusals.inside(path) {
+        let inside = context
+            .refusals
+            .inside(path)
+            .or_else(|| context.refusals.inside(&without_dots(path)));
+        if let Some(reason) = inside {
             return Some(format!(
                 "sets {name} to a place the box can write ({reason}), so box does not declare \
                  this server automatically"
@@ -9083,6 +9200,58 @@ mod tests {
                     &format!(r#"{{"NOTES": "file://{}/lib"}}"#, workspace.display()),
                 ),
                 (
+                    "file-url-host",
+                    &format!(
+                        r#"{{"NOTES": "file://localhost{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-encoded",
+                    &format!(
+                        r#"{{"NOTES": "FILE://{}/lib"}}"#,
+                        workspace
+                            .display()
+                            .to_string()
+                            .replace("project", "pro%6Aect")
+                    ),
+                ),
+                (
+                    "file-url-short",
+                    &format!(
+                        r#"{{"NOTES": "site file:{}/lib"}}"#,
+                        workspace
+                            .display()
+                            .to_string()
+                            .replace("project", "%70roject")
+                    ),
+                ),
+                (
+                    "file-url-with-dots",
+                    &format!(
+                        r#"{{"NOTES": "file:///absent/%2e%2e{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-with-second",
+                    &format!(
+                        r#"{{"NOTES": "file:///usr/lib file://localhost{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-with-space",
+                    &format!(
+                        r#"{{"NOTES": "file://{}/team folder/lib"}}"#,
+                        host.home().display()
+                    ),
+                ),
+                (
+                    "dots-in-a-path",
+                    &format!(r#"{{"NOTES": "/absent/..{}/lib"}}"#, workspace.display()),
+                ),
+                (
                     "in-options",
                     &format!(r#"{{"NOTES": "-agent:{}/lib"}}"#, workspace.display()),
                 ),
@@ -9152,8 +9321,39 @@ mod tests {
                     )
                 ),
                 (
+                    "dots-in-a-path",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
                     "file-url",
                     writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-encoded",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-host",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-short",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-with-dots",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-with-second",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-with-space",
+                    writable(
+                        "NOTES",
+                        "~/team folder/lib lies in a write grant, ~/team folder"
+                    )
                 ),
                 (
                     "grant",
@@ -9249,6 +9449,32 @@ mod tests {
         );
     }
 
+    /// **A `file:` URL in a variable ends where a URL or a list ends**, so text after it hides no
+    /// URL of a place the box can write.
+    #[test]
+    fn a_file_url_in_a_variable_is_read_to_its_end() {
+        let host = Host::new();
+        let workspace = host.workspace().display().to_string();
+        let ends = [",", ";", "\\\"", "'", "?", "#", " ", "\\t"];
+        let envs =
+            ends.map(|end| format!(r#"{{"NOTES": "file://localhost{workspace}{end}more"}}"#));
+        let names: Vec<String> = (0..ends.len())
+            .map(|index| format!("end-{index}"))
+            .collect();
+        let servers_of: Vec<(&str, &str)> = names
+            .iter()
+            .zip(&envs)
+            .map(|(name, env)| (name.as_str(), env.as_str()))
+            .collect();
+        let (servers, mcp) = with_envs(&host, &servers_of);
+        let reason = "sets NOTES to a place the box can write (~/project is the workspace), so box \
+                      does not declare this server automatically";
+        let expected: Vec<(&str, &str)> =
+            names.iter().map(|name| (name.as_str(), reason)).collect();
+        assert_eq!(reasons(&servers), expected);
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
     #[test]
     fn a_variable_that_holds_a_path_the_box_cannot_write_is_copied() {
         let host = Host::new();
@@ -9263,6 +9489,10 @@ mod tests {
                 ),
                 ("tilde", r#"{"NODE_PATH": "~/lib"}"#),
                 ("system", r#"{"NOTES": "/usr/lib/notes"}"#),
+                (
+                    "file-url",
+                    r#"{"NOTES": "file://localhost/usr/lib/notes%20more"}"#,
+                ),
                 (
                     "list",
                     &format!(r#"{{"PERLLIB": "/usr/lib/perl:{}"}}"#, library.display()),
@@ -9280,9 +9510,228 @@ mod tests {
         );
         assert_eq!(env("system", "NOTES"), Some("/usr/lib/notes".to_string()));
         assert_eq!(
+            env("file-url", "NOTES"),
+            Some("file://localhost/usr/lib/notes%20more".to_string())
+        );
+        assert_eq!(
             env("list", "PERLLIB"),
             Some(format!("/usr/lib/perl:{library}"))
         );
+        assert_eq!(servers.option_lines(&host.home()), Vec::new());
+    }
+
+    /// **A variable that tells `uv` where to get a package is read as a path by its name**, in each
+    /// part of a list, so a part that `uv` would look for in the project skips the server, and a
+    /// part that passes is still checked for where it points.
+    #[test]
+    fn a_uv_package_source_that_is_not_a_full_path_skips_the_server() {
+        let host = Host::new();
+        let workspace = host.workspace().display().to_string();
+        let by_name = [
+            ("find-links", "UV_FIND_LINKS", "wheels"),
+            ("index-url", "UV_INDEX_URL", "wheels/simple"),
+            ("default-index", "UV_DEFAULT_INDEX", "wheels/simple"),
+            ("config-file", "UV_CONFIG_FILE", "uv.toml"),
+            (
+                "after-a-url",
+                "UV_EXTRA_INDEX_URL",
+                "https://pypi.example.com/simple wheels/simple",
+            ),
+            (
+                "after-a-tab",
+                "UV_INDEX",
+                "https://pypi.example.com/simple\\twheels/simple",
+            ),
+            ("after-a-comma", "UV_FIND_LINKS", "/usr/share/wheels,wheels"),
+            ("after-a-name", "UV_INDEX", "team=wheels/simple"),
+            // `uv` reads each of these as a folder of the project, not as what it looks like.
+            (
+                "space-in-front",
+                "UV_FIND_LINKS",
+                "/usr/share/wheels, /usr/share/more",
+            ),
+            ("no-name-here", "UV_FIND_LINKS", "x=/usr/share/wheels"),
+            ("no-name-at-all", "UV_INDEX", "=/usr/share/index"),
+            ("not-a-name", "UV_INDEX", "a:b=/usr/share/index"),
+            ("other-scheme", "UV_INDEX_URL", "a://wheels"),
+            ("upper-case", "UV_INDEX_URL", "FILE:///usr/share/index"),
+            (
+                "upper-case-url",
+                "UV_INDEX_URL",
+                "HTTPS://pypi.example.com/simple",
+            ),
+            ("file-word", "UV_INDEX_URL", "file:wheels"),
+            (
+                "url-of-a-file",
+                "UV_CONFIG_FILE",
+                "https://example.com/uv.toml",
+            ),
+            (
+                "file-url-of-a-file",
+                "UV_CONFIG_FILE",
+                "file:///etc/uv.toml",
+            ),
+            ("override", "UV_OVERRIDE", "overrides.txt"),
+            ("constraint", "UV_CONSTRAINT", "constraints.txt"),
+            ("build-constraint", "UV_BUILD_CONSTRAINT", "constraints.txt"),
+            (
+                "second-constraint",
+                "UV_CONSTRAINT",
+                "/usr/share/uv/constraints.txt constraints.txt",
+            ),
+            ("env-file", "UV_ENV_FILE", "uv.env"),
+            (
+                "url-of-an-env-file",
+                "UV_ENV_FILE",
+                "https://example.com/uv.env",
+            ),
+            ("python-path", "UV_PYTHON", "venv/bin/python3"),
+            ("python-folder", "UV_PYTHON", "venv"),
+            // `uv` looks for a folder of each of these names in the project before anything else.
+            ("python-word", "UV_PYTHON", "python"),
+            ("python-letter", "UV_PYTHON", "3x"),
+            ("python-pattern", "UV_PYTHON", "3.*"),
+            ("python-open-end", "UV_PYTHON", "3."),
+            ("python-four-numbers", "UV_PYTHON", "3.12.1.0"),
+            ("python-long-number", "UV_PYTHON", "3.256"),
+            ("python-no-dot", "UV_PYTHON", "3999"),
+            ("python-no-first-number", "UV_PYTHON", ".12"),
+            ("python-other-digit", "UV_PYTHON", "\u{ff13}.12"),
+            ("python-url", "UV_PYTHON", "https://example.com/python3"),
+            ("python-and-a-folder", "UV_PYTHON", "3.12 venv"),
+            (
+                "constraint-after-a-name",
+                "UV_CONSTRAINT",
+                "team=/usr/share/uv/constraints.txt",
+            ),
+        ];
+        let by_place = [
+            (
+                "in-the-project",
+                "UV_FIND_LINKS",
+                format!("{workspace}/wheels"),
+            ),
+            (
+                "url-in-the-project",
+                "UV_INDEX_URL",
+                format!("file://{workspace}/wheels"),
+            ),
+            (
+                "constraint-in-the-project",
+                "UV_CONSTRAINT",
+                format!("{workspace}/wheels"),
+            ),
+            (
+                "python-in-the-project",
+                "UV_PYTHON",
+                format!("{workspace}/wheels"),
+            ),
+        ];
+        let envs: Vec<(&str, String)> = by_name
+            .iter()
+            .map(|(server, name, value)| (*server, (*name, value.to_string())))
+            .chain(
+                by_place
+                    .iter()
+                    .map(|(server, name, value)| (*server, (*name, value.clone()))),
+            )
+            .map(|(server, (name, value))| (server, format!(r#"{{"{name}": "{value}"}}"#)))
+            .collect();
+        let servers_of: Vec<(&str, &str)> = envs
+            .iter()
+            .map(|(server, env)| (*server, env.as_str()))
+            .collect();
+        let (servers, mcp) = with_envs(&host, &servers_of);
+        let found: BTreeMap<&str, &str> = servers
+            .skipped
+            .iter()
+            .map(|skip| (skip.name.as_str(), skip.reason.as_str()))
+            .collect();
+        let in_the_project = |name: &str| {
+            format!(
+                "sets {name} to a place the box can write (~/project/wheels lies in the \
+                 workspace, ~/project), so box does not declare this server automatically"
+            )
+        };
+        let expected: Vec<(&str, String)> = by_name
+            .iter()
+            .map(|(server, name, _)| (*server, not_full_by_name(name)))
+            .chain(
+                by_place
+                    .iter()
+                    .map(|(server, name, _)| (*server, in_the_project(name))),
+            )
+            .collect();
+        let expected: BTreeMap<&str, &str> = expected
+            .iter()
+            .map(|(server, reason)| (*server, reason.as_str()))
+            .collect();
+        assert_eq!(found, expected);
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
+    /// **A URL or a full path that the box cannot write stays the operator's choice** of
+    /// where `uv` gets a package, and a variable of any other name keeps a plain word.
+    #[test]
+    fn a_uv_package_source_that_is_a_url_or_a_full_path_is_copied() {
+        let host = Host::new();
+        let kept = [
+            ("url", "UV_INDEX_URL", "https://pypi.example.com/simple"),
+            ("folder", "UV_FIND_LINKS", "/usr/share/wheels"),
+            ("file-url", "UV_INDEX_URL", "file:///usr/share/index"),
+            ("file-url-short", "UV_INDEX_URL", "file:/usr/share/index"),
+            (
+                "list",
+                "UV_FIND_LINKS",
+                "/usr/share/wheels,http://example.com/wheels",
+            ),
+            (
+                "named",
+                "UV_INDEX",
+                "team=https://pypi.example.com/simple local-1.x_y=/usr/share/index",
+            ),
+            ("default-named", "UV_DEFAULT_INDEX", "team=/usr/share/index"),
+            ("empty", "UV_INDEX_URL", ""),
+            ("other-name", "NOTES_INDEX", "wheels/simple"),
+            (
+                "constraint",
+                "UV_CONSTRAINT",
+                "/usr/share/uv/constraints.txt",
+            ),
+            (
+                "override-url",
+                "UV_OVERRIDE",
+                "https://example.com/overrides.txt",
+            ),
+            (
+                "build-constraints",
+                "UV_BUILD_CONSTRAINT",
+                "/usr/share/uv/build.txt file:///usr/share/uv/more.txt",
+            ),
+            ("env-file", "UV_ENV_FILE", "/usr/share/uv/uv.env"),
+            ("python", "UV_PYTHON", "/usr/bin/python3"),
+            ("python-version", "UV_PYTHON", "3.12"),
+            ("python-major", "UV_PYTHON", "3"),
+            ("python-patch", "UV_PYTHON", "3.12.11"),
+            (
+                "python-with-a-space",
+                "UV_PYTHON",
+                "/usr/share/my python/bin/python3",
+            ),
+            ("python-no-python", "UV_PYTHON", ""),
+            ("other-python", "NOTES_PYTHON", "venv"),
+        ];
+        let envs =
+            kept.map(|(server, name, value)| (server, format!(r#"{{"{name}": "{value}"}}"#)));
+        let servers_of: Vec<(&str, &str)> = envs
+            .iter()
+            .map(|(server, env)| (*server, env.as_str()))
+            .collect();
+        let (servers, mcp) = with_envs(&host, &servers_of);
+        assert_eq!(reasons(&servers), Vec::<(&str, &str)>::new());
+        for (server, name, value) in kept {
+            assert_eq!(mcp[server]["env"][name].as_str(), Some(value), "{server}");
+        }
         assert_eq!(servers.option_lines(&host.home()), Vec::new());
     }
 

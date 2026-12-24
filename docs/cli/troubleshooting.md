@@ -137,7 +137,7 @@ The reason after the colon usually says what to change. These reasons need more:
 | `needs DOCS_TOKEN, which is not set in your environment` | Export the variable in the shell you start `box run` from, or give a local server a default, such as `${LOG_LEVEL:-info}`. |
 | `which is not on your PATH outside the project`, `which is not an executable file`, `is a link out of a folder the box can write`, or `its HOME "mcp-home" is not a full path` | Use a real program at a full path, and a full path for `HOME`. The box doesn't look on `PATH` for a replacement. A server writes a `HOME` outside your project only when you grant that folder in its `[mcp.<name>.filesystem]`. |
 | `sets NODE_OPTIONS`, `LD_PRELOAD`, a name that starts with `PYTHON`, `sets PATH`, or `your PATH directory ... lies in the workspace` | Remove the variable from the server's `env`, and keep project folders off your own `PATH`. These make a program load other code. |
-| `sets RUBYLIB to a path that is not a full path`, `sets RUBYLIB, which box reads as a path by its name, to a path that is not a full path`, or `sets RUBYLIB to a place the box can write` | The variable holds a file or a folder, alone or in a list, and the agent could put code there for the server to load. Use a full path to a folder outside your project and outside every folder the box can write. `box` reads a part of a value as a path when it starts with `/`, `./`, `../`, or `~/`. It reads the whole value as a list of paths, with `:` or `;` between them, when the variable's name ends in `PATH`, `PATHS`, `LIB`, `LIBS`, `DIR`, `DIRS`, or `HOME`, unless the value is a number or a word such as `true`. If the value isn't a path at all, declare the server yourself, as described below this table. Until you do, the server's entry stays in the agent's settings with the keys in its `env`. |
+| `sets RUBYLIB to a path that is not a full path`, `sets RUBYLIB, which box reads as a path by its name, to a path that is not a full path`, or `sets RUBYLIB to a place the box can write` | The variable holds a file or a folder, alone or in a list, and the agent could put code there for the server to load. Use a full path to a folder outside your project and outside every folder the box can write. `box` reads a part of a value as a path when it starts with `/`, `./`, `../`, or `~/`. It reads the whole value as a list of paths, with `:` or `;` between them, when the variable's name ends in `PATH`, `PATHS`, `LIB`, `LIBS`, `DIR`, `DIRS`, or `HOME`, unless the value is a number or a word such as `true`. `box` reads some variables of `uv` by name and a `file:` URL in any variable ([the rules](#variables-of-uv-and-file-urls)). If the value isn't a path at all, declare the server yourself, as described below this table. Until you do, the server's entry stays in the agent's settings with the keys in its `env`. |
 | `reads OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program as a credential`, or `takes its key from ...` for a remote server, `its env T holds the value of ...`, `its argument 2 holds the value of ...`, `its headers Authorization holds the value of ...`, `its url holds the value of ...`, `its command holds the value of ...`, `its field name holds the value of ...`, `the name of a variable in its env holds the value of ...`, or `reads a variable whose name holds the value of ...` for a copy of the value, `takes its key from MY_OP, and MY_OP holds the value of ...` or `its header Authorization, with MY_OP filled in, holds the value of ...` for another variable with the value, or `its env sets ...` for a variable that the server sets itself | A [plugin](plugins.md) in your profile keeps the sign-in of your vault on your machine, so no server in the box gets it. Give the server a token of its own in another variable. |
 | ``reads GH_TOKEN, which the route github names in `secret.env` for its op:// key`` | In the box, that variable holds a stand-in, and the box puts the key from your vault on each request to the route's hosts. Your shell's own `GH_TOKEN` is not that key. The route refuses a request to its hosts without the stand-in, so a token of the server's own works only for other hosts. For the route's hosts, declare the server in your profile as an `[mcp.<name>]` table whose `env` doesn't set the variable, so the server gets the stand-in as the agent does. |
 | `runs <program>, which ... runs too`, or `reaches <host>, which ... reaches too` | The box puts one program of each name on `PATH`, and routes a remote server by its host alone. Remove the duplicate entry. |
@@ -147,6 +147,28 @@ The reason after the colon usually says what to change. These reasons need more:
 When no fix here fits, declare the server yourself: write its `[mcp.<name>]` table in your
 profile, with its `type`, and a `secret.ref` for an `https://` server's key. Your table takes the
 place of the one `box` would write ([`[mcp.<name>]` in a profile](profiles-reference.md#mcpname-in-a-profile)).
+
+#### Variables of `uv` and `file:` URLs
+
+`box` also reads these variables by name, because they tell `uv` where to get a package or what
+to run it with: `UV_FIND_LINKS`, `UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`,
+`UV_INDEX`, `UV_OVERRIDE`, `UV_CONSTRAINT`, `UV_BUILD_CONSTRAINT`, `UV_CONFIG_FILE`,
+`UV_ENV_FILE`, and `UV_PYTHON`.
+
+- Each part between spaces or `,` must be a full path or a URL that starts with `http://`,
+  `https://`, or `file:/`, in lower case. `box` skips a scheme written in upper case, such as
+  `HTTPS://` or `FILE://`. In `UV_INDEX` and `UV_DEFAULT_INDEX`, a part can start with the
+  name of the index and `=`.
+- `UV_CONFIG_FILE` and `UV_ENV_FILE` must be full paths.
+- `UV_PYTHON` must be one full path, or a version written as one to three numbers of one or two
+  digits, such as `3.12` or `3.12.11`. Any other value is skipped, because `uv` runs the Python
+  in a folder of that name in your project when it can't read the value as a request, as with
+  `venv`, `3x`, or `3.256`. `box` doesn't read the other requests `uv` knows, such as
+  `python3.12`, `cpython@3.12`, or `3.13t`, so they are skipped too.
+- A full path with a space or a `,` in it is skipped too, except in `UV_PYTHON`.
+
+`box` reads a `file:` URL in any variable by the path it names: after the host, up to a `?` or a
+`#`, with each `%XX` filled in and each `..` taken out.
 
 ### A program's installation files can't be found
 

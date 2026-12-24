@@ -449,20 +449,30 @@ opens:
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
   keys. So `box` looks for paths in each value of a server's `env`, whatever the variable is
-  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with `./`, `../`, or a `~/` that the
-  agent's settings don't fill in, or lies in
-  your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box write.
-  Under a name that ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of
-  the value must be a full path.
+  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with
+  `./`, `../`, or a `~/` that the agent's settings don't fill in, or lies in your project, the
+  run's storage, `~/.strands/box`, or a folder your profile lets the box write. Under a name that
+  ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of the value must be
+  a full path. Under a name that tells `uv` where to get a package or what to run it with, such
+  as `UV_FIND_LINKS` or `UV_CONSTRAINT`, every part must be a full path or an `http`, `https`, or
+  `file` URL, and `UV_PYTHON` must be a full path or a version such as `3.12`
+  ([the names and their rules](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)).
+  A `file:` URL counts as the path it names.
 
   `box` can't find every path. These pass, so check them yourself:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
-    under a name that doesn't end like the name of a path. A program looks for it in your project.
-    With `BUNDLE_GEMFILE=Gemfile` or `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or
-    make it, and the server runs it with its own keys. `box` can't tell such a value from
-    `NODE_ENV=test` or `TZ=America/New_York`. Write a full path outside your project instead.
+    under a name that doesn't end like the name of a path and isn't one of those `uv` names. A
+    program looks for it in your project. With `BUNDLE_GEMFILE=Gemfile` or
+    `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or make it, and the server runs
+    it with its own keys. `box` can't tell such a value from `NODE_ENV=test` or
+    `TZ=America/New_York`. Write a full path outside your project instead. `box` knows the names
+    of `uv` that it lists, and no name of another program that reads a plain word as a file, such
+    as a settings file.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
+  - Arguments. `box` checks a server's `env` only. The same setting given as an argument, such as
+    `--find-links wheels`, `--from ./pkg`, `--with-requirements req.txt`, or `--python venv` for
+    `uvx`, passes, and so does a package written as a path for `uvx`, `bunx`, or `pnpx`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
     in front, such as `agent.jar`, passes. `box` declares the server and names the variable:
