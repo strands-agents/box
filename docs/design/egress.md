@@ -254,11 +254,12 @@ either leg, it ends both connections.
 ### Cloud instance metadata
 
 For gateway traffic, policy provides the only check on metadata endpoints. The gateway has no
-built-in block. Strands Shell `curl` and Monty `fetch()` also refuse a literal metadata address
+built-in block. Strands Shell `curl` and Monty `fetch()` also refuse some literal metadata addresses
 before the request leaves, but a name that resolves to one reaches policy. A policy
 needs two `forbid` rules on `net:connect`: one for the metadata hostnames `metadata.google.internal`
 and `metadata.azure.internal`, and one for the metadata addresses `169.254.*`, `fd00:ec2::254`,
-Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, and the IPv6 link-local range.
+Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, Volcengine `100.96.0.96`, and the
+IPv6 link-local range.
 
 ### A service on the operator's machine
 
