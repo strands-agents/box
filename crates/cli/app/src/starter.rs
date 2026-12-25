@@ -5,7 +5,7 @@ use crate::error::Error;
 use crate::files::io_error;
 use crate::host::Host;
 use crate::lang::{self, Declaration, Lookup, VENDORED};
-use crate::prompt::{Terminal, read_line};
+use crate::prompt::{self, Entry, Paragraph, Start, Terminal};
 
 /// The file that holds the settings of `box` itself.
 pub(crate) const CONFIG_FILE: &str = "config.toml";
@@ -924,12 +924,24 @@ fn profile_error(request: &Request<'_>, reason: String) -> Error {
     }
 }
 
+/// What a guided setup keeps while the operator goes back and forth over its questions.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// The saved profile that the operator picked, as it was when the setup read it.
+    pub(crate) editing: Option<crate::Profile>,
+    /// What the sources of the starter with this name gave.
+    readings: Option<(String, Vec<Reading>)>,
+    /// Ask for each detected value too.
+    pub(crate) review: bool,
+}
+
 /// Answer `starter` from the flags, then from the terminal.
 pub(crate) fn answer(
     starter: &Starter,
     request: &Request<'_>,
     mut terminal: Option<&mut Terminal<'_>>,
     saved: Option<&crate::Profile>,
+    kept: &mut Kept,
 ) -> Result<Answered, Error> {
     let command = format!("box profile create {}", request.name);
     let saved_declarations = match saved {
@@ -1039,29 +1051,15 @@ pub(crate) fn answer(
         lang::collect_values(values, &mut Vec::new(), &mut saved_values)
             .map_err(|reason| profile_error(request, reason))?;
     }
-    let readings = match terminal
-        .as_ref()
-        .and_then(|terminal| terminal.session.as_ref())
-        .and_then(|session| session.readings.as_ref())
-        .filter(|(name, _)| *name == starter.name)
-        .map(|(_, readings)| readings.clone())
-    {
-        Some(readings) => readings,
-        None => {
+    let readings = match &kept.readings {
+        Some((name, readings)) if *name == starter.name => readings.clone(),
+        _ => {
             let readings = read_sources(starter, &extras, request, saved)?;
-            if let Some(session) = terminal
-                .as_mut()
-                .and_then(|terminal| terminal.session.as_mut())
-            {
-                session.readings = Some((starter.name.clone(), readings.clone()));
-            }
+            kept.readings = Some((starter.name.clone(), readings.clone()));
             readings
         }
     };
-    let reviewing = terminal
-        .as_ref()
-        .and_then(|terminal| terminal.session.as_ref())
-        .is_some_and(|session| session.reviewing);
+    let reviewing = kept.review;
     let mut lines: Vec<(usize, Line)> = Vec::new();
     let mut asked = false;
     let refuse = |asked: &mut bool| -> Result<(), Error> {
@@ -1688,86 +1686,30 @@ pub(crate) fn columns(rows: &[(String, String)]) -> String {
         .join("\n")
 }
 
-/// Ask `question` until the operator picks a choice. The none choice is listed first. Enter
-/// answers `preset`, else the none choice.
+/// Ask `question`, with its none choice first; Enter answers `preset`, else the none choice.
 fn ask_question(
     question: &Question,
     terminal: &mut Terminal<'_>,
     preset: Option<usize>,
 ) -> Result<usize, Error> {
     let none = question.none_choice();
-    let order: Vec<usize> = none
-        .into_iter()
-        .chain((0..question.choices.len()).filter(|index| Some(*index) != none))
-        .collect();
-    let default = preset
-        .or(none)
-        .and_then(|choice| order.iter().position(|index| *index == choice));
-    terminal.question(&question.prompt);
-    if !terminal.choice_controls {
-        for (number, index) in order.iter().enumerate() {
-            let _ = writeln!(
-                terminal.output,
-                "  {}. {}",
-                number + 1,
-                question.choices[*index].label
-            );
-        }
-    }
-    let labels: Vec<&str> = order
+    let mut order: Vec<usize> = (0..question.choices.len()).collect();
+    order.sort_by_key(|index| Some(*index) != none);
+    let start = order
         .iter()
-        .map(|index| question.choices[*index].label.as_str())
+        .position(|index| Some(*index) == preset.or(none))
+        .map_or(Start::Unset, Start::Default);
+    let entries = order
+        .iter()
+        .map(|index| Entry::new(&question.choices[*index].label))
         .collect();
-    let number = loop {
-        let line = if terminal.choice_controls {
-            crate::prompt::choose(terminal, &labels, default)?
-        } else {
-            match default {
-                Some(default) => write!(terminal.output, "> [{}] ", default + 1),
-                None => write!(terminal.output, "> "),
-            }
-            .ok();
-            read_line(terminal)?
-        };
-        let Some(line) = line else {
-            return Err(Error::StarterAborted {
-                question: question.prompt.clone(),
-            });
-        };
-        if line.is_empty()
-            && let Some(default) = default
-        {
-            break default + 1;
-        }
-        match line.parse::<usize>() {
-            Ok(number) if (1..=order.len()).contains(&number) => break number,
-            _ => {
-                terminal.feedback(&format!("Type a number from 1 to {}.\n", order.len()));
-            }
-        }
-    };
-    terminal.accept(number.to_string());
-    Ok(order[number - 1])
+    let picked = terminal.choose(prompt::Question::new(&question.prompt), entries, start)?;
+    Ok(order[picked])
 }
 
-/// The values that the prompt for the input `name` lists: Bedrock's regions for `bedrock.region`,
-/// with a saved or detected `default` that is not one of them first, so Enter keeps it.
-fn suggestions<'a>(name: &str, allowed: &[String], default: Option<&'a str>) -> Vec<&'a str> {
-    if name != "bedrock.region" || !allowed.is_empty() {
-        return Vec::new();
-    }
-    let regions = BEDROCK_REGIONS;
-    let mut listed: Vec<&'a str> = default
-        .filter(|default| !regions.contains(default))
-        .into_iter()
-        .collect();
-    listed.extend(regions.iter().copied());
-    listed
-}
-
-/// Ask for the input `name` until the answer is valid. Enter keeps the default, and returns
-/// `None`, so the profile does not repeat what a pack says. An input with a `warning` returns
-/// each answer, the default included, so the profile records it.
+/// Ask for the input `name`. Enter keeps the default, and returns `None`, so the profile does not
+/// repeat what a pack says. An input with a `warning` returns each answer, the default included, so
+/// the profile records it.
 fn ask_input(
     name: &str,
     declaration: &Declaration,
@@ -1775,126 +1717,60 @@ fn ask_input(
     preset: Option<&str>,
 ) -> Result<Option<String>, Error> {
     let default = preset.or(declaration.default_value());
-    let record = !declaration.warnings().is_empty();
-    let kept = |value: &str| record.then(|| value.to_string());
-    let allowed = declaration.allowed();
     let boolean = declaration.kind == "bool";
-    let label = |value: &str| match (boolean, value) {
-        (true, "true") => "Yes".to_string(),
-        (true, "false") => "No".to_string(),
-        _ => value.to_string(),
-    };
     let description = declaration.description().unwrap_or_default();
-    let heading = if description.is_empty() {
-        name.to_string()
-    } else if boolean {
-        description.trim_end_matches('.').to_string()
+    let title = match description.trim_end_matches('.') {
+        "" => name.to_string(),
+        description if boolean => description.to_string(),
+        description => format!("{description} ({name})"),
+    };
+    let warnings = declaration.warnings();
+    let question = prompt::Question::new(&title).with(
+        warnings
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(Paragraph::warning),
+    );
+    let check = |value: &str| {
+        if value.is_empty() {
+            return Err(format!("{name} has no default; type a value."));
+        }
+        lang::check_value(name, declaration, value)
+    };
+    let mut allowed = declaration.allowed();
+    allowed.retain(|value| check(value).is_ok());
+    let value = if allowed.is_empty() {
+        terminal.text(question, suggestions(name, default), default, &check)?
     } else {
-        format!("{} ({name})", description.trim_end_matches('.'))
+        let entries = allowed
+            .iter()
+            .map(|value| match (boolean, value.as_str()) {
+                (true, "true") => Entry::new("Yes").words(&["yes", "y", "true"]),
+                (true, _) => Entry::new("No").words(&["no", "n", "false"]),
+                (false, value) => Entry::new(value),
+            })
+            .collect();
+        let start = allowed
+            .iter()
+            .position(|value| Some(value.as_str()) == default)
+            .map_or(Start::Unset, Start::Default);
+        allowed.swap_remove(terminal.choose(question, entries, start)?)
     };
-    terminal.question(&heading);
-    if record && !terminal.choice_controls {
-        let _ = writeln!(terminal.output);
+    Ok((!warnings.is_empty() || Some(value.as_str()) != default).then_some(value))
+}
+
+/// The values that the prompt for the input `name` lists: Bedrock's regions for `bedrock.region`,
+/// with a saved or detected `default` that is not one of them first, so Enter keeps it.
+fn suggestions(name: &str, default: Option<&str>) -> Vec<String> {
+    if name != "bedrock.region" {
+        return Vec::new();
     }
-    for warning in declaration.warnings() {
-        for line in warning.lines() {
-            let marker = if terminal.choice_controls
-                && terminal.choice_color
-                && terminal.session.is_none()
-            {
-                "\x1b[33m!\x1b[0m"
-            } else {
-                "!"
-            };
-            terminal.detail(&format!("  {marker} {line}\n"));
-        }
-    }
-    if record {
-        terminal.detail("\n");
-    }
-    if !terminal.choice_controls {
-        for (number, value) in allowed.iter().enumerate() {
-            let _ = writeln!(terminal.output, "  {}. {}", number + 1, label(value));
-        }
-    }
-    let labels: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    let suggestions = suggestions(name, &allowed, default);
-    if terminal.choice_controls
-        && allowed.is_empty()
-        && let Some(default) = default
-        && !suggestions.contains(&default)
-    {
-        terminal.detail(&format!("  Default: {}\n\n", label(default)));
-    }
-    let answer = loop {
-        let line = if terminal.choice_controls && !allowed.is_empty() {
-            let selected =
-                default.and_then(|default| allowed.iter().position(|value| value == default));
-            if boolean {
-                crate::prompt::choose(terminal, &["Yes", "No"], selected)?
-            } else {
-                crate::prompt::choose(terminal, &labels, selected)?
-            }
-        } else if terminal.choice_controls && !suggestions.is_empty() {
-            let selected =
-                default.and_then(|default| suggestions.iter().position(|value| *value == default));
-            crate::prompt::suggest(terminal, &suggestions, selected)?
-        } else if terminal.choice_controls {
-            crate::prompt::text(terminal)?
-        } else {
-            match default {
-                Some(default) => {
-                    let _ = write!(terminal.output, "> [{}] ", label(default));
-                }
-                None => {
-                    let _ = write!(terminal.output, "> ");
-                }
-            }
-            read_line(terminal)?
-        };
-        let Some(line) = line else {
-            return Err(Error::StarterAborted {
-                question: heading.clone(),
-            });
-        };
-        if line.is_empty() {
-            if let Some(default) = default {
-                break kept(default);
-            }
-            terminal.feedback(&format!("{name} has no default; type a value.\n"));
-            continue;
-        }
-        let line = if boolean {
-            match line.to_ascii_lowercase().as_str() {
-                "yes" | "y" => "true".to_string(),
-                "no" | "n" => "false".to_string(),
-                _ => line,
-            }
-        } else {
-            line
-        };
-        let value = match line.parse::<usize>() {
-            Ok(number) if !allowed.is_empty() && (1..=allowed.len()).contains(&number) => {
-                allowed[number - 1].clone()
-            }
-            _ => line,
-        };
-        match lang::check_value(name, declaration, &value) {
-            Ok(()) if Some(value.as_str()) == default => break kept(&value),
-            Ok(()) => break Some(value),
-            Err(reason) => {
-                terminal.feedback(&format!("{reason}\n"));
-            }
-        }
-    };
-    let value = answer.as_deref().or(default).unwrap_or_default();
-    let saved = allowed
-        .iter()
-        .position(|allowed| allowed == value)
-        .map(|index| (index + 1).to_string())
-        .unwrap_or_else(|| answer.clone().unwrap_or_default());
-    terminal.accept(saved);
-    Ok(answer)
+    default
+        .filter(|default| !BEDROCK_REGIONS.contains(default))
+        .into_iter()
+        .chain(BEDROCK_REGIONS.iter().copied())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

@@ -8,9 +8,9 @@ use crate::host::Host;
 use crate::lang::{self, Lookup};
 use crate::policy_starter::{self, PolicyMenu, PolicyStarter};
 use crate::profile::{PROFILE_FILE, Profile, Profiles, validate_name};
-use crate::prompt::Terminal;
+use crate::prompt::{Entry, Guide, Name, Paragraph, Question, Stage, Terminal};
 use crate::reference::Sources;
-use crate::starter;
+use crate::starter::{self, Kept};
 use crate::tool::{Found, Tools};
 
 /// What `box profile create` writes into a new profile.
@@ -607,7 +607,11 @@ impl NewProfile {
     /// Pick a starter on `terminal` when neither `--with` nor the name selects one. Without a
     /// name, the profile takes the starter's name, or a name the operator gives when a profile
     /// has it.
-    pub(crate) fn pick_starter(mut self, terminal: &mut Terminal<'_>) -> Result<Self, Error> {
+    pub(crate) fn pick_starter(
+        mut self,
+        terminal: &mut Terminal<'_>,
+        kept: &mut Kept,
+    ) -> Result<Self, Error> {
         if !self.picks_starter()? {
             return Ok(self);
         }
@@ -637,7 +641,7 @@ impl NewProfile {
             .collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
         let shown = self.name.as_deref().unwrap_or_default();
-        terminal.stage(shown, crate::prompt::AGENT);
+        terminal.stage(Stage::Agent, shown, false);
         let picked = terminal.pick("Which agent do you want to use?", &labels)?;
         let picked_name = menu.starters[picked].clone();
         if self.name.is_none() {
@@ -654,84 +658,76 @@ impl NewProfile {
                         .then_some((entry.name, profile))
                 })
                 .collect();
-            let mut name = starter::short_name(&picked_name).to_string();
-            let mut ask = !self.force && !existing.is_empty();
-            let mut prompted = false;
-            let names: Vec<&str> = existing.iter().map(|(name, _)| name.as_str()).collect();
-            let descriptions: Vec<String> = existing
-                .iter()
-                .map(|(_, profile)| format!("packs {}", profile.packs().join(", ")))
-                .collect();
-            let descriptions: Vec<&str> = descriptions.iter().map(String::as_str).collect();
-            let saved = if existing.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n\nEXISTING {} PROFILES{}",
-                    labels[picked].to_uppercase(),
-                    if terminal.choice_controls {
-                        String::new()
-                    } else {
-                        names
-                            .iter()
-                            .zip(&descriptions)
-                            .map(|(name, packs)| format!("\n\n  ✓ {name}\n    {packs}"))
-                            .collect::<String>()
-                    }
-                )
-            };
-            loop {
-                let taken = !self.force && profiles.path(&name).symlink_metadata().is_ok();
-                let why = match validate_name(&name) {
-                    Ok(()) if !taken && !ask => break,
-                    Ok(()) if !taken => String::new(),
-                    Ok(()) if prompted => format!("A profile named {name} exists."),
-                    Ok(()) => String::new(),
-                    Err(error) => format!("{error}."),
-                };
-                let default = if why.is_empty() && !taken {
-                    format!(" [{name}]")
-                } else if why.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{why}")
-                };
-                let answer = terminal.profile_name(
-                    &format!("Choose a name for the profile{default}{saved}"),
-                    &names,
-                    &descriptions,
-                )?;
-                if let Some((name, profile)) = answer
-                    .strip_prefix('\0')
-                    .and_then(|name| existing.iter().find(|(entry, _)| entry == name))
-                {
-                    let profile = terminal
-                        .session
-                        .as_ref()
-                        .and_then(|session| session.editing.as_ref())
-                        .filter(|saved| saved.path == profile.path)
-                        .unwrap_or(profile)
-                        .clone();
-                    if let Some(session) = terminal.session.as_mut() {
-                        session.edit(profile.clone());
-                    }
-                    return self.edit_profile(name, profile);
+            let short = starter::short_name(&picked_name);
+            match self.pick_name(terminal, short, labels[picked], &existing)? {
+                Name::New(name) => self.name = Some(name),
+                Name::Existing(index) => {
+                    let (name, profile) = &existing[index];
+                    let saved = match &kept.editing {
+                        Some(saved) if saved.path == profile.path => saved.clone(),
+                        _ => {
+                            forget_setup(terminal, kept);
+                            kept.editing.insert(profile.clone()).clone()
+                        }
+                    };
+                    return self.edit_profile(name, saved);
                 }
-                if !answer.is_empty() || taken || !why.is_empty() {
-                    name = answer;
-                }
-                ask = false;
-                prompted = true;
             }
-            self.name = Some(name);
         }
-        if let Some(session) = terminal.session.as_mut()
-            && session.editing.take().is_some()
-        {
-            session.clear_setup();
+        if kept.editing.is_some() {
+            forget_setup(terminal, kept);
         }
         self.settings.with.push(picked_name);
         Ok(self)
+    }
+
+    /// The name of a profile for the agent `short`: that name when nothing has it and no profile of
+    /// the agent exists, else a name that the operator gives, or one of the `existing` profiles.
+    fn pick_name(
+        &self,
+        terminal: &mut Terminal<'_>,
+        short: &str,
+        label: &str,
+        existing: &[(String, Profile)],
+    ) -> Result<Name, Error> {
+        let profiles = self.profiles_at();
+        let free = |name: &str| self.force || profiles.path(name).symlink_metadata().is_err();
+        let default = Some(short).filter(|name| validate_name(name).is_ok() && free(name));
+        if let Some(name) = default
+            && (self.force || existing.is_empty())
+        {
+            return Ok(Name::New(name.to_string()));
+        }
+        let title = match default {
+            Some(name) => format!("Choose a name for the profile [{name}]"),
+            None => "Choose a name for the profile".to_string(),
+        };
+        let mut question = Question::new(&title);
+        if !existing.is_empty() {
+            let heading = format!("EXISTING {} PROFILES", label.to_uppercase());
+            question = question.with([Paragraph::muted(&heading)]);
+        }
+        let entries = existing
+            .iter()
+            .map(|(name, profile)| {
+                Entry::new(name).about(&format!("packs {}", profile.packs().join(", ")))
+            })
+            .collect();
+        let check = |name: &str| {
+            if name.is_empty() && default.is_some() {
+                return Ok(());
+            }
+            validate_name(name).map_err(|error| format!("{error}."))?;
+            if free(name) {
+                Ok(())
+            } else {
+                Err(format!("A profile named {name} exists."))
+            }
+        };
+        Ok(match (terminal.name(question, entries, &check)?, default) {
+            (Name::New(name), Some(default)) if name.is_empty() => Name::New(default.to_string()),
+            (name, _) => name,
+        })
     }
 
     /// Replace a profile that exists [default: refuse it before the first question].
@@ -806,42 +802,28 @@ impl NewProfile {
     /// are asked. An existing profile is refused before the first prompt unless
     /// [`NewProfile::force`] or [`NewProfile::edit`] selects it.
     pub fn answer(self, mut terminal: Option<Terminal<'_>>) -> Result<Self, Error> {
-        self.answer_on(terminal.as_mut())
+        self.answer_on(terminal.as_mut(), &mut Kept::default())
     }
 
     /// Answer and review in one inline view, without writing a profile.
     pub fn guided(self, terminal: &mut Terminal<'_>) -> Result<CreatedProfile, Error> {
-        if !terminal.choice_controls {
+        let mut kept = Kept::default();
+        if !terminal.draws() {
             return self
-                .pick_starter(terminal)?
-                .answer_on(Some(terminal))?
+                .pick_starter(terminal, &mut kept)?
+                .answer_on(Some(terminal), &mut kept)?
                 .create();
         }
-        let mut session = crate::prompt::Session::default();
-        session.run = self.run.clone();
-        session.agent = self.picks_starter()?;
-        session.editing = self.editing.clone();
-        terminal.session = Some(session);
-        let result = loop {
-            terminal.session.as_mut().unwrap().restart();
-            let result = self
+        let guide = Guide::new(self.picks_starter()?, self.run.clone());
+        terminal.guided(guide, |terminal| {
+            let created = self
                 .clone()
-                .pick_starter(terminal)
-                .and_then(|profile| profile.answer_on(Some(terminal)))
-                .and_then(Self::create)
-                .and_then(|created| created.review(terminal).map(|save| (created, save)));
-            match result {
-                Ok((created, true)) => break Ok(created),
-                Ok((_, false)) => {}
-                Err(Error::StarterAborted { .. })
-                    if terminal.session.as_ref().unwrap().navigating => {}
-                Err(error) => break Err(error),
-            }
-        };
-        let finished = crate::prompt::finish(terminal);
-        terminal.session = None;
-        finished?;
-        result
+                .pick_starter(terminal, &mut kept)?
+                .answer_on(Some(terminal), &mut kept)?
+                .create()?;
+            created.review(terminal, self.run.as_deref(), &mut kept)?;
+            Ok(created)
+        })
     }
 
     /// Whether neither `--with` nor the name picks a starter, so the operator picks one.
@@ -856,7 +838,11 @@ impl NewProfile {
                 .is_none_or(|name| menu.named(&lookup, name).is_none()))
     }
 
-    fn answer_on(mut self, mut terminal: Option<&mut Terminal<'_>>) -> Result<Self, Error> {
+    fn answer_on(
+        mut self,
+        mut terminal: Option<&mut Terminal<'_>>,
+        kept: &mut Kept,
+    ) -> Result<Self, Error> {
         let name = self.profile_name()?;
         let lookup = self.settings.lookup()?;
         let menu = starter::Menu::load(&lookup)?;
@@ -876,7 +862,7 @@ impl NewProfile {
             workspace: &workspace,
         };
         if !exists && let Some(terminal) = terminal.as_mut() {
-            terminal.stage(&name, crate::prompt::SETUP);
+            terminal.stage(Stage::Setup, &name, self.editing.is_some());
         }
         let mut warned = Vec::new();
         let selected = if let Some(saved) = &self.editing {
@@ -922,6 +908,7 @@ impl NewProfile {
                         &request,
                         terminal.as_deref_mut(),
                         self.editing.as_ref(),
+                        kept,
                     )?,
                 ))
             }
@@ -950,7 +937,7 @@ impl NewProfile {
         unanswered.draft(&name, &path, self.editing.as_ref())?;
         let command = format!("box profile create {name}");
         if !exists && let Some(terminal) = terminal.as_mut() {
-            terminal.stage(&name, crate::prompt::POLICY);
+            terminal.stage(Stage::Policy, &name, self.editing.is_some());
         }
         if self.settings.policy.is_none()
             && let Some(profile) = &self.editing
@@ -1092,6 +1079,14 @@ impl NewProfile {
             detected,
             editing: self.editing,
         })
+    }
+}
+
+/// The answers so far are for another profile.
+fn forget_setup(terminal: &mut Terminal<'_>, kept: &mut Kept) {
+    *kept = Kept::default();
+    if let Some(guide) = terminal.guide() {
+        guide.forget_setup();
     }
 }
 

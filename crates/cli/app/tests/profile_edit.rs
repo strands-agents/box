@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use nix::libc;
+use nix::sys::termios::{LocalFlags, tcgetattr};
 
 struct Host {
     _root: tempfile::TempDir,
@@ -16,9 +17,9 @@ struct Host {
 impl Host {
     fn new(starter: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
+        let path = root.path().canonicalize().unwrap();
+        let (home, project) = (path.join("home"), path.join("project"));
         let shared = home.join(".strands/box/packs/helper");
-        let project = root.path().join("project");
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::create_dir(&project).unwrap();
         std::fs::write(
@@ -49,6 +50,87 @@ impl Host {
         }
     }
 
+    /// A host whose helper agent asks one of each kind of question, with the saved profiles
+    /// `personal` and `work` for it.
+    fn with_questions() -> Self {
+        let host = Self::new(true);
+        let root = host.home.join(".strands/box");
+        let write = |file: &str, text: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "packs/helper/pack.toml",
+            r#"
+            [pack]
+            name = "helper"
+            version = 1
+            kind = "agent"
+            [run]
+            command = ["/usr/bin/true"]
+            [inputs.helper.word]
+            description = "A word"
+            pattern = "[a-z]+"
+            default = "abc"
+            [inputs.helper.mode]
+            description = "The mode"
+            values = ["fast", "slow"]
+            default = "fast"
+            [inputs.helper.push]
+            type = "bool"
+            default = false
+            description = "Let it push?"
+            warning = "It can push."
+            [inputs.helper.host]
+            description = "The host"
+            from = "env:HELPER_HOST"
+            default = "none"
+            "#,
+        );
+        write(
+            "packs/web/pack.toml",
+            "[pack]\nname = \"web\"\nversion = 1\nkind = \"support\"\n",
+        );
+        write(
+            "starters/helper/starter.toml",
+            r#"
+            [starter]
+            name = "helper"
+            label = "Helper"
+            packs = ["helper"]
+            ask = ["helper.word"]
+            [[source]]
+            id = "mode"
+            label = "Mode"
+            input = "helper.mode"
+            places = [{ env = "HELPER_MODE" }]
+            [[question]]
+            id = "tools"
+            prompt = "Which tools?"
+            [[question.choice]]
+            id = "none"
+            label = "None"
+            packs = []
+            [[question.choice]]
+            id = "web"
+            label = "Web"
+            packs = ["web"]
+            "#,
+        );
+        for (name, packs, policies, word) in [
+            ("personal", r#""helper""#, "", "one"),
+            ("work", r#""helper", "web""#, r#""mine.dw""#, "two"),
+        ] {
+            let text = format!(
+                "packs = [{packs}]\npolicies = [{policies}]\n[options]\nhelper.word = {word:?}\nhelper.host = \"saved\"\n"
+            );
+            write(&format!("profiles/{name}/profile.toml"), &text);
+        }
+        write("profiles/work/mine.dw", "// mine\n");
+        host
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_box"));
         command
@@ -63,7 +145,12 @@ impl Host {
     }
 
     fn profile(&self) -> PathBuf {
-        self.home.join(".strands/box/profiles/helper/profile.toml")
+        self.profile_of("helper")
+    }
+
+    fn profile_of(&self, name: &str) -> PathBuf {
+        let profiles = self.home.join(".strands/box/profiles");
+        profiles.join(name).join("profile.toml")
     }
 
     fn create(&self) {
@@ -91,13 +178,23 @@ impl Host {
     }
 
     /// Run `args` in a pseudo-terminal, send each step's keys once the screen shows its text, and
-    /// return the last screen.
+    /// return the last screen. The command leaves the settings of the terminal as they were.
     fn drive(&self, args: &[&str], steps: &[(&str, &str)], exit: i32) -> String {
         self.drive_screen(args, steps, exit).0
     }
 
     /// Like [`Host::drive`], and whether the cursor is hidden when the command ends.
     fn drive_screen(&self, args: &[&str], steps: &[(&str, &str)], exit: i32) -> (String, bool) {
+        let screen = self.drive_command(&mut self.command(args), steps, exit);
+        (screen.contents(), screen.hide_cursor())
+    }
+
+    fn drive_command(
+        &self,
+        command: &mut Command,
+        steps: &[(&str, &str)],
+        exit: i32,
+    ) -> vt100::Screen {
         let size = libc::winsize {
             ws_row: 40,
             ws_col: 120,
@@ -112,11 +209,22 @@ impl Host {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             0
         );
-        let mut child = self
-            .command(args)
+        let settings = || {
+            let mut settings = tcgetattr(&slave).unwrap();
+            // the kernel sets it when the input leaves raw mode
+            settings.local_flags.remove(LocalFlags::PENDIN);
+            (
+                settings.input_flags,
+                settings.output_flags,
+                settings.local_flags,
+                settings.control_chars,
+            )
+        };
+        let before = settings();
+        let mut child = command
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
-            .stderr(slave)
+            .stderr(slave.try_clone().unwrap())
             .spawn()
             .unwrap();
         let mut parser = vt100::Parser::new(40, 120, 0);
@@ -129,6 +237,8 @@ impl Host {
                 while let Some((expected, keys)) = steps.get(next)
                     && words(&parser.screen().contents()).contains(&words(expected))
                 {
+                    // longer than `box` waits for the rest of an escape sequence
+                    std::thread::sleep(Duration::from_millis(150));
                     master.write_all(keys.as_bytes()).unwrap();
                     next += 1;
                     if !keys.is_empty() {
@@ -146,7 +256,8 @@ impl Host {
                 let screen = parser.screen().contents();
                 assert_eq!(next, steps.len(), "{screen}");
                 assert_eq!(status.code(), Some(exit), "{screen}");
-                return (screen, parser.screen().hide_cursor());
+                assert_eq!(settings(), before, "the settings of the terminal are back");
+                return parser.screen().clone();
             }
             if Instant::now() >= deadline {
                 child.kill().unwrap();
@@ -178,11 +289,187 @@ fn saved_profile_edit_errors_return_to_the_saved_profile() {
             ("Save this profile?", "\r"),
             ("Profile saved", "\x1b[B\r"),
             ("guided setup is not available", "\x1b"),
-            ("Profile saved", "\x1b"),
+            ("Profile saved", "\x1b[B\r"),
+            ("> Back Exit ↑↓ choose Enter confirm Esc back", "\x1b[B\r"),
         ],
         0,
     );
     assert!(host.profile().is_file());
+}
+
+#[test]
+fn a_new_profile_shows_each_answer_before_it_is_saved_and_the_setup_can_be_asked_again() {
+    let host = Host::with_questions();
+    host.drive_command(
+        host.command(&["profile", "create"])
+            .env("HELPER_MODE", "slow"),
+        &[
+            (
+                "Which agent do you want to use? > [1] Helper \
+                 ↑↓ choose ←→ questions Tab sections Enter Esc exit",
+                "\r",
+            ),
+            ("Choose a name for the profile [helper]", "b a d\r"),
+            ("invalid profile name \"b a d\"", "new\r"),
+            (
+                "Which tools? > [1] None (default) [2] Web \
+                 ↑↓ choose ←→ questions Tab sections Enter Esc back",
+                "2\r",
+            ),
+            ("A word (helper.word) Default: abc", "xyz\r"),
+            ("Let it push? ! It can push. [1] Yes > [2] No", "\r"),
+            ("Which policy should the agent start with?", "\r"),
+            ("POLICY Open The agent can run any command", ""),
+            ("DETECTED OPTIONS Mode slow from", ""),
+            ("SELECTED OPTIONS helper.mode slow", "\x1b[C"),
+            ("Choose an action, then Enter.", "\x1b[B\r"),
+            ("Which tools? [1] None (default) > [2] Web", "\r"),
+            ("The mode (helper.mode) [1] fast > [2] slow", "\x1b[A\r"),
+            ("A word (helper.word) Default: abc > xyz", "\r"),
+            ("Let it push?", "\x1b[C"),
+            ("Which policy should the agent start with?", "\r"),
+            ("REVIEWED OPTIONS Mode fast your answer", "\r"),
+            ("Profile saved PROFILE Name new Agent Helper", ""),
+            ("POLICY Open The agent can run any command", "\x1b[A\r"),
+        ],
+        0,
+    );
+    let profile = read(&host.profile_of("new"));
+    assert!(profile.contains("\"helper\", \"web\""), "{profile}");
+    for option in ["word = \"xyz\"", "mode = \"fast\"", "push = \"false\""] {
+        assert!(profile.contains(option), "{profile}");
+    }
+}
+
+#[test]
+fn each_saved_profile_opens_with_its_own_answers() {
+    let host = Host::with_questions();
+    let (personal, work) = (host.profile_of("personal"), host.profile_of("work"));
+    let (before, before_work) = (read(&personal), read(&work));
+    host.drive(
+        &["profile", "create"],
+        &[
+            ("Which agent do you want to use?", "\r"),
+            ("✓ personal packs helper ✓ work", "\x1b[B\r"),
+            ("Edit profile / personal Agent", ""),
+            ("Which tools? > [1] None (default) [2] Web", "2\r"),
+            ("A word (helper.word) Default: one >", "\x1b[D"),
+            ("Which tools? [1] None (default) > [2] Web", "\r"),
+            ("A word (helper.word) Default: one >", "\x1b[Z"),
+            ("Create a new profile [ Agent ]", "\r"),
+            ("Choose a name for the profile [helper]", "\x1b[B\r"),
+            ("Edit profile / work Agent", ""),
+            ("Which tools? [1] None > [2] Web (default)", "\r"),
+            ("A word (helper.word) Default: two >", "\x1b[Z"),
+            ("Create a new profile [ Agent ]", "\r"),
+            ("Choose a name for the profile [helper]", "new\r"),
+            ("Create a new profile Agent │ [ Setup ]", ""),
+            ("Which tools? > [1] None (default) [2] Web", "\x1b[Z"),
+            ("Create a new profile [ Agent ]", "\r"),
+            ("Choose a name for the profile [helper]", "\x1b[B\r"),
+            ("Edit profile / personal Agent", ""),
+            ("Which tools? > [1] None (default) [2] Web", "2\r"),
+            ("A word (helper.word) Default: one >", "\x1b[Z"),
+            ("Create a new profile [ Agent ]", "\r"),
+            ("Choose a name for the profile [helper]", "other\r"),
+            ("Create a new profile Agent │ [ Setup ]", ""),
+            ("Which tools? > [1] None (default) [2] Web", "\r"),
+            ("A word (helper.word) Default: abc >", "\x03"),
+        ],
+        130,
+    );
+    host.drive(
+        &["profile", "edit", "work"],
+        &[
+            ("Edit profile / work [ Setup ] │ Policy │ Review", ""),
+            ("Which tools?", "\r"),
+            ("A word (helper.word)", "\r"),
+            ("Let it push?", "\r"),
+            ("Keep current policy (mine.dw)", "\r"),
+            (
+                "Rules from the selected packs. Keep current rules in mine.dw.",
+                "",
+            ),
+            ("Save changes to this profile?", "3\r"),
+        ],
+        1,
+    );
+    assert_eq!((read(&personal), read(&work)), (before, before_work));
+}
+
+#[test]
+fn a_run_without_a_profile_goes_back_to_its_menu_and_says_where_it_runs() {
+    let host = Host::with_questions();
+    let project = host.home.join("project");
+    std::fs::create_dir(&project).unwrap();
+    host.drive_command(
+        host.command(&["run"]).current_dir(&project),
+        &[
+            ("Run or create a profile", "\x1b[A\r"),
+            ("[ Agent ] │ Setup │ Policy │ Review", ""),
+            ("Enter Esc back Ctrl+C exit", "\x1b"),
+            ("Run or create a profile", "\x1b[A\r"),
+            ("Create a profile to run", "\r"),
+            ("Choose a name for the profile [helper]", "new\r"),
+            (
+                "Create profile / new Set up this profile, then run it in ~/project.",
+                "\r",
+            ),
+            ("A word (helper.word)", "\r"),
+            ("Let it push?", "\x1b[C"),
+            ("Enter confirms this answer first.", "\r"),
+            ("Which policy should the agent start with?", "\r"),
+            (
+                "Create profile / new Agent │ Setup │ Policy │ [ Review ]",
+                "",
+            ),
+            ("Save this profile and run it?", "\x03"),
+        ],
+        130,
+    );
+    assert!(!host.profile_of("new").exists());
+}
+
+#[test]
+fn a_question_has_colors_unless_no_color_is_set() {
+    let host = Host::with_questions();
+    for (value, colored) in [("", true), ("1", false)] {
+        let screen = host.drive_command(
+            host.command(&["profile", "delete", "work"])
+                .env("NO_COLOR", value),
+            &[("Delete profile work? > [1] Keep (default)", "\r")],
+            1,
+        );
+        let cells = (0..40).flat_map(|row| (0..120).map(move |column| (row, column)));
+        let colors = cells
+            .filter_map(|(row, column)| screen.cell(row, column))
+            .any(|cell| cell.fgcolor() != vt100::Color::Default);
+        assert_eq!(colors, colored, "NO_COLOR={value:?}");
+    }
+}
+
+#[test]
+fn a_terminal_that_draws_no_menu_asks_the_same_with_lines() {
+    for term in ["", "dumb"] {
+        let host = Host::new(false);
+        let args = [
+            "profile", "create", "helper", "--with", "helper", "--policy", "scoped", "--tools",
+            "git",
+        ];
+        let screen = host.drive_command(
+            host.command(&args).env("TERM", term),
+            &[
+                ("box: Profile saved", ""),
+                ("1. Run 2. Edit 3. Exit > [1]", "2\n"),
+                ("box: error:", ""),
+                ("1. Back 2. Exit Type back to return. > [1]", "back\n"),
+                ("> [1] back box: Profile saved", "3\n"),
+            ],
+            0,
+        );
+        let screen = screen.contents();
+        assert!(!screen.contains("↑↓"), "TERM={term:?}: {screen}");
+    }
 }
 
 #[test]
@@ -220,7 +507,9 @@ fn edit_reopens_a_saved_profile_and_shows_its_summary() {
             ("Profile saved", ""),
             ("> Run", ""),
             ("  Edit", ""),
-            ("  Exit", "\x1b[B\x1b[B\r"),
+            ("  Exit", "\x1b[B\r"),
+            ("Keep current policy", "\x1b"),
+            ("Profile saved", "\x1b[B\x1b[B\r"),
         ],
         0,
     );

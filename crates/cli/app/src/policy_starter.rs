@@ -4,10 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
-use crate::files::io_error;
 use crate::lang::{Lookup, VENDORED};
 use crate::profile::ProjectAccess;
-use crate::prompt::Terminal;
+use crate::prompt::{Entry, Question, Start, Terminal};
 use crate::starter::{CONFIG_FILE, columns, read_toml, resources_root, string_list};
 
 /// The folder beside the packs that holds one folder for each policy starter.
@@ -582,65 +581,17 @@ pub(crate) fn choose(
             path: request.path.to_path_buf(),
         });
     }
-    Ok(menu.starters[ask(menu, terminal)?].name.clone())
-}
-
-/// Ask the policy question until the operator picks a policy starter. Enter picks the default.
-fn ask(menu: &PolicyMenu, terminal: &mut Terminal<'_>) -> Result<usize, Error> {
-    terminal.question(QUESTION);
-    if !terminal.choice_controls {
-        for (index, starter) in menu.starters.iter().enumerate() {
-            let _ = writeln!(
-                terminal.output,
-                "  {}. {}: {}",
-                index + 1,
-                starter.label,
-                starter.description
-            );
-        }
-    }
-    let count = menu.starters.len();
-    let labels: Vec<&str> = menu
+    let entries = menu
         .starters
         .iter()
-        .map(|starter| starter.label.as_str())
+        .map(|starter| Entry::new(&starter.label).about(&starter.description))
         .collect();
-    let descriptions: Vec<&str> = menu
-        .starters
-        .iter()
-        .map(|starter| starter.description.as_str())
-        .collect();
-    let answer = loop {
-        let line = if terminal.choice_controls {
-            crate::prompt::described(terminal, &labels, &descriptions, Some(menu.default))?
-        } else {
-            let _ = write!(terminal.output, "> [{}] ", menu.default + 1);
-            let _ = terminal.output.flush();
-            let mut line = String::new();
-            let read = terminal
-                .input
-                .read_line(&mut line)
-                .map_err(|source| io_error("read", Path::new("stdin"), source))?;
-            (read > 0).then_some(line)
-        };
-        let Some(line) = line else {
-            return Err(Error::StarterAborted {
-                question: QUESTION.to_string(),
-            });
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            break menu.default;
-        }
-        match line.parse::<usize>() {
-            Ok(number) if (1..=count).contains(&number) => break number - 1,
-            _ => {
-                terminal.feedback(&format!("Type a number from 1 to {count}.\n"));
-            }
-        }
-    };
-    terminal.accept((answer + 1).to_string());
-    Ok(answer)
+    let picked = terminal.choose(
+        Question::new(QUESTION),
+        entries,
+        Start::Default(menu.default),
+    )?;
+    Ok(menu.starters[picked].name.clone())
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ fn a_kiro_profile_is_saved_without_its_runtime_folder_and_lists_it_as_a_step_bef
         .with("kiro")
         .create()
         .expect("a profile before the runtime folder is filled");
-    let summary = created.guided_summary(false);
+    let summary = saved_page(&created);
     let (_, steps) = summary
         .split_once("BEFORE RUNNING\n")
         .unwrap_or_else(|| panic!("the steps before running: {summary}"));

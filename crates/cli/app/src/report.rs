@@ -4,6 +4,9 @@ use std::path::Path;
 
 use crate::create::{CreatedProfile, Resolution, Route};
 use crate::credential::Credential;
+use crate::error::Error;
+use crate::prompt::{Entry, Paragraph, Question, Stage, Start, Terminal, Tone};
+use crate::starter::Kept;
 
 /// The column a report line wraps at.
 const WIDTH: usize = 100;
@@ -47,7 +50,7 @@ impl Report {
                 } else {
                     line.len() - line.trim_start().len()
                 };
-                let wrapped = crate::prompt::wrap_line(line.trim_start(), indent, width).join("\n");
+                let wrapped = crate::prompt::wrap(line.trim_start(), indent, width).join("\n");
                 if index == 0 {
                     wrapped.trim_start().to_string()
                 } else {
@@ -73,7 +76,7 @@ impl Report {
         if self.guided {
             format!(
                 "  {}\n",
-                self.paint("1;38;2;74;222;128", &title.to_uppercase())
+                self.paint(Tone::Chosen.code(), &title.to_uppercase())
             )
         } else {
             self.bold(title)
@@ -265,6 +268,16 @@ impl Found<'_> {
     }
 }
 
+/// Add the section `title` with its `rows` below what `details` holds.
+fn section(details: &mut Vec<Paragraph>, title: &str, rows: impl IntoIterator<Item = Paragraph>) {
+    details.extend([
+        Paragraph::blank(),
+        Paragraph::heading(title),
+        Paragraph::blank(),
+    ]);
+    details.extend(rows);
+}
+
 /// `path` for reading, with the operator home as `~`.
 fn shown(home: &Path, path: &Path) -> String {
     match path.strip_prefix(home) {
@@ -305,25 +318,16 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 impl CreatedProfile {
-    /// A compact saved-profile summary for the Run, Edit, and Exit menu.
-    pub fn guided_summary(&self, color: bool) -> String {
-        let paint = Report::new(true, color);
-        let mut out = paint.heading("Profile saved");
-        let _ = writeln!(out, "{}", paint.section("Profile"));
-        for (label, value) in [
+    /// Say what was saved, on a page of its own, and pick one of `actions`.
+    pub fn saved(&self, terminal: &mut Terminal<'_>, actions: &[&str]) -> Result<usize, Error> {
+        let rows = [
             ("Name", self.name.clone()),
             ("Agent", self.label()),
             ("Packs", self.short_packs()),
-        ] {
-            let _ = writeln!(
-                out,
-                "  {}  {}",
-                paint.dim(&format!("{label:<7}")),
-                paint.wrap(&value, 11)
-            );
-        }
-        let _ = writeln!(out, "\n{}", paint.section("Policy"));
-        let _ = writeln!(out, "  {}", paint.wrap(self.policy_summary().trim(), 2));
+        ];
+        let mut details = vec![Paragraph::heading("PROFILE"), Paragraph::blank()];
+        details.extend(rows.map(|(label, value)| Paragraph::row(label, 7, &value)));
+        section(&mut details, "POLICY", self.policy_summary());
         let mut notes = Vec::new();
         if let Some((program, missing)) = self.missing() {
             notes.push(if missing.contains(crate::lang::NOT_THERE) {
@@ -338,16 +342,9 @@ impl CreatedProfile {
             });
         }
         if !self.discovery.tools.skipped.is_empty() {
-            notes.push(format!(
-                "Skipped tools: {}.",
-                self.discovery
-                    .tools
-                    .skipped
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            let skipped = self.discovery.tools.skipped.iter();
+            let names: Vec<&str> = skipped.map(|(name, _)| name.as_str()).collect();
+            notes.push(format!("Skipped tools: {}.", names.join(", ")));
         }
         for (pack, _) in &self.shadowing {
             notes.push(format!(
@@ -357,17 +354,13 @@ impl CreatedProfile {
         }
         notes.extend(credential_steps(&self.routes, &self.sources));
         if !notes.is_empty() {
-            let _ = writeln!(out, "\n{}", paint.section("Before running"));
-            for note in notes {
-                let _ = writeln!(out, "  • {}", paint.wrap(&note, 4));
-            }
+            let notes = notes.iter().map(|note| Paragraph::bullet(note));
+            section(&mut details, "BEFORE RUNNING", notes);
         }
-        let _ = writeln!(
-            out,
-            "\n  Details, from a project folder: {}",
-            paint.accent(&format!("box profile show {}", self.name))
-        );
-        out
+        let show = format!("box profile show {}", self.name);
+        let show = Paragraph::command("Details, from a project folder:", &show);
+        details.extend([Paragraph::blank(), show]);
+        terminal.page(Question::new("Profile saved").with(details), actions)
     }
 
     fn short_packs(&self) -> String {
@@ -428,10 +421,10 @@ impl CreatedProfile {
                     Some(value) => format!("{}: {value}", line.label),
                     None => line.label.clone(),
                 };
-                for text in crate::prompt::wrap_line(&answer, 2, width) {
+                for text in crate::prompt::wrap(&answer, 2, width) {
                     let _ = writeln!(out, "{text}");
                 }
-                for text in crate::prompt::wrap_line(&line.text, 4, width) {
+                for text in crate::prompt::wrap(&line.text, 4, width) {
                     let _ = writeln!(out, "{}", paint.dim(&text));
                 }
             }
@@ -524,152 +517,120 @@ impl CreatedProfile {
         out
     }
 
-    fn policy_summary(&self) -> String {
-        let mut text = String::new();
+    fn policy_summary(&self) -> Vec<Paragraph> {
         if let Some(policy) = &self.policy {
-            let _ = writeln!(text, "  {}\n  {}", policy.label, policy.description);
-        } else {
-            let _ = writeln!(text, "  Rules from the selected packs.");
-            if !self.profile.policies().is_empty() {
-                let _ = writeln!(
-                    text,
-                    "  Keep current rules in {}.",
-                    self.profile.policies().join(", ")
-                );
-            }
+            return vec![
+                Paragraph::text(&policy.label),
+                Paragraph::text(&policy.description),
+            ];
         }
-        text
+        let mut summary = vec![Paragraph::text("Rules from the selected packs.")];
+        let files = self.profile.policies();
+        if !files.is_empty() {
+            let kept = format!("Keep current rules in {}.", files.join(", "));
+            summary.push(Paragraph::text(&kept));
+        }
+        summary
     }
 
-    /// Review a profile before writing; false returns to Setup.
-    pub(crate) fn review(&self, terminal: &mut crate::Terminal<'_>) -> Result<bool, crate::Error> {
-        terminal.stage(&self.name, crate::prompt::REVIEW);
-        let session = terminal.session.as_ref();
-        let workspace = session.and_then(|session| session.run.clone());
-        let reviewing = session.is_some_and(|session| session.reviewing);
-        let mut text = "  PROFILE\n\n".to_string();
-        let mut rows = vec![("Name", self.name.clone()), ("Agent", self.label())];
-        if let Some(workspace) = &workspace {
-            rows.push(("Workspace", shown(&self.home, workspace)));
+    /// Let the operator save the profile, which then runs in `workspace` if there is one, go back to
+    /// the setup, or cancel.
+    pub(crate) fn review(
+        &self,
+        terminal: &mut Terminal<'_>,
+        workspace: Option<&Path>,
+        kept: &mut Kept,
+    ) -> Result<(), Error> {
+        terminal.stage(Stage::Review, &self.name, self.editing.is_some());
+        let mut details = vec![
+            Paragraph::heading("PROFILE"),
+            Paragraph::blank(),
+            Paragraph::row("Name", 10, &self.name),
+            Paragraph::row("Agent", 10, &self.label()),
+        ];
+        if let Some(workspace) = workspace {
+            details.push(Paragraph::row(
+                "Workspace",
+                10,
+                &shown(&self.home, workspace),
+            ));
         }
-        for (label, value) in rows {
-            let _ = writeln!(text, "  {label:<10}  {value}");
-        }
-        let _ = write!(text, "\n  POLICY\n\n{}", self.policy_summary());
-        let _ = writeln!(text, "\n  FILES\n");
-        let mut rows = vec![
-            ("Packs", self.short_packs()),
-            ("Folder", shown(&self.home, &self.folder)),
-            ("Settings", shown(&self.home, &self.path())),
+        section(&mut details, "POLICY", self.policy_summary());
+        let mut files = vec![
+            Paragraph::row("Packs", 10, &self.short_packs()),
+            Paragraph::row("Folder", 10, &shown(&self.home, &self.folder)),
+            Paragraph::row("Settings", 10, &shown(&self.home, &self.path())),
         ];
         for file in self.profile.policies() {
-            rows.push(("Policy", shown(&self.home, &self.folder.join(file))));
+            let file = shown(&self.home, &self.folder.join(file));
+            files.push(Paragraph::row("Policy", 10, &file));
         }
-        for (label, value) in rows {
-            let _ = writeln!(text, "  {label:<10}  {value}");
-        }
-        let detected: Vec<(&crate::detect::Line, String)> = self
-            .detected
-            .iter()
-            .map(|line| {
-                let source = match &line.answer {
-                    Some(answer) if reviewing => {
-                        format!("{answer}  your answer")
-                    }
+        section(&mut details, "FILES", files);
+        if !self.detected.is_empty() {
+            let labels = self.detected.iter().map(|line| line.label.len());
+            let width = labels.max().unwrap_or(0);
+            let rows = self.detected.iter().map(|line| {
+                let text = match &line.answer {
+                    Some(answer) if kept.review => format!("{answer}  your answer"),
                     Some(answer) => format!("{answer}  from {}", line.text),
                     None => line.text.clone(),
                 };
-                (line, source)
-            })
-            .collect();
-        if !detected.is_empty() {
-            let heading = if reviewing {
+                Paragraph::row(&line.label, width, &text)
+            });
+            let heading = if kept.review {
                 "REVIEWED OPTIONS"
             } else {
                 "DETECTED OPTIONS"
             };
-            let _ = writeln!(text, "\n  {heading}\n");
-            let width = detected
+            section(&mut details, heading, rows);
+        }
+        if let Some(options) = self.profile.table.get("options") {
+            let mut values = BTreeMap::new();
+            crate::lang::collect_values(options, &mut Vec::new(), &mut values)
+                .expect("validated profile options");
+            let width = values.keys().map(String::len).max().unwrap_or(0);
+            let rows = values
                 .iter()
-                .map(|(line, _)| line.label.len())
-                .max()
-                .unwrap_or(0);
-            for (line, source) in &detected {
-                let _ = writeln!(text, "  {:<width$}  {source}", line.label);
-            }
+                .map(|(name, value)| Paragraph::row(name, width, value));
+            section(&mut details, "SELECTED OPTIONS", rows);
         }
-        if let Some(options) = self
-            .profile
-            .table
-            .get("options")
-            .and_then(toml::Value::as_table)
-        {
-            let _ = writeln!(text, "\n  SELECTED OPTIONS\n");
-            let mut values = std::collections::BTreeMap::new();
-            crate::lang::collect_values(
-                &toml::Value::Table(options.clone()),
-                &mut Vec::new(),
-                &mut values,
-            )
-            .expect("validated profile options");
-            let width = values.keys().map(|name| name.len()).max().unwrap_or(0);
-            for (name, value) in values {
-                let _ = writeln!(text, "  {name:<width$}  {value}");
-            }
-        }
-        let _ = writeln!(
-            text,
-            "\n  Other inputs use their pack or environment defaults."
-        );
-        let (question, save, saves) = match &workspace {
-            Some(_) => (
+        details.extend([
+            Paragraph::blank(),
+            Paragraph::text("Other inputs use their pack or environment defaults."),
+        ]);
+        let start = format!("Save these settings, then start {} here.", self.label());
+        let (title, save, saves) = match (workspace, &self.editing) {
+            (Some(_), _) => (
                 "Save this profile and run it?",
                 "Save and run",
-                format!("Save these settings, then start {} here.", self.label()),
+                start.as_str(),
             ),
-            None => (
-                if self.editing.is_some() {
-                    "Save changes to this profile?"
-                } else {
-                    "Save this profile?"
-                },
+            (None, Some(_)) => (
+                "Save changes to this profile?",
                 "Save profile",
-                "Save these settings.".to_string(),
+                "Save these settings.",
             ),
+            (None, None) => ("Save this profile?", "Save profile", "Save these settings."),
         };
-        terminal.question(question);
-        terminal.detail(&text);
-        loop {
-            match crate::prompt::act(
-                terminal,
-                &[save, "Review or change settings", "Cancel"],
-                &[
-                    &saves,
-                    "Review all settings, including detected values.",
-                    "Leave without writing a profile.",
-                ],
-                0,
-            )?
-            .as_deref()
-            {
-                Some("" | "1") => return Ok(true),
-                Some("2") => {
-                    terminal
-                        .session
-                        .as_mut()
-                        .map(crate::prompt::Session::edit_setup);
-                    return Ok(false);
-                }
-                None | Some("3") => {
-                    return Err(crate::Error::StarterAborted {
-                        question: question.to_string(),
-                    });
-                }
-                _ => {
-                    terminal.feedback("  Choose 1, 2 or 3.\n");
+        let actions = vec![
+            Entry::new(save).about(saves),
+            Entry::new("Review or change settings")
+                .about("Review all settings, including detected values."),
+            Entry::new("Cancel").about("Leave without writing a profile."),
+        ];
+        match terminal.choose(Question::new(title).with(details), actions, Start::First)? {
+            0 => return Ok(()),
+            1 => {
+                kept.review = true;
+                if let Some(guide) = terminal.guide() {
+                    guide.review_setup();
                 }
             }
+            _ => {}
         }
+        Err(Error::StarterAborted {
+            question: title.to_string(),
+        })
     }
 
     /// The program that the host lacks, as `(its name, why)`: the agent, or the program of a
