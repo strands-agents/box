@@ -257,26 +257,38 @@ fn link_target(pointer: &Path, target: PathBuf) -> PathBuf {
         .join(target)
 }
 
-/// Read a script's shebang into `(interpreter, remaining tokens)`, or `None` when the file has no
-/// `#!` first line. Reads only the head, so a large binary is not slurped.
+/// Read a script's shebang into `(interpreter, remaining tokens)`, or `None` when it has none.
 fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
-    use std::io::Read as _;
-    // A single `read` may return short, truncating the shebang line; `take` + `read_to_end` fills up
-    // to the cap reliably, and the cap keeps a large binary from being slurped.
-    let file = std::fs::File::open(path).ok()?;
-    let mut head = Vec::with_capacity(SHEBANG_LINE_MAX);
-    file.take(SHEBANG_LINE_MAX as u64)
-        .read_to_end(&mut head)
-        .ok()?;
-    let rest = head.strip_prefix(b"#!")?;
-    let line = rest.split(|&byte| byte == b'\n').next()?;
-    let line = std::str::from_utf8(line).ok()?.trim();
+    let line = shebang_line(path)?;
     let mut tokens = line.split_whitespace();
     let interpreter = tokens.next()?;
     Some((
         PathBuf::from(interpreter),
         tokens.map(str::to_owned).collect(),
     ))
+}
+
+/// What follows the `#!` of a script, or `None` when `path` is no regular file or has no such first
+/// line. Reads only the head, so a large binary is not slurped.
+pub(crate) fn shebang_line(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // A single `read` may return short, truncating the shebang line; `take` + `read_to_end` fills up
+    // to the cap reliably, and the cap keeps a large binary from being slurped.
+    // Neither the open nor the read waits for the other end of a pipe or for a terminal.
+    let mut options = std::fs::OpenOptions::new();
+    let options = options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut head = Vec::with_capacity(SHEBANG_LINE_MAX);
+    file.take(SHEBANG_LINE_MAX as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    let rest = head.strip_prefix(b"#!")?;
+    let line = rest.split(|&byte| byte == b'\n').next()?;
+    Some(std::str::from_utf8(line).ok()?.trim().to_owned())
 }
 
 /// Resolve the real interpreter behind a `#!/usr/bin/env <interp>` shebang, or `None` when the
@@ -508,6 +520,37 @@ mod tests {
         let (interpreter, tokens) = read_shebang(&script).expect("a shebang line");
         assert_eq!(interpreter, PathBuf::from("/usr/bin/env"));
         assert_eq!(tokens, vec!["python3".to_string()]);
+    }
+
+    /// A pipe holds up no start, and keeps what is in it for its own reader.
+    #[test]
+    fn a_named_pipe_has_no_first_line() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let directory = tempfile::tempdir().expect("directory");
+        let pipe = directory.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).expect("a name");
+        // SAFETY: `name` is a valid C string for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let first_line = |pipe: &Path| {
+            let (pipe, (send, receive)) = (pipe.to_path_buf(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(read_shebang(&pipe)));
+            let line = receive.recv_timeout(std::time::Duration::from_secs(20));
+            line.expect("the read ends")
+        };
+        assert_eq!(first_line(&pipe), None, "with no other end");
+        let mut options = std::fs::OpenOptions::new();
+        let options = options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK);
+        let mut both_ends = options.open(&pipe).expect("both ends");
+        both_ends.write_all(b"#!/bin/sh\n").expect("a line");
+        assert_eq!(first_line(&pipe), None, "with a line in it");
+        let mut line = [0; 10];
+        both_ends
+            .read_exact(&mut line)
+            .expect("the line is still there");
     }
 
     #[test]

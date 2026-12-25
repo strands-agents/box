@@ -14,8 +14,9 @@ use crate::record::config::AuthoritySource;
 use crate::record::config::Record;
 use crate::record::config::filesystem::DirectGrant;
 
+use super::commands::with_interpreters;
 use super::contain::boundary::{judge_lists, places_of};
-use super::contain::executable::{host_search_path, shebang_interpreter_chain};
+use super::contain::executable::host_search_path;
 
 /// The helper behind each table that names an `aws://` secret; a table whose AWS profile names no
 /// helper has no entry.
@@ -31,7 +32,7 @@ pub(crate) struct AwsHelpers {
 pub(crate) struct AwsHelper {
     pub(crate) table: String,
     pub(crate) profile: String,
-    /// Each file that the helper's line names, and each interpreter in a `#!` line of one.
+    /// Each file that the helper's line names, and each path in the `#!` line of one.
     pub(crate) files: Vec<PathBuf>,
 }
 
@@ -56,17 +57,13 @@ impl AwsHelpers {
             };
             let reference = credentials::Locator::parse_uri(&reference).map_err(refused)?;
             let helper = credentials::aws_helper_files(&reference, &path.folders, &path.left_out);
-            let Some((profile, mut files)) = helper.map_err(refused)? else {
+            let Some((profile, files)) = helper.map_err(refused)? else {
                 continue;
             };
-            let run = files
-                .iter()
-                .flat_map(|file| shebang_interpreter_chain(file, &interpreters));
-            files.extend(run.collect::<Vec<_>>());
             helpers.push(AwsHelper {
                 table,
                 profile,
-                files,
+                files: with_interpreters(files, &interpreters),
             });
         }
         let folders = [path.folders, path.missing].concat();

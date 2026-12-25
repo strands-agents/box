@@ -868,7 +868,9 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         let outside = fixture::short_temporary_home();
         let named = if name == "source-interpreter" {
             let named = outside.path().join("vault");
-            std::fs::write(&named, format!("#!{}\n", script.display())).expect("a script");
+            // with no `/` in front, because the program starts in `/`
+            let line = format!("#!{}\n", &script.display().to_string()[1..]);
+            std::fs::write(&named, line).expect("a script");
             named
         } else {
             script.clone()
@@ -877,7 +879,7 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
             std::fs::remove_file(&script).expect("no script");
         }
         let route = declared_route("api.example.test", "op://Personal/GitHub/token");
-        let line = format!("exec '{}' \"$1\"", named.display());
+        let line = format!("exec '{}' \"$1\" --log=/dev/stdout", named.display());
         let (arguments, place) = match name {
             "source-script-in-text" => (format!("\"-c\", {line:?}, \"--\""), &script),
             "source-folder-of-option" => (format!("\"-I{}\"", kept.display()), &kept),
@@ -1151,7 +1153,7 @@ fn an_aws_helper_gets_a_folder_of_the_system_only_where_no_process_can_write() {
         (
             "aws-system-written",
             "/usr/bin",
-            if one { "" } else { "/bin" },
+            if one { "/dev/null" } else { "/bin" },
         ),
     ] {
         let upstream = RecordingUpstream::start();

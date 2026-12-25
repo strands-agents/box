@@ -651,7 +651,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   because no helper of this configuration looks there. After you make a missing folder yourself, start
   the box again.
 - No process of the box can write a file that the `credential_process` line names: the helper, and a
-  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for the interpreter in the
+  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for each path in the
   `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
   write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
   keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
@@ -663,10 +663,12 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
   of the script in the profile.
 - A write grant that can change a path of the line stops the box. When the path is a folder, a grant on
-  it or in it does the same, unless your whole home is in that folder. Box doesn't look for other hard
-  links of the files in such a folder.
+  it or in it does the same, unless your whole home is in that folder. For a folder that every user can
+  write, such as `/tmp`, only a grant on the folder itself does. Box doesn't look for other hard links of
+  the files in such a folder.
 - Box doesn't check a file that only the helper itself knows, such as
-  a module that it loads or a program that it starts through a link. A startup file of a shell, such as
+  a module that it loads, a program that it starts through a link, or a path with a variable in its `#!`
+  line, except for `${HOME}`. A startup file of a shell, such as
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
