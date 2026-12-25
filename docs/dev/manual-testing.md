@@ -105,8 +105,7 @@ alias box="$repo/target/debug/box"
 
 By default, the Bedrock providers sign each request with your default AWS credentials (`aws://`),
 so set `AWS_PROFILE` to a profile that can call the model and check it with
-`aws sts get-caller-identity`. An SSO or `aws login` profile needs
-`eval "$(aws configure export-credentials --format env)"` first.
+`aws sts get-caller-identity`. An SSO or `aws login` profile needs the AWS CLI on `PATH` and a sign-in.
 
 A profile with `bedrock.sign-in = "api-key"` names `env://AWS_BEARER_TOKEN_BEDROCK` instead, so Box Core
 reads a Bedrock API key from that variable. Make a short-term key from your AWS credentials:
@@ -393,7 +392,7 @@ The CLI dev dependency enables the test transport for Cargo tests, including tes
 
 | What you see | What to do |
 | --- | --- |
-| `AWS default credential chain resolved no credentials` | Set `AWS_PROFILE`, or export an SSO profile's keys, in this shell (step 3). |
+| `AWS default credential chain resolved no credentials` | Set `AWS_PROFILE` in this shell (step 3). |
 | `credential variable AWS_BEARER_TOKEN_BEDROCK is not set` | Export the key in this shell (step 3). |
 | `403` from the model | Sign in again or make a new key, and check the region (step 3). |
 | Claude Code waits and prints nothing | The account cannot call the model: Claude Code's default, or the one the host settings name. Set `ANTHROPIC_MODEL` in `[agent.env]` of the profile. See [@box/claude](../../resources/packs/claude/README.md#claude-code-starts-then-sits-there). |

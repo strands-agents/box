@@ -169,8 +169,8 @@ fn credential_steps(routes: &[Route], declared: &BTreeMap<String, Option<String>
             }
             CredentialSource::AwsProfile(route, profile) => format!(
                 "The {route} route signs with the AWS profile {profile}. Box Core signs with that \
-                 profile's static keys, credential_process, assume-role, or web identity, not an \
-                 AWS SSO or aws login profile."
+                 profile's static keys, credential_process, assume-role, web identity, or sign-in \
+                 of the AWS CLI."
             ),
             CredentialSource::AwsDefaultChain(route) => format!(
                 "The {route} route signs with your default AWS identity. Box Core warns about it."
