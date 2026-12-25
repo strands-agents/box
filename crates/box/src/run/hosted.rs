@@ -1316,14 +1316,7 @@ impl HostedBox {
     /// End each program of this run that left its process group, wherever it moved.
     #[cfg(target_os = "macos")]
     fn end_outlived_programs(&self) -> Result<Outlived, BoxError> {
-        self.attachment
-            .run_mark
-            .end_processes(self.outlived_limit)
-            .map(Outlived)
-            .map_err(|error| {
-                let reason = error.to_string();
-                crate::error::SuperviseError::Outlived { reason }.into()
-            })
+        end_outlived(&self.attachment.run_mark, self.outlived_limit)
     }
 
     fn stop_native(&mut self) -> Result<(), BoxError> {
@@ -1376,9 +1369,21 @@ impl HostedBox {
 #[cfg(target_os = "macos")]
 const BROKER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// A run's [`HostedBox::outlived_limit`].
+/// How long [`end_outlived`] has for the programs of one box.
 #[cfg(target_os = "macos")]
-const OUTLIVED_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const OUTLIVED_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End each program whose sandbox carries `mark`, once the process groups of its box are gone.
+#[cfg(target_os = "macos")]
+pub(crate) fn end_outlived(
+    mark: &containment::RunMark,
+    limit: std::time::Duration,
+) -> Result<Outlived, BoxError> {
+    mark.end_processes(limit).map(Outlived).map_err(|error| {
+        let reason = error.to_string();
+        crate::error::SuperviseError::Outlived { reason }.into()
+    })
+}
 
 /// How often each program name was among the programs that the end of a run had to end.
 #[cfg(target_os = "macos")]

@@ -4,6 +4,7 @@
 //! |---|---|
 //! | Judge the configuration as a run does, except its policy | [`SchemaBox::open`] |
 //! | Start one server in its own sandbox, with no network | [`SchemaBox::start`] |
+//! | End the programs that the servers left behind | [`SchemaBox::end_programs`] |
 
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -22,10 +23,14 @@ use crate::run::caller::CallerToken;
 use crate::run::commands::{ConfiguredCommands, leave_out_absent};
 use crate::run::contain::boundary::{ApprovedReach, EgressMode, GuardedBoxState};
 use crate::run::hosted::{Attachment, McpLeafLauncher};
+#[cfg(target_os = "macos")]
+use crate::run::hosted::{OUTLIVED_LIMIT, end_outlived};
 
 /// A box with no agent, no policy engine, and no gateway, whose folder goes away with it.
 pub(crate) struct SchemaBox {
     launcher: McpLeafLauncher,
+    #[cfg(target_os = "macos")]
+    run_mark: containment::RunMark,
     _lock: RootLock,
     _directory: TempDir,
 }
@@ -56,6 +61,8 @@ impl SchemaBox {
         if let Some(declared) = &declared {
             refuse_box_state(&approved, declared)?;
         }
+        #[cfg(target_os = "macos")]
+        let run_mark = containment::RunMark::draw()?;
         // no gateway and no collector listens, and no route gives a placeholder
         let attachment = Attachment {
             proxy_port: 0,
@@ -64,7 +71,7 @@ impl SchemaBox {
             trust_bundle: None,
             phantoms: Vec::new(),
             #[cfg(target_os = "macos")]
-            run_mark: containment::RunMark::draw()?,
+            run_mark: run_mark.clone(),
         };
         let launcher = McpLeafLauncher::new(
             attachment,
@@ -82,6 +89,8 @@ impl SchemaBox {
         );
         Ok(Self {
             launcher,
+            #[cfg(target_os = "macos")]
+            run_mark,
             _lock: lock,
             _directory: directory,
         })
@@ -97,6 +106,14 @@ impl SchemaBox {
         let leaf = self.launcher.spawn(boundary).await;
         let leaf = leaf.map_err(io::Error::other)?;
         RunningMcpServer::from_leaf(server, leaf)
+    }
+
+    /// End each program that left the process group of its server, after the last server stopped; on
+    /// Linux it ended with its server.
+    pub(crate) fn end_programs(self) -> Result<(), BoxError> {
+        #[cfg(target_os = "macos")]
+        end_outlived(&self.run_mark, OUTLIVED_LIMIT)?.report();
+        Ok(())
     }
 }
 

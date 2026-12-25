@@ -250,8 +250,8 @@ These apply only when native filesystem policy is on. See
 | `B1006` | warning | The workload reached `limits.cpu`, so Linux paused it for part of each period. | Raise `limits.cpu` if the work needs more CPU time, or find what in the workload is busy. |
 | `B1007` | warning | The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` or `limits.memory_soft` if the run was slow, or find what in the workload holds memory. |
 | `B1008` | error | Copying a standard stream that was redirected to a file failed, so part of the input or output is missing. | Correct the error that the text names, such as a full disk, and run again. See [redirected input and output](config.md#redirected-input-and-output). |
-| `B1009` | note | On macOS, programs of the workload that left its process group still ran at the end of the run, so the box ended them. | Nothing to do. To keep such a program running, start it outside the box. |
-| `B1010` | error | On macOS, the box could not end every program that the workload started, or could not look for them. | A program of the workload may still run in its sandbox. When the text names one with its PID, end it in Activity Monitor. If it repeats, report it with the full stderr of the run. |
+| `B1009` | note | On macOS, programs that left their process group still ran when the box was done, so the box ended them. | Nothing to do. To keep such a program running, start it outside the box. |
+| `B1010` | error | On macOS, the box could not end every program that ran in its sandboxes, or could not look for them. | A program may still run in its sandbox. When the text names one with its PID, end it in Activity Monitor. If it repeats, report it with the full stderr of the run. |
 
 <a id="b11"></a>
 

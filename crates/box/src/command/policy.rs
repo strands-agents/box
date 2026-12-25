@@ -9,10 +9,12 @@ use policy::{event_schema_source, generate_mcp_schema_with_omissions};
 use crate::error::{BoxError, McpSchemaError};
 use crate::record::config::CREDSD_SCHEME;
 use crate::record::config::egress::EgressSecret;
+use crate::record::config::mcp::McpServer;
 use crate::record::config::{
     read_mcp_servers, read_remote_mcp_servers, read_secret_sources, read_tool_grammars,
 };
 use crate::run::broker::mcp::list_tools;
+use crate::run::hosted::with_shutdown;
 use crate::run::schema_box::SchemaBox;
 use crate::run::secret_sources::{SchemaSecrets, SecretSources};
 
@@ -60,23 +62,10 @@ pub(crate) async fn generate_schema(
         }
     }
 
-    let mut generated = Vec::with_capacity(servers.len());
-    if let Some(schema_box) = &schema_box {
-        for server in &servers {
-            let response = list_tools(async || schema_box.start(server).await)
-                .await
-                .map_err(|source| {
-                    let server = server.name.clone();
-                    // a refusal, such as of a list that is too broad, states its own fix
-                    if source.get_ref().is_some_and(|it| it.is::<BoxError>()) {
-                        McpSchemaError::Discover { server, source }
-                    } else {
-                        McpSchemaError::Sandboxed { server, source }
-                    }
-                })?;
-            let schema = generate_left_out_warned(&server.name, &response.to_string())?;
-            generated.push((server.name.clone(), schema));
-        }
+    let mut generated = Vec::new();
+    if let Some(schema_box) = schema_box {
+        let schemas = stdio_schemas(&schema_box, &servers).await;
+        generated = with_shutdown(schemas.map_err(Into::into), schema_box.end_programs())?;
     }
 
     // Remote MCP servers (`[egress.<name>]` speaking `mcp`) are discovered over HTTP by a direct
@@ -118,6 +107,30 @@ pub(crate) async fn generate_schema(
     println!("Generated {}", action_path.display());
     println!("Generated {}", event_path.display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// The name and the schema of each of `servers`, which start one after the other.
+async fn stdio_schemas(
+    schema_box: &SchemaBox,
+    servers: &[McpServer],
+) -> Result<Vec<(String, String)>, McpSchemaError> {
+    let mut generated = Vec::with_capacity(servers.len());
+    for server in servers {
+        let response = list_tools(async || schema_box.start(server).await)
+            .await
+            .map_err(|source| {
+                let server = server.name.clone();
+                // a refusal, such as of a list that is too broad, states its own fix
+                if source.get_ref().is_some_and(|it| it.is::<BoxError>()) {
+                    McpSchemaError::Discover { server, source }
+                } else {
+                    McpSchemaError::Sandboxed { server, source }
+                }
+            })?;
+        let schema = generate_left_out_warned(&server.name, &response.to_string())?;
+        generated.push((server.name.clone(), schema));
+    }
+    Ok(generated)
 }
 
 /// The schema of `server`, after a warning for each tool it leaves out.
