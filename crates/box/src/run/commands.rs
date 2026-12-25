@@ -525,8 +525,8 @@ impl OnDemand {
                 None => Path::new("/").join(path),
             };
             let paths = elements.flat_map(|element| {
-                let is_file = element.contains('/') && full(element).exists();
-                match is_file {
+                let is_path = element.contains('/') && !is_stream(element);
+                match is_path && full(element).exists() {
                     true => vec![element.clone()],
                     false => paths_in(element),
                 }
@@ -592,8 +592,20 @@ fn paths_in(element: &str) -> Vec<String> {
             }
         })
     });
-    let paths = parts.filter(|part| part.contains('/'));
+    let paths = parts.filter(|part| part.contains('/') && !is_stream(part));
     paths.map(str::to_string).collect()
+}
+
+/// Whether `path` names a stream that a program has open, which leads to another file for each program.
+fn is_stream(path: &str) -> bool {
+    let names = [
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/fd",
+        "/dev/tty",
+    ];
+    names.iter().any(|name| Path::new(path).starts_with(name))
 }
 
 /// The words of `text` as a shell splits them, without their quotes, and the words of each one that a
@@ -1117,6 +1129,7 @@ mod tests {
             ("-I/a/My Tools", "/a/My Tools", true),
             ("@/a/options", "/a/options", true),
             ("exec \"$HOME\"/app/run", "/app/run", false),
+            ("exec /a/run 2>/dev/stdout", "/dev/stdout", false),
             ("kv/app/key", "/app/key", false),
             ("--id=kv/app/key", "/app/key", false),
         ] {

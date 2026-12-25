@@ -877,7 +877,7 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
             std::fs::remove_file(&script).expect("no script");
         }
         let route = declared_route("api.example.test", "op://Personal/GitHub/token");
-        let line = format!("exec '{}' \"$1\" --log=/dev/null", named.display());
+        let line = format!("exec '{}' \"$1\" --log=/dev/stdout", named.display());
         let (arguments, place) = match name {
             "source-script-in-text" => (format!("\"-c\", {line:?}, \"--\""), &script),
             "source-folder-of-option" => (format!("\"-I{}\"", kept.display()), &kept),
