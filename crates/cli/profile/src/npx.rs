@@ -27,7 +27,7 @@ const REGISTRY: &str = "registry";
 const FILE: &str = "npx-script-shell";
 
 /// npm's script shell, which takes the server from the launcher cache to the project, starts no
-/// program of the project, and leaves any other script where npm starts it.
+/// program that the project holds or names, and leaves any other script where npm starts it.
 const SCRIPT_SHELL: &str = r#"#!/bin/sh
 if [ . -ef "$npm_config_cache" ]; then
     # npm before 9.1 calls it with `-c -- <command>`, and later ones with `-c <command>`
@@ -38,25 +38,41 @@ if [ . -ef "$npm_config_cache" ]; then
     case $box_name in [\"\']*) box_name=${box_name#?} box_name=${box_name%?} ;; esac
     box_program=$(command -v "$box_name")
     [ "$box_words" != "$2" ] && "$npm_node_execpath" -e '
-        const { lstatSync, readlinkSync, realpathSync, statSync } = require("fs");
-        const { basename, dirname, join } = require("path");
-        const [program, project] = process.argv.slice(1);
-        const inode = (path) => {
-            const { dev, ino } = statSync(path, { bigint: true });
-            return `${dev}:${ino}`;
+        const { lstatSync, readdirSync, readlinkSync, statSync } = require("fs");
+        const { resolve } = require("path");
+        const [program, folder] = process.argv.slice(1);
+        const inode = ({ dev, ino }) => `${dev}:${ino}`;
+        const project = inode(statSync(folder, { bigint: true }));
+        // the real path of `names` from the real folder `at`; no part of the way may be in the project
+        const follow = (at, [name, ...names]) => {
+            if (name === undefined) return at;
+            const path = resolve(at, name);
+            const file = lstatSync(path, { bigint: true });
+            if (file.isSymbolicLink()) {
+                const link = readlinkSync(path);
+                return follow(link.startsWith("/") ? "/" : at, [...link.split("/"), ...names]);
+            }
+            if (inode(file) === project) process.exit(1);
+            return follow(path, names);
         };
-        // whether a folder or a link on the way to `path` is in the project, or is the project
-        const crosses = (path) => {
-            const folder = dirname(path);
-            if (folder === path) return false;
-            if (crosses(folder)) return true;
-            const at = join(realpathSync(folder), basename(path));
-            if (inode(at) === inode(project)) return true;
-            if (!lstatSync(at).isSymbolicLink()) return false;
-            const link = readlinkSync(at);
-            return crosses(link.startsWith("/") ? link : `${dirname(at)}/${link}`);
+        if (!program.startsWith("/")) process.exit(1);
+        follow("/", program.split("/"));
+        // without `-p`, npm can take the name of the program from each package that it finds here
+        const seen = new Set();
+        const search = (at, path) => {
+            try {
+                const packages = follow(at, path.split("/"));
+                if (seen.has(packages)) return;
+                seen.add(packages);
+                for (const name of readdirSync(packages)) {
+                    search(packages, name.startsWith("@") ? name : `${name}/node_modules`);
+                }
+            } catch {
+                // npm cannot read it either
+            }
         };
-        process.exit(program.startsWith("/") && !crosses(program) ? 0 : 1);
+        const { npm_config_package: named, npm_config_local_prefix: root } = process.env;
+        if (!named) search("/", `${root}/node_modules`);
     ' -- "$box_program" "$BOX_NPX_PROJECT" || {
         echo "box: npx found no $box_name outside your project, and the agent can change what is in it" >&2
         exit 126
@@ -433,7 +449,7 @@ mod tests {
     use super::*;
 
     /// The script shell starts the program that npm found, in the project and with its words, unless
-    /// the agent can change a file or a link on the way to it.
+    /// the agent can change a file or a link on the way to it, or which name npm looks for.
     #[test]
     fn the_script_shell_starts_no_program_of_the_project() {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -467,10 +483,12 @@ mod tests {
             symlink(target, home.join(link)).expect("a link");
         }
         write_script_shell(std::slice::from_ref(&cache), &home).expect("a script shell");
-        let run = |folder: &Path, name: &str, args: &[&str]| {
+        let run_with = |folder: &Path, name: &str, args: &[&str], (key, value): (&str, &str)| {
             let output = Command::new(script_shell(&cache))
                 .args(args)
                 .env("npm_lifecycle_script", name)
+                .env("npm_config_local_prefix", home.join("outside"))
+                .env(key, value)
                 .current_dir(folder)
                 .env("npm_config_cache", &cache)
                 .env("npm_node_execpath", &node)
@@ -481,6 +499,8 @@ mod tests {
             let text = String::from_utf8_lossy(&output.stdout).into_owned();
             (output.status.code(), text)
         };
+        let run =
+            |folder: &Path, name: &str, args: &[&str]| run_with(folder, name, args, ("_", ""));
         let started = format!("{0}\n{0}\n--port\na b\n$(x) *\n", project.display());
         // npm 10 gives the name as it is, and later ones quote it
         for name in ["own", "\"own\"", "'own'"] {
@@ -504,6 +524,24 @@ mod tests {
         assert!(!cache.join("made").exists(), "a name is no shell text");
         let ran = run(&cache, "own", &["-c", "exec own"]);
         assert_eq!(ran, (Some(126), String::new()), "a form it can't read");
+        // npm would read the name of the program in this package
+        for (target, link, code) in [
+            ("absent", "outside/node_modules/gone", 0),
+            (
+                "project/tool",
+                "outside/node_modules/@a/b/node_modules/c",
+                126,
+            ),
+        ] {
+            let link = home.join(link);
+            std::fs::create_dir_all(link.parent().expect("a folder")).expect("a folder");
+            symlink(home.join(target), link).expect("a link");
+            let (ended, _) = run(&cache, "own", &["-c", "own"]);
+            assert_eq!(ended, Some(code), "{target}");
+        }
+        let by_option = ("npm_config_package", "own@1.0.0");
+        let (code, _) = run_with(&cache, "own", &["-c", "own"], by_option);
+        assert_eq!(code, Some(0), "with `-p`, the entry gives the name");
         let (code, _) = run(&home.join("outside"), "linked", &["-c", "linked"]);
         assert_eq!(code, Some(0), "npm starts any other script as it is");
     }
