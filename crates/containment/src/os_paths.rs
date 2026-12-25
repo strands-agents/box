@@ -384,12 +384,20 @@ mod tests {
                 // From `read_root_unless_link`: where a distribution makes this a link, a grant
                 // would also reach whichever directory the link names.
                 ("/etc/ssl/certs", Operation::Read, Scope::Root),
+                // Fedora's `openssl.cnf` includes it.
+                ("/etc/pki/tls/openssl.d", Operation::Read, Scope::Root),
                 ("/dev/urandom", Operation::Read, Scope::File),
                 ("/dev/random", Operation::Read, Scope::File),
                 ("/dev/zero", Operation::Read, Scope::File),
                 ("/etc/ld.so.cache", Operation::Read, Scope::File),
                 ("/etc/ssl/cert.pem", Operation::Read, Scope::File),
                 ("/etc/ssl/openssl.cnf", Operation::Read, Scope::File),
+                // Fedora's `openssl.cnf` includes it too, and its Node.js exits at once without it.
+                (
+                    "/etc/crypto-policies/back-ends/opensslcnf.config",
+                    Operation::Read,
+                    Scope::File,
+                ),
             ],
         );
 
@@ -494,13 +502,14 @@ mod tests {
         );
     }
 
-    /// **On Linux the certificate directory is the one tree stated unless a link, and the leaf set
-    /// holds it only where this host has it as a directory of its own.**
+    /// **On Linux the certificate directory is a tree stated unless a link, and the leaf set holds it
+    /// only where this host has it as a directory of its own.**
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_certificate_directory_is_in_the_leaf_set_only_where_it_is_not_a_link() {
         let certs = Path::new("/etc/ssl/certs");
-        assert_eq!(os_paths().leaf.read_root_unless_link, ["/etc/ssl/certs"]);
+        let unless_link = &os_paths().leaf.read_root_unless_link;
+        assert_eq!(unless_link, &["/etc/ssl/certs", "/etc/pki/tls/openssl.d"]);
         assert!(os_paths().agent.read_root_unless_link.is_empty());
 
         let is_own_directory =
