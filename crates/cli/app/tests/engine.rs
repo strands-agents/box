@@ -598,6 +598,7 @@ done"#,
 }
 
 fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
     let size = nix::pty::Winsize {
@@ -607,6 +608,11 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
         ws_ypixel: 0,
     };
     let pair = nix::pty::openpty(Some(&size), None).unwrap();
+    // a run that holds this end of its own terminal never sees it close
+    let flags = nix::libc::FD_CLOEXEC;
+    // SAFETY: the flags of an open descriptor.
+    let set = unsafe { nix::libc::fcntl(pair.master.as_raw_fd(), nix::libc::F_SETFD, flags) };
+    assert_eq!(set, 0);
     let slave = std::fs::File::from(pair.slave);
     command
         .env("TERM", "xterm-256color")
