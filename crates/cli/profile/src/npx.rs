@@ -37,15 +37,18 @@ if [ . -ef "$npm_config_cache" ]; then
     box_words=${2#"$box_name"}
     case $box_name in [\"\']*) box_name=${box_name#?} box_name=${box_name%?} ;; esac
     box_program=$(command -v "$box_name")
+    # npm puts the folder of a program that it found first on PATH; any other name can come from a
+    # package of the project, unless the entry itself gives it with `-p`
+    [ -n "$npm_config_package" ] || [ "$box_program" = "${PATH%%:*}/$box_name" ] || box_program=
     [ "$box_words" != "$2" ] && "$npm_node_execpath" -e '
-        const { lstatSync, readdirSync, readlinkSync, statSync } = require("fs");
+        const { lstatSync, readlinkSync, statSync } = require("fs");
         const { resolve } = require("path");
         const [program, folder] = process.argv.slice(1);
         const inode = ({ dev, ino }) => `${dev}:${ino}`;
         const project = inode(statSync(folder, { bigint: true }));
-        // the real path of `names` from the real folder `at`; no part of the way may be in the project
+        // ends with 1 when a folder or a link on the way from the real folder `at` is in the project
         const follow = (at, [name, ...names]) => {
-            if (name === undefined) return at;
+            if (name === undefined) return;
             const path = resolve(at, name);
             const file = lstatSync(path, { bigint: true });
             if (file.isSymbolicLink()) {
@@ -53,26 +56,10 @@ if [ . -ef "$npm_config_cache" ]; then
                 return follow(link.startsWith("/") ? "/" : at, [...link.split("/"), ...names]);
             }
             if (inode(file) === project) process.exit(1);
-            return follow(path, names);
+            follow(path, names);
         };
         if (!program.startsWith("/")) process.exit(1);
         follow("/", program.split("/"));
-        // without `-p`, npm can take the name of the program from each package that it finds here
-        const seen = new Set();
-        const search = (at, path) => {
-            try {
-                const packages = follow(at, path.split("/"));
-                if (seen.has(packages)) return;
-                seen.add(packages);
-                for (const name of readdirSync(packages)) {
-                    search(packages, name.startsWith("@") ? name : `${name}/node_modules`);
-                }
-            } catch {
-                // npm cannot read it either
-            }
-        };
-        const { npm_config_package: named, npm_config_local_prefix: root } = process.env;
-        if (!named) search("/", `${root}/node_modules`);
     ' -- "$box_program" "$BOX_NPX_PROJECT" || {
         echo "box: npx found no $box_name outside your project, and the agent can change what is in it" >&2
         exit 126
@@ -487,7 +474,6 @@ mod tests {
             let output = Command::new(script_shell(&cache))
                 .args(args)
                 .env("npm_lifecycle_script", name)
-                .env("npm_config_local_prefix", home.join("outside"))
                 .env(key, value)
                 .current_dir(folder)
                 .env("npm_config_cache", &cache)
@@ -524,24 +510,11 @@ mod tests {
         assert!(!cache.join("made").exists(), "a name is no shell text");
         let ran = run(&cache, "own", &["-c", "exec own"]);
         assert_eq!(ran, (Some(126), String::new()), "a form it can't read");
-        // npm would read the name of the program in this package
-        for (target, link, code) in [
-            ("absent", "outside/node_modules/gone", 0),
-            (
-                "project/tool",
-                "outside/node_modules/@a/b/node_modules/c",
-                126,
-            ),
-        ] {
-            let link = home.join(link);
-            std::fs::create_dir_all(link.parent().expect("a folder")).expect("a folder");
-            symlink(home.join(target), link).expect("a link");
-            let (ended, _) = run(&cache, "own", &["-c", "own"]);
-            assert_eq!(ended, Some(code), "{target}");
-        }
+        // on PATH, but in no folder that npm put there
+        assert_eq!(run(&cache, "uname", &["-c", "uname"]).0, Some(126));
         let by_option = ("npm_config_package", "own@1.0.0");
-        let (code, _) = run_with(&cache, "own", &["-c", "own"], by_option);
-        assert_eq!(code, Some(0), "with `-p`, the entry gives the name");
+        let (code, _) = run_with(&cache, "uname", &["-c", "uname"], by_option);
+        assert_eq!(code, Some(0), "with `-p`, the entry names the program");
         let (code, _) = run(&home.join("outside"), "linked", &["-c", "linked"]);
         assert_eq!(code, Some(0), "npm starts any other script as it is");
     }

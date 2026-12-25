@@ -136,9 +136,9 @@ Use npm 10.9.7 with Node 22.22.2 for `npx` servers.
 ### `MCP server "tickets" exited with status 126 during startup`
 
 npm found the server's program only through a link into your project, such as the one that `npm link` puts
-in npm's global folder. Or a `node_modules` folder where npm looks for the package, such as the one in a
-`--prefix` folder, has a link into your project. Your agent could change what starts and get the server's
-keys, so `box` doesn't start it. Do one of these:
+in npm's global folder. Or npm found no program, only its name, in a package that a `--prefix` folder links
+or lists as a workspace, and such a package can be in your project. Your agent could change what starts and
+get the server's keys, so `box` doesn't start it. Do one of these:
 
 - To run the published package, name it with `-p`, as in
   `["-y", "-p", "tickets-mcp@1.4.0", "tickets-mcp"]`. npm then starts the program of that name, and doesn't
