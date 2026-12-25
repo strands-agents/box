@@ -155,12 +155,14 @@ the interpreter in a `#!` line, a module, or a package that `npx` finds in its c
 `node_modules` of the server's `workspace` or of a directory above it. The `workspace` is the agent's
 unless you set it. If the agent can write such a file, do one of these:
 
-- Name the directory that holds the file in `deny_write` of each table that can write it, and add the
-  [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that stop Strands Shell and Monty
-  from changing or moving it.
+- Name the directory that holds the file in `deny_write` of each table that can write it.
 - When the file is in the `workspace`, give the server one of its own outside every write grant. For
   `npx`, no `node_modules` there or in a directory above it may link into a write grant, as the one at
   the root of a monorepo can.
+
+Strands Shell and Monty follow the policy, and not these lists. If a `permit` lets them change that
+directory, add the [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that `deny_write`
+needs.
 
 ### Share a launcher
 
