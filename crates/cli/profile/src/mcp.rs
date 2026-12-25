@@ -8428,12 +8428,15 @@ mod tests {
             );
             assert_eq!(reason.is_some(), skipped.is_some(), "{entry}: {reason:?}");
         }
-        // npm runs the `bin` of a package around the project, which can be a file of it
-        std::fs::write(host.home().join("package.json"), "{}").expect("a file");
-        for (args, why) in [(&["~/"][..], FORM), (&["--prefix", "~/", "other"], PREFIX)] {
-            let entry = serde_json::json!({"command": "npx", "args": args});
-            let reason = host.unclear(&entry, "").unwrap_or_default();
-            assert!(reason.contains(why.unwrap()), "{args:?}: {reason:?}");
+        // npm runs a program from a folder around the project, and that can be a file of the project
+        for name in ["package.json", "node_modules"] {
+            std::fs::create_dir(host.home().join(name)).expect("a folder");
+            for (args, why) in [(&["~/"][..], FORM), (&["--prefix", "~/", "other"], PREFIX)] {
+                let entry = serde_json::json!({"command": "npx", "args": args});
+                let reason = host.unclear(&entry, "").unwrap_or_default();
+                assert!(reason.contains(why.unwrap()), "{name} {args:?}: {reason:?}");
+            }
+            std::fs::remove_dir(host.home().join(name)).expect("no folder");
         }
         // the agent also picks the package of a server that can't reach the project
         host.project = crate::profile::ProjectAccess::None;

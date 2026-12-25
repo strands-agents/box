@@ -80,10 +80,10 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         let plain = word
             .chars()
             .all(|sign| sign.is_alphanumeric() || "/._-+@,~".contains(sign));
-        // a package around the project can name a file of it in `bin`
+        // npm runs a program from a folder around the project, and that can be a file of the project
         let is_inside = |project: &Path| {
-            let around = lies_under(project, &path) && path.join("package.json").exists();
-            around || lies_under(&path, project)
+            let runs = ["package.json", "node_modules"].map(|name| path.join(name).exists());
+            lies_under(&path, project) || runs.contains(&true) && lies_under(project, &path)
         };
         (plain || !path.is_file()) && !project.is_some_and(is_inside)
     };
@@ -240,7 +240,8 @@ const SWITCHES: [&str; 7] = [
 fn unknown_option(option: &str) -> String {
     let what = match option {
         "--prefix" => {
-            "knows only with a full path outside the project, and not with a package around it"
+            "knows only with a full path outside the project, and not with a folder around it that has a \
+             `package.json` or `node_modules`"
         }
         "--node-options" => "knows only with a limit, such as `--max-old-space-size=4096`",
         _ if option.ends_with(REGISTRY) => {

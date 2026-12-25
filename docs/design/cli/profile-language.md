@@ -1621,13 +1621,13 @@ variable in the package, or in a word before it, skips the server too. npm also 
 reads them the same way. It does not look for a package in the user's `.npmrc`, so when the operator puts
 the server's `HOME` in the project, the agent can name one there.
 
-npm links to the folder of a package and does not copy it, so the server's code stays where the path
-leads. `box` skips a path that leads into the project, as written or through a link, because the agent can
-change that code. It skips a package around the project too, because its `bin` can name a file in the
-project. A relative path starts at the cache for npm, so `box` doesn't know it. A path holds only
-characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`.
-npm 10 also gives the path of a file to a shell without quotes, so `box` skips a file whose path has a
-space or a sign in it. A folder can have them.
+npm links to the folder of a package and does not copy it, so the server's code stays where the path leads.
+`box` skips a path that leads into the project, as written or through a link, because the agent can change
+that code. It skips a folder around the project too when it has a `package.json` or a `node_modules`,
+because npm runs a program from there, and that can be a file in the project. A relative path starts at the
+cache for npm, so `box` doesn't know it. A path holds only characters that each npm reads as they are,
+because npm 10 reads a path as a URL, where `%2e%2e` is `..`. npm 10 also gives the path of a file to a
+shell without quotes, so `box` skips a file whose path has a space or a sign in it. A folder can have them.
 
 The words after the package, or after the program of `-p`, are the server's, and can have a variable.
 `box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
