@@ -1273,7 +1273,7 @@ const SOURCE_DIRECTORY: &str = "/";
 
 /// `path` with each `<name>/..` pair and each `.` step removed, as text. A leading `~` is the
 /// home, not a name, so `~/..` stays.
-pub(crate) fn without_parent_steps(path: &str) -> String {
+fn without_parent_steps(path: &str) -> String {
     use std::path::Component;
     let mut kept: Vec<Component<'_>> = Vec::new();
     for step in Path::new(path).components() {
