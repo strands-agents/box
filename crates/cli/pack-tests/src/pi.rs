@@ -229,3 +229,24 @@ fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_set
         serde_json::json!({"theme": "light", "quietStartup": true})
     );
 }
+
+#[test]
+fn pi_reads_the_openssl_settings_of_the_hosts_homebrew() {
+    let host = FakeHost::new();
+    let settings = host.brew().join("etc/openssl@3/openssl.cnf");
+    std::fs::create_dir_all(settings.parent().expect("a parent")).expect("a folder");
+    std::fs::write(&settings, "").expect("the settings");
+    let generated = host
+        .trial()
+        .with("pi")
+        .with("bedrock")
+        .os("macos")
+        .variable("HOMEBREW_PREFIX", text(&host.brew()))
+        .generate()
+        .expect("a configuration");
+    let agent = &box_toml(&generated)["agent"];
+    assert!(
+        strings(&agent["filesystem"]["read_file"]).contains(&text(&settings)),
+        "{agent}"
+    );
+}
