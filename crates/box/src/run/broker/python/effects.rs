@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use monty_types::{
     ExcType, ExtFunctionResult, MontyException, MontyFileHandle, MontyObject, MontyPath,
-    OsFunctionCall, stat_result,
+    OsFunctionCall, ResourceError, stat_result,
 };
 use policy::{FsResult, RenameDestination, ScriptPermit, ScriptPolicyInterceptor, ScriptRefusal};
 
@@ -449,7 +449,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
                     .into(),
                 ),
             },
-            Err(error) => (FsResult::Failed, io_exception(&error).into()),
+            Err(exception) => (FsResult::Failed, exception.into()),
         },
         OsFunctionCall::WriteText(args) => put(&held, WRITE_FLAGS, args.data.as_bytes()),
         // `open()` returns a handle, which is a *value*: path, mode, position. The
@@ -526,7 +526,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
                 FsResult::Completed,
                 ExtFunctionResult::Return(MontyObject::bytes(bytes)),
             ),
-            Err(error) => (FsResult::Failed, io_exception(&error).into()),
+            Err(exception) => (FsResult::Failed, exception.into()),
         },
         OsFunctionCall::WriteBytes(args) => put(&held, WRITE_FLAGS, &args.data),
         OsFunctionCall::WriteBytesAt(args) => put_at(&held, args.offset, &args.data),
@@ -633,9 +633,37 @@ const WRITE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
 /// missing file, as CPython `"a"` and `"ab"` do.
 const APPEND_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
 
-fn read(held: &HeldPath) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    held.open(libc::O_RDONLY)?.read_to_end(&mut bytes)?;
+/// The held file's bytes, or `MemoryError` for a file larger than one script allocation.
+///
+/// The supervisor allocates these bytes outside the interpreter's tracker, so the size is checked
+/// before the read and the read stops one byte past the limit.
+fn read(held: &HeldPath) -> Result<Vec<u8>, MontyException> {
+    read_within(held, super::SCRIPT_MAX_ALLOCATION)
+}
+
+/// The held file's bytes, or `MemoryError` for a file larger than `limit` bytes.
+fn read_within(held: &HeldPath, limit: usize) -> Result<Vec<u8>, MontyException> {
+    let too_large = |used: u64| {
+        let used = usize::try_from(used).unwrap_or(usize::MAX);
+        MontyException::new(
+            ExcType::MemoryError,
+            Some(ResourceError::Memory { limit, used }.to_string()),
+        )
+    };
+    let file = held
+        .open(libc::O_RDONLY)
+        .map_err(|error| io_exception(&error))?;
+    let size = file.metadata().map_err(|error| io_exception(&error))?.len();
+    if size > limit as u64 {
+        return Err(too_large(size));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(limit));
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_exception(&error))?;
+    if bytes.len() > limit {
+        return Err(too_large(bytes.len() as u64));
+    }
     Ok(bytes)
 }
 
@@ -2461,6 +2489,106 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             }
             other => panic!("a missing file must raise an OSError, not return a value: {other:?}"),
         }
+    }
+
+    /// A file larger than one script allocation raises `MemoryError` from its size, before the
+    /// supervisor allocates or reads its bytes.
+    #[test]
+    fn a_read_larger_than_one_allocation_raises_memory_error() {
+        let (root, reach) = fixture();
+        let sparse = std::fs::File::create(home(&root).join("big.bin")).expect("a file");
+        // Far enough past the limit that the size in the message is the file's, not the read's.
+        let size = 4 * super::super::SCRIPT_MAX_ALLOCATION as u64;
+        sparse
+            .set_len(size)
+            .expect("a sparse file four times the limit");
+        let policy = permissive();
+
+        for call in [
+            OsFunctionCall::ReadBytes(MontyPath::new("big.bin".to_string())),
+            OsFunctionCall::ReadText(MontyPath::new("big.bin".to_string())),
+        ] {
+            let result = admit_and_perform(&interceptor(&policy), call, &reach)
+                .expect("admission allows a reachable path; perform refuses the size");
+            match result {
+                ExtFunctionResult::Error(exception) => {
+                    assert_eq!(exception.exc_type(), ExcType::MemoryError);
+                    let limit = super::super::SCRIPT_MAX_ALLOCATION;
+                    let used = usize::try_from(size).expect("the size fits");
+                    assert_eq!(
+                        exception.message(),
+                        Some(ResourceError::Memory { limit, used }.to_string().as_str()),
+                        "the size is checked against one allocation, before the read"
+                    );
+                }
+                other => panic!("an oversized read must raise MemoryError: {other:?}"),
+            }
+        }
+    }
+
+    /// The largest limit there is reads a file whole.
+    #[test]
+    fn a_read_within_the_largest_limit_returns_the_file() {
+        let (root, _reach) = fixture();
+        std::fs::write(home(&root).join("small.bin"), b"all of it").expect("a file");
+        let Ok(held) = HeldPath::reach(&home(&root).join("small.bin")) else {
+            panic!("the file is reachable");
+        };
+        match read_within(&held, usize::MAX) {
+            Ok(bytes) => assert_eq!(bytes, b"all of it"),
+            Err(_) => panic!("a read within the largest limit raised"),
+        }
+    }
+
+    /// A file that holds more than the size it reports raises `MemoryError` once the read passes
+    /// the limit, and the supervisor reads no further.
+    #[test]
+    fn a_read_that_outgrows_its_reported_size_stops_one_byte_past_the_limit() {
+        use std::io::Write as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // Small, so the case moves little data; the limit a script gets is pinned by
+        // `a_read_larger_than_one_allocation_raises_memory_error`.
+        const LIMIT: usize = 64 * 1024;
+        // More than the limit and all a pipe can hold, so a read that goes on takes every byte.
+        const OFFERED: usize = 4 * 1024 * 1024;
+        let (root, _reach) = fixture();
+        // A named pipe reports a size of 0 whatever a writer sends through it.
+        let pipe = home(&root).join("grows.bin");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).expect("a C string");
+        // SAFETY: `name` is a valid C string for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&pipe)
+                .expect("the read opens the other end");
+            let block = vec![0_u8; 64 * 1024];
+            let mut taken = 0;
+            while taken < OFFERED {
+                match writer.write(&block) {
+                    Ok(wrote) => taken += wrote,
+                    Err(_) => break,
+                }
+            }
+            let _ = done.send(taken);
+        });
+        let Ok(held) = HeldPath::reach(&home(&root).join("grows.bin")) else {
+            panic!("the pipe is reachable");
+        };
+
+        match read_within(&held, LIMIT) {
+            Err(exception) => assert_eq!(exception.exc_type(), ExcType::MemoryError),
+            Ok(bytes) => panic!("a read past the limit returned {} bytes", bytes.len()),
+        }
+        let taken = finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the writer sees the read end close");
+        assert!(
+            taken < OFFERED,
+            "the read took all {taken} bytes it was offered"
+        );
     }
 
     /// The floor refuses a new single-path effect through a symlink out of the home, in the

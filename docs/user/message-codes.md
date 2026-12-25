@@ -272,6 +272,7 @@ command's output.
 | `B1201` | warning | A command's stdin was longer than the limit, so the command received only the first part. | Pass less input, or raise `shell.max_stdin`. See [`[limits]`](config.md#limits). |
 | `B1202` | error | A command could not start in the directory it named. | Nothing ran. See [exit statuses](shell.md#exit-statuses). |
 | `B1203` | error | A call's deadline is past this platform's clock range, so the call did not run. | Reduce `limits.shell.timeout`. See [exit statuses](shell.md#exit-statuses). |
+| `B1204` | error | A command read a host file whose read failed, or that became shorter, after the command opened it, so the command saw only the first part. | Run the command again when nothing else changes the file. See [exit statuses](shell.md#exit-statuses). |
 
 <a id="h01"></a>
 

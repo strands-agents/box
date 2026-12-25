@@ -69,6 +69,53 @@ place.
 Shell accesses host files only within the [hosted filesystem roots](config.md#hosted-filesystem-roots).
 That section defines the selected storage paths and the spelling to use in commands and policy.
 
+A command reads a host file as it goes, up to the length the file had when the command opened it.
+The Shell reads the first 1 MiB at the open and the rest as the command reads.
+
+While a command still has more of a file to read, the Shell refuses to open that file in a way that
+would empty or overwrite it. So `tr a b < f > f` and `cp f f` on a file larger than 1 MiB fail with
+`this file is still being read; write to another file, then rename it over this one`, exit `1`, and
+leave the file as it was. bash empties the file for `tr a b < f > f`.
+
+A file of up to 1 MiB is rewritten whole. A file only slightly larger can be rewritten whole
+instead of refused, when the Shell has read all of it before the write opens. `cat f >> f` appends
+one copy, and `head -c 3 f; echo x > f` works, because the first command has closed the file. A
+command that opens the file for writing before it reads it, such as `cat f > f` or
+`tr a b > f < f`, empties the file first, as in bash.
+
+The refusal covers one invocation of the alias. It doesn't cover a second invocation that runs at
+the same time, or another program that changes the file.
+
+If another program makes the file shorter than it was at the open, a command that reads past the
+first 1 MiB to the end sees the end of the file there and works on the first part. `cp` leaves a
+shorter copy, and `sha256sum` prints the hash of the first part. With `shell.max_output` of 1 MiB
+or more, or `0`, `source` and `sh` run only the first part of such a script. The call then exits
+`1` where it would have exited `0`, and stderr names the file with `error[B1204]`. The command
+itself doesn't see that the file became shorter, so a later command in the same call still runs,
+as `rm f` does in `cp f g && rm f`.
+[strands-agents/shell#499](https://github.com/strands-agents/shell/issues/499) tracks passing
+that to the command.
+
+If a read past the first 1 MiB fails, the command doesn't see an end of the file. It waits, and
+the call ends at [`shell.timeout`](config.md#limits) with `execution timeout exceeded`, exit `1`,
+and `error[B1204]` naming the file. A later command in the same call doesn't run, so
+`cp f g && rm f` leaves `f`. With `shell.timeout = false` the command waits until the caller
+stops the call. While it waits, the file counts as still being read.
+
+A command that stopped reading with data still waiting, such as `head -c 10 f`, keeps its status
+in both cases. A command that stopped within the last 16 KiB before the early end can get either
+outcome.
+
+The call that ends next reports the early end. For a command that still reads in the background
+when its call ends, such as `wc -c < f &`, that is the next call of the same invocation, and
+nothing reports it if the invocation ends first.
+
+Reading as it goes bounds what the Shell holds for the file, not what a command keeps. Commands
+such as `sort`, `tac`, and `sed` keep their whole input, and commands such as `read`, `head -n`,
+`grep`, `cat -n`, and `uniq` keep one line at a time, however long the line is. On a very large
+file, or one with no line breaks, only [`shell.timeout`](config.md#limits) stops these commands,
+and with `shell.timeout = false` nothing does.
+
 The alias takes the directory it was run from from `PWD` when `PWD` names it, and otherwise asks
 the operating system. A directory other than the workspace takes the same `fs:read` decision, with
 operation `change_dir`, that `cd` takes. The command doesn't run, and the alias exits `126`, if
@@ -394,6 +441,7 @@ its effect at the server stays.
 |---|---|---|
 | `1` | Submitted command text exceeds 256 KiB, including text with line breaks. Split the text across several calls, for example by appending to a file. | `strands-shell: input too large` |
 | `1` | The Shell call exceeded its execution allowance. | `strands-shell: execution timeout exceeded` |
+| `1` | A command read a host file, and the file became shorter, or a read failed, after the command opened it. After a shorter file the command worked on the first part. After a failed read it waited, and the call ended at its execution allowance. Run it again when nothing else changes the file. | `strands-box: error[B1204]: <path>: the file is shorter than it was when it was opened`, or `strands-box: error[B1204]: <path>: a read failed before the end of the file: <error>` |
 | `125` | Box failed to serve the command. | The failure |
 | `125` | The alias can't tell which directory it was run from. Set `PWD` to it. | `strands-box-sock-alias: error[H0203]: read the working directory: <error>; set PWD to it` |
 | `125` | The name of the directory the alias was run from isn't valid UTF-8. Run the command from another directory. | `strands-box-sock-alias: error[H0203]: the working directory is not valid UTF-8` |

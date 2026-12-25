@@ -176,6 +176,7 @@ codes! {
     B1201 => strands_box warning, "truncated command input", "A command's stdin was longer than the limit, so the command received only the first part.";
     B1202 => strands_box error, "refused start directories", "A command could not start in the directory it named.";
     B1203 => strands_box error, "call deadlines out of range", "A call's deadline is past this platform's clock range, so the call did not run.";
+    B1204 => strands_box error, "host file reads that ended early", "A command read a host file whose read failed, or that became shorter, after the command opened it, so the command saw only the first part.";
 
     // Helper programs, read by the agent.
     H0101 => alias error, "protocol version mismatches", "The alias and the box speak different protocol versions.";
