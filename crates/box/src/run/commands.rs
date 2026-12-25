@@ -605,7 +605,8 @@ fn is_stream(path: &str) -> bool {
         "/dev/fd",
         "/dev/tty",
     ];
-    names.iter().any(|name| Path::new(path).starts_with(name))
+    // `/dev/fd/../../..` is a way back to `/`
+    !path.contains("/..") && names.iter().any(|name| Path::new(path).starts_with(name))
 }
 
 /// The words of `text` as a shell splits them, without their quotes, and the words of each one that a
@@ -1130,6 +1131,7 @@ mod tests {
             ("@/a/options", "/a/options", true),
             ("exec \"$HOME\"/app/run", "/app/run", false),
             ("exec /a/run 2>/dev/stdout", "/dev/stdout", false),
+            ("/dev/fd/../../../a/run", "/dev/fd/../../../a/run", true),
             ("kv/app/key", "/app/key", false),
             ("--id=kv/app/key", "/app/key", false),
         ] {
