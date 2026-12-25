@@ -148,3 +148,7 @@ PI_TELEMETRY = "0"
 [filesystem]
 read = ["${{ inputs.pi.node }}", "${{ tool.pi.root.parent.parent }}", "${{ pack }}"]
 exec = ["${{ inputs.pi.node }}"]
+# Homebrew's Node.js reads this file as it starts, and stops when the box refuses it.
+read_file = [
+    { path = "/opt/homebrew/etc/openssl@3/openssl.cnf", optional = true, when = "macos" },
+]
