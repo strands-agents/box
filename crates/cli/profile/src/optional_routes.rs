@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::lang::unwrapped;
+
 /// A route's key that leaves the route out of the box when nobody names its secret.
 pub const OPTIONAL: &str = "optional";
 
@@ -10,40 +12,40 @@ pub const OPTIONAL: &str = "optional";
 /// that names its key itself, such as `aws://work`.
 pub(crate) const KEY_VARIABLES: &str = "key-variables";
 
-/// The keys of an optional route that `box` reads and Box Core does not.
+/// What an optional route tells `box` and not Box Core.
 pub(crate) struct OwnKeys {
     variables: Vec<String>,
 }
 
 impl OwnKeys {
-    /// Take the keys out of the route `name`, or say why `box` refuses them.
+    /// Take `key-variables` out of the route `name`, or say why `box` refuses it.
     pub(crate) fn take(name: &str, route: &mut toml::Table) -> Result<Self, String> {
-        let optional = route.contains_key(OPTIONAL);
-        let mut take = |key: &str| match route.remove(key) {
-            Some(_) if !optional => Err(format!(
-                "`[egress.{name}] {key}` needs `{OPTIONAL}`, because it says when the route is in \
-                 the box"
-            )),
-            value => Ok(value),
+        let Some(names) = route.remove(KEY_VARIABLES) else {
+            return Ok(Self {
+                variables: Vec::new(),
+            });
         };
-        let variables = match take(KEY_VARIABLES)? {
-            None => Vec::new(),
-            Some(value) => value
-                .as_array()
-                .filter(|names| !names.is_empty())
-                .and_then(|names| {
-                    names
-                        .iter()
-                        .map(|name| name.as_str().map(str::to_string))
-                        .collect()
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "`[egress.{name}] {KEY_VARIABLES}` is a list of variable names, such as \
-                         [\"AWS_PROFILE\"]"
-                    )
-                })?,
-        };
+        if !route.contains_key(OPTIONAL) {
+            return Err(format!(
+                "`[egress.{name}] {KEY_VARIABLES}` needs `{OPTIONAL}`, because it says when the \
+                 route is in the box"
+            ));
+        }
+        let variables = names
+            .as_array()
+            .filter(|names| !names.is_empty())
+            .and_then(|names| {
+                names
+                    .iter()
+                    .map(|name| name.as_str().map(str::to_string))
+                    .collect()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "`[egress.{name}] {KEY_VARIABLES}` is a list of variable names, such as \
+                     [\"AWS_PROFILE\"]"
+                )
+            })?;
         Ok(Self { variables })
     }
 
@@ -82,9 +84,9 @@ pub fn names_key(
     OwnKeys::take(name, &mut route).is_ok_and(|own| own.names_key(&route, variable))
 }
 
-/// The `secret.ref` of a route's table.
+/// The `secret.ref` of a route's table, also when it is written as `{ value, when }`.
 fn secret(route: &toml::Table) -> Option<&str> {
-    route.get("secret")?.get("ref")?.as_str()
+    unwrapped(unwrapped(route.get("secret")?).get("ref")?).as_str()
 }
 
 /// A route and the place of its key, as a run prints them; a route can name no single place.

@@ -1503,6 +1503,11 @@ fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destin
                 "eight",
                 "optional = true\nkey-variables = [\"UNSET\"]\nsecret.ref = \"aws://work\"",
             ),
+            route(
+                "j",
+                "nine",
+                "optional = true\nsecret.ref = { value = \"env://UNSET\", when = \"macos\" }",
+            ),
             route("z", "two", "secret.ref = \"env://UNSET\""),
         ]
         .concat(),

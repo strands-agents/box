@@ -192,12 +192,10 @@ A provider pack is a support pack with the `[egress.<name>]` route to a model ho
 A profile names one provider beside its agent pack, or several for an agent that finds each
 provider by its key, such as OpenCode: each of their routes sets
 [`optional`](profiles-reference.md#routes-and-other-hosts), so a run leaves out each one whose key
-your shell lacks. One pack can hold many such routes, as
-[`@box/model-providers`](../../resources/packs/model-providers/README.md) does. `box` adds no check
-that the packs work together, and `box profile create` picks a provider only from `--with` or the
-starter. A profile still fails to resolve when a
-pack reads an input that no pack declares, when two packs declare one route, or when two packs'
-routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
+your shell lacks. One pack can hold many such routes. `box` adds no check that the packs work
+together, and `box profile create` picks a provider only from `--with` or the starter. A profile
+still fails to resolve when a pack reads an input that no pack declares, when two packs declare one
+route, or when two packs' routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
 its model requests to a host that the profile does not route.
 
 ## `[[mcp-servers]]` in a pack

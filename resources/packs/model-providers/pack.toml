@@ -1,7 +1,7 @@
 # Each model provider that takes one API key at a host that is the same for everyone, for an agent that
 # finds its providers by key, as OpenCode and Pi do. A route comes in when your terminal holds its key,
-# so a box offers the providers that the agent on your machine offers, and a host whose key you do not
-# hold stays closed.
+# so a box offers the providers that the agent on your machine offers, and this pack permits no host whose
+# key you do not hold.
 # The routes come from scripts/model_providers.py, which records the host and the header that OpenCode
 # 2.6.4 sends each key to; a release carries them, and a run never reads a host from a download, because
 # a key must not follow a host that a download names. Left out:

@@ -247,7 +247,8 @@ Options
 ```
 
 A profile with [optional routes](profiles-reference.md#routes-and-other-hosts) also gets an `optional`
-line: each route whose key this shell holds, and how many have none.
+line: each route in the box, and how many have no key here. A second one names each route that stays
+out because another route or an MCP server has its host.
 
 A line that starts with `!` is a note: the run goes on without what it names, and the note says
 why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your

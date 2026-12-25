@@ -209,8 +209,9 @@ rules are in [Model providers and network access](#model-providers-and-network-a
    [File boundaries and merge rules](#file-boundaries-and-merge-rules) states.
 
 `box` does not check that the agent works with the provider, and neither does this guide. Do
-[Check a change](#check-a-change). The output must hold one model route and no route of the
-provider that was removed.
+[Check a change](#check-a-change). The output must hold no route of the provider that was removed, and
+one model route. With optional routes, it holds one for each provider whose key this shell has instead,
+and its `optional` line counts the rest.
 
 ## Edit stored files
 
@@ -778,8 +779,8 @@ secret.ref = "env://GITHUB_TOKEN"
 | `optional` | `true` or a bool input's placeholder: leave the route out when the shell that runs `box` sets no key for it, instead of stopping the box. The key is the `env://` variable; for `aws://` in `@box/bedrock`, one of its `key-variables`, such as `AWS_PROFILE`, never a profile in the AWS files. A value of only whitespace counts as unset. Any other route stays, and a key that is set and does not work stops the run |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
-also forward the credential in `env` or through an input. Give a credentialed route one
-destination; Box Core does not attach credentials to a route with two hosts.
+also forward the credential in `env` or through an input. A credentialed route sends its key to each
+of its destinations, so list only hosts of that key's provider.
 Credentialed destinations may specify a port or path; `*.example.com` matches subdomains.
 Destinations are not URLs.
 

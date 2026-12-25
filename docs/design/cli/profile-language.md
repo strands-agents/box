@@ -1064,8 +1064,8 @@ gets no provider route.
   Core reads a named AWS profile on each request, so that one fails there and not at the start.
 - `credential.<id>`: the route stays.
 
-The generated permits name each route's hosts, so a route that `box` leaves out also closes its
-hosts, and a pack with hundreds of providers adds only the routes with a key to `box.toml` and to the
+The generated permits name each route's hosts, so a route that `box` leaves out brings no permit,
+and a pack with hundreds of providers adds only the routes with a key to `box.toml` and to the
 policy.
 
 `key-variables` holds an agent's own rule for a source that is no variable. `@box/bedrock` lists the
@@ -1075,13 +1075,14 @@ reads only whether a value is set
 ([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)).
 
 Box Core refuses two routes for one destination, and one agent can take the key of one host from two
-variables. So `OptionalRoutes::keep_apart` takes out an optional route that one request could share with an MCP
-server, with a route that is not optional, or with an optional route before it in name order, and one
-that would put a second stand-in in a variable. A route with no credential takes nothing, because it
-becomes a policy rule. When the host names the key of a route that gives way, and that key does not
-already go to the same host by another route, the run says so. It compares hosts, ports, and paths as Box Core does
-(`DestinationPattern::overlaps`), and an MCP server's host as a whole. When it takes out less than
-Box Core refuses, the box does not start; it never sends a key to another host.
+variables. So `OptionalRoutes::keep_apart` takes out an optional route that one request could share
+with a declared MCP server, with a route that is not optional, or with an optional route before it
+in name order, and one that would put a second stand-in in a variable. A route with no credential
+takes nothing, because it becomes a policy rule. When the host names the key of a route that gives
+way, and that key does not already go to the same host by another route, the run says so. It
+compares hosts, ports, and paths as Box Core does (`DestinationPattern::overlaps`), and an MCP
+server's host as a whole. When it takes out less than Box Core refuses, the box does not start; it
+never sends a key to another host.
 
 `reference::Credentials` comes from the merged profile, before resolution, so no input or `env`
 entry can copy the variable of a route that a run leaves out. `@box/bedrock`, `@box/anthropic`,

@@ -4,23 +4,24 @@ The `@box/model-providers` pack has a route for each of about 300 model provider
 OpenRouter, Groq, Mistral, Google Gemini, DeepSeek, and xAI. Each route is
 [optional](../../../docs/cli/profiles-reference.md#routes-and-other-hosts): it comes into the box
 only when the terminal that runs `box run` holds that provider's key. The box adds the key to each
-request, and the agent gets a stand-in value, never your key. The hosts of every other provider stay
-out of the box.
+request, and the agent gets a stand-in value, never your key. Every other provider gets no route.
 
 It's for an agent that finds each provider by its key. List it in the `packs` of your profile.
 
 ## Use a provider
 
-Export the key under the name that the provider's own documentation gives, and start the box:
+Find the provider's variable in this folder's `pack.toml`, which lists each provider with its hosts.
+Export the key under that name, and start the box:
 
 ```sh
 export OPENROUTER_API_KEY=...
 box run my-agent
 ```
 
-`pack.toml` in this folder lists each provider with its variable and its hosts, and
-`box profile show my-agent --full` prints the routes that your terminal's keys bring in.
+`box profile show my-agent` prints the routes that your terminal's keys bring in.
 
+- The names are the ones that OpenCode reads, and a few differ from the provider's own documentation:
+  Z.AI's key goes in `ZHIPU_API_KEY`, and Scaleway's in `SCALEWAY_API_KEY`.
 - Two keys can name one host, such as `GOOGLE_API_KEY` and `GEMINI_API_KEY`. The box takes the first
   one in the pack.
 - A route of your own with a credential in `profile.toml` for one of these hosts replaces the pack's.
