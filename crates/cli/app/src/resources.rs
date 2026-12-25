@@ -309,9 +309,12 @@ mod tests {
                 "{}",
                 path.display()
             );
+            let name = format!("`{}{short}`", crate::lang::VENDORED);
             assert!(
-                list.contains(&format!("`{}{short}`", crate::lang::VENDORED)),
-                "docs/cli/README.md lists no {short}"
+                [format!("\n- {name}"), format!("\n- [{name}]")]
+                    .iter()
+                    .any(|row| list.contains(row)),
+                "docs/cli/README.md has no row for {short}"
             );
             seen += 1;
         }
