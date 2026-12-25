@@ -30,43 +30,42 @@ const FILE: &str = "npx-script-shell";
 /// program of the project, and leaves any other script where npm starts it.
 const SCRIPT_SHELL: &str = r#"#!/bin/sh
 if [ . -ef "$npm_config_cache" ]; then
-    box_program= box_name=$npm_lifecycle_script
+    # npm before 9.1 calls it with `-c -- <command>`, and later ones with `-c <command>`
+    [ "$2" != -- ] || shift
+    # no shell reads the name: it can come from the project, and npm before 11.19 doesn't escape it
+    box_name=$npm_lifecycle_script
     box_words=${2#"$box_name"}
-    # npm 8 puts both into a file of its own
-    [ "$box_words" = "$2" ] || {
-        # no shell reads the name: it can come from the project, and npm before 11.19 doesn't escape it
-        case $box_name in [\"\']*) box_name=${box_name#?} box_name=${box_name%?} ;; esac
-        box_program=$(command -v "$box_name")
-        "$npm_node_execpath" -e '
-            const { lstatSync, readlinkSync, realpathSync, statSync } = require("fs");
-            const { basename, dirname, join } = require("path");
-            const [program, project] = process.argv.slice(1);
-            const inode = (path) => {
-                const { dev, ino } = statSync(path, { bigint: true });
-                return `${dev}:${ino}`;
-            };
-            // whether a folder or a link on the way to `path` is in the project, or is the project
-            const crosses = (path) => {
-                const folder = dirname(path);
-                if (folder === path) return false;
-                if (crosses(folder)) return true;
-                const at = join(realpathSync(folder), basename(path));
-                if (inode(at) === inode(project)) return true;
-                if (!lstatSync(at).isSymbolicLink()) return false;
-                const link = readlinkSync(at);
-                return crosses(link.startsWith("/") ? link : `${dirname(at)}/${link}`);
-            };
-            process.exit(program.startsWith("/") && !crosses(program) ? 0 : 1);
-        ' -- "$box_program" "$BOX_NPX_PROJECT" || {
-            echo "box: npx found no $box_name outside your project, and the agent can change what is in it" >&2
-            exit 126
-        }
-        eval "set -- $box_words"
+    case $box_name in [\"\']*) box_name=${box_name#?} box_name=${box_name%?} ;; esac
+    box_program=$(command -v "$box_name")
+    [ "$box_words" != "$2" ] && "$npm_node_execpath" -e '
+        const { lstatSync, readlinkSync, realpathSync, statSync } = require("fs");
+        const { basename, dirname, join } = require("path");
+        const [program, project] = process.argv.slice(1);
+        const inode = (path) => {
+            const { dev, ino } = statSync(path, { bigint: true });
+            return `${dev}:${ino}`;
+        };
+        // whether a folder or a link on the way to `path` is in the project, or is the project
+        const crosses = (path) => {
+            const folder = dirname(path);
+            if (folder === path) return false;
+            if (crosses(folder)) return true;
+            const at = join(realpathSync(folder), basename(path));
+            if (inode(at) === inode(project)) return true;
+            if (!lstatSync(at).isSymbolicLink()) return false;
+            const link = readlinkSync(at);
+            return crosses(link.startsWith("/") ? link : `${dirname(at)}/${link}`);
+        };
+        process.exit(program.startsWith("/") && !crosses(program) ? 0 : 1);
+    ' -- "$box_program" "$BOX_NPX_PROJECT" || {
+        echo "box: npx found no $box_name outside your project, and the agent can change what is in it" >&2
+        exit 126
     }
+    eval "set -- $box_words"
     cd "$BOX_NPX_PROJECT" || exit
     export INIT_CWD="$BOX_NPX_PROJECT"
     # by its path, because a second search can find a file that the agent made in the meantime
-    [ -z "$box_program" ] || exec "$box_program" "$@"
+    exec "$box_program" "$@"
 fi
 exec /bin/sh "$@"
 "#;
@@ -468,9 +467,9 @@ mod tests {
             symlink(target, home.join(link)).expect("a link");
         }
         write_script_shell(std::slice::from_ref(&cache), &home).expect("a script shell");
-        let run = |folder: &Path, name: &str, words: &str| {
+        let run = |folder: &Path, name: &str, args: &[&str]| {
             let output = Command::new(script_shell(&cache))
-                .args(["-c", &format!("{name}{words}")])
+                .args(args)
                 .env("npm_lifecycle_script", name)
                 .current_dir(folder)
                 .env("npm_config_cache", &cache)
@@ -485,12 +484,11 @@ mod tests {
         let started = format!("{0}\n{0}\n--port\na b\n$(x) *\n", project.display());
         // npm 10 gives the name as it is, and later ones quote it
         for name in ["own", "\"own\"", "'own'"] {
-            let words = " --port 'a b' '$(x) *'";
-            assert_eq!(
-                run(&cache, name, words),
-                (Some(0), started.clone()),
-                "{name}"
-            );
+            let command = format!("{name} --port 'a b' '$(x) *'");
+            for args in [&["-c", &command][..], &["-c", "--", &command]] {
+                let ran = run(&cache, name, args);
+                assert_eq!(ran, (Some(0), started.clone()), "{args:?}");
+            }
         }
         for name in [
             "linked",
@@ -500,10 +498,13 @@ mod tests {
             "$(touch made)",
             "\"$(touch made)\"",
         ] {
-            assert_eq!(run(&cache, name, ""), (Some(126), String::new()), "{name}");
+            let ran = run(&cache, name, &["-c", name]);
+            assert_eq!(ran, (Some(126), String::new()), "{name}");
         }
         assert!(!cache.join("made").exists(), "a name is no shell text");
-        let (code, _) = run(&home.join("outside"), "linked", "");
+        let ran = run(&cache, "own", &["-c", "exec own"]);
+        assert_eq!(ran, (Some(126), String::new()), "a form it can't read");
+        let (code, _) = run(&home.join("outside"), "linked", &["-c", "linked"]);
         assert_eq!(code, Some(0), "npm starts any other script as it is");
     }
 

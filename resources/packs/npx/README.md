@@ -123,6 +123,9 @@ When an entry sets `HOME` to a folder in your project, npm reads an `.npmrc` the
 that file, and a line in it can name another package. Set `npm_config_userconfig` in the same `env` to the
 full path of a file outside your project, such as `/Users/you/.npmrc`.
 
+npm before 8.18 starts a server in the npm cache instead of in your project, and `box` can't check where npm
+found it. Use Node.js 18.12 or later, which brings a later npm.
+
 On macOS, `npx` from npm 11.19.1 fails with Node 22.22.2 and Node 24.22.1 when it refreshes
 its cache lock. npm reports `ECOMPROMISED: Lock compromised`, and the server does not start.
 npm 12.2.1 with Node 24.22.1 fails with the same error.
