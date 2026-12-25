@@ -16,7 +16,7 @@ use crate::effect::{EffectAttempt, EffectInterceptor, EffectPermit};
 pub(crate) struct Writer {
     /// Ends with the bytes written when every byte landed, or `Err` when the drain stopped partway.
     pub(crate) drain: Pin<Box<dyn Future<Output = io::Result<u64>> + Send>>,
-    /// Whether the open discarded the file's content, so the write changed content with no bytes.
+    /// Whether the write counts as one with no bytes too: every open but an append.
     pub(crate) truncated: bool,
     /// The descriptor's channel, which has no strong sender once every copy has closed.
     pub(crate) sender: mpsc::WeakSender<Bytes>,
