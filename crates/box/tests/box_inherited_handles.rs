@@ -5,6 +5,9 @@
 
 #[path = "support/fixture.rs"]
 mod fixture;
+#[cfg(target_os = "linux")]
+#[path = "support/process_tree.rs"]
+mod process_tree;
 
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
@@ -184,9 +187,9 @@ fn no_process_of_a_running_box_holds_an_environment_value_in_its_arguments() {
         .read_line(&mut printed)
         .expect("the agent's first line");
 
-    let census: Vec<(u32, String)> = descendants(child.id())
+    let census: Vec<(u32, String)> = process_tree::descendants(child.id())
         .into_iter()
-        .filter_map(|pid| {
+        .filter_map(|(pid, _)| {
             let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
             Some((pid, String::from_utf8_lossy(&arguments).replace('\0', " ")))
         })
@@ -225,32 +228,6 @@ fn no_process_of_a_running_box_holds_an_environment_value_in_its_arguments() {
         holders.is_empty(),
         "an environment value is in the arguments of a process of the box: {holders:?}"
     );
-}
-
-/// Every process below `root`, from the kernel's list of each task's children.
-#[cfg(target_os = "linux")]
-fn descendants(root: u32) -> Vec<u32> {
-    let mut pending = vec![root];
-    let mut found = Vec::new();
-    while let Some(parent) = pending.pop() {
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let children =
-                std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            for pid in children
-                .split_whitespace()
-                .filter_map(|pid| pid.parse().ok())
-            {
-                if !found.contains(&pid) {
-                    found.push(pid);
-                    pending.push(pid);
-                }
-            }
-        }
-    }
-    found
 }
 
 /// A redirected standard stream is statable through a real box whether or not its directory is named

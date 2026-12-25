@@ -38,16 +38,6 @@ pub(crate) enum ConnectError {
 /// How long one connection to the workload may take before the caller is closed.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A port on `127.0.0.1` that refuses every connection and that no other test can bind: a socket
-/// holds it bound, and never listens.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn refusing_port() -> (tokio::net::TcpSocket, u16) {
-    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
-    socket.bind(loopback(0)).expect("bind");
-    let port = socket.local_addr().expect("address").port();
-    (socket, port)
-}
-
 /// The workload's `port` on the IPv4 loopback address.
 fn loopback(port: u16) -> std::net::SocketAddr {
     (std::net::Ipv4Addr::LOCALHOST, port).into()

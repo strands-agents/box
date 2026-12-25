@@ -5,7 +5,13 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use containment::{ContainmentConfig, Network, Operation, Scope};
+#[cfg(target_os = "linux")]
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest as _, Sha256};
+
+#[cfg(target_os = "linux")]
+#[path = "support/host_view.rs"]
+mod host_view;
 
 fn config() -> ContainmentConfig {
     let config = ContainmentConfig::new()
@@ -63,57 +69,9 @@ fn supported() -> bool {
     }
     #[cfg(target_os = "linux")]
     if !the_host_can_build_a_view() {
-        eprintln!("skipping: this host cannot build a namespace mount view");
         return false;
     }
     true
-}
-
-/// Whether this host grants the namespaces and the `proc` mount the view needs.
-///
-/// A build fleet container holds neither, so a case that launches the trampoline reports the host's
-/// own refusal rather than a defect. The probe is a third copy of the one in
-/// `contains_exec_target_linux.rs` and `inherited_handles_linux.rs`, forced by the module boundary
-/// between integration tests.
-#[cfg(target_os = "linux")]
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child makes syscalls and `_exit`s only. It allocates nothing, formats nothing,
-    // and never returns into test-harness code.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        // Unmeasurable rather than refused. Let the case run and report its own failure instead of
-        // skipping on a probe that never happened.
-        return true;
-    }
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                let fstype = c"proc".as_ptr();
-                let target = c"/proc".as_ptr();
-                if libc::mount(fstype, target, fstype, 0, std::ptr::null()) != 0 {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-    let mut status = 0;
-    // SAFETY: waiting on this process's own child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
 
 #[test]

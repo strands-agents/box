@@ -38,8 +38,7 @@ fn own_cgroup(pid: &str) -> String {
 /// controllers enabled there.
 #[cfg(target_os = "linux")]
 fn delegated_here() -> bool {
-    // SAFETY: getuid has no failure mode.
-    let marker = format!("user@{}.service", unsafe { libc::getuid() });
+    let marker = format!("user@{}.service", uid());
     let own = own_cgroup("self");
     let Some(index) = own.find(&format!("/{marker}")) else {
         return false;
@@ -68,13 +67,41 @@ fn delegated_launcher() -> Option<Vec<String>> {
         .envs(user_bus())
         .output()
         .ok()?;
-    // SAFETY: getuid has no failure mode.
-    let marker = format!("/user@{}.service/", unsafe { libc::getuid() });
+    let marker = format!("/user@{}.service/", uid());
     if check.status.success() && String::from_utf8_lossy(&check.stdout).contains(&marker) {
         Some(scope)
     } else {
         None
     }
+}
+
+/// [`delegated_launcher`], or `None` after printing the skip line that ends with `consequence`.
+#[cfg(target_os = "linux")]
+fn launcher_or_skip(consequence: &str) -> Option<Vec<String>> {
+    let launcher = delegated_launcher();
+    if launcher.is_none() {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, {consequence}"
+        );
+    }
+    launcher
+}
+
+/// The `systemd-run --user --scope` launcher prefix, with `property` set on the scope.
+#[cfg(target_os = "linux")]
+fn scope_with(property: &str) -> Vec<String> {
+    [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        property,
+        "--",
+    ]
+    .map(String::from)
+    .into()
 }
 
 /// The user manager's runtime directory, which a non-login session such as SSM leaves unset.
@@ -83,8 +110,7 @@ fn user_bus() -> Vec<(String, String)> {
     if std::env::var_os("XDG_RUNTIME_DIR").is_some() {
         return Vec::new();
     }
-    // SAFETY: getuid has no failure mode.
-    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    let runtime = format!("/run/user/{}", uid());
     if std::path::Path::new(&runtime).is_dir() {
         vec![("XDG_RUNTIME_DIR".to_string(), runtime)]
     } else {
@@ -278,11 +304,7 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so a process limit cannot be enforced here"
-        );
+    let Some(launcher) = launcher_or_skip("so a process limit cannot be enforced here") else {
         return;
     };
     let configured = unlimited("cap-fork");
@@ -381,22 +403,12 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
     );
 }
 
-/// A tool the agent starts through the box's Shell runs in the same cgroup as the agent.
+/// A box named `name` whose agent may run the resource probe as the tool `probe`, from a private
+/// directory at the front of its `PATH`.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_tool_joins_the_agents_cgroup() {
-    if !fixture::namespace_launcher_is_usable() {
-        return;
-    }
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so a box cgroup cannot be created here"
-        );
-        return;
-    };
+fn probe_tool_box(name: &str) -> fixture::Configured {
     let request = fixture::Request::with_config(
-        "cap-tool",
+        name,
         PERMIT,
         "[tool.probe]\ncommand = [\"box-resource-probe\"]\n",
     );
@@ -407,9 +419,22 @@ fn a_tool_joins_the_agents_cgroup() {
         std::fs::set_permissions(&programs, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::copy(probe(), programs.join("box-resource-probe")).unwrap();
-    let configured = request
+    request
         .env("PATH", &format!("{}:/usr/bin:/bin", programs.display()))
-        .expect();
+        .expect()
+}
+
+/// A tool the agent starts through the box's Shell runs in the same cgroup as the agent.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tool_joins_the_agents_cgroup() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let Some(launcher) = launcher_or_skip("so a box cgroup cannot be created here") else {
+        return;
+    };
+    let configured = probe_tool_box("cap-tool");
     // The agent reads its own cgroup with a bash builtin, then asks the Shell to run the tool.
     let script = "read -r own < /proc/self/cgroup; echo \"agent=${own#0::}\"; \
                   zsh -c 'box-resource-probe cgroup'";
@@ -456,11 +481,7 @@ fn a_tool_start_into_a_full_cgroup_is_refused() {
         println!("skipping: this host cannot create the box's namespaces");
         return;
     }
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so a process limit cannot be enforced here"
-        );
+    let Some(launcher) = launcher_or_skip("so a process limit cannot be enforced here") else {
         return;
     };
     tool_starts_meet_the_cap(&launcher, "cap-tool-full", "processes = 64\n");
@@ -474,24 +495,10 @@ fn a_tool_start_into_a_cgroup_full_at_a_carried_limit_is_refused() {
         println!("skipping: this host cannot create the box's namespaces");
         return;
     }
-    if delegated_launcher().is_none() {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so no launcher scope can carry a limit here"
-        );
+    if launcher_or_skip("so no launcher scope can carry a limit here").is_none() {
         return;
     }
-    let launcher: Vec<String> = [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "-p",
-        "TasksMax=64",
-        "--",
-    ]
-    .map(String::from)
-    .into();
+    let launcher = scope_with("TasksMax=64");
     tool_starts_meet_the_cap(&launcher, "cap-tool-carried", "memory = \"1G\"\n");
 }
 
@@ -506,21 +513,7 @@ fn tool_starts_meet_the_cap(launcher: &[String], name: &str, limits: &str) {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
-    let request = fixture::Request::with_config(
-        name,
-        PERMIT,
-        "[tool.probe]\ncommand = [\"box-resource-probe\"]\n",
-    );
-    let programs = request.operator_home().join("programs");
-    std::fs::create_dir(&programs).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&programs, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    std::fs::copy(probe(), programs.join("box-resource-probe")).unwrap();
-    let configured = request
-        .env("PATH", &format!("{}:/usr/bin:/bin", programs.display()))
-        .expect();
+    let configured = probe_tool_box(name);
     // Bash builtins only, so the agent starts no process but the Shell alias for each tool call.
     let script = "read -r own < /proc/self/cgroup; echo \"agent=${own#0::}\"; \
                   for stage in full one room; do read -r go; \
@@ -626,11 +619,7 @@ fn the_workload_ends_at_its_memory_limit_and_box_says_so() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so a memory limit cannot be enforced here"
-        );
+    let Some(launcher) = launcher_or_skip("so a memory limit cannot be enforced here") else {
         return;
     };
     let configured = unlimited("cap-memory");
@@ -669,11 +658,7 @@ fn a_workload_past_its_soft_memory_limit_is_slowed_and_box_says_so() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so a memory limit cannot be enforced here"
-        );
+    let Some(launcher) = launcher_or_skip("so a memory limit cannot be enforced here") else {
         return;
     };
     let configured = unlimited("cap-memory-soft");
@@ -980,11 +965,7 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if delegated_launcher().is_none() {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so no launcher scope can carry a limit here"
-        );
+    if launcher_or_skip("so no launcher scope can carry a limit here").is_none() {
         return;
     }
     // The box's own cap is above the launcher's.
@@ -1002,17 +983,7 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
             "processes = 1000\n",
         ),
     ] {
-        let launcher: Vec<String> = [
-            "systemd-run",
-            "--user",
-            "--scope",
-            "--quiet",
-            "-p",
-            property,
-            "--",
-        ]
-        .map(String::from)
-        .into();
+        let launcher = scope_with(property);
         let configured = unlimited(name);
         let inner = limited_run(&configured, limits, &["cgroup"]);
         let output = launched(&launcher, &inner)
@@ -1051,24 +1022,10 @@ fn a_launcher_limit_the_box_sets_no_cap_for_still_bounds_the_workload() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if delegated_launcher().is_none() {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so no launcher scope can carry a limit here"
-        );
+    if launcher_or_skip("so no launcher scope can carry a limit here").is_none() {
         return;
     }
-    let launcher: Vec<String> = [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "-p",
-        "TasksMax=40",
-        "--",
-    ]
-    .map(String::from)
-    .into();
+    let launcher = scope_with("TasksMax=40");
     let configured = unlimited("cap-launcher-carried");
     let inner = limited_run(&configured, "memory = \"1G\"\n", &["fork", "4096"]);
     // Box's own process stays in the scope, so keep its threads well inside the 40.
@@ -1115,24 +1072,10 @@ fn a_cap_within_the_launchers_limit_starts_and_says_so() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if delegated_launcher().is_none() {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so no launcher scope can carry a limit here"
-        );
+    if launcher_or_skip("so no launcher scope can carry a limit here").is_none() {
         return;
     }
-    let launcher: Vec<String> = [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "-p",
-        "TasksMax=500",
-        "--",
-    ]
-    .map(String::from)
-    .into();
+    let launcher = scope_with("TasksMax=500");
     let configured = unlimited("cap-launcher-within");
     let inner = limited_run(&configured, "processes = 32\n", &["cgroup"]);
     let output = launched(&launcher, &inner)
@@ -1156,11 +1099,7 @@ fn a_busy_workload_is_paused_at_its_cpu_limit_and_box_says_so() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so a CPU limit cannot be enforced here"
-        );
+    let Some(launcher) = launcher_or_skip("so a CPU limit cannot be enforced here") else {
         return;
     };
     let configured = unlimited("cap-cpu");
@@ -1191,15 +1130,10 @@ fn a_grant_out_of_the_cgroup_is_refused_with_a_limit() {
         return;
     }
     // An unenforceable cap refuses before the grants are judged, so this runs where the cap holds.
-    let Some(launcher) = delegated_launcher() else {
-        println!(
-            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
-             --scope` does not give one, so the cap refuses before the grant is judged"
-        );
+    let Some(launcher) = launcher_or_skip("so the cap refuses before the grant is judged") else {
         return;
     };
-    // SAFETY: getuid has no failure mode.
-    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    let runtime = format!("/run/user/{}", uid());
     for (name, read, write, reason) in [
         (
             "cap-grant-cgroup",

@@ -10,7 +10,11 @@ use std::path::Path;
 use std::process::Command;
 
 use containment::{ContainmentConfig, Operation, Scope};
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest as _, Sha256};
+
+#[path = "support/host_view.rs"]
+mod host_view;
 
 /// pnpm's `node_modules/.bin` commands and uvx's cached tool commands are `#!/bin/sh` scripts. The
 /// view binds the granted `/usr/bin/sh`, and the host's `/bin -> usr/bin` link in the view is what
@@ -24,7 +28,6 @@ fn a_bin_sh_script_runs_through_the_hosts_bin_link() {
         return;
     }
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
 
@@ -116,47 +119,4 @@ fn a_bin_sh_script_runs_through_the_hosts_bin_link() {
              reaches an empty file that does not run cat:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
-}
-
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child uses syscalls only and calls `_exit`.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return true;
-    }
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                if libc::mount(
-                    c"proc".as_ptr(),
-                    c"/proc".as_ptr(),
-                    c"proc".as_ptr(),
-                    0,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-
-    let mut status = 0;
-    // SAFETY: wait for this process's child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }

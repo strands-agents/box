@@ -1466,6 +1466,10 @@ pub fn judge_policy_refusal(out: &str, tag: &str, target: &str) -> Result<Refusa
 }
 
 #[cfg(test)]
+#[path = "../../crates/box/tests/support/refusing_port.rs"]
+mod refusing_port;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::OnceLock;
@@ -1687,10 +1691,7 @@ mod tests {
         let out = probe_against(one_shot_server(BARE_403, None), 15, ProbeMode::Abort);
         assert_eq!(Transcript::of(&out, "T").ending, Ending::Aborted, "{out}");
         assert!(!probe_reached_gateway(&out, "T"));
-        let port = {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let (port, _held) = refusing_port::refusing_port();
         let out = probe_against(port, 2, ProbeMode::Read);
         assert_eq!(
             Transcript::of(&out, "T").ending,

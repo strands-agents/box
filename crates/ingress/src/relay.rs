@@ -211,9 +211,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_caller_the_workload_cannot_take_is_closed_and_the_next_one_is_served() {
-        let unused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let workload_port = unused.local_addr().expect("address").port();
-        drop(unused);
+        let (workload_port, _held) = crate::refusing_port::refusing_port();
         let (_ingress, port) = start(workload_at(workload_port, 0));
         assert_eq!(
             call(port, b"early").await,

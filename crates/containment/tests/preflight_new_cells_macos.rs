@@ -13,6 +13,9 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "../../box/tests/support/refusing_port.rs"]
+mod refusing_port;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -269,8 +272,9 @@ fn all_three_cells_compose_in_one_profile() {
 #[test]
 fn a_listen_port_is_the_only_port_the_workload_can_listen_on() {
     let fixture = Fixture::new();
-    let granted = free_port();
-    let other = free_port();
+    // The probe can still listen on a held port: only a bind to port 0 passes it over.
+    let (granted, _granted) = refusing_port::refusing_port();
+    let (other, _other) = refusing_port::refusing_port();
     let config = probe_runs(fixture.baseline())
         .set_network(Network::localhost().connect(43123).listen(granted))
         .expect("a listen port");
@@ -445,12 +449,4 @@ fn probe_runs(config: ContainmentConfig) -> ContainmentConfig {
             Scope::File,
         )
         .expect("exec the probe")
-}
-
-/// A port that is free now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port()
 }

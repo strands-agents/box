@@ -1228,12 +1228,11 @@ mod tests {
         ))
     }
 
-    /// An unreachable OTLP destination, so every request waits out its own deadline.
-    fn nothing_listening() -> String {
-        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-        let port = taken.local_addr().expect("its address").port();
-        drop(taken);
-        format!("http://127.0.0.1:{port}")
+    /// An OTLP target whose port refuses every request, and what holds the port.
+    fn refusing_target() -> (Target, impl Sized) {
+        let (port, held) = crate::refusing_port::refusing_port();
+        let address = format!("http://127.0.0.1:{port}");
+        (Target::new(TargetKind::Otlp, address), held)
     }
 
     /// A recorded verdict reaches the file, and the record names its box and its producer.
@@ -1458,9 +1457,10 @@ mod tests {
     async fn a_slow_target_does_not_stall_a_fast_one() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("fast.jsonl");
+        let (refusing, _held) = refusing_target();
         let collector = Collector::start(
             TelemetryConfig::for_box("demo")
-                .with_target(Target::new(TargetKind::Otlp, nothing_listening()))
+                .with_target(refusing)
                 .with_target(Target::new(
                     TargetKind::File,
                     path.to_string_lossy().to_string(),
@@ -1552,11 +1552,9 @@ mod tests {
     /// A final export that fails at once is reported as a failed export and not as a timeout.
     #[tokio::test]
     async fn a_fast_failing_final_export_is_not_a_timeout() {
-        let collector = Collector::start(
-            TelemetryConfig::for_box("demo")
-                .with_target(Target::new(TargetKind::Otlp, nothing_listening())),
-        )
-        .expect("open");
+        let (refusing, _held) = refusing_target();
+        let collector =
+            Collector::start(TelemetryConfig::for_box("demo").with_target(refusing)).expect("open");
         collector.record(DecisionRecord::deny(
             r#"Box::Action::"fs:read""#,
             "~/x",
@@ -1620,9 +1618,10 @@ mod tests {
             }
         }
 
+        let (refusing, _held) = refusing_target();
         let collector = Collector::start(
             TelemetryConfig::for_box("demo")
-                .with_target(Target::new(TargetKind::Otlp, nothing_listening()))
+                .with_target(refusing)
                 .with_target(Target::new(
                     TargetKind::File,
                     fifo.to_string_lossy().to_string(),
@@ -1756,11 +1755,9 @@ mod tests {
     /// A target that cannot be reached is counted, so a failing endpoint is not silent.
     #[tokio::test]
     async fn a_failed_export_is_counted() {
-        let collector = Collector::start(
-            TelemetryConfig::for_box("demo")
-                .with_target(Target::new(TargetKind::Otlp, nothing_listening())),
-        )
-        .expect("open");
+        let (refusing, _held) = refusing_target();
+        let collector =
+            Collector::start(TelemetryConfig::for_box("demo").with_target(refusing)).expect("open");
 
         collector.record(DecisionRecord::deny(
             r#"Box::Action::"fs:read""#,

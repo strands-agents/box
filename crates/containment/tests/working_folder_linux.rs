@@ -12,14 +12,17 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use containment::{ContainmentConfig, Operation, Scope};
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest as _, Sha256};
+
+#[path = "support/host_view.rs"]
+mod host_view;
 
 /// Go's `testing.T.Chdir` saves the working folder as an open descriptor and goes back to it with
 /// `fchdir` when the test ends. A refused `fchdir` panics every Go test that changes folder.
 #[test]
 fn a_workload_returns_to_its_saved_folder_with_fchdir() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let work_dir = tempfile::tempdir().expect("work directory");
@@ -38,7 +41,6 @@ fn a_workload_returns_to_its_saved_folder_with_fchdir() {
 #[test]
 fn fchdir_into_a_saved_folder_still_checks_its_permission() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let work_dir = tempfile::tempdir().expect("work directory");
@@ -57,7 +59,6 @@ fn fchdir_into_a_saved_folder_still_checks_its_permission() {
 #[test]
 fn an_inherited_folder_handle_cannot_be_entered_with_fchdir() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let outside = tempfile::tempdir().expect("folder outside the grants");
@@ -146,47 +147,4 @@ fn assert_success_with(output: &Output, expected: &str) {
         stdout.contains(expected),
         "expected {expected:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-}
-
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child uses syscalls only and calls `_exit`.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return true;
-    }
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                if libc::mount(
-                    c"proc".as_ptr(),
-                    c"/proc".as_ptr(),
-                    c"proc".as_ptr(),
-                    0,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-
-    let mut status = 0;
-    // SAFETY: wait for this process's child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
