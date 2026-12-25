@@ -8438,6 +8438,19 @@ mod tests {
             }
             std::fs::remove_dir(host.home().join(name)).expect("no folder");
         }
+        // npm looks for the program in each folder above `--prefix`, where a link can lead into the project
+        let links = host.home().join("node_modules/.bin");
+        std::fs::create_dir_all(&links).expect("a folder");
+        std::fs::write(links.join("listed"), "").expect("a file");
+        symlink("../../project/package.json", links.join("other")).expect("a link");
+        for (args, skipped) in [
+            (&["--prefix", "~/outside", "other"][..], true),
+            (&["--prefix", "~/outside", "listed"], false),
+            (&["--prefix", "~/outside", "-p", "other", "other"], false),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": args});
+            assert_eq!(host.unclear(&entry, "").is_some(), skipped, "{args:?}");
+        }
         // the agent also picks the package of a server that can't reach the project
         host.project = crate::profile::ProjectAccess::None;
         let entry = serde_json::json!({"command": "npx", "args": ["${PACKAGE}"]});

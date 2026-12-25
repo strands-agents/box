@@ -1624,8 +1624,9 @@ the server's `HOME` in the project, the agent can name one there.
 npm links to the folder of a package and does not copy it, so the server's code stays where the path leads.
 `box` skips a path that leads into the project, as written or through a link, because the agent can change
 that code. It skips a folder around the project too when it has a `package.json` or a `node_modules`,
-because npm runs a program from there, and that can be a file in the project. A relative path starts at the
-cache for npm, so `box` doesn't know it. A path holds only characters that each npm reads as they are,
+because npm runs a program from there, and that can be a file in the project. For a command with no `-p`,
+npm also looks in the `node_modules/.bin` of each folder above `--prefix`, so a link there into the project
+skips the server too. A relative path starts at the cache for npm, so `box` doesn't know it. A path holds only characters that each npm reads as they are,
 because npm 10 reads a path as a URL, where `%2e%2e` is `..`. npm 10 also gives the path of a file to a
 shell without quotes, so `box` skips a file whose path has a space or a sign in it. A folder can have them.
 

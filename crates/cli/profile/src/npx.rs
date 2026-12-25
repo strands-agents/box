@@ -58,6 +58,8 @@ struct Run<'a> {
     by_option: bool,
     /// The registries that its options name, as lines of an `.npmrc`.
     registries: String,
+    /// The folder that `--prefix` names.
+    prefix: Option<&'a str>,
 }
 
 enum Package<'a> {
@@ -94,6 +96,9 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
     };
     let project = project?;
     let installed = project.join("node_modules");
+    let prefix = run
+        .prefix
+        .map(|folder| expand_home(server_home, Path::new(folder)));
     let (name, programs) = own_package(project);
     let unclear = run.packages.iter().find_map(|package| {
         let Package::Named(package) = *package else {
@@ -114,6 +119,12 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  would download another one; write its version, such as `{package}@1.2.3`, to \
                  download it, or declare the server in your profile"
             ));
+        }
+        // npm looks for the program in each folder above `--prefix` too
+        let mut above = prefix.iter().flat_map(|folder| folder.ancestors());
+        let link = Path::new("node_modules/.bin").join(package);
+        if !run.by_option && above.any(|folder| lies_under(&folder.join(&link), project)) {
+            return Some(unknown_option("--prefix"));
         }
         let program = !run.by_option
             && !package.contains('/')
@@ -200,7 +211,10 @@ impl<'a> Run<'a> {
                 }
                 ("--prefix", Some(folder))
                     if folder.starts_with(['/', '~'])
-                        && Package::read(folder, &allowed).is_ok() => {}
+                        && Package::read(folder, &allowed).is_ok() =>
+                {
+                    run.prefix = Some(folder);
+                }
                 ("-p" | "--package", Some(package)) => {
                     run.packages.push(Package::read(package, &allowed)?);
                     run.by_option = true;
