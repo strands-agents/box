@@ -13,6 +13,7 @@ mod model;
 mod os_paths;
 mod platform;
 mod receiving;
+mod run_mark;
 
 #[cfg(any(test, feature = "test-support"))]
 /// Test doubles (gated by the `test-support` cargo feature). Exposes
@@ -31,6 +32,7 @@ pub use model::{
 };
 pub use os_paths::{ForbiddenClass, os_minimum_cells, os_runtime_cells};
 pub use platform::Platform;
+pub use run_mark::RunMark;
 
 /// Containment operation result.
 pub type Result<T> = std::result::Result<T, ContainmentError>;

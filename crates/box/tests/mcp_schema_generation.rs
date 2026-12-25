@@ -593,6 +593,59 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
     assert!(!actions.contains(r#"action "create_account""#), "{actions}");
 }
 
+/// **A program that left its server's process group ends with the command**, also when the server
+/// answers nothing. On Linux it ends with the server's process namespace.
+#[cfg(target_os = "macos")]
+#[test]
+fn generate_schema_ends_a_program_that_left_its_servers_process_group() {
+    for answers in [true, false] {
+        let home = tempfile::tempdir().expect("an operator home");
+        let root = tempfile::tempdir().expect("a configuration tree");
+        let bin = root.path().join("bin");
+        let working = root.path().join("work");
+        for directory in [&bin, &working] {
+            std::fs::create_dir(directory).expect("create a fixture directory");
+        }
+        let config = root.path().join("box.toml");
+        std::fs::write(
+            &config,
+            "name = \"left\"\nbox_dir = \"/nonexistent/schema-generation\"\n[mcp.left]\ntype = \"stdio\"\ncommand = [\"left-mcp\"]\n",
+        )
+        .expect("write the config");
+        // `set -m` gives a background job a process group of its own
+        let leave =
+            "set -m\n/bin/sleep 60 < /dev/null > /dev/null 2>&1 &\nset +m\necho $! >> left.pids\n";
+        let script = server_script("left-mcp", &tools_response("get_zone", "zone_id"));
+        let (shebang, rest) = script.split_once('\n').expect("a script");
+        let rest = if answers { rest } else { "exit 7\n" };
+        install_script(&bin.join("left-mcp"), &format!("{shebang}\n{leave}{rest}"));
+        grant_scripts(&config, &["left"], &bin, &working);
+        let tables = std::fs::read_to_string(&config).expect("read the configuration");
+        let tables = tables.replace("read_file = [", "read_file = [\"/bin/sleep\", ");
+        std::fs::write(&config, tables).expect("write the configuration");
+
+        let output = Command::new(box_binary())
+            .args(["policy", "generate-schema", "--config", "../box.toml"])
+            .args(["--output-dir", "schemas"])
+            .env("HOME", home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .current_dir(&working)
+            .output()
+            .expect("run the schema command");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), answers, "{stderr}");
+        // one for each start, because Box starts a server that stops at the first request again
+        let left = std::fs::read_to_string(working.join("left.pids")).expect("a program started");
+        for pid in left.lines().map(|pid| pid.parse().expect("a process ID")) {
+            // SAFETY: signal 0 only asks whether the process exists.
+            let outlived = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!outlived, "{pid} outlived the command: {stderr}");
+        }
+        assert!(stderr.contains("note[B1009]"), "{stderr}");
+    }
+}
+
 #[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
     if !namespace_launcher::namespace_launcher_is_usable() {

@@ -1,23 +1,43 @@
-//! Linux workload lifetime after the trusted process is killed.
+//! Workload lifetime after the run ends, and on Linux after the trusted process is killed.
 
-#![cfg(all(target_os = "linux", feature = "test-support"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "test-support"
+))]
 
 #[path = "support/fixture.rs"]
 mod fixture;
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
+#[cfg(target_os = "macos")]
+use std::io::Write as _;
+use std::io::{Read as _, Seek as _};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd as _;
+#[cfg(target_os = "macos")]
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 struct RunningBox {
     child: Child,
+    /// Where each program of the tree says that it runs.
+    #[cfg(target_os = "macos")]
+    directory: std::path::PathBuf,
     descendants: Vec<(u32, String)>,
 }
 
 impl Drop for RunningBox {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
         if matches!(self.child.try_wait(), Ok(None)) {
             self.descendants.extend(descendants(self.child.id()));
+        }
+        // Nothing on macOS ends the tree of a box that this kills before `observe` read it.
+        #[cfg(target_os = "macos")]
+        if self.descendants.is_empty() {
+            self.descendants = recorded(&self.directory);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -31,10 +51,16 @@ impl Drop for RunningBox {
 }
 
 impl RunningBox {
+    /// Record the whole tree: on Linux from the process table, with the box's own launchers, and on
+    /// macOS the four programs that wrote their PIDs.
     fn observe(&mut self) {
-        self.descendants = descendants(self.child.id());
+        #[cfg(target_os = "linux")]
+        let (found, whole) = (descendants(self.child.id()), 6);
+        #[cfg(target_os = "macos")]
+        let (found, whole) = (recorded(&self.directory), TREE.len());
+        self.descendants = found;
         assert!(
-            self.descendants.len() >= 6,
+            self.descendants.len() >= whole,
             "observe the complete process tree"
         );
     }
@@ -52,6 +78,21 @@ impl RunningBox {
         status.unwrap()
     }
 
+    /// [`finish`](Self::finish) a box that gets `signal` again and again, as from an operator who
+    /// presses Ctrl-C more than once.
+    #[cfg(target_os = "macos")]
+    fn finish_under(&mut self, signal: libc::c_int) -> ExitStatus {
+        assert!(
+            eventually(|| {
+                // SAFETY: the box is not reaped yet, so its PID is still its own.
+                assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+                self.child.try_wait().expect("poll Box").is_some()
+            }),
+            "a repeated signal must end Box within the cleanup deadline"
+        );
+        self.finish()
+    }
+
     fn assert_stopped(&self) {
         assert!(
             eventually(|| self.descendants.iter().all(|(pid, started)| {
@@ -65,12 +106,50 @@ impl RunningBox {
     }
 }
 
+/// The state of process `pid`, which is always `R` because macOS answers for no dead one, and when it
+/// started.
+#[cfg(target_os = "macos")]
+fn process(pid: u32) -> Option<(char, String)> {
+    // SAFETY: all zero is a valid value of this plain structure.
+    let mut information: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `information` is writable for `size` bytes, the size this flavor writes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut information).cast(),
+            size,
+        )
+    };
+    let started = format!(
+        "{}.{}",
+        information.pbi_start_tvsec, information.pbi_start_tvusec
+    );
+    (written == size).then_some(('R', started))
+}
+
+/// The programs of the tree that `directory` names, with their start times.
+#[cfg(target_os = "macos")]
+fn recorded(directory: &std::path::Path) -> Vec<(u32, String)> {
+    TREE.iter()
+        .filter_map(|name| {
+            let pid = std::fs::read_to_string(directory.join(name)).ok()?;
+            let pid = pid.parse().ok()?;
+            Some((pid, process(pid)?.1))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn process(pid: u32) -> Option<(char, String)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields: Vec<_> = text.rsplit_once(") ")?.1.split_whitespace().collect();
     Some((fields.first()?.chars().next()?, fields.get(19)?.to_string()))
 }
 
+#[cfg(target_os = "linux")]
 fn descendants(root: u32) -> Vec<(u32, String)> {
     let mut pending = vec![root];
     let mut seen = BTreeSet::from([root]);
@@ -109,10 +188,12 @@ fn eventually(mut condition: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// The probe's tree: `child` stays in the leader's process group, and `detached` and its
+/// `grandchild` leave it for a session of their own.
+const TREE: [&str; 4] = ["leader", "child", "detached", "grandchild"];
+
 fn tree_ready(directory: &std::path::Path) -> bool {
-    ["leader", "child", "detached", "grandchild"]
-        .iter()
-        .all(|name| directory.join(name).is_file())
+    TREE.iter().all(|name| directory.join(name).is_file())
 }
 
 fn configured(kind: &str) -> fixture::Configured {
@@ -152,7 +233,26 @@ fn publish_release(directory: &std::path::Path, name: &str, value: &str) {
     std::fs::rename(&staged, directory.join(name)).unwrap();
 }
 
+/// What the box writes to its standard error, which a test that fails shows.
+struct Messages(std::fs::File);
+
+impl Messages {
+    fn text(&mut self) -> String {
+        let mut text = String::new();
+        self.0.rewind().expect("the start of the messages");
+        self.0.read_to_string(&mut text).expect("the messages");
+        text
+    }
+}
+
+impl Drop for Messages {
+    fn drop(&mut self) {
+        println!("{}", self.text());
+    }
+}
+
 fn cleanup_case(kind: &str, trigger: &str) {
+    #[cfg(target_os = "linux")]
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
@@ -174,14 +274,17 @@ fn cleanup_case(kind: &str, trigger: &str) {
         })
         .arg(&directory);
     let output = tempfile::tempfile().unwrap();
+    let mut messages = Messages(tempfile::tempfile().unwrap());
     let child = command
         .stdin(Stdio::null())
         .stdout(output.try_clone().unwrap())
-        .stderr(Stdio::inherit())
+        .stderr(messages.0.try_clone().unwrap())
         .spawn()
         .expect("start actual Box");
     let mut running = RunningBox {
         child,
+        #[cfg(target_os = "macos")]
+        directory: directory.clone(),
         descendants: Vec::new(),
     };
     assert!(
@@ -215,6 +318,14 @@ fn cleanup_case(kind: &str, trigger: &str) {
         _ => unreachable!(),
     }
     let status = running.finish();
+    let text = messages.text();
+    // Linux ends the two with their process namespace, and has nothing to say.
+    assert_eq!(
+        text.contains("note[B1009]: 2 programs that this run started left the process group")
+            && text.contains("\"box-exit-probe\" (2)"),
+        cfg!(target_os = "macos"),
+        "the box names the programs it had to end"
+    );
     if trigger == "exit" {
         assert!(status.success(), "{kind} normal exit: {status}");
     } else if trigger == "failure" {
@@ -239,6 +350,108 @@ fn cancellation_stops_children_that_ignore_termination() {
     cleanup_case("agent", "cancel");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_interrupt_does_not_cut_the_cleanup_short() {
+    UnreadBox::start("hold-tree")
+        .running
+        .finish_under(libc::SIGINT);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_hangup_does_not_cut_the_cleanup_short() {
+    UnreadBox::start("hold-tree")
+        .running
+        .finish_under(libc::SIGHUP);
+}
+
+/// The script keeps the broker for two minutes on the thread that must see the stop.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_cancellation_ends_a_box_whose_broker_does_not_stop() {
+    let mut started = UnreadBox::start("call-python");
+    let begun = Instant::now();
+    let status = started.running.finish_under(libc::SIGTERM);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+    assert!(
+        begun.elapsed() >= Duration::from_secs(2),
+        "the box waits two seconds for its broker, and the script outlasts them"
+    );
+}
+
+/// The box has a note to write at its end, and the write never returns.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_repeated_cancellation_ends_a_box_whose_messages_nobody_reads() {
+    let mut started = UnreadBox::start("hold-tree");
+    let mut messages = started.messages.try_clone().unwrap();
+    let mut writable = libc::pollfd {
+        fd: started.messages.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // More than a pipe holds, so this ends only with the test.
+    std::thread::spawn(move || messages.write_all(&[b'.'; 1 << 20]));
+    assert!(
+        // SAFETY: `writable` is one initialized entry, and the call does not wait.
+        eventually(|| unsafe { libc::poll(&mut writable, 1, 0) } == 0),
+        "the pipe must be full"
+    );
+    let status = started.running.finish_under(libc::SIGTERM);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+/// A box whose standard error is a pipe that nobody reads.
+#[cfg(target_os = "macos")]
+struct UnreadBox {
+    running: RunningBox,
+    messages: std::io::PipeWriter,
+    _unread: std::io::PipeReader,
+    _configured: fixture::Configured,
+}
+
+#[cfg(target_os = "macos")]
+impl UnreadBox {
+    /// Start the probe in `mode`, with `SIGHUP` at its default action, which `nohup` takes away.
+    fn start(mode: &str) -> Self {
+        let configured = configured("agent");
+        let directory = configured.box_home();
+        let (unread, messages) = std::io::pipe().unwrap();
+        let mut command = configured.command_for(env!("CARGO_BIN_EXE_box-exit-probe"));
+        command
+            .arg(mode)
+            .arg(&directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(messages.try_clone().unwrap());
+        // SAFETY: `signal` is safe between fork and exec, and touches no memory of this process.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut running = RunningBox {
+            child: command.spawn().expect("start actual Box"),
+            directory: directory.clone(),
+            descendants: Vec::new(),
+        };
+        assert!(
+            eventually(|| tree_ready(&directory)
+                && (mode != "call-python" || directory.join("called").exists())),
+            "all processes must be ready"
+        );
+        running.observe();
+        Self {
+            running,
+            messages,
+            _unread: unread,
+            _configured: configured,
+        }
+    }
+}
+
 #[test]
 fn normal_exit_stops_separate_tool_descendants() {
     cleanup_case("tool", "exit");
@@ -249,6 +462,8 @@ fn cancellation_stops_separate_tool_descendants() {
     cleanup_case("tool", "cancel");
 }
 
+// On macOS nothing ends a run's programs once the box itself is killed.
+#[cfg(target_os = "linux")]
 #[test]
 fn forced_box_death_stops_separate_tool_descendants() {
     cleanup_case("tool", "kill");
@@ -264,26 +479,32 @@ fn cancellation_stops_local_server_descendants() {
     cleanup_case("server", "cancel");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn forced_box_death_stops_local_server_descendants() {
     cleanup_case("server", "kill");
 }
 
+// On macOS a tool's program that left the group stays until the run ends.
+#[cfg(target_os = "linux")]
 #[test]
 fn command_timeout_stops_tool_descendants_and_box_keeps_serving() {
     captured_tool_case(None);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn successful_tool_exit_stops_descendants_that_hold_output_open() {
     captured_tool_case(Some(0));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn failed_tool_exit_stops_descendants_and_preserves_status() {
     captured_tool_case(Some(17));
 }
 
+#[cfg(target_os = "linux")]
 fn captured_tool_case(release: Option<i32>) {
     if !fixture::namespace_launcher_is_usable() {
         return;
@@ -355,6 +576,7 @@ fn captured_tool_case(release: Option<i32>) {
     assert!(running.finish().success());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn killing_box_stops_children_and_descendants_in_a_separate_session() {
     if !fixture::namespace_launcher_is_usable() {
@@ -379,9 +601,7 @@ fn killing_box_stops_children_and_descendants_in_a_separate_session() {
         descendants: Vec::new(),
     };
     assert!(
-        eventually(|| ["leader", "child", "detached", "grandchild"]
-            .iter()
-            .all(|name| markers.join(name).is_file())),
+        eventually(|| tree_ready(&markers)),
         "every workload process must start before Box is killed"
     );
     running.descendants = descendants(running.child.id());

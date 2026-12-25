@@ -22,13 +22,14 @@ The public API describes one complete request and applies it once:
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
 | `Containment::apply(&config, egress_handoff, confirm_fd, native_filesystem_handoff)` | Detect the host backend and irreversibly contain the calling process. |
+| `RunMark`, `ContainmentConfig::mark` | The mark that every macOS sandbox of one run carries, `RunMark::require_on`, which refuses a running process that doesn't carry it, and `RunMark::end_processes`, which ends each process that carries it, wherever it moved. macOS only: `RunMark::draw`, `require_on`, and `end_processes` don't exist on other platforms, and Linux ignores a mark in a configuration. |
 | `ContainmentError`, `Platform` | Matchable failure and platform values. |
 | `ForbiddenClass`, `ContainmentError::forbidden_class` | What a floor row protects, and the class of the row that refused a grant. |
 
-The crate root exports **19 names**: `Containment`, `ContainmentConfig`,
+The crate root exports **20 names**: `Containment`, `ContainmentConfig`,
 `ContainmentError`, `ContainmentWarning`, `ForbiddenClass`, `Platform`,
 `PreparedFilesystemPath`, `Operation`, `Scope`, `Network`, `BackendOverride`,
-`IpcMode`, `ProcessInfoMode`, `SignalMode`, `os_minimum_cells`, `os_runtime_cells`,
+`IpcMode`, `ProcessInfoMode`, `RunMark`, `SignalMode`, `os_minimum_cells`, `os_runtime_cells`,
 `validate_grant`, `validate_grants`, and `home_relative_path_refusal`. The last one is the deny-only floor's own predicate,
 which judges a `~/`-relative spelling at authoring time so a caller that holds no
 resolved path still gets the one refusal this crate owns.
@@ -156,6 +157,10 @@ macOS Mach service name, or every name under a prefix written with a trailing `*
 bare `*`, an interior `*`, a prefix of fewer than two segments, any character outside
 `[A-Za-z0-9._-]`, and any name or prefix that could match a `com.apple.` service. Loading a config
 from JSON applies the same refusals. Linux ignores both settings.
+
+`ContainmentConfig::mark` adds one more `mach-lookup` rule, for a name that no program serves. The
+rule grants nothing and marks the process and its descendants as part of one run. `apply` fails
+when `sandbox_check` doesn't find the mark on the process afterwards.
 
 The macOS backend always applies
 [`src/backend/macos/seatbelt-agent.sb`](src/backend/macos/seatbelt-agent.sb). The file is

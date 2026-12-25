@@ -11,6 +11,7 @@ use crate::model::{
     PreparedFilesystemPath, ProcessInfoMode, Scope, SignalMode, WriteProtection,
 };
 use crate::receiving::ReceivingMount;
+use crate::run_mark::RunMark;
 
 type Result<T> = std::result::Result<T, ContainmentError>;
 
@@ -85,6 +86,9 @@ pub struct ContainmentConfig {
     /// Mach services the process may look up on macOS. [`Self::allow_mach_lookup`] states the rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mach_lookup: Vec<MachService>,
+    /// The mark of the run that starts the process. [`Self::mark`] states its use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_mark: Option<RunMark>,
 }
 
 /// One credential-store floor exception, tied to its matching path grant.
@@ -131,6 +135,7 @@ impl ContainmentConfig {
             file_watching: false,
             mach_register: Vec::new(),
             mach_lookup: Vec::new(),
+            run_mark: None,
         }
     }
 
@@ -236,6 +241,18 @@ impl ContainmentConfig {
 
     pub(crate) fn mach_lookup(&self) -> &[MachService] {
         &self.mach_lookup
+    }
+
+    /// Carry `mark` in the process's macOS sandbox, so that [`RunMark::end_processes`] finds the
+    /// process and each one it starts. Linux ignores this setting.
+    #[must_use]
+    pub fn mark(mut self, mark: &RunMark) -> Self {
+        self.run_mark = Some(mark.clone());
+        self
+    }
+
+    pub(crate) fn run_mark(&self) -> Option<&RunMark> {
+        self.run_mark.as_ref()
     }
 
     /// Resolve one existing filesystem path before an authorization decision.

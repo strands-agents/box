@@ -3689,6 +3689,21 @@ fn assert_matches_recording(name: &str, root: &std::path::Path, config: &Contain
     }
 }
 
+/// **No profile lets a process leave its sandbox at an exec**, so the run's mark finds each program that
+/// the run started.
+#[test]
+fn no_recorded_profile_lets_a_process_leave_its_sandbox() {
+    let recordings: Vec<_> = std::fs::read_dir(golden_directory())
+        .expect("the recordings")
+        .map(|entry| entry.expect("a recording").path())
+        .collect();
+    assert!(!recordings.is_empty());
+    for path in recordings {
+        let profile = std::fs::read_to_string(&path).expect("a recording");
+        assert!(!profile.contains("no-sandbox"), "{}", path.display());
+    }
+}
+
 /// **Every shape a caller composes today renders byte for byte what it rendered before.**
 ///
 /// Two shapes: the agent box of the two shipped examples, and the agent box of the MCP example

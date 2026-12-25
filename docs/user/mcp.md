@@ -372,7 +372,8 @@ stops the command before a server starts. Your home folder can't be the workspac
 command from the folder where you run the box.
 
 If you stop the command with Ctrl-C, a folder `.schema-<4 characters>` can stay beside `box_dir`, or in
-your temporary folder. You can delete it.
+your temporary folder. You can delete it. On macOS, a program that a server started in a process group
+of its own can also keep running.
 
 A server that can't list its tools stops the command:
 

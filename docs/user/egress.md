@@ -1000,6 +1000,8 @@ upstream exchanges or other work that produces policy records, Ctrl-C or the ter
 signal `SIGTERM` ends `strands-box` immediately. This interruption path also applies during
 the final history flush. The hangup signal `SIGHUP` also ends it, unless Box inherited that
 signal as ignored, such as under `nohup`. Forced termination can lose pending history.
+On macOS, Box first ends every program that the run started. That takes about four seconds at most,
+and these signals have no effect until it is done.
 The later telemetry drain has a separate ten-second timeout and runs after Box restores
 the signal handlers saved before these stages.
 

@@ -591,6 +591,10 @@ impl Boundary {
             },
         };
         let mut containment = ContainmentConfig::new().set_network(network)?;
+        #[cfg(target_os = "macos")]
+        {
+            containment = containment.mark(&attachment.run_mark);
+        }
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity
         // resolution) — dying with no diagnostic without them. On macOS the same grant also covers
@@ -2364,6 +2368,8 @@ mod tests {
                         value: "phantom-aws".to_string(),
                     },
                 ],
+                #[cfg(target_os = "macos")]
+                run_mark: containment::RunMark::draw().expect("a mark"),
             };
             let socket = std::os::unix::net::UnixListener::bind(root.broker_socket())
                 .expect("the broker socket binds");

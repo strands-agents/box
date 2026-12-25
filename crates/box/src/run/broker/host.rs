@@ -272,6 +272,23 @@ impl BrokerHost {
         };
         ShellError::Serve { source }.into()
     }
+
+    /// Signal the broker thread, and answer whether it ended within `limit`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stop_within(&mut self, limit: Duration) -> bool {
+        drop(self.shutdown.take());
+        let deadline = std::time::Instant::now() + limit;
+        while let Some(thread) = &self.thread {
+            if thread.is_finished() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
 }
 
 impl Drop for BrokerHost {

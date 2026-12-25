@@ -101,6 +101,13 @@ pub enum ContainmentError {
         reason: String,
     },
 
+    /// Processes of a run that ended still run, although each one found was sent `SIGKILL`.
+    #[error("processes of the run still run after each one found was killed: {remaining}")]
+    ProcessesRemain {
+        /// The ones that the last look found, by name and PID.
+        remaining: String,
+    },
+
     /// A grant names a path so broad that it would authorize an entire tree the
     /// caller cannot have meant to hand over.
     #[error("grant is too broad to be authorized: {} ({reason})", path.display())]

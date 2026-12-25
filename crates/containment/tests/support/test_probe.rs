@@ -168,6 +168,9 @@
 //! --attempt-terminal-injection     push one byte into the terminal on descriptor 0 with
 //!                                  `TIOCSTI`, then report whether it came back as input. A
 //!                                  measurement: it always exits 0
+//! --leave <way>...                 leave one program outside the process group for each way that
+//!                                  `leave_programs.rs` names, then exit
+//! --end <mark>                     end the run of the mark from inside its sandbox, and print the result
 //! ```
 //!
 //! Builds on Windows/other targets emit a stub `main` that prints and exits with
@@ -187,6 +190,9 @@ mod user_namespace;
 
 #[cfg(target_os = "linux")]
 mod proc_mem_probe;
+
+#[cfg(target_os = "macos")]
+mod leave_programs;
 
 #[cfg(target_os = "linux")]
 static SUPERVISOR_MEMORY_MARKER: std::sync::atomic::AtomicU64 =
@@ -262,6 +268,15 @@ fn macos_main() -> ExitCode {
         Some("--report-inherited-mach") => return report_inherited_mach(&args[2..]),
         Some("--attempt-terminal-injection") => return attempt_terminal_injection(b'X'),
         Some("--report-standard-streams") => return report_standard_streams(),
+        Some("--leave") => return leave_programs::leave(&args[2..]),
+        Some("--end") => {
+            leave_programs::end(&args[2]);
+            return ExitCode::SUCCESS;
+        }
+        Some("--stay") => {
+            leave_programs::stay("spawn");
+            return ExitCode::SUCCESS;
+        }
         _ => {}
     }
 

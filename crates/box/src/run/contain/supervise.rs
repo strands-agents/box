@@ -538,6 +538,20 @@ impl Contained {
         })
     }
 
+    /// Spawn a workload in its sandbox, for a test.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn testing_spawn_contained(
+        boundary: Boundary,
+        layout: &BoxRoot,
+        hosted: crate::run::hosted::HostedBox,
+    ) -> Result<Self, BoxError> {
+        let mut signals = Signals::listen()?;
+        // Tests share the host's process-wide signal handlers.
+        signals.restore_default = false;
+        let signals = Some(signals);
+        Self::spawn_with(boundary, layout, hosted, false, None, signals, || {}).await
+    }
+
     /// The one spawn body.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
@@ -737,6 +751,14 @@ impl Contained {
             }
         };
 
+        #[cfg(target_os = "macos")]
+        let launched = {
+            let check = hosted.mark_check(group.leader);
+            move || {
+                check();
+                launched();
+            }
+        };
         // The one reader of the setup status, started once per spawn.
         #[cfg(unix)]
         if let Err(error) = trampoline.watch_launch(launched) {
@@ -794,11 +816,18 @@ impl Contained {
             Some(terminal) => terminal.restore(),
             None => Ok(()),
         };
+        // Before a second signal can end the box, because on macOS nothing else ends these programs.
+        #[cfg(target_os = "macos")]
+        let outlived = self.hosted.end_programs();
         let _shutdown_signals = self.signals.arm_shutdown();
         // Every process of the workload is gone, and Core's shutdown messages come after its output.
         #[cfg(unix)]
         let mut lost = self.copies.finish();
+        #[cfg(target_os = "macos")]
+        let programs_result = outlived.map(crate::run::hosted::Outlived::report);
         let shutdown_result = self.hosted.shutdown();
+        #[cfg(target_os = "macos")]
+        let shutdown_result = crate::run::hosted::with_shutdown(programs_result, shutdown_result);
         let setup_result = self.trampoline.setup_failure();
         #[cfg(unix)]
         let diagnostics_result = match self.diagnostics.as_mut() {
@@ -1279,6 +1308,9 @@ fn captured_status(status: ExitStatus) -> i32 {
 /// The signals the box answers for its workload, listened for before the workload exists.
 pub(crate) struct Signals {
     restore_default: bool,
+    /// The signal that ended the workload; its default action stays after the shutdown.
+    #[cfg(unix)]
+    stopped_by: Option<libc::c_int>,
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -1303,6 +1335,7 @@ impl Signals {
             };
             Ok(Self {
                 restore_default: true,
+                stopped_by: None,
                 interrupt: listen(SignalKind::interrupt())?,
                 terminate: listen(SignalKind::terminate())?,
                 hangup,
@@ -1319,6 +1352,10 @@ impl Signals {
         let mut guard = ShutdownSignals::default();
         #[cfg(unix)]
         if self.restore_default {
+            if let Some(signal) = self.stopped_by {
+                // SAFETY: restoring the default disposition of a signal this process listened for.
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
             let signals = [
                 Some(libc::SIGINT),
                 Some(libc::SIGTERM),
@@ -1364,9 +1401,13 @@ impl Signals {
                         group.signal(libc::SIGINT)?;
                     }
                     received = self.terminate.recv() => {
-                        return ended_by(received, libc::SIGTERM, self.restore_default, group).await;
+                        self.stopped_by = received.map(|()| libc::SIGTERM);
+                        return ended_by(received, group).await;
                     }
-                    received = hangup => return ended_by(received, libc::SIGHUP, self.restore_default, group).await,
+                    received = hangup => {
+                        self.stopped_by = received.map(|()| libc::SIGHUP);
+                        return ended_by(received, group).await;
+                    }
                 }
             }
         }
@@ -1405,27 +1446,14 @@ impl Drop for ShutdownSignals {
     }
 }
 
-/// The workload's own status once the box has been told to end by `signal`: `stop` ends the
-/// group, so the status is its `SIGTERM` or `SIGKILL` death for either signal, and the signal's
-/// default action is restored so a second delivery during teardown ends the box.
+/// The workload's own status once a signal has told the box to end: `stop` ends the group, so the
+/// status is its `SIGTERM` or `SIGKILL` death for either signal.
 #[cfg(unix)]
-async fn ended_by(
-    received: Option<()>,
-    signal: libc::c_int,
-    restore_default: bool,
-    group: &mut ProcessGroup,
-) -> Result<ExitStatus, BoxError> {
+async fn ended_by(received: Option<()>, group: &mut ProcessGroup) -> Result<ExitStatus, BoxError> {
     if received.is_none() {
         return group.wait().await;
     }
-    let status = group.stop().await;
-    // SAFETY: restoring the default disposition of a signal this process listened for.
-    if restore_default {
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-        }
-    }
-    status
+    group.stop().await
 }
 
 /// The workload's exit code, or `128 + signal` when it died from one.
@@ -1922,10 +1950,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_shutdown_preserves_the_hosts_signal_handlers() {
+    async fn only_a_run_that_owns_its_signals_keeps_the_default_action_of_the_one_that_ended_it() {
         let _signals = SIGNALS.lock().await;
-        let _listening = Signals::listen().unwrap();
-        for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut signals = Signals::listen().unwrap();
+        for (signal, owned) in [
+            (libc::SIGTERM, false),
+            (libc::SIGHUP, false),
+            (libc::SIGTERM, true),
+            (libc::SIGHUP, true),
+        ] {
+            // `nohup` takes the listener away.
+            if signal == libc::SIGHUP && signals.hangup.is_none() {
+                continue;
+            }
+            signals.restore_default = owned;
             // SAFETY: initialized sigaction storage and a null action only read the disposition.
             let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
             assert_eq!(
@@ -1935,11 +1973,12 @@ mod tests {
             let mut command = Command::new("/bin/sleep");
             command.arg("60");
             let mut group = ProcessGroup::spawn(command).await.unwrap();
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                ended_by(Some(()), signal, false, &mut group),
-            )
-            .await;
+            // SAFETY: the listener above holds this signal's action, which only queues the signal.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), signals.wait_forwarding(&mut group))
+                    .await;
+            drop(signals.arm_shutdown());
             // SAFETY: read the resulting disposition, then restore the saved action before assertions.
             let mut after: libc::sigaction = unsafe { std::mem::zeroed() };
             unsafe {
@@ -1947,7 +1986,12 @@ mod tests {
                 assert_eq!(libc::sigaction(signal, &before, std::ptr::null_mut()), 0);
             }
             assert!(!result.expect("shutdown is bounded").unwrap().success());
-            assert_eq!(after.sa_sigaction, before.sa_sigaction);
+            let kept = if owned {
+                libc::SIG_DFL
+            } else {
+                before.sa_sigaction
+            };
+            assert_eq!(after.sa_sigaction, kept, "signal={signal}, owned={owned}");
         }
     }
 
