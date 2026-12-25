@@ -20,8 +20,9 @@ when it knows each word that `npx` reads:
 | An option before the package | `-y`, `-q`, and `-s`, or their long names, `--verbose`, `--loglevel`, `--registry`, and `--@acme:registry=<url>`. `--prefer-online`, `--prefer-offline`, `--ignore-scripts`, `--legacy-peer-deps`, `--audit`, and `--fund`, alone or with `=true` or `=false`. `--prefix` takes a full path outside your project. `--node-options` takes only a limit, such as `--max-old-space-size=4096`. |
 
 A folder around your project doesn't count as outside when it has a `package.json` or a `node_modules`,
-because npm runs a program from there, and that can be a file in your project. npm also looks in each
-folder above a `--prefix`, so a link there into your project skips the server too.
+because npm runs a program from there, and that can be a file in your project. npm also looks in
+`node_modules/.bin` of each folder above the one it starts in, such as your home folder, so a link there
+into your project skips the server too.
 
 With any other word, such as `-c` or `./tools/tickets`, `box` skips the server and says what to write, and
 your agent doesn't get the entry. Leave out `--no-install`: with it, npm doesn't download the server, and

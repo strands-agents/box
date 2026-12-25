@@ -96,9 +96,9 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
     };
     let project = project?;
     let installed = project.join("node_modules");
-    let prefix = run
-        .prefix
-        .map(|folder| expand_home(server_home, Path::new(folder)));
+    // npm starts in the server's workspace, or in `--prefix`
+    let start = run.prefix.or_else(|| table.get("workspace")?.as_str());
+    let start = start.map(|folder| expand_home(server_home, Path::new(folder)));
     let (name, programs) = own_package(project);
     let unclear = run.packages.iter().find_map(|package| {
         let Package::Named(package) = *package else {
@@ -120,16 +120,14 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  download it, or declare the server in your profile"
             ));
         }
-        // npm looks for the program in each folder above `--prefix` too
-        let mut above = prefix.iter().flat_map(|folder| folder.ancestors());
+        // npm looks for the program there and in each folder above, where a link can lead into the project
         let link = Path::new("node_modules/.bin").join(package);
-        if !run.by_option && above.any(|folder| lies_under(&folder.join(&link), project)) {
-            return Some(unknown_option("--prefix"));
-        }
+        let mut above = start.iter().flat_map(|folder| folder.ancestors());
         let program = !run.by_option
             && !package.contains('/')
-            && installed.join(".bin").join(package).exists()
-            && !installed.join(package).join("package.json").exists();
+            && (above.any(|folder| lies_under(&folder.join(&link), project))
+                || project.join(&link).exists()
+                    && !installed.join(package).join("package.json").exists());
         program.then(|| {
             format!(
                 "runs `npx {package}`, and the project has a program of that name but no package \

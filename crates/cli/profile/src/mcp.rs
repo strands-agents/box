@@ -8438,18 +8438,28 @@ mod tests {
             }
             std::fs::remove_dir(host.home().join(name)).expect("no folder");
         }
-        // npm looks for the program in each folder above `--prefix`, where a link can lead into the project
-        let links = host.home().join("node_modules/.bin");
-        std::fs::create_dir_all(&links).expect("a folder");
-        std::fs::write(links.join("listed"), "").expect("a file");
-        symlink("../../project/package.json", links.join("other")).expect("a link");
-        for (args, skipped) in [
-            (&["--prefix", "~/outside", "other"][..], true),
-            (&["--prefix", "~/outside", "listed"], false),
-            (&["--prefix", "~/outside", "-p", "other", "other"], false),
+        // npm looks for the program in each folder above the one it starts in, or above `--prefix`
+        let prefix = ["--prefix", "~/outside/tickets"];
+        for (folder, start) in [
+            (host.home(), &["-y"][..]),
+            (host.home().join("outside"), &prefix),
         ] {
-            let entry = serde_json::json!({"command": "npx", "args": args});
-            assert_eq!(host.unclear(&entry, "").is_some(), skipped, "{args:?}");
+            let links = folder.join("node_modules/.bin");
+            std::fs::create_dir_all(&links).expect("a folder");
+            std::fs::write(links.join("listed"), "").expect("a file");
+            symlink(host.workspace().join("package.json"), links.join("other")).expect("a link");
+            for (args, skipped) in [
+                (&["other"][..], Some(true)),
+                (&["other@1"], None),
+                (&["listed"], None),
+                (&["-p", "other", "other"], None),
+            ] {
+                let args = [start, args].concat();
+                let entry = serde_json::json!({"command": "npx", "args": args});
+                let named = |reason: String| reason.contains(PROGRAM.unwrap());
+                assert_eq!(host.unclear(&entry, "").map(named), skipped, "{args:?}");
+            }
+            std::fs::remove_dir_all(folder.join("node_modules")).expect("no folder");
         }
         // the agent also picks the package of a server that can't reach the project
         host.project = crate::profile::ProjectAccess::None;
