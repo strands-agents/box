@@ -74,7 +74,6 @@ pub(crate) const RECORD_FILE: &str = "box.toml";
 const PRIVATE_COMMIT_FILE: &str = "configured";
 const PENDING_RECORD_FILE: &str = "box.toml.pending";
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 static DIRECTORY_ENUMERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Whether a private file must reach the disk before it is installed under its name.
@@ -2297,79 +2296,65 @@ fn directory_entries(
     directory: &std::fs::File,
     reported: &Path,
 ) -> Result<Vec<std::ffi::OsString>, BoxError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        with_directory_enumeration_lock(|| {
-            let enumeration =
-                directory
-                    .try_clone()
-                    .map_err(|source| LayoutError::ReadDirectory {
+    with_directory_enumeration_lock(|| {
+        let enumeration = directory
+            .try_clone()
+            .map_err(|source| LayoutError::ReadDirectory {
+                path: reported.to_path_buf(),
+                source,
+            })?;
+        let descriptor = enumeration.into_raw_fd();
+        // SAFETY: fdopendir takes ownership of the fresh descriptor.
+        let stream = unsafe { libc::fdopendir(descriptor) };
+        if stream.is_null() {
+            let source = std::io::Error::last_os_error();
+            // SAFETY: fdopendir did not take ownership on failure.
+            unsafe { libc::close(descriptor) };
+            return Err(LayoutError::ReadDirectory {
+                path: reported.to_path_buf(),
+                source,
+            }
+            .into());
+        }
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: errno_slot returns this thread's errno storage.
+            unsafe { *errno_slot() = 0 };
+            // SAFETY: stream remains open and is used by this thread only.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                // SAFETY: errno_slot returns this thread's errno storage.
+                let read_error = unsafe { *errno_slot() };
+                // SAFETY: stream is open and rewinddir returns its shared offset to the start.
+                unsafe { libc::rewinddir(stream) };
+                // SAFETY: closed exactly once after fdopendir took ownership.
+                let close_result = unsafe { libc::closedir(stream) };
+                let close_error = (close_result == -1).then(std::io::Error::last_os_error);
+                if read_error != 0 {
+                    return Err(LayoutError::ReadDirectory {
+                        path: reported.to_path_buf(),
+                        source: std::io::Error::from_raw_os_error(read_error),
+                    }
+                    .into());
+                }
+                if let Some(source) = close_error {
+                    return Err(LayoutError::ReadDirectory {
                         path: reported.to_path_buf(),
                         source,
-                    })?;
-            let descriptor = enumeration.into_raw_fd();
-            // SAFETY: fdopendir takes ownership of the fresh descriptor.
-            let stream = unsafe { libc::fdopendir(descriptor) };
-            if stream.is_null() {
-                let source = std::io::Error::last_os_error();
-                // SAFETY: fdopendir did not take ownership on failure.
-                unsafe { libc::close(descriptor) };
-                return Err(LayoutError::ReadDirectory {
-                    path: reported.to_path_buf(),
-                    source,
-                }
-                .into());
-            }
-            let mut entries = Vec::new();
-            loop {
-                // SAFETY: errno_slot returns this thread's errno storage.
-                unsafe { *errno_slot() = 0 };
-                // SAFETY: stream remains open and is used by this thread only.
-                let entry = unsafe { libc::readdir(stream) };
-                if entry.is_null() {
-                    // SAFETY: errno_slot returns this thread's errno storage.
-                    let read_error = unsafe { *errno_slot() };
-                    // SAFETY: stream is open and rewinddir returns its shared offset to the start.
-                    unsafe { libc::rewinddir(stream) };
-                    // SAFETY: closed exactly once after fdopendir took ownership.
-                    let close_result = unsafe { libc::closedir(stream) };
-                    let close_error = (close_result == -1).then(std::io::Error::last_os_error);
-                    if read_error != 0 {
-                        return Err(LayoutError::ReadDirectory {
-                            path: reported.to_path_buf(),
-                            source: std::io::Error::from_raw_os_error(read_error),
-                        }
-                        .into());
                     }
-                    if let Some(source) = close_error {
-                        return Err(LayoutError::ReadDirectory {
-                            path: reported.to_path_buf(),
-                            source,
-                        }
-                        .into());
-                    }
-                    return Ok(entries);
+                    .into());
                 }
-                // SAFETY: readdir returned a live dirent with a NUL-terminated d_name.
-                let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-                if name != b"." && name != b".." {
-                    entries.push(std::ffi::OsStr::from_bytes(name).to_os_string());
-                }
+                return Ok(entries);
             }
-        })
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = directory;
-        Err(LayoutError::UnsafeDirectory {
-            path: reported.to_path_buf(),
-            reason: "this platform cannot enumerate an opened directory".to_string(),
+            // SAFETY: readdir returned a live dirent with a NUL-terminated d_name.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                entries.push(std::ffi::OsStr::from_bytes(name).to_os_string());
+            }
         }
-        .into())
-    }
+    })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_directory_enumeration_lock<T>(operation: impl FnOnce() -> T) -> T {
     let _enumeration_lock = DIRECTORY_ENUMERATION_LOCK
         .lock()
