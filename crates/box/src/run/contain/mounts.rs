@@ -35,7 +35,7 @@ impl ApprovedMount {
     }
 
     fn intersects(&self, authored: &Path, protected: &Path) -> std::io::Result<bool> {
-        let resolved = crate::record::layout::resolved_to_its_deepest_existing_ancestor(protected);
+        let resolved = crate::paths::resolved_to_its_deepest_existing_ancestor(protected);
         // Path restrictions also describe absent descendants that a future mount could introduce.
         if [authored, self.resolved_path()].into_iter().any(|source| {
             source.starts_with(protected)

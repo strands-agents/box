@@ -61,14 +61,14 @@ fn same_directory(left: &Path, right: &Path) -> bool {
 /// `path` resolved as far as the filesystem allows, beside the canonical operator home.
 fn resolved_beside_home(path: &Path) -> Result<(PathBuf, PathBuf), BoxError> {
     let home = operator_home()?;
-    let resolved = crate::record::layout::canonical(path);
+    let resolved = crate::paths::canonical(path);
     Ok((resolved, home))
 }
 
 /// The operator's home, which bounds the upward search and anchors a derived name.
 fn operator_home() -> Result<PathBuf, BoxError> {
-    let home = crate::record::layout::operator_home_directory()?;
-    Ok(crate::record::layout::canonical(&home))
+    let home = crate::paths::operator_home_directory()?;
+    Ok(crate::paths::canonical(&home))
 }
 
 #[cfg(test)]

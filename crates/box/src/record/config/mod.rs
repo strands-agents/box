@@ -348,14 +348,13 @@ impl AuthoritySource {
                 path: path.to_path_buf(),
                 source,
             })?;
-        let mut file =
-            crate::record::layout::open_without_following(&canonical).map_err(|source| {
-                ConfigError::AuthorityRead {
-                    kind,
-                    path: canonical.clone(),
-                    source,
-                }
-            })?;
+        let mut file = crate::paths::open_without_following(&canonical).map_err(|source| {
+            ConfigError::AuthorityRead {
+                kind,
+                path: canonical.clone(),
+                source,
+            }
+        })?;
         let metadata = file
             .metadata()
             .map_err(|source| ConfigError::AuthorityRead {
@@ -499,7 +498,7 @@ impl RunContract {
         // home inside it would be state one box's own interpreters could name.
         for (table, spec) in file.declared_specs() {
             if let Some(home) = spec.env.get("HOME") {
-                crate::record::layout::refuse_home_in_box_state(
+                crate::record::home::refuse_home_in_box_state(
                     Path::new(home),
                     &box_directory,
                     &table,
@@ -544,7 +543,7 @@ impl RunContract {
             .map_err(|source| ConfigError::Contract {
                 reason: format!("cannot resolve `box_dir` {}: {source}", root.display()),
             })?;
-        if crate::record::layout::lies_within(&root, &self.workspace) {
+        if crate::paths::lies_within(&root, &self.workspace) {
             return Err(ConfigError::Contract {
                 reason: format!(
                     "`box_dir` {} is equal to or below the agent's workspace {}",
@@ -554,7 +553,7 @@ impl RunContract {
             }
             .into());
         }
-        if crate::record::layout::lies_within(self.source.path(), &root) {
+        if crate::paths::lies_within(self.source.path(), &root) {
             return Err(ConfigError::Contract {
                 reason: format!(
                     "configuration source {} is inside `box_dir` {}",
@@ -573,7 +572,7 @@ impl RunContract {
                         path: policy_path,
                         source,
                     })?;
-            if crate::record::layout::lies_within(&canonical, &root) {
+            if crate::paths::lies_within(&canonical, &root) {
                 return Err(ConfigError::Contract {
                     reason: format!(
                         "policy source {} is inside `box_dir` {}",
@@ -618,7 +617,7 @@ impl RunContract {
             &self.grammars,
         )?;
         if let Some(source) = &policy_source
-            && crate::record::layout::lies_within(source.path(), root.root())
+            && crate::paths::lies_within(source.path(), root.root())
         {
             return Err(ConfigError::Contract {
                 reason: format!(
@@ -1621,7 +1620,7 @@ impl Record {
     /// Credential path spellings keyed by the canonical identity of each tool's program, the
     /// identity a `shell:spawn` decision names; tools sharing one identity share one entry.
     pub(crate) fn tool_credential_paths(&self) -> BTreeMap<String, Vec<String>> {
-        let Ok(operator_home) = crate::record::layout::operator_home_directory() else {
+        let Ok(operator_home) = crate::paths::operator_home_directory() else {
             return BTreeMap::new();
         };
         let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1705,7 +1704,7 @@ pub(crate) fn read_checked_policy(
 
 /// The operator a policy loads for, anchored at the operator's own home.
 pub(crate) fn policy_operator() -> Result<policy::Operator, BoxError> {
-    let home = crate::record::layout::operator_home_directory()?;
+    let home = crate::paths::operator_home_directory()?;
     Ok(policy::Operator::unanchored().anchored_at(home))
 }
 

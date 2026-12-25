@@ -122,8 +122,8 @@ fn is_stale_against(
     servers: &[crate::record::config::mcp::McpServer],
     installed: &Path,
 ) -> bool {
-    let Ok(current) = crate::record::layout::open_without_following(installed)
-        .and_then(|image| image_digest(&image))
+    let Ok(current) =
+        crate::paths::open_without_following(installed).and_then(|image| image_digest(&image))
     else {
         return false;
     };
@@ -229,8 +229,8 @@ mod tests {
         installed: &Path,
         owner: &Lock,
     ) -> Result<(), BoxError> {
-        let source = crate::record::layout::open_without_following(installed)
-            .expect("the fixture image opens");
+        let source =
+            crate::paths::open_without_following(installed).expect("the fixture image opens");
         materialize_opened(layout, servers, installed, &source, owner)
     }
 

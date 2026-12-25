@@ -6,11 +6,13 @@
 //! | [`record`] | what a box *is*, before anything is running |
 //! | [`run`] | one box's trusted half, alive for one run |
 //! | [`error`] | the typed taxonomy, one variant group per phase |
+//! | [`paths`] | what a path leads to on the disk |
 
 #![warn(missing_docs, unreachable_pub)]
 
 mod command;
 mod error;
+mod paths;
 mod record;
 mod run;
 #[cfg(test)]

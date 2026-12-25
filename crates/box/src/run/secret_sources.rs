@@ -14,12 +14,12 @@ use std::collections::BTreeMap;
 use credentials::{Backend, Locator};
 
 use crate::error::{BoxError, ConfigError};
+use crate::paths::{canonical, operator_home_directory};
 use crate::record::config::egress::EgressEntry;
 use crate::record::config::secret_source::{
     DeclaredSources, SecretSourceEntry, protected_paths, routed_scheme,
 };
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
-use crate::record::layout::{canonical, operator_home_directory};
 use crate::run::aws_helpers::AwsHelpers;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::judge_lists;

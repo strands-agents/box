@@ -46,17 +46,17 @@ fn refuse_a_workload_reachable_destination(
     }
     let roots = [
         box_directory.to_path_buf(),
-        crate::record::layout::canonical(box_directory),
+        crate::paths::canonical(box_directory),
     ];
     let spellings = [
         path.to_path_buf(),
-        crate::record::layout::resolved_to_its_deepest_existing_ancestor(path),
+        crate::paths::resolved_to_its_deepest_existing_ancestor(path),
     ];
     for root in &roots {
         let private = root.join(crate::record::layout::PRIVATE_DIRECTORY);
         for spelling in &spellings {
-            if crate::record::layout::lies_within(spelling, root)
-                && !crate::record::layout::lies_within(spelling, &private)
+            if crate::paths::lies_within(spelling, root)
+                && !crate::paths::lies_within(spelling, &private)
             {
                 return Err(format!(
                     "{expanded:?} is inside the box directory {} but outside its private tree, \
@@ -984,7 +984,7 @@ pub(crate) fn checked(
     box_directory: &Path,
     sources: &DeclaredSources,
 ) -> Result<BTreeMap<String, TelemetryEntry>, ConfigError> {
-    let home = crate::record::layout::operator_home_directory().ok();
+    let home = crate::paths::operator_home_directory().ok();
 
     let mut accepted = BTreeMap::new();
     for (name, authored) in entries {

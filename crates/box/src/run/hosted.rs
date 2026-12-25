@@ -229,7 +229,7 @@ fn select_tool_with_commands(
 /// Whether `program` lies under one of `caller`'s own `exec` entries and under none of its `deny`
 /// entries, each judged by its identity.
 fn caller_exec_covers(caller: &ProcessSpec, program: &Path) -> bool {
-    let operator_home = crate::record::layout::operator_home_directory().ok();
+    let operator_home = crate::paths::operator_home_directory().ok();
     let expanded = |entry: &Path| -> Option<PathBuf> {
         let spelled = entry.to_string_lossy();
         // `~` and `~/…` are both home-relative, so neither reaches `canonicalize` as a literal.
@@ -658,7 +658,7 @@ fn caller_directory(requested: &Path, tool: &ProcessSpec, agent_workspace: &Path
     let Ok(resolved) = requested.canonicalize() else {
         return agent_workspace.to_path_buf();
     };
-    let operator_home = crate::record::layout::operator_home_directory().ok();
+    let operator_home = crate::paths::operator_home_directory().ok();
     let lists = &tool.filesystem;
     let mut roots = lists
         .read
@@ -815,8 +815,7 @@ impl HostedBox {
             else {
                 continue;
             };
-            let Ok(opened) = crate::record::layout::open_without_following(program.granted_path())
-            else {
+            let Ok(opened) = crate::paths::open_without_following(program.granted_path()) else {
                 continue;
             };
             bindings.declare_server(
@@ -2043,7 +2042,7 @@ mod tests {
                 "the unreadable server remains executable"
             );
             assert!(
-                crate::record::layout::open_without_following(&server).is_err(),
+                crate::paths::open_without_following(&server).is_err(),
                 "this control requires a server file the test user cannot read"
             );
             let engine = bind(&root, &record, PERMITS);

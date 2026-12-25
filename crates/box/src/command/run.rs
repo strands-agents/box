@@ -108,7 +108,7 @@ struct LockedRun {
 
 impl LockedRun {
     fn announce_credential_stores(&self) -> Result<(), BoxError> {
-        let operator_home = crate::record::layout::operator_home_directory()?;
+        let operator_home = crate::paths::operator_home_directory()?;
         let mut stderr = ::diagnostics::stderr().lock();
         write_credential_stores(&self.record, &operator_home, &mut stderr)
             .map_err(|source| ConfigError::Disclosure { source })?;
@@ -790,7 +790,7 @@ async fn hosted(
 fn agent_home(agent: &ProcessSpec) -> Result<PathBuf, BoxError> {
     match agent.env.get("HOME") {
         Some(home) => Ok(PathBuf::from(home)),
-        None => crate::record::layout::operator_home_directory(),
+        None => crate::paths::operator_home_directory(),
     }
 }
 

@@ -163,7 +163,7 @@ impl ProtectedPath {
             .ok_or_else(|| refuse("is not an absolute path or one under `~`".to_string()))?;
         // The sandbox checks the path that a name resolves to, so a file that appears behind a
         // link must be closed too.
-        let (resolved, links) = crate::record::layout::resolved_through_links(&written)
+        let (resolved, links) = crate::paths::resolved_through_links(&written)
             .map_err(|error| refuse(format!("cannot be inspected: {error}")))?;
         let mut covered = true;
         if present_only {
