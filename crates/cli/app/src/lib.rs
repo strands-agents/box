@@ -51,12 +51,12 @@ pub use explain::explain;
 pub use host::check_box_home;
 pub use output::{OutputFormat, json_line};
 pub use profile::{Listed, Profile, Profiles, Project, ProjectAccess, validate_name};
+pub use prompt::Terminal;
 pub use records::RecordsOptions;
 pub use report::Report;
 pub use run::{
     HeldBoxes, Launch, Launcher, ListedStarter, Preparation, Preview, confirm, is_profile_path,
 };
-pub use starter::Terminal;
 pub use telemetry::{InstallationId, RunContext};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::FakeHost;

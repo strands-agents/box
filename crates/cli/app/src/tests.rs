@@ -16,7 +16,7 @@ fn line_menus_distinguish_escape_from_closed_input_and_interrupts() {
     for keys in [b"".as_slice(), b"\x03\n", b"\x04\n", b"\x1b\n"] {
         let mut input = keys;
         let mut output = Vec::new();
-        let mut terminal = crate::starter::Terminal::new(&mut input, &mut output);
+        let mut terminal = crate::Terminal::new(&mut input, &mut output);
         let result = terminal.menu("Profiles", "box profile --help", &["Create"]);
         if keys == b"\x1b\n" {
             assert!(matches!(result, Err(Error::StarterAborted { .. })));

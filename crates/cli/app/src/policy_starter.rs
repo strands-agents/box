@@ -7,7 +7,8 @@ use crate::error::Error;
 use crate::files::io_error;
 use crate::lang::{Lookup, VENDORED};
 use crate::profile::ProjectAccess;
-use crate::starter::{CONFIG_FILE, Terminal, columns, read_toml, resources_root, string_list};
+use crate::prompt::Terminal;
+use crate::starter::{CONFIG_FILE, columns, read_toml, resources_root, string_list};
 
 /// The folder beside the packs that holds one folder for each policy starter.
 pub(crate) const POLICIES: &str = "policies";

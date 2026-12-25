@@ -1,4 +1,4 @@
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use nix::{
@@ -10,7 +10,6 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::error::Error;
 use crate::files::io_error;
-use crate::starter::Terminal;
 
 /// The sections of the inline view, by stage.
 pub(crate) const SECTIONS: [&str; 4] = ["Agent", "Setup", "Policy", "Review"];
@@ -19,6 +18,286 @@ pub(crate) const AGENT: usize = 0;
 pub(crate) const SETUP: usize = 1;
 pub(crate) const POLICY: usize = 2;
 pub(crate) const REVIEW: usize = 3;
+
+/// The terminal the create step asks on.
+pub struct Terminal<'a> {
+    /// What the operator types.
+    pub(crate) input: &'a mut dyn BufRead,
+    /// Where the questions go.
+    pub(crate) output: &'a mut dyn Write,
+    pub(crate) choice_controls: bool,
+    pub(crate) choice_color: bool,
+    pub(crate) can_go_back: bool,
+    pub(crate) content: Option<String>,
+    pub(crate) session: Option<crate::prompt::Session>,
+}
+
+impl<'a> Terminal<'a> {
+    /// A line-based prompt for the supplied input and output.
+    pub fn new(input: &'a mut dyn BufRead, output: &'a mut dyn Write) -> Self {
+        Self {
+            input,
+            output,
+            choice_controls: false,
+            choice_color: false,
+            can_go_back: false,
+            content: None,
+            session: None,
+        }
+    }
+
+    /// This prompt has a parent menu.
+    pub fn with_back(mut self) -> Self {
+        self.can_go_back = true;
+        self
+    }
+
+    /// Keep the content above the choices, with scrolling on a capable terminal.
+    pub fn with_content(mut self, content: String) -> Self {
+        if self.choice_controls {
+            self.content = Some(content);
+        } else {
+            let _ = write!(self.output, "{content}");
+        }
+        self
+    }
+
+    pub(crate) fn question(&mut self, text: &str) {
+        if let Some(session) = &mut self.session {
+            session.details = format!("{text}\n\n");
+            session.feedback.clear();
+            return;
+        }
+        if self.choice_controls {
+            let title = if self.choice_color {
+                format!(
+                    "\x1b[1;{}mbox:\x1b[0m \x1b[1m{text}\x1b[0m",
+                    crate::Report::ACCENT
+                )
+            } else {
+                format!("box: {text}")
+            };
+            self.detail(&format!("\n  {title}\n\n"));
+        } else {
+            let _ = writeln!(self.output, "{text}");
+        }
+    }
+
+    pub(crate) fn stage(&mut self, name: &str, stage: usize) {
+        if let Some(session) = &mut self.session {
+            session.name = name.to_string();
+            session.stage = stage;
+            session.section();
+        }
+    }
+
+    pub(crate) fn detail(&mut self, text: &str) {
+        if let Some(session) = &mut self.session {
+            session.details.push_str(text);
+        } else if let Some(content) = &mut self.content {
+            content.push_str(text);
+        } else {
+            let _ = write!(self.output, "{text}");
+        }
+    }
+
+    pub(crate) fn feedback(&mut self, text: &str) {
+        if let Some(session) = &mut self.session {
+            session.feedback = text.to_string();
+        } else if let Some(content) = &mut self.content {
+            content.insert_str(0, text);
+        } else {
+            let _ = write!(self.output, "{text}");
+        }
+    }
+
+    pub(crate) fn accept(&mut self, value: String) {
+        if let Some(session) = &mut self.session {
+            session.accept(value);
+        }
+    }
+
+    /// Ask for a destructive action, with Keep selected by default.
+    pub fn confirm(&mut self, question: &str) -> Result<(), Error> {
+        if !self.choice_controls {
+            if self.can_go_back {
+                let _ = write!(self.output, "{question} [y/N] (back to return) ");
+                return match read_line(self)?
+                    .map(|line| line.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("y" | "yes") => Ok(()),
+                    _ => Err(Error::Kept),
+                };
+            }
+            return crate::run::confirm(question, true, &mut self.input, &mut self.output);
+        }
+        self.question(question);
+        match crate::prompt::described(
+            self,
+            &["Keep", "Remove"],
+            &["Cancel without changes.", "Delete the items listed above."],
+            Some(0),
+        )?
+        .map(|answer| answer.to_ascii_lowercase())
+        .as_deref()
+        {
+            Some("2" | "y" | "yes") => Ok(()),
+            _ => Err(Error::Kept),
+        }
+    }
+
+    /// Ask the operator to pick one of `choices`, the first by default. Cancel stops with
+    /// [`Error::StarterAborted`].
+    pub(crate) fn pick(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
+        self.question(question);
+        self.pick_choice(question, choices)
+    }
+
+    /// Introduce an interactive command and its help.
+    pub fn intro(&mut self, title: &str, help: &str) {
+        self.question(title);
+        let tip = crate::Report::new(false, false)
+            .wrap(&format!("Tip: Run {help} for all commands and options."), 2);
+        if self.choice_controls && self.choice_color {
+            self.detail(&format!("  \x1b[2m{tip}\x1b[0m\n\n"));
+        } else {
+            self.detail(&format!("  {tip}\n\n"));
+        }
+    }
+
+    /// Pick a command or profile, with a help tip.
+    pub fn menu(&mut self, title: &str, help: &str, choices: &[&str]) -> Result<usize, Error> {
+        self.intro(title, help);
+        self.pick_choice(title, choices)
+    }
+
+    /// Pick one of `choices` without a heading.
+    pub fn pick_choice(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
+        self.pick_described(question, choices, &[], 0)
+    }
+
+    /// Pick a choice with details, starting at the previously selected row.
+    pub fn pick_described(
+        &mut self,
+        question: &str,
+        choices: &[&str],
+        descriptions: &[&str],
+        selected: usize,
+    ) -> Result<usize, Error> {
+        if !self.choice_controls {
+            for (number, choice) in choices.iter().enumerate() {
+                let _ = writeln!(self.output, "  {}. {choice}", number + 1);
+                if let Some(description) = descriptions.get(number) {
+                    let _ = writeln!(self.output, "     {description}");
+                }
+            }
+        }
+        loop {
+            let line = if self.choice_controls {
+                crate::prompt::act(self, choices, descriptions, selected)?
+            } else {
+                let _ = write!(
+                    self.output,
+                    "{}> [{}] ",
+                    if self.can_go_back {
+                        "Type back to return. "
+                    } else {
+                        ""
+                    },
+                    selected + 1,
+                );
+                read_line(self)?
+            };
+            let Some(line) = line else {
+                return Err(Error::StarterAborted {
+                    question: question.to_string(),
+                });
+            };
+            let picked = match line.parse::<usize>() {
+                _ if line.is_empty() => selected + 1,
+                Ok(number) if (1..=choices.len()).contains(&number) => number,
+                _ => {
+                    self.feedback(&format!("Type a number from 1 to {}.\n", choices.len()));
+                    continue;
+                }
+            };
+            self.accept(picked.to_string());
+            return Ok(picked - 1);
+        }
+    }
+
+    /// Ask the operator for one line of text. Cancel stops with [`Error::StarterAborted`].
+    pub(crate) fn line(&mut self, question: &str) -> Result<String, Error> {
+        self.question(question);
+        let line = if self.choice_controls {
+            crate::prompt::text(self)?
+        } else {
+            let _ = write!(self.output, "> ");
+            read_line(self)?
+        };
+        let line = line.ok_or_else(|| Error::StarterAborted {
+            question: question.to_string(),
+        })?;
+        self.accept(line.clone());
+        Ok(line)
+    }
+
+    pub(crate) fn profile_name(
+        &mut self,
+        question: &str,
+        names: &[&str],
+        descriptions: &[&str],
+    ) -> Result<String, Error> {
+        if !self.choice_controls {
+            let answer = self.line(question)?;
+            return Ok(if names.contains(&answer.as_str()) {
+                format!("\0{answer}")
+            } else {
+                answer
+            });
+        }
+        self.question(question);
+        let answer = crate::prompt::profile_name(self, names, descriptions)?.ok_or_else(|| {
+            Error::StarterAborted {
+                question: question.to_string(),
+            }
+        })?;
+        self.accept(answer.clone());
+        Ok(answer)
+    }
+
+    /// Prompts on standard input and standard error, with keys on a capable terminal.
+    pub fn stdio(input: &'a mut std::io::StdinLock<'_>, output: &'a mut std::io::Stderr) -> Self {
+        let choice_controls = input.is_terminal()
+            && output.is_terminal()
+            && std::env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty());
+        Self {
+            input,
+            output,
+            choice_controls,
+            choice_color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            can_go_back: false,
+            content: None,
+            session: None,
+        }
+    }
+}
+
+/// One line from the operator, or `None` for Esc or Back.
+pub(crate) fn read_line(terminal: &mut Terminal<'_>) -> Result<Option<String>, Error> {
+    let _ = terminal.output.flush();
+    let mut line = String::new();
+    let read = terminal
+        .input
+        .read_line(&mut line)
+        .map_err(|source| io_error("read", Path::new("stdin"), source))?;
+    if read == 0 || line.contains(['\x03', '\x04']) {
+        return Err(Error::Interrupted);
+    }
+    let line = line.trim();
+    Ok((line != "\x1b" && !(terminal.can_go_back && line == "back")).then(|| line.to_string()))
+}
 
 #[derive(Default)]
 pub(crate) struct Session {
@@ -650,48 +929,6 @@ pub(crate) fn profile_name(
 ) -> Result<Option<String>, Error> {
     select(terminal, names, descriptions, None, false, Mode::Name)
 }
-
-/// The regions that serve Amazon Bedrock (bedrock-runtime), from AWS's "Regional availability by
-/// endpoints" page, checked 2026-11-25. The region prompt offers them in this order: the pack's
-/// default and the other large US regions first, then the busiest outside the US, then the rest
-/// by geography. Any other region that passes the input's pattern still works.
-pub(crate) const BEDROCK_REGIONS: &[&str] = &[
-    "us-west-2",
-    "us-east-1",
-    "us-east-2",
-    "eu-central-1",
-    "eu-west-1",
-    "ap-northeast-1",
-    "us-west-1",
-    "ca-central-1",
-    "ca-west-1",
-    "mx-central-1",
-    "eu-central-2",
-    "eu-north-1",
-    "eu-south-1",
-    "eu-south-2",
-    "eu-west-2",
-    "eu-west-3",
-    "ap-east-2",
-    "ap-northeast-2",
-    "ap-northeast-3",
-    "ap-south-1",
-    "ap-south-2",
-    "ap-southeast-1",
-    "ap-southeast-2",
-    "ap-southeast-3",
-    "ap-southeast-4",
-    "ap-southeast-5",
-    "ap-southeast-6",
-    "ap-southeast-7",
-    "il-central-1",
-    "me-central-1",
-    "me-south-1",
-    "af-south-1",
-    "sa-east-1",
-    "us-gov-east-1",
-    "us-gov-west-1",
-];
 
 /// Type a value, with `suggestions` that narrow to the ones holding the typed text. Enter answers
 /// the selected suggestion, or the typed text when none is selected.

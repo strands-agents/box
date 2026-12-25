@@ -8,6 +8,7 @@ use crate::host::Host;
 use crate::lang::{self, Lookup};
 use crate::policy_starter::{self, PolicyMenu, PolicyStarter};
 use crate::profile::{PROFILE_FILE, Profile, Profiles, validate_name};
+use crate::prompt::Terminal;
 use crate::reference::Sources;
 use crate::starter;
 use crate::tool::{Found, Tools};
@@ -606,10 +607,7 @@ impl NewProfile {
     /// Pick a starter on `terminal` when neither `--with` nor the name selects one. Without a
     /// name, the profile takes the starter's name, or a name the operator gives when a profile
     /// has it.
-    pub(crate) fn pick_starter(
-        mut self,
-        terminal: &mut starter::Terminal<'_>,
-    ) -> Result<Self, Error> {
+    pub(crate) fn pick_starter(mut self, terminal: &mut Terminal<'_>) -> Result<Self, Error> {
         if !self.picks_starter()? {
             return Ok(self);
         }
@@ -807,12 +805,12 @@ impl NewProfile {
     /// one. Without an agent starter, only each input with a `warning` and the policy question
     /// are asked. An existing profile is refused before the first prompt unless
     /// [`NewProfile::force`] or [`NewProfile::edit`] selects it.
-    pub fn answer(self, mut terminal: Option<starter::Terminal<'_>>) -> Result<Self, Error> {
+    pub fn answer(self, mut terminal: Option<Terminal<'_>>) -> Result<Self, Error> {
         self.answer_on(terminal.as_mut())
     }
 
     /// Answer and review in one inline view, without writing a profile.
-    pub fn guided(self, terminal: &mut starter::Terminal<'_>) -> Result<CreatedProfile, Error> {
+    pub fn guided(self, terminal: &mut Terminal<'_>) -> Result<CreatedProfile, Error> {
         if !terminal.choice_controls {
             return self
                 .pick_starter(terminal)?
@@ -858,10 +856,7 @@ impl NewProfile {
                 .is_none_or(|name| menu.named(&lookup, name).is_none()))
     }
 
-    fn answer_on(
-        mut self,
-        mut terminal: Option<&mut starter::Terminal<'_>>,
-    ) -> Result<Self, Error> {
+    fn answer_on(mut self, mut terminal: Option<&mut Terminal<'_>>) -> Result<Self, Error> {
         let name = self.profile_name()?;
         let lookup = self.settings.lookup()?;
         let menu = starter::Menu::load(&lookup)?;
