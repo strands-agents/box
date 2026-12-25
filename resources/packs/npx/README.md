@@ -6,27 +6,47 @@ its package in the box.
 ## The package of an MCP server
 
 When `box` finds an `npx` server in your agent's settings, the server runs in your project, but its
-package, `node`, and npm's settings come from outside it. Your agent can write the project, so
-nothing there gets to pick what runs with the server's keys. If your server counted on the project,
-change its entry:
+package, `node`, and npm's settings come from outside it. Your agent can write the project, so the
+project doesn't get to pick the package that runs with the server's keys. `box` starts an entry only
+when it knows each word that `npx` reads:
+
+| What | How to write it |
+| --- | --- |
+| A package by its name | `tickets-mcp`, `@acme/server@1.4.0` |
+| A package on GitHub, GitLab, or Bitbucket | `github:acme/server`, or `acme/server`; `gitlab:acme/server`; `bitbucket:acme/server` |
+| A package at an address | `https://example.com/server.tgz`, `git+https://example.com/server.git` |
+| A package on your machine, outside your project | Its full path, such as `~/src/shared/tickets`, in letters, digits, spaces, and `. _ - + @ ( ) , ' &`. See [Local packages](#local-packages). |
+| A program with another name than its package | `-p @acme/tools tickets-mcp` |
+| An option before the package | `-y`, `-q`, and `-s`, or their long names, `--verbose`, `--loglevel`, `--registry`, and `--@acme:registry=<url>`. `--prefer-online`, `--prefer-offline`, `--ignore-scripts`, `--legacy-peer-deps`, `--audit`, and `--fund`, alone or with `=true` or `=false`. `--prefix` takes a full path outside your project. `--node-options` takes only a limit, such as `--max-old-space-size=4096`. |
+
+A folder around your project doesn't count as outside when it has a `package.json`, because npm runs the
+program that this file names, and that can be a file in your project.
+
+With any other word, such as `-c` or `./tools/tickets`, `box` skips the server and says what to write, and
+your agent doesn't get the entry. Leave out `--no-install`: with it, npm doesn't download the server, and
+the box doesn't have it yet. A setting such as `--before` can go in the entry's `env`, as
+`npm_config_before`. What follows the package or its program goes to the server, and `box` doesn't read it
+([Limitations](#limitations)).
+
+If your server counted on the project, change its entry:
 
 - To pin a version, write it in the `args`, such as `["-y", "tickets-mcp@1.4.0"]`. The version in
   your project's `node_modules` isn't used.
 - If the server's program has another name than its package, name both:
   `["-y", "-p", "@acme/tools", "tickets-mcp"]`. With `["-y", "tickets-mcp"]`, npm would download the
   package called `tickets-mcp`, and anyone can publish one. So when your project has a program of
-  that name but no package of that name, `box` skips the server and says so, and your agent doesn't
-  get the entry. A version in the entry, such as `tickets-mcp@1.4.0`, also starts it.
-- A local package, such as the project itself, `packages/tickets` in a monorepo, or one that you linked
-  with `npm link`, isn't used either. When the entry names it without a version, or by its path, `box`
-  skips the server. To download the published package, write its version. To run the local one,
-  declare the server in your profile. [Limitations](#limitations) says what the agent can then change.
+  that name but no package of that name, `box` skips the server and says so. A version in the entry,
+  such as `tickets-mcp@1.4.0`, also starts it.
+- A local package, such as the project itself, `packages/tickets` in a monorepo, or one that `npm link`
+  put in the project's `node_modules`, isn't used either. When the entry names it without a version, or by
+  its path, `box` skips the server. To download the published package, write its version. To run the local
+  one, [declare the server in your profile](#a-package-in-the-project).
 - A registry in the project's `.npmrc` isn't used. When that file names another registry than npm's
   public one for the server's package, such as `@acme:registry=https://npm.example.com` for
-  `@acme/server`, `box` skips the server and says so, and your agent doesn't get the entry. Without
-  that, npm would ask the public registry for `@acme/server`, and whoever has that name there would
-  get the server's keys. `box` checks the package that the command names, not the packages it depends
-  on. To start the server, name the registry outside the project:
+  `@acme/server`, `box` skips the server and says so. Without that, npm would ask the public registry
+  for `@acme/server`, and whoever has that name there would get the server's keys. `box` checks the
+  package that the command names, not the packages it depends on. To start the server, name the
+  registry outside the project:
   - Copy the line to `~/.npmrc` and
     [let the server read that file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
     The line can stay in the project too.
@@ -39,15 +59,11 @@ change its entry:
   `tsc` by name doesn't find the project's copy. Where the server lets you choose the command, give it
   the full path, or `npx eslint`.
 
-## Limitations
+## Local packages
 
-When the package in an entry is a path into your project, such as `npx ./tools/tickets` or the full path
-of that folder, `box` skips the server and says so, because the agent can change the code there. Your
-agent doesn't get the entry.
-
-`box` also skips a relative path that leads out of your project, such as `npx ../shared/tickets`, because
-it starts `npx` in another folder. Write the full path in the entry, and let the server read and change
-that folder, because npm makes the program in it executable. In your profile:
+`box` starts `npx` outside your project, so a package on your machine needs its full path in the entry,
+such as `["-y", "~/src/shared/tickets"]`. Let the server read and change that folder, because npm makes
+the program in it executable. In your profile:
 
 ```toml
 [mcp.tickets.filesystem]
@@ -55,11 +71,63 @@ read = ["~/src/shared/tickets"]
 write = ["~/src/shared/tickets"]
 ```
 
-A server that your profile declares itself, in an `[mcp.<name>]` table with a `type` and
-`command = ["npx", ...]`, gets none of this. It starts in your project, and `npx` takes a package, a
-`node`, or an `.npmrc` that the agent put there. Give that server a folder of its own: make one that
-nothing in the box can write, then name its full path in the table's `workspace` and in its
-`filesystem.read`. The server runs in that folder too, so write each path in its arguments in full.
+### A package in the project
+
+Your agent can change a package in your project, and the server then runs that code with its keys. So `box`
+starts one only when your profile declares the server itself. First make a folder for npm, one that nothing
+in the box can write:
+
+```sh
+mkdir -p ~/box-npx/cache
+```
+
+Then write the whole server in your profile. Its command and the entry's `args` need the same words, with
+each path in full:
+
+```toml
+[mcp.tickets]
+type = "stdio"
+command = ["npx", "-y", "~/src/my-app/tools/tickets"]
+workspace = "/Users/you/box-npx"      # npx starts here, and so does the server
+
+[mcp.tickets.env]                     # the entry's own variables go here too
+npm_config_cache = "~/box-npx/cache"
+npm_config_script_shell = "/bin/sh"   # on a Mac, npm's own search for sh fails in the box
+
+[mcp.tickets.filesystem]
+read = ["~/box-npx", "~/src/my-app/tools/tickets", "~/.nvm/versions/node/v24.21.0"]
+write = ["~/box-npx/cache", "~/src/my-app/tools/tickets"]
+```
+
+The last folder in `read` holds your Node.js: `realpath "$(which node)"` prints a file in its `bin`. For
+Homebrew's Node.js, name `bin`, `Cellar`, `etc`, `lib`, and `opt` in `/opt/homebrew` in its place.
+
+Don't leave out `workspace`. Without it, `npx` starts in your project and takes a `node`, a package, or an
+`.npmrc` that your agent put there.
+
+## Limitations
+
+`box` doesn't look at the words after the package, and one of them can name a file in your project.
+`npx -y tsx ./src/server.ts` starts: tsx comes from npm, but the server is `./src/server.ts`, which your
+agent can change, and it runs with the server's keys. Keep such a file outside your project, name it by
+its full path, and let the server read it.
+
+Your agent can also change a package outside your project when your profile lets it write that folder.
+`box` doesn't check that.
+
+npm also looks for the package in its global folder. If you ran `npm link` in a folder of your project,
+`npx tickets-mcp` runs that folder. So does `npx tickets-mcp@1.4.0` when the `package.json` there has that
+version, and your agent can write it. `box` doesn't check that. Name the package with `-p`, as in
+`["-y", "-p", "tickets-mcp@1.4.0", "tickets-mcp"]`, and npm doesn't look there. Or take the link out with
+`npm rm -g tickets-mcp`.
+
+When only your `~/.npmrc` names the registry of `@acme/server`, npm doesn't see that line in the box, and it
+asks the public registry for that name. `box` doesn't check that either.
+[Let the server read the file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
+
+When an entry sets `HOME` to a folder in your project, npm reads an `.npmrc` there. Your agent can write
+that file, and a line in it can name another package. Set `npm_config_userconfig` in the same `env` to the
+full path of a file outside your project, such as `/Users/you/.npmrc`.
 
 On macOS, `npx` from npm 11.19.1 fails with Node 22.22.2 and Node 24.22.1 when it refreshes
 its cache lock. npm reports `ECOMPROMISED: Lock compromised`, and the server does not start.

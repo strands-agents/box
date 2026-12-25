@@ -1599,24 +1599,50 @@ the command names, so `box` skips a server that would get another package than t
 - The command has no `-p`, `node_modules/.bin/<name>` exists, and `node_modules/<name>/package.json`
   does not, so the program comes from a package of another name.
 
-The package is the one that each `-p` names, or else the first word of the command that is neither an
-option nor the value of one, as `npx` reads it. `box` writes a word with a variable as `*`, and Box Core
-then takes any value there from the agent. So `box` also skips a server with a variable in the package
-or in a word before it. The words after the package go to the server and can have one.
+The package is the one that each `-p` names, or else the first word that is neither an option nor the
+value of one. We list the words that `box` knows, and not the ones that it refuses, because npm has about
+180 options and gets more. `npx::Run::read` knows a few options, `--`, a program's name after `-p`, and
+three forms of a package: a name with or without a version, an address on another host, and a full path
+outside the project. It skips a server with any other word, and the reason says what to write. The reason
+names an option, and never a package that `box` doesn't know, because an address can hold a password.
 
-A package can also be a path. npm links to a folder and does not copy it, so the server's code stays
-where the path leads. `box` skips a path that leads into the project, as written or through a link,
-because the agent can change that code. It also skips a relative path that leads out of the project,
-because npm would look for it below the cache.
+`npx` reads its words twice, and that decides which options `box` can know. It first looks for the word
+that ends its options, and puts `--` in front of it. There, an option that npm doesn't list as a switch
+takes the next word for its value. Then npm reads all the words by what each option really takes. In
+`npx --no-fund tickets -p ./x`, the first reading gives `tickets` to `--no-fund`, so npm takes the `-p` for
+itself and runs the program `tickets` of `./x`. `--no-fund` and `--no-audit` are therefore not on the list,
+and `@box/node` turns both off in the server's environment. A switch takes only `true` or `false` after a
+`=`: in `npx --audit=0 tickets`, npm runs the package `0`. `--node-options` takes only a limit, because a
+flag such as `--report-uncaught-exception` makes Node write the server's environment into the project.
+
+`box` writes a word with a variable as `*`, and Box Core then takes any value there from the agent. So a
+variable in the package, or in a word before it, skips the server too. npm also takes `-p` and
+`--node-options` from `npm_config_package` and `npm_config_node_options` in the entry's `env`, and `box`
+reads them the same way. It does not look for a package in the user's `.npmrc`, so when the operator puts
+the server's `HOME` in the project, the agent can name one there.
+
+npm links to the folder of a package and does not copy it, so the server's code stays where the path
+leads. `box` skips a path that leads into the project, as written or through a link, because the agent can
+change that code. It skips a package around the project too, because its `bin` can name a file in the
+project. A relative path starts at the cache for npm, so `box` doesn't know it. A path holds only
+characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`.
+npm 10 also gives the path of a file to a shell without quotes, so `box` skips a file whose path has a
+space or a sign in it. A folder can have them.
+
+The words after the package, or after the program of `-p`, are the server's, and can have a variable.
+`box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
+([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 
 An installed package does not skip the server: npm downloads the package of the same name. `box` also
-skips a server when only the project's `.npmrc`
-names the registry of its package (`npx::project_registry`), because npm would ask the public
-registry for a private name. The `env` and the options of the entry can name the registry, and so can
-a `.npmrc` that the server has a grant to read. `box` reads both files as lines of `key = value`. The
-agent can cause these skips, so the entry, with its `env`, also stays out of the agent's settings. The
-agent's own `npx` tool starts
-where the agent runs it and takes the project's packages, as it does outside the box.
+skips a server when only the project's `.npmrc` names the registry of its package
+(`npx::project_registry`), because npm would ask the public registry for a private name. `box` finds the
+registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
+npm's order: the registry of a scope before the general one, and an option before `npm_config_registry`
+before a `.npmrc`. It reads the user's `.npmrc` only when the server has a grant for it, as npm does, so it
+doesn't see a registry that only a file without a grant names. `box` reads both files as lines of
+`key = value`. The agent can cause these skips, so the entry, with its `env`, also stays out of the agent's
+settings. The agent's own `npx` tool starts where the agent runs it and takes the project's packages, as it
+does outside the box.
 
 A launcher tool and an MCP server can share a program name. Hosted shell commands select the
 ordinary tool by its resolved executable. Native MCP calls use the alias and exact server

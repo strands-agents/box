@@ -1,8 +1,10 @@
 //! How an MCP server that `npx` starts takes no code from the project and still runs there.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use crate::compile::without_parent_steps;
+use regex::Regex;
+
 use crate::error::Error;
 use crate::files::{holds, io_error, open_real_directory, read_small};
 use crate::host::{canonical, expand_home, utf8};
@@ -48,41 +50,55 @@ pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, Strin
     ])
 }
 
-/// Why `box` doesn't start the server `table` with `npx`: the agent fills in a word that npx reads, or
-/// its package is a path into the project or from it, or, without a version, the command names a local
-/// package of the project, or a program that the project has from another package, and anyone can
-/// publish a package of that name.
+/// What an `npx` command runs, as npm reads it.
+#[derive(Default)]
+struct Run<'a> {
+    packages: Vec<Package<'a>>,
+    /// Whether `-p` names the packages, so that the word after the options is a program.
+    by_option: bool,
+    /// The registries that its options name, as lines of an `.npmrc`.
+    registries: String,
+}
+
+enum Package<'a> {
+    /// A name in a registry, with no version.
+    Named(&'a str),
+    /// A name in a registry, and a version after it.
+    Versioned(&'a str),
+    /// An address on another host, or a full path outside the project.
+    Elsewhere,
+}
+
+/// Why `box` doesn't start the server `table` with `npx`: it can't tell what the command runs, or npm
+/// would ask a public registry for a name that only the project has, and anyone can publish one there.
 pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String> {
-    let (options, packages, has_variable) = options_and_packages(table)?;
-    if has_variable {
-        return Some(
-            "tells `npx` what to run with a variable, and the agent fills in its value, so it could \
-             start another package; write that word out"
-                .into(),
-        );
-    }
-    let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
-    let named = |option: &&str| matches!(*option, "p" | "package");
+    let project = variable(table, PROJECT).map(Path::new);
+    let server_home = variable(table, "HOME").map_or(home, Path::new);
+    let allowed = |word: &str| {
+        let path = expand_home(server_home, Path::new(word));
+        // npm 10 gives the path of a file to a shell as it is
+        let plain = word
+            .chars()
+            .all(|sign| sign.is_alphanumeric() || "/._-+@,~".contains(sign));
+        // a package around the project can name a file of it in `bin`
+        let is_inside = |project: &Path| {
+            let around = lies_under(project, &path) && path.join("package.json").exists();
+            around || lies_under(&path, project)
+        };
+        (plain || !path.is_file()) && !project.is_some_and(is_inside)
+    };
+    let words = own_words(table)?;
+    let run = match Run::read(words.iter().map(String::as_str), allowed) {
+        Ok(run) => run,
+        Err(reason) => return Some(reason),
+    };
+    let project = project?;
     let installed = project.join("node_modules");
     let (name, programs) = own_package(project);
-    packages.into_iter().find_map(|package| {
-        if let Some(path) = path_of(package) {
-            let path = expand_home(home, Path::new(path));
-            let full = without_parent_steps(&project.join(&path).display().to_string());
-            let why = if lies_under(Path::new(&full), project) {
-                "and that path leads into the project, where the agent can change it; declare the \
-                 server in your profile"
-            } else if path.is_relative() {
-                "which box starts outside the project; write the full path, and add that folder to \
-                 the server's `read` and `write`"
-            } else {
-                return None;
-            };
-            return Some(format!("runs {package} with `npx`, {why}"));
-        }
-        if package.trim_start_matches('@').contains('@') {
+    let unclear = run.packages.iter().find_map(|package| {
+        let Package::Named(package) = *package else {
             return None;
-        }
+        };
         let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
         // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
         let linked = real.as_ref().is_some_and(|real| {
@@ -91,7 +107,7 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         });
         let local = linked
             || name.as_deref() == Some(package)
-            || !options.iter().any(named) && programs.iter().any(|program| program == package);
+            || !run.by_option && programs.iter().any(|program| program == package);
         if local {
             return Some(format!(
                 "runs {package} with `npx`, and the project has a local package of that name, so npx \
@@ -99,7 +115,7 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  download it, or declare the server in your profile"
             ));
         }
-        let program = !options.iter().any(named)
+        let program = !run.by_option
             && !package.contains('/')
             && installed.join(".bin").join(package).exists()
             && !installed.join(package).join("package.json").exists();
@@ -110,16 +126,182 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  `-p <package>`, or write the version, such as `{package}@1.2.3`"
             )
         })
-    })
+    });
+    unclear.or_else(|| project_registry(&run, table, home))
 }
 
-/// The path that `package` is, alone or after a name and `@`, as npm reads it.
-fn path_of(package: &str) -> Option<&str> {
-    if package.starts_with(['.', '/']) || package.starts_with("~/") {
-        return Some(package);
+/// The value that `table` sets for the variable `name`, when it is not empty; npm reads its own
+/// variables in any case, and takes the last one.
+fn variable<'a>(table: &'a toml::Table, name: &str) -> Option<&'a str> {
+    let mut set = table.get("env")?.as_table()?.iter();
+    let of_npm = name.starts_with("npm_config_");
+    let (_, value) =
+        set.rfind(|(own, _)| *own == name || of_npm && own.eq_ignore_ascii_case(name))?;
+    value.as_str().filter(|value| !value.is_empty())
+}
+
+/// The words that `npx` reads in the command of `table`, or `None` when another program runs.
+fn own_words(table: &toml::Table) -> Option<Vec<String>> {
+    let (program, words) = table.get("command")?.as_array()?.split_first()?;
+    // npm takes each of these variables for the option of its name
+    let options = [
+        ("npm_config_package", "--package"),
+        ("npm_config_node_options", "--node-options"),
+    ];
+    let set = options.iter().filter_map(|(name, option)| {
+        variable(table, name).map(|value| format!("{option}={value}"))
+    });
+    let words = words.iter().filter_map(toml::Value::as_str);
+    let is_npx = Path::new(program.as_str()?).ends_with(PROGRAM);
+    is_npx.then(|| set.chain(words.map(str::to_string)).collect())
+}
+
+impl<'a> Run<'a> {
+    /// Read `words`, or say why `box` can't tell what they run, and what to write.
+    fn read(
+        mut words: impl Iterator<Item = &'a str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Result<Self, String> {
+        let mut run = Self::default();
+        let mut next = || match words.next() {
+            // `box` writes `*` for a word with a variable
+            Some("*") => Err(
+                "tells `npx` what to run with a variable, and the agent fills in its \
+                 value, so it could start another package; write that word out",
+            ),
+            Some(word) => Ok(word),
+            None => Err(
+                "gives `npx` nothing to run; write the package, such as `tickets@1.2.3`, \
+                 or after `-p <package>` the name of its program",
+            ),
+        };
+        let last = loop {
+            let word = next()?;
+            let (option, value) = match word.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None => match word {
+                    "-p" | "--package" | "--prefix" | "--registry" | "--loglevel"
+                    | "--node-options" => (word, Some(next()?)),
+                    _ => (word, None),
+                },
+            };
+            match (option, value) {
+                ("--", None) => break next()?,
+                (_, None | Some("true" | "false")) if SWITCHES.contains(&option) => {}
+                ("-y" | "-q" | "--quiet" | "-s" | "--silent" | "--verbose", None) => {}
+                ("--node-options", Some(value)) if NODE_LIMIT.is_match(value) => {}
+                // npx reads such a next word as an option, which can take the word after it
+                (_, Some(value)) if option == word && value.starts_with('-') => {
+                    return Err(unknown_option(option));
+                }
+                ("--loglevel", Some(_)) => {}
+                (_, Some(url)) if REGISTRY_OPTION.is_match(&format!("{option}={url}")) => {
+                    run.registries += &format!("{}={url}\n", &option[2..]);
+                }
+                ("--prefix", Some(folder))
+                    if folder.starts_with(['/', '~'])
+                        && Package::read(folder, &allowed).is_ok() => {}
+                ("-p" | "--package", Some(package)) => {
+                    run.packages.push(Package::read(package, &allowed)?);
+                    run.by_option = true;
+                }
+                _ if word.starts_with('-') => return Err(unknown_option(option)),
+                _ => break word,
+            }
+        };
+        let package = Package::read(last, &allowed);
+        if !run.by_option {
+            run.packages.push(package?);
+            return Ok(run);
+        }
+        match package {
+            Ok(Package::Named(name)) if !name.contains('/') => Ok(run),
+            _ => Err(
+                "names no program after `npx -p <package>`; write the program's own name, such as \
+                 `tickets`, with no scope, version, or path, or declare the server in your profile"
+                    .into(),
+            ),
+        }
     }
-    let after_name = || path_of(package.get(1..)?.split_once('@')?.1);
-    package.strip_prefix("file:").or_else(after_name)
+}
+
+/// The options that npm takes for a switch, so that no word after one is its value.
+const SWITCHES: [&str; 7] = [
+    "--audit",
+    "--fund",
+    "--ignore-scripts",
+    "--legacy-peer-deps",
+    "--prefer-offline",
+    "--prefer-online",
+    "--yes",
+];
+
+/// The reason for an option that `box` doesn't know, or knows only with another value.
+fn unknown_option(option: &str) -> String {
+    let what = match option {
+        "--prefix" => {
+            "knows only with a full path outside the project, and not with a package around it"
+        }
+        "--node-options" => "knows only with a limit, such as `--max-old-space-size=4096`",
+        _ if option.ends_with(REGISTRY) => {
+            "knows only with `=` and an address such as `https://npm.example.com`"
+        }
+        _ => "doesn't know, so it can't tell what runs",
+    };
+    format!(
+        "gives `npx` the option {option}, which box {what}; leave it out, or declare the server in your \
+         profile"
+    )
+}
+
+/// `--registry` or `--@acme:registry`, `=`, and the start of an address with a host.
+static REGISTRY_OPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^--(?:@[^/:]+:)?registry=[a-z]+://[^/?#]").expect("a pattern"));
+
+/// A Node option that sets a limit; a flag can make Node write the environment to a file.
+static NODE_LIMIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^--max[a-z_-]+=[0-9]+$").expect("a pattern"));
+
+/// The end of a word that npm takes for a file, in npm's own pattern.
+static ARCHIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[.](?:tgz|tar.gz|tar)$").expect("a pattern"));
+
+/// Each form of a package that `box` knows, in the characters that every npm reads in the same way.
+static PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
+    let form = r"(?x) ^ (?:
+          (?<path> ~?/ (?: [\w.@+\ (),'&-]* [\w@+(),'&-] /? )* )     # /srv/tickets
+        | (?: (?:git\+)? https:// | (?:github|gitlab|bitbucket): ) .*
+        | [[:word:]][[:word:].-]* / [[:word:].-]+ (?: \# .* )?       # acme/tickets, on GitHub
+        | (?<name> (?: @[[:word:].-]+ / )? [[:word:]][[:word:].-]* ) # @acme/tickets@1.2.3
+          (?: @ (?<version> [[:word:]^~<>=] [^/:\n]* ) )?
+    ) $";
+    Regex::new(form).expect("a pattern")
+});
+
+impl<'a> Package<'a> {
+    /// What npm takes `word` for, or why `box` doesn't start it.
+    fn read(word: &'a str, allowed: &impl Fn(&str) -> bool) -> Result<Self, String> {
+        let form = PACKAGE.captures(word);
+        let part = |name| Some(form.as_ref()?.name(name)?.as_str());
+        // npm takes `tickets.tgz` for a file, and a person means one by `tools/tickets.tgz`
+        let is_file = !word.contains("://") && ARCHIVE.is_match(word);
+        match (part("path"), part("name")) {
+            (Some(path), _) if allowed(path) => Ok(Self::Elsewhere),
+            (_, Some(name)) if !is_file => Ok(match part("version") {
+                Some(_) => Self::Versioned(name),
+                None => Self::Named(name),
+            }),
+            (None, None) if form.is_some() && !is_file => Ok(Self::Elsewhere),
+            // the word stays out of the reason: an address can hold a password
+            _ => Err(
+                "names a package for `npx` that is in the project, where the agent can change it, or in \
+                 a form that box doesn't know; write a name, such as `tickets@1.2.3`, an address, such as \
+                 `github:acme/tickets`, or a full path outside the project, or declare the server in \
+                 your profile"
+                    .into(),
+            ),
+        }
+    }
 }
 
 /// The name of the project's own package, and each program that its `package.json` gives it.
@@ -141,18 +323,9 @@ fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
 
 /// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent
 /// can change, names the registry of its package, so npm would ask the public one for that name.
-pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<String> {
-    let env = |name: &str| {
-        let mut set = table.get("env")?.as_table()?.iter();
-        let (_, value) = set.find(|(own, _)| own.eq_ignore_ascii_case(name))?;
-        value.as_str().filter(|value| !value.is_empty())
-    };
+fn project_registry(run: &Run<'_>, table: &toml::Table, home: &Path) -> Option<String> {
+    let env = |name| variable(table, name);
     let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
-    let (options, packages, _) = options_and_packages(table)?;
-    // `--registry`, or `--@acme:registry`
-    if options.iter().any(|option| option.ends_with(REGISTRY)) {
-        return None;
-    }
     let user = env("npm_config_userconfig").map_or_else(
         || env("HOME").map_or(home, Path::new).join(NPMRC),
         PathBuf::from,
@@ -167,12 +340,20 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
         .then(|| read_small(&user).ok())
         .flatten()
         .unwrap_or_default();
-    packages.into_iter().find_map(|package| {
-        let (key, registry) = registry_of(&project, package)?;
-        let own = env("npm_config_registry").filter(|own| key == REGISTRY || !is_public(own));
-        let own =
-            own.is_some() || registry_of(&user, package).is_some_and(|(_, own)| !is_public(own));
-        (!is_public(registry) && !own).then(|| {
+    let set = env("npm_config_registry").map(|url| format!("{REGISTRY}={url}\n"));
+    // npm's settings in its own order, where a later line wins
+    let settings = |project: &str| {
+        let set = set.as_deref().unwrap_or_default();
+        format!("{user}\n{project}\n{set}{}", run.registries)
+    };
+    let (in_box, in_project) = (settings(""), settings(&project));
+    run.packages.iter().find_map(|package| {
+        let (Package::Named(package) | Package::Versioned(package)) = *package else {
+            return None;
+        };
+        let asks_public = registry_of(&in_box, package).is_none_or(|(_, url)| is_public(url));
+        let (key, url) = registry_of(&in_project, package)?;
+        (asks_public && !is_public(url)).then(|| {
             format!(
                 "runs {package} with `npx`, and only the project's {NPMRC} sets `{key}` for it, \
                  which the agent can change; set `npm_config_registry` in the server's `env`, or \
@@ -180,45 +361,6 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
             )
         })
     })
-}
-
-/// What the command of `table` tells `npx`: the name of each option, each package (those of `-p`, or
-/// else the first word that is no option and no option's value), and whether one of these words has a
-/// variable.
-fn options_and_packages(table: &toml::Table) -> Option<(Vec<&str>, Vec<&str>, bool)> {
-    let (mut options, mut packages, mut has_variable) = (Vec::new(), Vec::new(), false);
-    let (program, words) = table.get("command")?.as_array()?.split_first()?;
-    if !Path::new(program.as_str()?).ends_with(PROGRAM) {
-        return None;
-    }
-    let words = words.iter().filter_map(toml::Value::as_str);
-    // `box` writes `*` for a word with a variable
-    let mut words = words.inspect(|word| has_variable |= *word == "*");
-    while let Some(word) = words.next() {
-        if !word.starts_with('-') {
-            if packages.is_empty() {
-                packages.push(word);
-            }
-            break;
-        }
-        let option = word.trim_start_matches('-');
-        let (name, value) = option.split_once('=').unzip();
-        let name = name.unwrap_or(option);
-        options.push(name);
-        match name {
-            "p" | "package" => packages.extend(value.or_else(|| words.next())),
-            // npx and npm take the next word as the value of these
-            "c" | "C" | "cache" | "call" | "loglevel" | "n" | "node-arg" | "node-options"
-            | "npm" | "prefix" | "registry" | "script-shell" | "shell" | "tag" | "userconfig"
-            | "w" | "workspace"
-                if value.is_none() =>
-            {
-                words.next();
-            }
-            _ => {}
-        }
-    }
-    Some((options, packages, has_variable))
 }
 
 /// The line of the npm settings `text` that names the registry of `package`, as its key and value.

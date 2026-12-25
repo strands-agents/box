@@ -15837,7 +15837,7 @@ fn launcher_resolution_keeps_profile_credentials_private_and_skips_only_that_ser
         );
         std::fs::write(
             scene.home().join(".agent.json"),
-            r#"{"mcpServers":{"memory":{"command":"npx"},"time":{"command":"uvx"}}}"#,
+            r#"{"mcpServers":{"memory":{"command":"npx","args":["memory"]},"time":{"command":"uvx"}}}"#,
         )
         .expect("config");
         let text = "packs = ['@box/agent']\n[agent]\ncommand = ['/usr/bin/true']\n[egress.model.secret]\nref = 'env://SET'";

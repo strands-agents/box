@@ -1785,7 +1785,7 @@ fn mcp_launcher_path_keeps_the_selected_runtime_before_the_launcher_directory() 
     script_with(&launchers.join("npx"), "#!/usr/bin/env node\n");
     write(
         &host.home().join(".claude.json"),
-        r#"{"mcpServers":{"memory":{"command":"npx"}}}"#,
+        r#"{"mcpServers":{"memory":{"command":"npx","args":["memory"]}}}"#,
     );
     let generated = trial(&host, &[&runtime, &launchers])
         .option("claude.import-mcp", "true")

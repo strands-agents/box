@@ -987,7 +987,6 @@ pub(crate) fn detect(
                 let mut table = server.table.clone();
                 lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
                 npx::unclear_package(&table, context.home)
-                    .or_else(|| npx::project_registry(&table, context.home))
             });
         // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
         if let Some(target) = target
@@ -8185,8 +8184,8 @@ mod tests {
 
     /// **`npx` runs no package of the project, and doesn't download a stranger's in its place**: a
     /// command that names a local package, by its name or its path, or a program from a package of
-    /// another name, skips the server, and its key stays out of the agent's settings. A version, or an
-    /// installed package, starts it.
+    /// another name, or that has a word `box` can't read, skips the server, and its key stays out of
+    /// the agent's settings. A version, or an installed package, starts it.
     #[test]
     fn an_npx_server_that_the_project_holds_itself_is_skipped_without_its_key() {
         let mut host = Host::new();
@@ -8225,11 +8224,19 @@ mod tests {
         ] {
             symlink(target, packages.join(link)).expect("a link");
         }
+        for file in ["my file", "a-file"] {
+            std::fs::write(host.home().join("outside").join(file), "").expect("a file");
+        }
         const LOCAL: Option<&str> = Some("has a local package of that name");
         const PROGRAM: Option<&str> = Some("has a program of that name");
-        const INSIDE: Option<&str> = Some("leads into the project");
-        const BESIDE: Option<&str> = Some("write the full path");
         const VARIABLE: Option<&str> = Some("the agent fills in its value");
+        const OPTION: Option<&str> = Some("doesn't know, so it can't tell what runs");
+        const PREFIX: Option<&str> = Some("knows only with a full path outside the project");
+        const REGISTRY: Option<&str> = Some("knows only with `=` and an address");
+        const NODE: Option<&str> = Some("knows only with a limit");
+        const NOTHING: Option<&str> = Some("nothing to run");
+        const FORM: Option<&str> = Some("in a form that box doesn't know");
+        const NAME: Option<&str> = Some("names no program after");
         let full = |below: &str| host.home().join(below).display().to_string();
         for (args, declared, skipped) in [
             (&["-y", "tickets"][..], false, PROGRAM),
@@ -8258,18 +8265,105 @@ mod tests {
             (&["-y", "own@1.2.3"], false, None),
             (&["-y", "@acme/server@1.2.3"], false, None),
             (&["-y", "linked"], false, None),
-            (&["-y", "./packages/own"], false, INSIDE),
-            (&["-y", "./node_modules/outside"], false, INSIDE),
-            (&["-p", "own@file:packages/own", "own"], false, INSIDE),
-            (&["-y", "~/project/packages/own"], false, INSIDE),
-            (&["-y", &full("outside/own")], false, INSIDE),
+            (&["-y", "./packages/own"], false, FORM),
+            (&["-y", "./node_modules/outside"], false, FORM),
+            (&["-y", "../packages/own"], false, FORM),
+            (&["-p", "own@file:packages/own", "own"], false, FORM),
+            (&["-y", "~/project/packages/own"], false, FORM),
+            (&["-y", &full("outside/own")], false, FORM),
             (
                 &["-y", &full("absent/../project/packages/own")],
                 false,
-                INSIDE,
+                FORM,
             ),
-            (&["-y", "../packages/own"], false, BESIDE),
             (&["-y", "~/outside/tickets"], false, None),
+            // npm takes each of these for a path, or for a repository on this machine
+            (&["-y", "packages/own/src"], false, FORM),
+            (&["-y", "other-1.0.TGZ"], false, FORM),
+            (&["-y", "other@1.tar.gz"], false, FORM),
+            (&["-y", "packages/own.tgz"], false, FORM),
+            (&["-y", "FILE:packages/own"], false, FORM),
+            (
+                &["file:packages/own:registry=https://a.test", "other"],
+                false,
+                FORM,
+            ),
+            (&["-y", "git+file:///srv/other"], false, FORM),
+            (&["-y", "/~/project/packages/own"], false, FORM),
+            (&["-y", "/srv/other#/own"], false, FORM),
+            // npm 10 gives the path of a file to a shell
+            (&["-y", &full("outside/my file")], false, FORM),
+            (&["-y", &full("outside/a-file")], false, None),
+            // a file of the project, or text for a shell
+            (&["-p", "other", "./run.sh"], false, NAME),
+            (&["-p", "other", "@acme/run"], false, NAME),
+            (&["-p", "other", "run@1; node x.js"], false, NAME),
+            // an address whose password no reason prints
+            (&["-y", "git+http://me:key@a.test/other"], false, FORM),
+            (&["-p", "other", "https://me:key@a.test/x"], false, NAME),
+            (&["-c", "node ./server.js"], false, OPTION),
+            // an option, or the value of one, that `box` doesn't know
+            (&["--before", "2026-01-01", "other"], false, OPTION),
+            // npm runs a package called `0` here
+            (&["--audit=0", "other"], false, OPTION),
+            (&["--@acme:scope=https://a.test", "other"], false, OPTION),
+            (&["--", "-p", "other", "run"], false, FORM),
+            (&["--loglevel", "-y", "other"], false, OPTION),
+            (&["--registry", "a.test", "other"], false, REGISTRY),
+            (
+                &["--@acme:registry", "https://a.test", "@acme/x"],
+                false,
+                REGISTRY,
+            ),
+            (&["--prefix", "packages", "other"], false, PREFIX),
+            (&["--prefix", "~/project", "other"], false, PREFIX),
+            (&["--node-options=--import=./x.js", "other"], false, NODE),
+            (
+                &["--node-options", "--report-uncaught-exception", "other"],
+                false,
+                NODE,
+            ),
+            (&["-y"], false, NOTHING),
+            (&["-y", "-p", "other"], false, NOTHING),
+            // what people write
+            (&["@acme/other@latest", "--port", "1"], false, None),
+            (&["-y", "@acme/build.targets"], false, None),
+            (&["-y", &full("outside (Bob's, R&D)/tickets")], false, None),
+            (&["-y", "other@^1.2 || ~2", "./src"], false, None),
+            (&["-y", "https://a.test/other.tgz"], false, None),
+            (&["-y", "git+https://a.test/other.git"], false, None),
+            (&["-y", "github:acme/other"], false, None),
+            (&["-y", "gitlab:acme/other"], false, None),
+            (&["-y", "bitbucket:acme/other"], false, None),
+            (&["-y", "acme/other#v1"], false, None),
+            (&["-y", "-p", "other@2", "--", "run"], false, None),
+            (&["--prefix=~/", "--prefix", "/", "other"], false, None),
+            (
+                &["--node-options", "--max-old-space-size=4096", "other"],
+                false,
+                None,
+            ),
+            (
+                &["-q", "--quiet", "-s", "--silent", "--verbose", "other"],
+                false,
+                None,
+            ),
+            (
+                &["--yes", "--prefer-online", "--prefer-offline", "other"],
+                false,
+                None,
+            ),
+            (&["--ignore-scripts", "other"], false, None),
+            (
+                &[
+                    "--legacy-peer-deps",
+                    "--audit=false",
+                    "--fund=true",
+                    "other",
+                ],
+                false,
+                None,
+            ),
             (&["-y", "root"], false, LOCAL),
             (&["-y", "root@1.2.3"], false, None),
             (&["-p", "root", "root"], false, None),
@@ -8287,11 +8381,59 @@ mod tests {
                 let reason = host.unclear(&entry, own);
                 match (&reason, skipped) {
                     (Some(reason), Some(why)) => {
-                        assert!(reason.contains(why), "{args:?}: {reason}")
+                        assert!(reason.contains(why), "{args:?}: {reason}");
+                        assert!(!reason.contains(":key@"), "{args:?}: {reason}");
                     }
                     _ => assert_eq!(reason.as_deref(), skipped, "{args:?} {bin}"),
                 }
             }
+        }
+        // npm reads `~` from the server's own home, and these variables as options
+        let project = host.workspace().display().to_string();
+        for (env, word, skipped) in [
+            (serde_json::json!({"HOME": project}), "~/packages/own", FORM),
+            (
+                serde_json::json!({"Home": "/var/empty"}),
+                "~/project/packages/own",
+                FORM,
+            ),
+            (
+                serde_json::json!({"npm_config_package": "other@1\n\nown"}),
+                "run",
+                FORM,
+            ),
+            // the last one wins for npm
+            (
+                serde_json::json!({"NPM_CONFIG_PACKAGE": "other@1", "npm_config_package": "own"}),
+                "run",
+                LOCAL,
+            ),
+            (
+                serde_json::json!({"NPM_CONFIG_NODE_OPTIONS": "--import=tsx"}),
+                "other",
+                NODE,
+            ),
+            (
+                serde_json::json!({"npm_config_node_options": "--max-old-space-size=4096"}),
+                "other",
+                None,
+            ),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": [word], "env": env});
+            let reason = host.unclear(&entry, "");
+            let named = reason.as_deref().zip(skipped);
+            assert!(
+                named.is_none_or(|(reason, why)| reason.contains(why)),
+                "{entry}: {reason:?}"
+            );
+            assert_eq!(reason.is_some(), skipped.is_some(), "{entry}: {reason:?}");
+        }
+        // npm runs the `bin` of a package around the project, which can be a file of it
+        std::fs::write(host.home().join("package.json"), "{}").expect("a file");
+        for (args, why) in [(&["~/"][..], FORM), (&["--prefix", "~/", "other"], PREFIX)] {
+            let entry = serde_json::json!({"command": "npx", "args": args});
+            let reason = host.unclear(&entry, "").unwrap_or_default();
+            assert!(reason.contains(why.unwrap()), "{args:?}: {reason:?}");
         }
         // the agent also picks the package of a server that can't reach the project
         host.project = crate::profile::ProjectAccess::None;
@@ -8323,6 +8465,59 @@ mod tests {
             (&*scope, "", &named[..], &key, "", true),
             (&scope, "", &["-p", "@acme/server", "serve"], &key, "", true),
             (&scope, "", &["-y", "server", "@acme/x"], &key, "", false),
+            (
+                &scope,
+                "",
+                &["-y", "serve"],
+                &set("npm_config_package", "@acme/server"),
+                "",
+                true,
+            ),
+            (
+                &scope,
+                "",
+                &["--registry", PRIVATE, "@acme/server"],
+                &key,
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &["--@other:registry=https://npm.example.com", "@acme/server"],
+                &key,
+                "",
+                true,
+            ),
+            // a registry for each package is no answer to one for the scope
+            (
+                &scope,
+                "",
+                &["--registry", PUBLIC, "@acme/server"],
+                &key,
+                "",
+                true,
+            ),
+            (
+                &scope,
+                "",
+                &[
+                    "--@acme:registry=https://registry.npmjs.org",
+                    "@acme/server",
+                ],
+                &key,
+                "",
+                false,
+            ),
+            (&all, "", &["--registry", PUBLIC, "server"], &key, "", false),
+            (
+                &scope,
+                "",
+                &["--registry", PUBLIC, "@acme/server"],
+                &set("npm_config_registry", PRIVATE),
+                "",
+                true,
+            ),
             (&scope, "", &["-y", "@other/server"], &key, "", false),
             (&all, "", &named, &key, "", true),
             (&all, "", &["-y", "server"], &key, "", true),
@@ -8367,6 +8562,7 @@ mod tests {
             (&scope, &scope, &named, &key, "", true),
             (&scope, &scope, &named, &key, GRANT, false),
             (&scope, &public, &named, &key, GRANT, true),
+            (&scope, &both, &named, &key, GRANT, true),
             (
                 &scope,
                 &scope,

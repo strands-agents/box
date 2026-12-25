@@ -432,18 +432,21 @@ opens:
   server. Use `https://` for every remote server, because a key written into an `http://` server's
   settings goes out unencrypted. A local server holds your key as it does on your machine.
 - **Project code can run with a local server's keys.** A server can load code from your project. If
-  the agent replaces that code, it runs with the server's keys. `bunx` takes a package that your
-  project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
-  finds in your agent's settings takes neither. One that your profile declares itself does, until
-  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. So
-  does an entry with an option that points into your project, such as `--prefix`.
-  `box` skips an `npx` server when its package, or an option before it, has a variable, which the
-  agent fills in, and when its package is a path into the project. It also skips one when the project
+  the agent replaces that code, it runs with the server's keys. An argument is enough: with
+  `npx -y tsx ./src/server.ts` or `env sh ./start.sh`, the server is a file that the agent can change, and
+  `box` starts it.
+  `bunx` takes a package that your project already has, and `pnpx` reads the project's pnpm settings.
+  An `npx` server that `box` finds in your agent's settings takes neither. One that your profile
+  declares itself does, until you give it a folder of its own, as the README of the
+  [`@box/npx` pack](README.md#packs) says.
+  `box` starts an `npx` server only when it can tell which package npm runs. That README lists the
+  options and the packages that `box` knows. `box` skips a server with any other, such as a variable,
+  which the agent fills in, or a path into the project. It also skips one when the project
   has a local package of that name, or when only the project's `.npmrc` names the registry. But the
   agent can remove or change what the project holds, such as that line, and then npx downloads what the
-  entry says from the public registry, as it does outside the project. A version in the entry, or
-  `-p` with a version, makes the choice of the package yours, and `npm_config_registry` in its `env`
-  the choice of the registry. A server whose `HOME` is in your project keeps what it writes there,
+  entry says from the public registry, as it does outside the project. `-p` with a version makes the
+  choice of the package yours, and `npm_config_registry` in the entry's `env` the choice of the
+  registry. A server whose `HOME` is in your project keeps what it writes there,
   such as a cached token, where the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
