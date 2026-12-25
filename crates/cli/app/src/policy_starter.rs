@@ -439,6 +439,25 @@ impl PolicyMenu {
             .iter()
             .find(|starter| starter.name == entry || starter.flag_name() == entry)
     }
+
+    /// Refuse the `policy` that the starter named `starter` sets when the menu does not list it.
+    pub(crate) fn check_listed(&self, policy: &str, starter: &str) -> Result<(), String> {
+        if self.named(policy).is_some() {
+            return Ok(());
+        }
+        let names: Vec<&str> = self
+            .starters
+            .iter()
+            .map(|starter| starter.name.as_str())
+            .collect();
+        Err(format!(
+            "the starter {starter} sets `[starter] policy` to {policy}, which is not in your \
+             `[policy-starters]` list; the policy starters are {}. Name one with `--policy`, such \
+             as `--policy {}`",
+            names.join(", "),
+            self.starters[self.default].flag_name()
+        ))
+    }
 }
 
 /// Take each of `names` out of `offered`, refusing one that is not there, as `[policy-starters]
@@ -592,6 +611,28 @@ pub(crate) fn choose(
         Start::Default(menu.default),
     )?;
     Ok(menu.starters[picked].name.clone())
+}
+
+/// The policy starter that replaces the `current` policy files of a saved profile, or none when the
+/// operator keeps them.
+pub(crate) fn replace(
+    menu: &PolicyMenu,
+    current: &[String],
+    terminal: &mut Terminal<'_>,
+) -> Result<Option<String>, Error> {
+    let current = if current.is_empty() {
+        "Pack rules".to_string()
+    } else {
+        current.join(", ")
+    };
+    let keep = format!("Keep current policy ({current})");
+    let labels: Vec<&str> = std::iter::once(keep.as_str())
+        .chain(menu.starters.iter().map(|starter| starter.label.as_str()))
+        .collect();
+    let picked = terminal.pick("Which policy should this profile use?", &labels)?;
+    Ok(picked
+        .checked_sub(1)
+        .map(|index| menu.starters[index].name.clone()))
 }
 
 #[cfg(test)]

@@ -882,24 +882,14 @@ impl NewProfile {
                 if self.editing.is_none()
                     && self.settings.policy.is_none()
                     && let Some(policy) = &starter.policy
-                    && policies.named(policy).is_none()
                 {
-                    return Err(Error::Profile {
-                        path: path.clone(),
-                        line: None,
-                        reason: format!(
-                            "the starter {starter_name} sets `[starter] policy` to {policy}, which is not \
-                             in your `[policy-starters]` list; the policy starters are {}. Name \
-                             one with `--policy`, such as `--policy {}`",
-                            policies
-                                .starters
-                                .iter()
-                                .map(|starter| starter.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            policies.starters[policies.default].flag_name()
-                        ),
-                    });
+                    policies
+                        .check_listed(policy, &starter_name)
+                        .map_err(|reason| Error::Profile {
+                            path: path.clone(),
+                            line: None,
+                            reason,
+                        })?;
                 }
                 Some((
                     starter_name,
@@ -945,19 +935,8 @@ impl NewProfile {
             let Some(terminal) = terminal.as_deref_mut() else {
                 return Ok(self);
             };
-            let current = if profile.policies().is_empty() {
-                "Pack rules".to_string()
-            } else {
-                profile.policies().join(", ")
-            };
-            let keep = format!("Keep current policy ({current})");
-            let labels: Vec<&str> = std::iter::once(keep.as_str())
-                .chain(policies.starters.iter().map(|policy| policy.label.as_str()))
-                .collect();
-            let picked = terminal.pick("Which policy should this profile use?", &labels)?;
-            self.settings.policy = picked
-                .checked_sub(1)
-                .map(|index| policies.starters[index].name.clone());
+            self.settings.policy =
+                policy_starter::replace(&policies, &profile.policies(), terminal)?;
             return Ok(self);
         }
         let policy = match (&self.settings.policy, from_starter) {
