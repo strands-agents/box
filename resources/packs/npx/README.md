@@ -19,11 +19,6 @@ when it knows each word that `npx` reads:
 | A program with another name than its package | `-p @acme/tools tickets-mcp` |
 | An option before the package | `-y`, `-q`, and `-s`, or their long names, `--verbose`, `--loglevel`, `--registry`, and `--@acme:registry=<url>`. `--prefer-online`, `--prefer-offline`, `--ignore-scripts`, `--legacy-peer-deps`, `--audit`, and `--fund`, alone or with `=true` or `=false`. `--prefix` takes a full path outside your project. `--node-options` takes only a limit, such as `--max-old-space-size=4096`. |
 
-A folder around your project doesn't count as outside when it has a `package.json` or a `node_modules`,
-because npm runs a program from there, and that can be a file in your project. npm also looks in
-`node_modules/.bin` of each folder above the one it starts in, such as your home folder, so a link there
-into your project skips the server too.
-
 With any other word, such as `-c` or `./tools/tickets`, `box` skips the server and says what to write, and
 your agent doesn't get the entry. Leave out `--no-install`: with it, npm doesn't download the server, and
 the box doesn't have it yet. A setting such as `--before` can go in the entry's `env`, as
@@ -117,11 +112,8 @@ its full path, and let the server read it.
 Your agent can also change a package outside your project when your profile lets it write that folder.
 `box` doesn't check that.
 
-npm also looks for the package in its global folder. If you ran `npm link` in a folder of your project,
-`npx tickets-mcp` runs that folder. So does `npx tickets-mcp@1.4.0` when the `package.json` there has that
-version, and your agent can write it. `box` doesn't check that. Name the package with `-p`, as in
-`["-y", "-p", "tickets-mcp@1.4.0", "tickets-mcp"]`, and npm doesn't look there. Or take the link out with
-`npm rm -g tickets-mcp`.
+`box` doesn't see what a program does. A script outside your project that starts a file of your project
+still does so. So does a hard link to that file, because its path doesn't show the project.
 
 When only your `~/.npmrc` names the registry of `@acme/server`, npm doesn't see that line in the box, and it
 asks the public registry for that name. `box` doesn't check that either.
@@ -135,3 +127,16 @@ On macOS, `npx` from npm 11.19.1 fails with Node 22.22.2 and Node 24.22.1 when i
 its cache lock. npm reports `ECOMPROMISED: Lock compromised`, and the server does not start.
 npm 12.2.1 with Node 24.22.1 fails with the same error.
 Use npm 10.9.7 with Node 22.22.2 for `npx` servers.
+
+## Troubleshooting
+
+### `MCP server "tickets" exited with status 126 during startup`
+
+npm found the server's program only through a link into your project, such as the one that `npm link` puts
+in npm's global folder. Your agent could change that program and get the server's keys, so `box` doesn't
+start it. Do one of these:
+
+- To run the published package, name it with `-p`, as in
+  `["-y", "-p", "tickets-mcp@1.4.0", "tickets-mcp"]`, because npm then doesn't look in its global folder.
+  Or take the link out with `npm rm -g tickets-mcp`.
+- To run the package in your project, [declare the server in your profile](#a-package-in-the-project).

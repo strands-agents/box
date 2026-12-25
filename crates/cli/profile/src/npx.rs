@@ -26,12 +26,42 @@ const REGISTRY: &str = "registry";
 /// The name of `SCRIPT_SHELL` beside the launcher cache, where no server writes.
 const FILE: &str = "npx-script-shell";
 
-/// npm's script shell, which takes the server from the launcher cache to the project and leaves
-/// any other script where npm starts it.
+/// npm's script shell, which takes the server from the launcher cache to the project, starts no
+/// program of the project, and leaves any other script where npm starts it.
 const SCRIPT_SHELL: &str = r#"#!/bin/sh
 if [ . -ef "$npm_config_cache" ]; then
+    # the words of the command, which each npm quotes in its own way
+    eval "set -- $2"
+    program=$(command -v "$1")
+    "$npm_node_execpath" -e '
+        const { lstatSync, readlinkSync, realpathSync, statSync } = require("fs");
+        const { basename, dirname, join } = require("path");
+        const [program, project] = process.argv.slice(1);
+        const inode = (path) => {
+            const { dev, ino } = statSync(path, { bigint: true });
+            return `${dev}:${ino}`;
+        };
+        // whether a folder or a link on the way to `path` is in the project, or is the project
+        const crosses = (path) => {
+            const folder = dirname(path);
+            if (folder === path) return false;
+            if (crosses(folder)) return true;
+            const at = join(realpathSync(folder), basename(path));
+            if (inode(at) === inode(project)) return true;
+            if (!lstatSync(at).isSymbolicLink()) return false;
+            const link = readlinkSync(at);
+            return crosses(link.startsWith("/") ? link : `${dirname(at)}/${link}`);
+        };
+        process.exit(program.startsWith("/") && !crosses(program) ? 0 : 1);
+    ' -- "$program" "$BOX_NPX_PROJECT" || {
+        echo "box: npx found no $1 outside your project, and the agent can change what is in it" >&2
+        exit 126
+    }
+    shift
     cd "$BOX_NPX_PROJECT" || exit
     export INIT_CWD="$BOX_NPX_PROJECT"
+    # by its path, because a second search can find a file that the agent made in the meantime
+    exec "$program" "$@"
 fi
 exec /bin/sh "$@"
 "#;
@@ -58,8 +88,6 @@ struct Run<'a> {
     by_option: bool,
     /// The registries that its options name, as lines of an `.npmrc`.
     registries: String,
-    /// The folder that `--prefix` names.
-    prefix: Option<&'a str>,
 }
 
 enum Package<'a> {
@@ -67,7 +95,7 @@ enum Package<'a> {
     Named(&'a str),
     /// A name in a registry, and a version after it.
     Versioned(&'a str),
-    /// An address on another host, or a full path outside the project.
+    /// An address on another host, or a full path.
     Elsewhere,
 }
 
@@ -76,29 +104,18 @@ enum Package<'a> {
 pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String> {
     let project = variable(table, PROJECT).map(Path::new);
     let server_home = variable(table, "HOME").map_or(home, Path::new);
-    let allowed = |word: &str| {
+    // a path into the project, so that the reason comes before the run; `SCRIPT_SHELL` stops the rest
+    let is_local = |word: &str| {
         let path = expand_home(server_home, Path::new(word));
-        // npm 10 gives the path of a file to a shell as it is
-        let plain = word
-            .chars()
-            .all(|sign| sign.is_alphanumeric() || "/._-+@,~".contains(sign));
-        // npm runs a program from a folder around the project, and that can be a file of the project
-        let is_inside = |project: &Path| {
-            let runs = ["package.json", "node_modules"].map(|name| path.join(name).exists());
-            lies_under(&path, project) || runs.contains(&true) && lies_under(project, &path)
-        };
-        (plain || !path.is_file()) && !project.is_some_and(is_inside)
+        project.is_some_and(|project| lies_under(&path, project))
     };
     let words = own_words(table)?;
-    let run = match Run::read(words.iter().map(String::as_str), allowed) {
+    let run = match Run::read(words.iter().map(String::as_str), is_local) {
         Ok(run) => run,
         Err(reason) => return Some(reason),
     };
     let project = project?;
     let installed = project.join("node_modules");
-    // npm starts in the server's workspace, or in `--prefix`
-    let start = run.prefix.or_else(|| table.get("workspace")?.as_str());
-    let start = start.map(|folder| expand_home(server_home, Path::new(folder)));
     let (name, programs) = own_package(project);
     let unclear = run.packages.iter().find_map(|package| {
         let Package::Named(package) = *package else {
@@ -120,14 +137,10 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  download it, or declare the server in your profile"
             ));
         }
-        // npm looks for the program there and in each folder above, where a link can lead into the project
-        let link = Path::new("node_modules/.bin").join(package);
-        let mut above = start.iter().flat_map(|folder| folder.ancestors());
         let program = !run.by_option
             && !package.contains('/')
-            && (above.any(|folder| lies_under(&folder.join(&link), project))
-                || project.join(&link).exists()
-                    && !installed.join(package).join("package.json").exists());
+            && installed.join(".bin").join(package).exists()
+            && !installed.join(package).join("package.json").exists();
         program.then(|| {
             format!(
                 "runs `npx {package}`, and the project has a program of that name but no package \
@@ -169,7 +182,7 @@ impl<'a> Run<'a> {
     /// Read `words`, or say why `box` can't tell what they run, and what to write.
     fn read(
         mut words: impl Iterator<Item = &'a str>,
-        allowed: impl Fn(&str) -> bool,
+        is_local: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
         let mut run = Self::default();
         let mut next = || match words.next() {
@@ -208,20 +221,16 @@ impl<'a> Run<'a> {
                     run.registries += &format!("{}={url}\n", &option[2..]);
                 }
                 ("--prefix", Some(folder))
-                    if folder.starts_with(['/', '~'])
-                        && Package::read(folder, &allowed).is_ok() =>
-                {
-                    run.prefix = Some(folder);
-                }
+                    if folder.starts_with(['/', '~']) && !is_local(folder) => {}
                 ("-p" | "--package", Some(package)) => {
-                    run.packages.push(Package::read(package, &allowed)?);
+                    run.packages.push(Package::read(package, &is_local)?);
                     run.by_option = true;
                 }
                 _ if word.starts_with('-') => return Err(unknown_option(option)),
                 _ => break word,
             }
         };
-        let package = Package::read(last, &allowed);
+        let package = Package::read(last, &is_local);
         if !run.by_option {
             run.packages.push(package?);
             return Ok(run);
@@ -251,10 +260,7 @@ const SWITCHES: [&str; 7] = [
 /// The reason for an option that `box` doesn't know, or knows only with another value.
 fn unknown_option(option: &str) -> String {
     let what = match option {
-        "--prefix" => {
-            "knows only with a full path outside the project, and not with a folder around it that has a \
-             `package.json` or `node_modules`"
-        }
+        "--prefix" => "knows only with a full path outside the project",
         "--node-options" => "knows only with a limit, such as `--max-old-space-size=4096`",
         _ if option.ends_with(REGISTRY) => {
             "knows only with `=` and an address such as `https://npm.example.com`"
@@ -293,18 +299,18 @@ static PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
 
 impl<'a> Package<'a> {
     /// What npm takes `word` for, or why `box` doesn't start it.
-    fn read(word: &'a str, allowed: &impl Fn(&str) -> bool) -> Result<Self, String> {
+    fn read(word: &'a str, is_local: &impl Fn(&str) -> bool) -> Result<Self, String> {
         let form = PACKAGE.captures(word);
         let part = |name| Some(form.as_ref()?.name(name)?.as_str());
-        // npm takes `tickets.tgz` for a file, and a person means one by `tools/tickets.tgz`
-        let is_file = !word.contains("://") && ARCHIVE.is_match(word);
-        match (part("path"), part("name")) {
-            (Some(path), _) if allowed(path) => Ok(Self::Elsewhere),
-            (_, Some(name)) if !is_file => Ok(match part("version") {
-                Some(_) => Self::Versioned(name),
-                None => Self::Named(name),
-            }),
-            (None, None) if form.is_some() && !is_file => Ok(Self::Elsewhere),
+        let is_known = match part("path") {
+            Some(path) => !is_local(path),
+            // npm takes `tickets.tgz` for a file, and a person means one by `tools/tickets.tgz`
+            None => form.is_some() && (word.contains("://") || !ARCHIVE.is_match(word)),
+        };
+        match (part("name"), part("version")) {
+            (Some(name), Some(_)) if is_known => Ok(Self::Versioned(name)),
+            (Some(name), None) if is_known => Ok(Self::Named(name)),
+            (None, _) if is_known => Ok(Self::Elsewhere),
             // the word stays out of the reason: an address can hold a password
             _ => Err(
                 "names a package for `npx` that is in the project, where the agent can change it, or in \
@@ -417,9 +423,71 @@ pub fn write_script_shell(caches: &[PathBuf], base: &Path) -> Result<(), Error> 
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt, symlink};
+    use std::process::Command;
 
     use super::*;
+
+    /// The script shell starts the program that npm found, in the project and with its words, unless
+    /// the agent can change a file or a link on the way to it.
+    #[test]
+    fn the_script_shell_starts_no_program_of_the_project() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut folders = std::env::split_paths(&path);
+        let Some(node) = folders.find_map(|folder| canonical(&folder.join("node"))) else {
+            eprintln!("skipping: no node on PATH");
+            return;
+        };
+        let home = tempfile::tempdir().expect("a home");
+        let home = canonical(home.path()).expect("a real path");
+        let [cache, project] = ["mcp-cache/npx", "project"].map(|name| home.join(name));
+        for folder in ["mcp-cache/npx/own", "outside", "project/tool"] {
+            let file = home.join(folder).join("cli.js");
+            std::fs::create_dir_all(home.join(folder)).expect("a folder");
+            let program = "#!/bin/sh\npwd; printf '%s\\n' \"$INIT_CWD\" \"$@\"\n";
+            std::fs::write(&file, program).expect("a program");
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).expect("a mode");
+        }
+        let bin = home.join("bin");
+        std::fs::create_dir(&bin).expect("a folder on PATH");
+        for (target, link) in [
+            ("../mcp-cache/npx/own/cli.js", "bin/own"),
+            // `npm link` in a folder of the project
+            ("project/tool", "linked"),
+            ("../linked/cli.js", "bin/linked"),
+            // a link in the project, which leads out of it only for now
+            ("../outside", "project/hop"),
+            ("../project/hop/cli.js", "bin/through"),
+            ("../project/later.js", "bin/later"),
+        ] {
+            symlink(target, home.join(link)).expect("a link");
+        }
+        write_script_shell(std::slice::from_ref(&cache), &home).expect("a script shell");
+        let run = |folder: &Path, command: &str| {
+            let output = Command::new(script_shell(&cache))
+                .args(["-c", command])
+                .current_dir(folder)
+                .env("npm_config_cache", &cache)
+                .env("npm_node_execpath", &node)
+                .env(PROJECT, &project)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .expect("a shell");
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.code(), text)
+        };
+        let started = format!("{0}\n{0}\n--port\na b\n$(x) *\n", project.display());
+        // npm 10 gives the name as it is, and later ones quote it
+        for name in ["own", "\"own\"", "'own'"] {
+            let command = format!("{name} --port 'a b' '$(x) *'");
+            assert_eq!(run(&cache, &command), (Some(0), started.clone()), "{name}");
+        }
+        for name in ["linked", "through", "later", "absent"] {
+            assert_eq!(run(&cache, name), (Some(126), String::new()), "{name}");
+        }
+        let (code, _) = run(&home.join("outside"), "linked");
+        assert_eq!(code, Some(0), "npm starts any other script as it is");
+    }
 
     #[test]
     fn the_script_shell_is_replaced_only_when_its_text_changes() {

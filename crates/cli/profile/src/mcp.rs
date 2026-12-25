@@ -8224,9 +8224,6 @@ mod tests {
         ] {
             symlink(target, packages.join(link)).expect("a link");
         }
-        for file in ["my file", "a-file"] {
-            std::fs::write(host.home().join("outside").join(file), "").expect("a file");
-        }
         const LOCAL: Option<&str> = Some("has a local package of that name");
         const PROGRAM: Option<&str> = Some("has a program of that name");
         const VARIABLE: Option<&str> = Some("the agent fills in its value");
@@ -8271,12 +8268,16 @@ mod tests {
             (&["-p", "own@file:packages/own", "own"], false, FORM),
             (&["-y", "~/project/packages/own"], false, FORM),
             (&["-y", &full("outside/own")], false, FORM),
+            // npm reads each of these as another path
             (
                 &["-y", &full("absent/../project/packages/own")],
                 false,
                 FORM,
             ),
+            (&["-y", "/~/project/packages/own"], false, FORM),
+            (&["-y", "/srv/other#/own"], false, FORM),
             (&["-y", "~/outside/tickets"], false, None),
+            (&["-y", "~/outside/tickets.tgz"], false, None),
             // npm takes each of these for a path, or for a repository on this machine
             (&["-y", "packages/own/src"], false, FORM),
             (&["-y", "other-1.0.TGZ"], false, FORM),
@@ -8289,11 +8290,6 @@ mod tests {
                 FORM,
             ),
             (&["-y", "git+file:///srv/other"], false, FORM),
-            (&["-y", "/~/project/packages/own"], false, FORM),
-            (&["-y", "/srv/other#/own"], false, FORM),
-            // npm 10 gives the path of a file to a shell
-            (&["-y", &full("outside/my file")], false, FORM),
-            (&["-y", &full("outside/a-file")], false, None),
             // a file of the project, or text for a shell
             (&["-p", "other", "./run.sh"], false, NAME),
             (&["-p", "other", "@acme/run"], false, NAME),
@@ -8427,39 +8423,6 @@ mod tests {
                 "{entry}: {reason:?}"
             );
             assert_eq!(reason.is_some(), skipped.is_some(), "{entry}: {reason:?}");
-        }
-        // npm runs a program from a folder around the project, and that can be a file of the project
-        for name in ["package.json", "node_modules"] {
-            std::fs::create_dir(host.home().join(name)).expect("a folder");
-            for (args, why) in [(&["~/"][..], FORM), (&["--prefix", "~/", "other"], PREFIX)] {
-                let entry = serde_json::json!({"command": "npx", "args": args});
-                let reason = host.unclear(&entry, "").unwrap_or_default();
-                assert!(reason.contains(why.unwrap()), "{name} {args:?}: {reason:?}");
-            }
-            std::fs::remove_dir(host.home().join(name)).expect("no folder");
-        }
-        // npm looks for the program in each folder above the one it starts in, or above `--prefix`
-        let prefix = ["--prefix", "~/outside/tickets"];
-        for (folder, start) in [
-            (host.home(), &["-y"][..]),
-            (host.home().join("outside"), &prefix),
-        ] {
-            let links = folder.join("node_modules/.bin");
-            std::fs::create_dir_all(&links).expect("a folder");
-            std::fs::write(links.join("listed"), "").expect("a file");
-            symlink(host.workspace().join("package.json"), links.join("other")).expect("a link");
-            for (args, skipped) in [
-                (&["other"][..], Some(true)),
-                (&["other@1"], None),
-                (&["listed"], None),
-                (&["-p", "other", "other"], None),
-            ] {
-                let args = [start, args].concat();
-                let entry = serde_json::json!({"command": "npx", "args": args});
-                let named = |reason: String| reason.contains(PROGRAM.unwrap());
-                assert_eq!(host.unclear(&entry, "").map(named), skipped, "{args:?}");
-            }
-            std::fs::remove_dir_all(folder.join("node_modules")).expect("no folder");
         }
         // the agent also picks the package of a server that can't reach the project
         host.project = crate::profile::ProjectAccess::None;

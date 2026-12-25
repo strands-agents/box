@@ -1586,7 +1586,13 @@ access to the project gets `workspace = "<storage>/mcp-cache/npx"`. The server i
 the project. npm starts a package's program through its `script-shell` setting, and `box` points
 that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes from the cache to the
 project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
-process in the box can write. It is not a file in the pack, because the installer removes the
+process in the box can write. The script first looks up the program on the `PATH` that npm made, and
+npm's own Node.js follows each folder and link on the way to it. When the way goes through the project, the
+agent can change what runs, so the server doesn't start. npm hands over every program there, so this holds
+for each place where npm finds one: its global folder, where `npm link` can lead to the project, a
+`node_modules/.bin` above the folder it starts in, or a path in the command. Box Core drops what a server
+writes to stderr, so the script ends with status 126, which the
+[pack's README](../../../resources/packs/npx/README.md#troubleshooting) explains. It is not a file in the pack, because the installer removes the
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
 an npm script that the server runs later keeps its own folder. npm then downloads each package that
 the command names, so `box` skips a server that would get another package than the project has
@@ -1622,13 +1628,10 @@ reads them the same way. It does not look for a package in the user's `.npmrc`, 
 the server's `HOME` in the project, the agent can name one there.
 
 npm links to the folder of a package and does not copy it, so the server's code stays where the path leads.
-`box` skips a path that leads into the project, as written or through a link, because the agent can change
-that code. It skips a folder around the project too when it has a `package.json` or a `node_modules`,
-because npm runs a program from there, and that can be a file in the project. For a command with no `-p`,
-npm also looks in `node_modules/.bin` of each folder above the one it starts in, the cache or `--prefix`, so
-a link there into the project skips the server too. A relative path starts at the cache for npm, so `box` doesn't know it. A path holds only characters that each npm reads as they are,
-because npm 10 reads a path as a URL, where `%2e%2e` is `..`. npm 10 also gives the path of a file to a
-shell without quotes, so `box` skips a file whose path has a space or a sign in it. A folder can have them.
+`box` skips a path that leads into the project, as written or through a link, so that the reason comes
+before the run, and so that npm doesn't start an install script of that package. A path holds only
+characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`. A
+relative path starts at the cache for npm, so `box` doesn't know it.
 
 The words after the package, or after the program of `-p`, are the server's, and can have a variable.
 `box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
