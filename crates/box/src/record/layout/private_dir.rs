@@ -97,6 +97,7 @@ impl PrivateDir {
     }
 
     pub(super) fn set_mode(&self, mode: u32) -> io::Result<()> {
+        before_a_change();
         self.handle.set_permissions(Permissions::from_mode(mode))
     }
 
@@ -164,6 +165,7 @@ impl PrivateDir {
     /// Make the folder `name`, which is not there yet.
     pub(super) fn make_folder(&self, name: &str, mode: u32) -> io::Result<Self> {
         let entry = entry_name(name)?;
+        before_a_change();
         // SAFETY: the name is one entry of this open folder.
         checked(unsafe { libc::mkdirat(self.as_raw_fd(), entry.as_ptr(), mode as libc::mode_t) })?;
         self.open_folder(name)
@@ -186,6 +188,9 @@ impl PrivateDir {
     ) -> io::Result<File> {
         let name = entry_name(name)?;
         let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if flags & libc::O_CREAT != 0 {
+            before_a_change();
+        }
         // SAFETY: the name is one entry of this open folder, and the result is checked.
         let descriptor =
             unsafe { libc::openat(self.as_raw_fd(), name.as_ptr(), flags, mode as libc::c_uint) };
@@ -233,6 +238,7 @@ impl PrivateDir {
     pub(super) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (from, to) = (entry_name(from)?, entry_name(to)?);
         let folder = self.as_raw_fd();
+        before_a_change();
         // SAFETY: both names are entries of this open folder.
         checked(unsafe { libc::renameat(folder, from.as_ptr(), folder, to.as_ptr()) })
     }
@@ -242,12 +248,14 @@ impl PrivateDir {
         let _ = self.remove(name);
         let (target, name) = (entry_name(target)?, entry_name(name)?);
         let folder = self.as_raw_fd();
+        before_a_change();
         // SAFETY: both names are entries of this open folder.
         checked(unsafe { libc::linkat(folder, target.as_ptr(), folder, name.as_ptr(), 0) })
     }
 
     pub(super) fn remove(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
         let name = entry_name(name)?;
+        before_a_change();
         // SAFETY: the name is one entry of this open folder.
         checked(unsafe { libc::unlinkat(self.as_raw_fd(), name.as_ptr(), 0) })
     }
@@ -257,6 +265,7 @@ impl PrivateDir {
     pub(super) fn clone_file(&self, source: &File, name: &str) -> io::Result<()> {
         let name = entry_name(name)?;
         let source = source.as_raw_fd();
+        before_a_change();
         // SAFETY: both descriptors are open, and the name is one entry of this open folder.
         checked(unsafe { libc::fclonefileat(source, self.as_raw_fd(), name.as_ptr(), 0) })
     }
@@ -327,6 +336,12 @@ pub(super) fn sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Called before each change of a folder's names or of its mode, where a test can step in.
+fn before_a_change() {
+    #[cfg(test)]
+    watched::step_in();
+}
+
 pub(super) fn with_directory_enumeration_lock<T>(operation: impl FnOnce() -> T) -> T {
     let _enumeration_lock = DIRECTORY_ENUMERATION_LOCK
         .lock()
@@ -367,17 +382,46 @@ pub(super) unsafe fn errno_slot() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-/// What a test sees of the disk work of its own thread.
+/// What a test sees of the disk work of its own thread, and how it steps in.
 #[cfg(test)]
 pub(crate) mod watched {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    type Step = Box<dyn FnOnce()>;
 
     thread_local! {
         pub(super) static SYNCS: Cell<usize> = const { Cell::new(0) };
+        /// How many changes pass before the step, and the step.
+        static NEXT_STEP: RefCell<Option<(usize, Step)>> = const { RefCell::new(None) };
     }
 
     /// The disk syncs this thread has asked for so far.
     pub(crate) fn syncs_on_this_thread() -> usize {
         SYNCS.get()
+    }
+
+    /// Run `act`, with `step` after its first `changes` changes, and say whether it came to that.
+    pub(crate) fn step_in_after(
+        changes: usize,
+        step: impl FnOnce() + 'static,
+        act: impl FnOnce(),
+    ) -> bool {
+        NEXT_STEP.set(Some((changes, Box::new(step))));
+        act();
+        NEXT_STEP.take().is_none()
+    }
+
+    pub(super) fn step_in() {
+        let due = NEXT_STEP.with_borrow_mut(|next| match next {
+            Some((0, _)) => next.take(),
+            Some((changes, _)) => {
+                *changes -= 1;
+                None
+            }
+            None => None,
+        });
+        if let Some((_, step)) = due {
+            step();
+        }
     }
 }

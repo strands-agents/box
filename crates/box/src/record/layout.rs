@@ -839,7 +839,7 @@ mod tests {
 
     use super::commit::{PENDING_RECORD_FILE, PRIVATE_COMMIT_FILE};
     use super::image::ALIAS_IMAGE_PENDING_FILE;
-    use super::private_dir::with_directory_enumeration_lock;
+    use super::private_dir::{watched::step_in_after, with_directory_enumeration_lock};
     use super::*;
     use crate::record::config::Record;
     use crate::run::broker::protocol::SHELL_ALIAS_NAMES;
@@ -1524,6 +1524,142 @@ mod tests {
                 .join(PENDING_RECORD_FILE)
                 .exists()
         );
+    }
+
+    /// The three acts that write a record or the folders beside it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Write {
+        FirstUse,
+        Refresh,
+        Folders,
+    }
+
+    impl Write {
+        const ALL: [Self; 3] = [Self::FirstUse, Self::Refresh, Self::Folders];
+
+        /// An open box in which this write comes next, below `parent`; a stored one is named `old`.
+        fn next_in(self, home: &Path, parent: &Path) -> BoxRoot {
+            let root = parent.join("box");
+            create_box_directory_if_absent(&root).expect("an empty box directory");
+            let mut opened = Self::open(home, &root);
+            if self != Self::FirstUse {
+                let old = Self::record(&opened, "old");
+                opened.initialize_first_use(&old).expect("first use");
+            }
+            opened
+        }
+
+        fn open(home: &Path, root: &Path) -> BoxRoot {
+            with_operator_home(home, || {
+                let mut opened = BoxRoot::open_directory(root).expect("the box opens");
+                opened
+                    .settle_identity(Some("box-0123456789abcdef"))
+                    .expect("its identity");
+                opened
+            })
+        }
+
+        fn record(opened: &BoxRoot, name: &str) -> Record {
+            let mut record = record_for(opened);
+            record.name = name.to_string();
+            record
+        }
+
+        /// Do it, with the record named `new`.
+        fn run(self, opened: &mut BoxRoot) -> Result<(), BoxError> {
+            let new = Self::record(opened, "new");
+            match self {
+                Self::FirstUse => opened.initialize_first_use(&new),
+                Self::Refresh => opened.write_committed_record(&new.to_toml()?),
+                Self::Folders => opened.initialize(),
+            }
+        }
+    }
+
+    /// **A process can stop before any change that a write of the record makes**, and the next open
+    /// finds the record from before it or the record from after it, whole.
+    #[test]
+    fn a_write_of_the_record_can_stop_before_each_change_of_the_disk() {
+        let home = tempfile::tempdir().expect("operator home");
+        // The changes up to the rename that installs the marker, as `commit` lists them.
+        for (write, uncommitted) in [(Write::FirstUse, 6), (Write::Refresh, 4)] {
+            for changes in 0.. {
+                let parent = tempfile::tempdir().expect("box parent");
+                let mut opened = write.next_in(home.path(), parent.path());
+                let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let stop = || panic!("the process stops here");
+                    step_in_after(changes, stop, || write.run(&mut opened).expect("the write"));
+                }));
+                drop(opened);
+
+                let mut opened = Write::open(home.path(), &parent.path().join("box"));
+                let found = opened
+                    .is_configured()
+                    .then(|| opened.read_record().expect("a whole record").name);
+                let expected = match write {
+                    _ if changes >= uncommitted => Some("new"),
+                    Write::FirstUse => None,
+                    _ => Some("old"),
+                };
+                assert_eq!(found.as_deref(), expected, "{write:?} after {changes}");
+                // The next run goes on from there.
+                if opened.is_configured() {
+                    opened.initialize().expect("the folders");
+                } else {
+                    write.run(&mut opened).expect("the retry");
+                }
+                if stopped.is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// **When the box directory or its `private/` is moved away before any change of a write**, what
+    /// is in its place gets nothing from Box, and nothing appears where nothing is.
+    #[test]
+    fn a_swap_before_each_change_of_the_disk_gives_the_replacement_nothing() {
+        let home = tempfile::tempdir().expect("operator home");
+        for write in Write::ALL {
+            for (place, is_replaced) in [
+                ("box", true),
+                ("box", false),
+                ("box/private", true),
+                ("box/private", false),
+            ] {
+                for changes in 0.. {
+                    let parent = tempfile::tempdir().expect("box parent");
+                    let mut opened = write.next_in(home.path(), parent.path());
+                    let (place, moved) = (parent.path().join(place), parent.path().join("moved"));
+                    let swapped = place.clone();
+                    let swap = move || {
+                        // Before the first change of a first use there is no `private/`.
+                        let _ = std::fs::rename(&swapped, &moved);
+                        if is_replaced {
+                            create_box_directory_if_absent(&swapped).expect("the replacement");
+                        }
+                    };
+                    let mut outcome = Ok(());
+                    let is_swapped =
+                        step_in_after(changes, swap, || outcome = write.run(&mut opened));
+                    if !is_swapped {
+                        break;
+                    }
+
+                    let what = format!("{write:?}, {} after {changes}", place.display());
+                    if !parent.path().join("moved").exists() {
+                        continue;
+                    }
+                    if is_replaced {
+                        assert_eq!(children(&place), Vec::<String>::new(), "{what}");
+                    } else {
+                        assert!(!place.exists(), "{what}");
+                    }
+                    // A refresh can end before the next act sees the swap.
+                    assert!(outcome.is_err() || write == Write::Refresh, "{what}");
+                }
+            }
+        }
     }
 
     /// **A name is one entry of the open folder**, so no act leaves the folder by the name it gets.
