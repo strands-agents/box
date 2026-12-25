@@ -13,10 +13,56 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{BoxError, ShellError};
 use crate::record::layout::{ALIAS_IMAGE_FILE, BoxRoot};
+use crate::run::broker::protocol::{PYTHON_ALIAS_NAMES, SHELL_ALIAS_NAMES};
 use crate::run::lock::Lock;
 
 /// The installed image's filename, which must sit beside the box executable.
 const ALIAS_IMAGE_NAME: &str = "strands-box-sock-alias";
+
+impl BoxRoot {
+    /// Every Shell alias path, one per conventional shell name.
+    pub(crate) fn all_aliases(
+        &self,
+        servers: &[crate::record::config::mcp::McpServer],
+    ) -> Vec<PathBuf> {
+        self.shell_aliases()
+            .into_iter()
+            .chain(self.python_aliases())
+            .chain(self.mcp_aliases(servers))
+            .collect()
+    }
+
+    pub(crate) fn shell_aliases(&self) -> Vec<PathBuf> {
+        let bin = self.bin_directory();
+        SHELL_ALIAS_NAMES
+            .iter()
+            .map(|name| bin.join(name))
+            .collect()
+    }
+
+    /// One MCP alias path per declared program, however many servers share it.
+    pub(crate) fn mcp_aliases(
+        &self,
+        servers: &[crate::record::config::mcp::McpServer],
+    ) -> Vec<PathBuf> {
+        let directory = self.bin_directory();
+        let mut placed = std::collections::BTreeSet::new();
+        servers
+            .iter()
+            .filter(|server| placed.insert(server.program()))
+            .map(|server| directory.join(server.program()))
+            .collect()
+    }
+
+    /// Every Python alias path, one per name a harness might resolve.
+    pub(crate) fn python_aliases(&self) -> Vec<PathBuf> {
+        let bin = self.bin_directory();
+        PYTHON_ALIAS_NAMES
+            .iter()
+            .map(|name| bin.join(name))
+            .collect()
+    }
+}
 
 /// Place one alias per conventional shell name in the box's `bin/`.
 ///

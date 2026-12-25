@@ -17,15 +17,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
 
 use crate::error::{BoxError, ConfigError, DaemonError, HistoryFound, Internal, LayoutError};
 use crate::paths::{canonical, operator_home_directory};
 use crate::record::config::Record;
+use image::place_private_image;
+use socket::bind_unix_listener_at;
 
+mod image;
 #[cfg(target_os = "linux")]
 mod mount;
+mod socket;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_mount_inspection() -> std::io::Result<()> {
@@ -127,9 +131,6 @@ const ALIAS_STAMP_FILE: &str = "alias-image.stamp";
 /// The box's own copy of the alias image, which every alias name in `bin/` links to.
 pub(crate) const ALIAS_IMAGE_FILE: &str = ".alias-image";
 
-/// Where a replacement image is written before it is renamed over [`ALIAS_IMAGE_FILE`].
-const ALIAS_IMAGE_PENDING_FILE: &str = ".alias-image.pending";
-
 /// The lock that serializes `configure` against itself and against `start`.
 const LOCK_FILE: &str = ".lock";
 
@@ -144,7 +145,7 @@ const TRAMPOLINE_DIRECTORY: &str = "trampoline";
 
 // `run/broker/protocol.rs` owns the two alias name lists, because it is the one module the separate
 // `strands-box-sock-alias` binary can `#[path]`-include — so it cannot import from here, and one
-use crate::run::broker::protocol::{BROKER_SOCKET, PYTHON_ALIAS_NAMES, SHELL_ALIAS_NAMES};
+use crate::run::broker::protocol::BROKER_SOCKET;
 
 /// One box's filesystem: the root, and every path computed from it.
 #[derive(Debug, Clone)]
@@ -526,49 +527,6 @@ impl BoxRoot {
     /// This box's own alias image, the one inode every alias name in `bin/` links to.
     pub(crate) fn alias_image(&self) -> PathBuf {
         self.bin_directory().join(ALIAS_IMAGE_FILE)
-    }
-
-    /// Every Shell alias path, one per conventional shell name.
-    pub(crate) fn all_aliases(
-        &self,
-        servers: &[crate::record::config::mcp::McpServer],
-    ) -> Vec<PathBuf> {
-        self.shell_aliases()
-            .into_iter()
-            .chain(self.python_aliases())
-            .chain(self.mcp_aliases(servers))
-            .collect()
-    }
-
-    pub(crate) fn shell_aliases(&self) -> Vec<PathBuf> {
-        let bin = self.bin_directory();
-        SHELL_ALIAS_NAMES
-            .iter()
-            .map(|name| bin.join(name))
-            .collect()
-    }
-
-    /// One MCP alias path per declared program, however many servers share it.
-    pub(crate) fn mcp_aliases(
-        &self,
-        servers: &[crate::record::config::mcp::McpServer],
-    ) -> Vec<PathBuf> {
-        let directory = self.bin_directory();
-        let mut placed = std::collections::BTreeSet::new();
-        servers
-            .iter()
-            .filter(|server| placed.insert(server.program()))
-            .map(|server| directory.join(server.program()))
-            .collect()
-    }
-
-    /// Every Python alias path, one per name a harness might resolve.
-    pub(crate) fn python_aliases(&self) -> Vec<PathBuf> {
-        let bin = self.bin_directory();
-        PYTHON_ALIAS_NAMES
-            .iter()
-            .map(|name| bin.join(name))
-            .collect()
     }
 
     /// Where the trusted process binds its sockets.
@@ -1541,110 +1499,6 @@ fn link_relative_file(
     Ok(())
 }
 
-/// Write `source` under `name` in `parent` as a new inode, then rename it over `name`'s final form.
-fn place_private_image(
-    parent: &std::fs::File,
-    name: &std::ffi::OsStr,
-    source: &std::fs::File,
-    mode: u32,
-) -> std::io::Result<()> {
-    let pending = c_name(std::ffi::OsStr::new(ALIAS_IMAGE_PENDING_FILE))?;
-    let final_name = c_name(name)?;
-    // SAFETY: pending is one valid component and unlinkat uses the retained parent.
-    let _ = unsafe { libc::unlinkat(parent.as_raw_fd(), pending.as_ptr(), 0) };
-    if let Err(clone_error) = clone_image(source, parent, pending.as_c_str()) {
-        // SAFETY: pending is one valid component and unlinkat uses the retained parent.
-        let _ = unsafe { libc::unlinkat(parent.as_raw_fd(), pending.as_ptr(), 0) };
-        copy_image(source, parent, pending.as_c_str(), mode).map_err(|copy_error| {
-            std::io::Error::new(
-                copy_error.kind(),
-                format!("clone failed ({clone_error}), then copy failed: {copy_error}"),
-            )
-        })?;
-    }
-    let placed = open_child_name(
-        parent,
-        pending.as_c_str(),
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )?;
-    placed.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    // The one sync of the image: after its bytes and mode are final, before its name is installed.
-    sync(&placed)?;
-    // SAFETY: both names are valid components below the one retained parent.
-    if unsafe {
-        libc::renameat(
-            parent.as_raw_fd(),
-            pending.as_ptr(),
-            parent.as_raw_fd(),
-            final_name.as_ptr(),
-        )
-    } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Clone `source` to `name` in `parent` as a new inode sharing the source's blocks.
-#[cfg(target_os = "macos")]
-fn clone_image(
-    source: &std::fs::File,
-    parent: &std::fs::File,
-    name: &std::ffi::CStr,
-) -> std::io::Result<()> {
-    // SAFETY: both descriptors are open and name is one valid component below parent.
-    if unsafe { libc::fclonefileat(source.as_raw_fd(), parent.as_raw_fd(), name.as_ptr(), 0) } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clone_image(
-    _source: &std::fs::File,
-    _parent: &std::fs::File,
-    _name: &std::ffi::CStr,
-) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this platform clones no file",
-    ))
-}
-
-/// Copy `source` byte for byte to a new file `name` in `parent`.
-fn copy_image(
-    source: &std::fs::File,
-    parent: &std::fs::File,
-    name: &std::ffi::CStr,
-    mode: u32,
-) -> std::io::Result<()> {
-    let expected = source.metadata()?.len();
-    let mut destination = open_child_name_with_mode(
-        parent,
-        name,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        mode as libc::mode_t,
-    )?;
-    let mut copied = 0;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = source.read_at(&mut buffer, copied)?;
-        if read == 0 {
-            break;
-        }
-        destination.write_all(&buffer[..read])?;
-        copied += read as u64;
-    }
-    if copied != expected {
-        return Err(std::io::Error::other(format!(
-            "copied {copied} of {expected} bytes"
-        )));
-    }
-    // `place_private_image` syncs the copy once its mode is set.
-    destination.flush()
-}
-
 fn write_relative_opened_file(
     anchor: &std::fs::File,
     relative: &Path,
@@ -1767,112 +1621,6 @@ fn open_child_name_with_mode(
     }
     // SAFETY: openat returned one fresh descriptor.
     Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
-}
-
-fn bind_unix_listener_at(
-    directory: &std::fs::File,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<std::os::unix::net::UnixListener> {
-    let name = name.as_bytes();
-    // SAFETY: a zeroed sockaddr_un is valid after its family and path are set below.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if name.len() + 1 > address.sun_path.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the broker socket name is too long",
-        ));
-    }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (destination, source) in address.sun_path.iter_mut().zip(name.iter().copied()) {
-        *destination = source as libc::c_char;
-    }
-    let address_length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1;
-    #[cfg(target_os = "macos")]
-    {
-        address.sun_len = u8::try_from(address_length).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the broker socket address is too long",
-            )
-        })?;
-    }
-
-    // SAFETY: socket returns one fresh descriptor or -1.
-    let descriptor = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if descriptor == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: socket returned one fresh descriptor.
-    let socket = unsafe { std::fs::File::from_raw_fd(descriptor) };
-    // SAFETY: fcntl reads and updates flags on the socket descriptor.
-    let descriptor_flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
-    if descriptor_flags == -1
-        || unsafe {
-            libc::fcntl(
-                socket.as_raw_fd(),
-                libc::F_SETFD,
-                descriptor_flags | libc::FD_CLOEXEC,
-            )
-        } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fork duplicates this process; the child calls only system calls before _exit.
-    let child = unsafe { libc::fork() };
-    if child == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if child == 0 {
-        // SAFETY: these descriptors and pointers were prepared before fork.
-        unsafe {
-            let mut failure = 0;
-            if libc::fchdir(directory.as_raw_fd()) == -1 {
-                failure = *errno_slot();
-            }
-            if failure == 0
-                && libc::bind(
-                    socket.as_raw_fd(),
-                    std::ptr::from_ref(&address).cast::<libc::sockaddr>(),
-                    address_length as libc::socklen_t,
-                ) == -1
-            {
-                failure = *errno_slot();
-            }
-            if failure == 0
-                && libc::fchmodat(directory.as_raw_fd(), address.sun_path.as_ptr(), 0o600, 0) == -1
-            {
-                failure = *errno_slot();
-            }
-            if failure == 0 && libc::listen(socket.as_raw_fd(), 128) == -1 {
-                failure = *errno_slot();
-            }
-            libc::_exit(failure.clamp(0, u8::MAX.into()));
-        }
-    }
-
-    let mut status = 0;
-    loop {
-        // SAFETY: child is the pid returned by fork and status points to live storage.
-        if unsafe { libc::waitpid(child, &mut status, 0) } != -1 {
-            break;
-        }
-        let source = std::io::Error::last_os_error();
-        if source.kind() != std::io::ErrorKind::Interrupted {
-            return Err(source);
-        }
-    }
-    if !libc::WIFEXITED(status) {
-        return Err(std::io::Error::other(
-            "the broker socket binding child failed",
-        ));
-    }
-    let failure = libc::WEXITSTATUS(status);
-    if failure != 0 {
-        return Err(std::io::Error::from_raw_os_error(failure));
-    }
-    let descriptor = socket.into_raw_fd();
-    // SAFETY: ownership moves from File to UnixListener.
-    Ok(unsafe { std::os::unix::net::UnixListener::from_raw_fd(descriptor) })
 }
 
 fn inspect_opened_state(
@@ -3003,7 +2751,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::image::{ALIAS_IMAGE_PENDING_FILE, copy_image};
     use super::*;
+    use crate::run::broker::protocol::SHELL_ALIAS_NAMES;
     use std::fs::OpenOptions;
 
     fn valid_record(layout: &BoxRoot) -> String {
