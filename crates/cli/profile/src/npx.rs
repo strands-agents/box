@@ -38,8 +38,9 @@ if [ . -ef "$npm_config_cache" ]; then
     case $box_name in [\"\']*) box_name=${box_name#?} box_name=${box_name%?} ;; esac
     box_program=$(command -v "$box_name")
     # npm puts the folder of a program that it found first on PATH; any other name can come from a
-    # package of the project, unless the entry itself gives it with `-p`
-    [ -n "$npm_config_package" ] || [ "$box_program" = "${PATH%%:*}/$box_name" ] || box_program=
+    # package of the project, unless the entry itself gives it, with `-p` or as a full path
+    [ -n "$npm_config_package" ] || [ "${box_name#/}" != "$box_name" ] ||
+        [ "$box_program" = "${PATH%%:*}/$box_name" ] || box_program=
     [ "$box_words" != "$2" ] && "$npm_node_execpath" -e '
         const { lstatSync, readlinkSync, statSync } = require("fs");
         const { resolve } = require("path");
@@ -510,6 +511,8 @@ mod tests {
         assert!(!cache.join("made").exists(), "a name is no shell text");
         let ran = run(&cache, "own", &["-c", "exec own"]);
         assert_eq!(ran, (Some(126), String::new()), "a form it can't read");
+        let file = home.join("outside/cli.js").display().to_string();
+        assert_eq!(run(&cache, &file, &["-c", &file]).0, Some(0));
         // on PATH, but in no folder that npm put there
         assert_eq!(run(&cache, "uname", &["-c", "uname"]).0, Some(126));
         let by_option = ("npm_config_package", "own@1.0.0");
