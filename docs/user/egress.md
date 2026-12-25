@@ -651,7 +651,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   because no helper of this configuration looks there. After you make a missing folder yourself, start
   the box again.
 - No process of the box can write a file that the `credential_process` line names: the helper, and a
-  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for the interpreter in the
+  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for each path in the
   `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
   write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
   keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file

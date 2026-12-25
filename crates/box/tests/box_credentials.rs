@@ -868,7 +868,9 @@ fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
         let outside = fixture::short_temporary_home();
         let named = if name == "source-interpreter" {
             let named = outside.path().join("vault");
-            std::fs::write(&named, format!("#!{}\n", script.display())).expect("a script");
+            // with no `/` in front, because the program starts in `/`
+            let line = format!("#!{}\n", &script.display().to_string()[1..]);
+            std::fs::write(&named, line).expect("a script");
             named
         } else {
             script.clone()

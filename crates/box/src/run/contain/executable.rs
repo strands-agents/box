@@ -257,9 +257,20 @@ fn link_target(pointer: &Path, target: PathBuf) -> PathBuf {
         .join(target)
 }
 
-/// Read a script's shebang into `(interpreter, remaining tokens)`, or `None` when `path` is no regular
-/// file or has no `#!` first line. Reads only the head, so a large binary is not slurped.
+/// Read a script's shebang into `(interpreter, remaining tokens)`, or `None` when it has none.
 fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let line = shebang_line(path)?;
+    let mut tokens = line.split_whitespace();
+    let interpreter = tokens.next()?;
+    Some((
+        PathBuf::from(interpreter),
+        tokens.map(str::to_owned).collect(),
+    ))
+}
+
+/// What follows the `#!` of a script, or `None` when `path` is no regular file or has no such first
+/// line. Reads only the head, so a large binary is not slurped.
+pub(crate) fn shebang_line(path: &Path) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     // A single `read` may return short, truncating the shebang line; `take` + `read_to_end` fills up
@@ -277,13 +288,7 @@ fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
         .ok()?;
     let rest = head.strip_prefix(b"#!")?;
     let line = rest.split(|&byte| byte == b'\n').next()?;
-    let line = std::str::from_utf8(line).ok()?.trim();
-    let mut tokens = line.split_whitespace();
-    let interpreter = tokens.next()?;
-    Some((
-        PathBuf::from(interpreter),
-        tokens.map(str::to_owned).collect(),
-    ))
+    Some(std::str::from_utf8(line).ok()?.trim().to_owned())
 }
 
 /// Resolve the real interpreter behind a `#!/usr/bin/env <interp>` shebang, or `None` when the

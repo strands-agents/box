@@ -3,6 +3,7 @@
 //! the program of a secret source runs.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::record::layout::{
 };
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
-use super::contain::executable::{candidates, resolve, shebang_interpreter_chain};
+use super::contain::executable::{candidates, resolve, shebang_interpreter_chain, shebang_line};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
@@ -513,29 +514,24 @@ impl OnDemand {
     }
 
     /// The files that the program of each secret source runs: each path that a later element of
-    /// `command` names, there or not, and each interpreter in a `#!` line.
+    /// `command` or a `#!` line names, there or not.
     fn secret_sources(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<Self> {
-        let home = operator_home_directory().unwrap_or_default();
         let started = entries.iter().map(|(scheme, entry)| {
             let mut elements = entry.command.iter();
             let program = elements.next().map(PathBuf::from);
-            // the program starts in `/`, with a fixed `PATH`, and can read `~/` itself
-            let full = |path: &str| match path.strip_prefix("~/") {
-                Some(below) => home.join(below.trim_start_matches('/')),
-                None => Path::new("/").join(path),
-            };
             let paths = elements.flat_map(|element| {
                 let is_path = element.contains('/') && !is_stream(element);
-                match is_path && full(element).exists() {
+                match is_path && from_root(element).exists() {
                     true => vec![element.clone()],
                     false => paths_in(element),
                 }
             });
-            let mut files: Vec<PathBuf> = paths.map(|path| full(&path)).collect();
-            let run = program.iter().chain(&files);
-            let run =
-                run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
-            files.extend(run.collect::<Vec<_>>());
+            let files = program
+                .into_iter()
+                .chain(paths.map(|path| from_root(&path)));
+            let files = with_interpreters(files.collect(), "/usr/bin:/bin".as_ref());
+            // the program itself has its own check
+            let files: Vec<_> = files.into_iter().skip(1).collect();
             let program = format!("the `command` of [secret-source.{scheme}]");
             Self::of(Starter::Unsandboxed { program }, &files)
         });
@@ -572,6 +568,33 @@ impl OnDemand {
             places,
             folders,
         }
+    }
+}
+
+/// `files`, and each file that the `#!` line of one names, as the kernel and `env` read it, for programs
+/// that start in `/` and find a name in `search_path`.
+pub(super) fn with_interpreters(mut files: Vec<PathBuf>, search_path: &OsStr) -> Vec<PathBuf> {
+    let mut next = 0;
+    while let Some(file) = files.get(next) {
+        let line = shebang_line(file).unwrap_or_default();
+        let named = paths_in(&line).into_iter().map(|path| from_root(&path));
+        let found = shebang_interpreter_chain(file, search_path).into_iter();
+        for path in named.chain(found.filter(|path| path.is_absolute())) {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        next += 1;
+    }
+    files
+}
+
+/// The full path of `path` for a program that starts in `/` and can read `~/` itself.
+fn from_root(path: &str) -> PathBuf {
+    let home = || operator_home_directory().unwrap_or_default();
+    match path.strip_prefix("~/") {
+        Some(below) => home().join(below.trim_start_matches('/')),
+        None => Path::new("/").join(path),
     }
 }
 
@@ -1137,6 +1160,41 @@ mod tests {
         ] {
             let paths = paths_in(element);
             assert_eq!(paths.contains(&path.into()), named, "{element}: {paths:?}");
+        }
+    }
+
+    /// A `#!` line names a path from `/`, where the program starts, and `env` reads quotes and `${HOME}` in
+    /// it.
+    #[test]
+    fn a_first_line_names_each_path_from_the_root() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("a real path");
+        let [script, python, next] = ["vault", "python", "next"].map(|name| directory.join(name));
+        let from_root = |path: &Path| path.display().to_string()[1..].to_string();
+        std::fs::write(&python, format!("#!{}\n", from_root(&next))).expect("a script");
+        let quoted = directory.join("my venv/python");
+        let home = operator_home_directory().expect("a home");
+        for (line, named) in [
+            ("src/lib.rs".into(), vec![Path::new("/src/lib.rs")]),
+            (from_root(&python), vec![&python, &next]),
+            (
+                format!("/usr/bin/env {}", from_root(&python)),
+                vec![&python, &next],
+            ),
+            (
+                format!("/usr/bin/env -S \"{}\" -u", quoted.display()),
+                vec![&quoted],
+            ),
+            (
+                "/usr/bin/env -S ${HOME}/absent/python".into(),
+                vec![&home.join("absent/python")],
+            ),
+        ] {
+            std::fs::write(&script, format!("#!{line}\n")).expect("a script");
+            let files = with_interpreters(vec![script.clone()], "/usr/bin:/bin".as_ref());
+            let found = named.iter().all(|path| files.contains(&path.to_path_buf()));
+            assert!(found, "{line}: {files:?}");
+            assert!(files.iter().all(|path| path.is_absolute()), "{files:?}");
         }
     }
 
