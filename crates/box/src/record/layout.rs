@@ -7,106 +7,73 @@
 //! | `trust/` | read | the proxy's public CA certificate |
 //! | `private/` | **none** | the record, the policy, the caches, the lock and the live record |
 //!
-//! **There is one root, and it is a box's own**. A second, machine-level root sited a daemon
-//! serving N boxes; with the `run` process owning its box, every path a box needs is under that
-//! box's root, and the lock proving who owns it is one of them.
+//! Every path a box needs is under its one directory, and so is the lock that proves who owns it.
+//! A caller names a [`Folder`], a [`StateFile`] or a method, and gets a path only for a grant or a
+//! message: each act goes through the open directory, inside [`BoxRoot::checked_around`]. The two
+//! writes of the record check the box between their steps instead.
+//!
+//! | Module | Holds |
+//! |---|---|
+//! | [`private_dir`] | an open folder, and every system call on it |
+//! | [`commit`] | the record: its two writes, and what an open finds after a crash |
+//! | [`image`] | a private copy of an open file |
+//! | [`socket`] | a socket bound in an open folder |
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::io::{Read as _, Seek as _, Write as _};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, Permissions};
+use std::io::{self, Read as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
 
 use crate::error::{BoxError, ConfigError, DaemonError, HistoryFound, Internal, LayoutError};
 use crate::paths::{canonical, operator_home_directory};
-use crate::record::config::Record;
-use commit::{
-    FIRST_USE_PRIVATE_MODE, FirstUsePrivate, OpenedState, RECORD_FILE, inspect_opened_state,
-};
-use image::place_private_image;
+use crate::run::broker::protocol::BROKER_SOCKET;
+use commit::{FirstUse, RECORD_FILE};
+use private_dir::{FILE_MODE, Persistence, PrivateDir, is_private_file};
 use socket::bind_unix_listener_at;
 
 mod commit;
 mod image;
 #[cfg(target_os = "linux")]
 mod mount;
+mod private_dir;
 mod socket;
 
+pub(crate) use private_dir::RootLock;
+#[cfg(test)]
+pub(crate) use private_dir::watched::syncs_on_this_thread;
+
 #[cfg(target_os = "linux")]
-pub(crate) fn prepare_mount_inspection() -> std::io::Result<()> {
+pub(crate) fn prepare_mount_inspection() -> io::Result<()> {
     mount::prepare()
 }
 
 /// The platform's usable `sun_path`, measured on macOS rather than taken from the docs.
 ///
-/// This is the whole guard on socket-path length. The box name used to spend the budget, because it
-/// was a path component of a Box-sited root; a caller now supplies `box_dir`, so the budget is spent
-/// by a path Box does not choose and the refusal is the only thing that bounds it.
+/// A caller supplies `box_dir`, so this refusal is the only thing that bounds a socket's path.
 pub(crate) const BROKER_SOCKET_PATH_LIMIT: usize = 103;
 
-const TRUST_CERTIFICATE_FILE: &str = "cert.pem";
+/// The mode of the box directory and of each folder in it.
+const FOLDER_MODE: u32 = 0o700;
 
 /// Everything no profile placeholder names.
 pub(crate) const PRIVATE_DIRECTORY: &str = "private";
 
+const TRUST_CERTIFICATE_FILE: &str = "cert.pem";
+
 /// The one file the default target appends to.
 const TELEMETRY_FILE: &str = "records.jsonl";
 
-static DIRECTORY_ENUMERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Whether a private file must reach the disk before it is installed under its name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Persistence {
-    /// Synced before the rename, because a later start reads it.
-    Durable,
-    /// Not synced: no later start reads it, and the next start replaces or removes it.
-    ThisRun,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The disk syncs this thread asked for, so a test can pin which writes sync.
-    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The disk syncs this thread has asked for so far.
-#[cfg(test)]
-pub(crate) fn syncs_on_this_thread() -> usize {
-    SYNCS.with(std::cell::Cell::get)
-}
-
-/// Sync `file`, a file or a directory, to the disk.
-fn sync(file: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(test)]
-    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
-    file.sync_all()
-}
-
-/// Sync `file` when `persistence` asks for it.
-fn sync_for(file: &std::fs::File, persistence: Persistence) -> std::io::Result<()> {
-    match persistence {
-        Persistence::Durable => sync(file),
-        Persistence::ThisRun => Ok(()),
-    }
-}
-
-/// The Dogwood database, below [`PRIVATE_DIRECTORY`].
+/// The Dogwood database.
 const DOGWOOD_DATABASE_FILE: &str = "dogwood.redb";
-
-/// The box's own copy of the alias image, which every alias name in `bin/` links to.
-pub(crate) const ALIAS_IMAGE_FILE: &str = ".alias-image";
 
 /// The lock that serializes `configure` against itself and against `start`.
 const LOCK_FILE: &str = ".lock";
 
-// `run/broker/protocol.rs` owns the two alias name lists, because it is the one module the separate
-// `strands-box-sock-alias` binary can `#[path]`-include — so it cannot import from here, and one
-use crate::run::broker::protocol::BROKER_SOCKET;
+/// The box's own copy of the alias image, which every alias name in `bin/` links to.
+pub(crate) const ALIAS_IMAGE_FILE: &str = ".alias-image";
 
 /// One of a box's folders, by what it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +133,7 @@ impl StateFile {
     pub(crate) const ALIAS_STAMP: Self = Self {
         folder: Folder::Private,
         name: "alias-image.stamp",
-        mode: 0o600,
+        mode: FILE_MODE,
         persistence: Persistence::Durable,
     };
 
@@ -174,7 +141,7 @@ impl StateFile {
     pub(crate) const LIVE: Self = Self {
         folder: Folder::Private,
         name: "live.json",
-        mode: 0o600,
+        mode: FILE_MODE,
         persistence: Persistence::ThisRun,
     };
 
@@ -182,247 +149,83 @@ impl StateFile {
     pub(crate) const CONTAINMENT: Self = Self {
         folder: Folder::Containment,
         name: "active.json",
-        mode: 0o600,
+        mode: FILE_MODE,
         persistence: Persistence::Durable,
     };
 }
 
-/// One box's filesystem: the root, and every path computed from it.
+/// One box's directory, held open, and the name of everything in it.
 #[derive(Debug, Clone)]
 pub(crate) struct BoxRoot {
-    /// The caller-selected box directory spelling.
-    root: PathBuf,
+    /// The directory that the caller selected, in the caller's spelling.
+    root: PrivateDir,
+
+    /// Where the box's record stands, with the open `private/` that holds it.
+    stage: Stage,
 
     /// The operator home used for portable policy reporting.
     operator_home: PathBuf,
 
-    /// The generated box identity, or a legacy locator before a record is open.
+    /// The box ID, which is empty until a record or the caller settles it.
     name: String,
-
-    /// The opened directory identity that keeps the caller-selected root pinned.
-    root_handle: Arc<std::fs::File>,
-
-    /// The opened directory identity that keeps private state pinned.
-    private_handle: Option<Arc<std::fs::File>>,
-
-    /// The opened private directory left by an interrupted first record write.
-    first_use_private: Option<FirstUsePrivate>,
-
-    /// Whether opening found one completed private record.
-    configured: bool,
-
-    /// Whether a committed record existed before this process opened the root.
-    committed_before_open: bool,
 }
 
-/// The exclusive lock that serializes first use of a caller-owned directory.
-pub(crate) struct RootLock {
-    handle: Arc<std::fs::File>,
+/// Where the record of a box stands.
+#[derive(Debug, Clone)]
+enum Stage {
+    /// The directory was empty when it was opened.
+    Fresh,
+    /// `private/` is there, and no record is committed.
+    FirstUse(FirstUse),
+    /// The record is committed, by an earlier run or `by_this_run`.
+    Committed {
+        private: PrivateDir,
+        by_this_run: bool,
+    },
 }
 
-impl Drop for RootLock {
-    fn drop(&mut self) {
-        // SAFETY: flock only takes a descriptor this File owns.
-        unsafe { libc::flock(self.handle.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
+/// Opening a box, and its identity.
 impl BoxRoot {
-    /// Create the box rooted at `root`, whatever sited it.
-    #[cfg(test)]
-    pub(crate) fn create_at(root: PathBuf, name: &str) -> Result<Self, BoxError> {
-        create_private_directory(&root)?;
-        for child in ["bin", "run", "trust", PRIVATE_DIRECTORY] {
-            create_private_directory(&root.join(child))?;
-        }
-
-        let root_handle = Arc::new(open_directory_without_following(&root).map_err(|source| {
-            LayoutError::ReadDirectory {
-                path: root.clone(),
-                source,
-            }
-        })?);
-        let private_path = root.join(PRIVATE_DIRECTORY);
-        let private_handle = Arc::new(open_child_directory(
-            root_handle.as_ref(),
-            PRIVATE_DIRECTORY,
-            &private_path,
-        )?);
-        let layout = Self {
-            root,
-            operator_home: canonical(&operator_home_directory()?),
-            name: name.to_string(),
-            root_handle,
-            private_handle: Some(private_handle),
-            first_use_private: None,
-            configured: false,
-            committed_before_open: false,
-        };
-        for folder in [Folder::Containment, Folder::Trampoline, Folder::Mcp] {
-            create_private_directory(&layout.path_of(folder))?;
-        }
-        Ok(layout)
-    }
-
-    /// Open a caller-created box directory and create only Box-owned children.
-    ///
-    /// `run` takes the lock, so this borrows nothing an unlocked caller could act on.
-    #[cfg(test)]
-    pub(crate) fn open_directory(path: &Path) -> Result<Self, BoxError> {
-        Ok(Self::open_directory_inner(path, false)?.0)
-    }
-
     /// Open and exclusively lock a caller-created box directory.
     pub(crate) fn lock_directory(path: &Path) -> Result<(Self, RootLock), BoxError> {
-        let (root, lock) = Self::open_directory_inner(path, true)?;
-        Ok((root, lock.expect("an exclusive open returns its lock")))
-    }
-
-    fn open_directory_inner(
-        path: &Path,
-        exclusive: bool,
-    ) -> Result<(Self, Option<RootLock>), BoxError> {
-        Self::open_directory_inner_with(path, exclusive, || {})
-    }
-
-    fn open_directory_inner_with(
-        path: &Path,
-        exclusive: bool,
-        before_open: impl FnOnce(),
-    ) -> Result<(Self, Option<RootLock>), BoxError> {
-        before_open();
-        let handle = match open_directory_without_following(path) {
-            Ok(handle) => handle,
-            Err(source)
-                if matches!(
-                    source.raw_os_error(),
-                    Some(libc::ELOOP) | Some(libc::ENOTDIR)
-                ) =>
-            {
-                return Err(LayoutError::NotADirectory {
-                    path: path.to_path_buf(),
-                }
-                .into());
+        let creating = LayoutError::creating(path);
+        let refuse = |reason| Err(LayoutError::unsafe_directory(path, reason));
+        let root = PrivateDir::open(path).map_err(|source| match source.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => LayoutError::NotADirectory {
+                path: path.to_path_buf(),
             }
-            Err(source) => {
-                return Err(LayoutError::Create {
-                    path: path.to_path_buf(),
-                    source,
-                }
-                .into());
-            }
-        };
-        let metadata = handle.metadata().map_err(|source| LayoutError::Create {
-            path: path.to_path_buf(),
-            source,
+            .into(),
+            _ => creating(source),
         })?;
-        if !metadata.is_dir() {
-            return Err(LayoutError::NotADirectory {
-                path: path.to_path_buf(),
-            }
-            .into());
+        if !root.is_owned_by_user().map_err(&creating)? {
+            return refuse("it is not owned by the current user");
         }
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(LayoutError::UnsafeDirectory {
-                path: path.to_path_buf(),
-                reason: "it is not owned by the current user".to_string(),
-            }
-            .into());
+        if root.mode().map_err(&creating)? & 0o777 != FOLDER_MODE {
+            return refuse("its mode is not 0700");
         }
-        if metadata.permissions().mode() & 0o777 != 0o700 {
-            return Err(LayoutError::UnsafeDirectory {
-                path: path.to_path_buf(),
-                reason: "its mode is not 0700".to_string(),
-            }
-            .into());
+        if !root.is_at_its_path().map_err(&creating)? {
+            return refuse("its identity changed while Box opened it");
         }
-
-        let current = std::fs::symlink_metadata(path).map_err(|source| LayoutError::Create {
-            path: path.to_path_buf(),
-            source,
+        let lock = root.lock().map_err(|source| match source.kind() {
+            io::ErrorKind::WouldBlock => DaemonError::Busy,
+            _ => DaemonError::Lock {
+                path: path.to_path_buf(),
+                source,
+            },
         })?;
-        if current.file_type().is_symlink()
-            || metadata.dev() != current.dev()
-            || metadata.ino() != current.ino()
-        {
-            return Err(LayoutError::UnsafeDirectory {
-                path: path.to_path_buf(),
-                reason: "its identity changed while Box opened it".to_string(),
-            }
-            .into());
-        }
-        let root = path.to_path_buf();
-
-        let handle = Arc::new(handle);
-        let root_lock = if exclusive {
-            // SAFETY: flock only takes a descriptor this File owns.
-            let result = unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if result != 0 {
-                let source = std::io::Error::last_os_error();
-                return match source.raw_os_error() {
-                    Some(libc::EWOULDBLOCK) => Err(DaemonError::Busy.into()),
-                    _ => Err(DaemonError::Lock {
-                        path: root.clone(),
-                        source,
-                    }
-                    .into()),
-                };
-            }
-            Some(RootLock {
-                handle: Arc::clone(&handle),
-            })
-        } else {
-            None
-        };
-
-        let (identity, private_handle, first_use_private, configured) =
-            match inspect_opened_state(&handle, &root)? {
-                OpenedState::Fresh => (String::new(), None, None, false),
-                OpenedState::Interrupted(private) => (
-                    String::new(),
-                    Some(Arc::clone(&private.handle)),
-                    Some(private),
-                    false,
-                ),
-                OpenedState::Configured { box_id, private } => (box_id, Some(private), None, true),
-            };
-
-        let layout = Self {
+        // Under the lock, because it can install the record that a crash left pending.
+        let (stage, name) = commit::inspect(&root)?;
+        let opened = Self {
             root,
+            stage,
             operator_home: canonical(&operator_home_directory()?),
-            name: identity,
-            root_handle: handle,
-            private_handle,
-            first_use_private,
-            configured,
-            committed_before_open: configured,
+            name,
         };
-        if layout.broker_socket().as_os_str().as_encoded_bytes().len() > BROKER_SOCKET_PATH_LIMIT {
-            return Err(LayoutError::UnsafeDirectory {
-                path: path.to_path_buf(),
-                reason: "its broker socket path exceeds the platform limit".to_string(),
-            }
-            .into());
+        if opened.broker_socket().as_os_str().len() > BROKER_SOCKET_PATH_LIMIT {
+            return refuse("its broker socket path exceeds the platform limit");
         }
-        layout.verify_identity()?;
-        Ok((layout, root_lock))
-    }
-
-    /// Create the Box-owned layout after the caller-owned directory passes contract validation.
-    pub(crate) fn initialize(&mut self) -> Result<(), BoxError> {
-        self.verify_identity()?;
-        for folder in [
-            Folder::Bin,
-            Folder::Run,
-            Folder::Trust,
-            Folder::Private,
-            Folder::Containment,
-            Folder::Trampoline,
-            Folder::Mcp,
-        ] {
-            self.create_directory_on_identity(&self.path_of(folder))?;
-        }
-        self.verify_identity()
+        opened.verify_identity()?;
+        Ok((opened, lock))
     }
 
     /// Read the existing identity, or take `supplied` or a generated one for first use.
@@ -438,17 +241,12 @@ impl BoxRoot {
             .into());
         }
         self.verify_identity()?;
-        if self.configured {
-            return self.match_supplied_identity(supplied);
-        }
         if self.name.is_empty() {
-            self.name = first_use_identity(supplied)?;
+            self.name = match supplied {
+                Some(identity) => identity.to_string(),
+                None => new_box_identity()?,
+            };
         }
-        self.match_supplied_identity(supplied)?;
-        self.verify_identity()
-    }
-
-    fn match_supplied_identity(&self, supplied: Option<&str>) -> Result<(), BoxError> {
         match supplied {
             Some(identity) if identity != self.name => Err(ConfigError::IdentityMismatch {
                 stored: self.name.clone(),
@@ -459,16 +257,30 @@ impl BoxRoot {
         }
     }
 
+    /// Create the Box-owned layout after the caller-owned directory passes contract validation.
+    pub(crate) fn initialize(&mut self) -> Result<(), BoxError> {
+        self.checked_around(|| {
+            for folder in [
+                Folder::Bin,
+                Folder::Run,
+                Folder::Trust,
+                Folder::Private,
+                Folder::Containment,
+                Folder::Trampoline,
+                Folder::Mcp,
+            ] {
+                self.make_folder(folder)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether a record is committed.
     pub(crate) fn is_configured(&self) -> bool {
-        self.configured
+        matches!(self.stage, Stage::Committed { .. })
     }
 
-    /// The box root itself.
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// The generated identity, or the legacy lifecycle locator before it is settled.
+    /// The box ID, or nothing before it is settled.
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -482,10 +294,18 @@ impl BoxRoot {
     pub(crate) fn operator_home(&self) -> Option<&Path> {
         Some(&self.operator_home)
     }
+}
+
+/// Paths, for a grant or a message.
+impl BoxRoot {
+    /// The box root itself.
+    pub(crate) fn root(&self) -> &Path {
+        self.root.path()
+    }
 
     fn path_of(&self, folder: Folder) -> PathBuf {
         match folder.place() {
-            (None, name) => self.root.join(name),
+            (None, name) => self.root().join(name),
             (Some(above), name) => self.path_of(above).join(name),
         }
     }
@@ -509,53 +329,9 @@ impl BoxRoot {
         self.path_of(Folder::Run).join(BROKER_SOCKET)
     }
 
-    /// Bind the broker socket through the retained run-directory identity.
-    pub(crate) fn bind_broker_listener(&self) -> std::io::Result<std::os::unix::net::UnixListener> {
-        self.verify_identity().map_err(box_error_as_io)?;
-        let run = self
-            .open_directory_handle(&self.path_of(Folder::Run))
-            .map_err(box_error_as_io)?;
-        let listener = bind_unix_listener_at(&run, std::ffi::OsStr::new(BROKER_SOCKET))?;
-        self.verify_identity().map_err(box_error_as_io)?;
-        Ok(listener)
-    }
-
     /// Where the proxy writes its ephemeral CA's public certificate.
     pub(crate) fn trust_directory(&self) -> PathBuf {
         self.path_of(Folder::Trust)
-    }
-
-    /// Create the public trust certificate through the retained trust-directory identity.
-    pub(crate) fn open_trust_certificate(&self) -> Result<std::fs::File, BoxError> {
-        self.verify_identity()?;
-        let path = self.trust_directory().join(TRUST_CERTIFICATE_FILE);
-        self.remove_file(&path)?;
-        let (anchor, relative) = self.identity_anchor(&path)?;
-        let file = open_relative_with_mode(
-            anchor,
-            relative,
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        )
-        .map_err(|source| LayoutError::Create {
-            path: path.clone(),
-            source,
-        })?;
-        let metadata = file
-            .metadata()
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: path.clone(),
-                source,
-            })?;
-        if !record_metadata_is_safe(&metadata) {
-            return Err(LayoutError::UnsafeDirectory {
-                path,
-                reason: "it is not one private certificate inode".to_string(),
-            }
-            .into());
-        }
-        self.verify_identity()?;
-        Ok(file)
     }
 
     /// The default file destination: one file per box, appended across runs.
@@ -563,138 +339,21 @@ impl BoxRoot {
         self.path_of(Folder::Telemetry).join(TELEMETRY_FILE)
     }
 
-    /// Open the default telemetry file through the retained private directory.
-    pub(crate) fn open_telemetry_file(&self) -> Result<std::fs::File, BoxError> {
-        self.verify_identity()?;
-        let path = self.telemetry_file();
-        let (anchor, relative) = self.identity_anchor(&path)?;
-        let file = open_relative_with_mode(
-            anchor,
-            relative,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-            0o600,
-        )
-        .map_err(|source| LayoutError::Create {
-            path: path.clone(),
-            source,
-        })?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|source| LayoutError::Create {
-                path: path.clone(),
-                source,
-            })?;
-        let metadata = file
-            .metadata()
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: path.clone(),
-                source,
-            })?;
-        if !record_metadata_is_safe(&metadata) {
-            return Err(LayoutError::UnsafeDirectory {
-                path,
-                reason: "it is not one private telemetry inode".to_string(),
-            }
-            .into());
-        }
-        self.verify_identity()?;
-        Ok(file)
-    }
-
-    /// Private to this module: eleven accessors below join a filename onto it, and each of those
-    /// is the named way to reach that file. Public, it invited a caller to join a name itself and
-    /// bypass the accessor — and the record, the policy, and the lock all live under here.
-    fn private_directory(&self) -> PathBuf {
-        self.root.join(PRIVATE_DIRECTORY)
-    }
-
     /// The record `configure` writes: version, name, and the egress bindings.
     pub(crate) fn record(&self) -> PathBuf {
-        self.private_directory().join(RECORD_FILE)
+        self.path_of(Folder::Private).join(RECORD_FILE)
     }
 
     /// The durable Dogwood database.
     pub(crate) fn dogwood_database(&self) -> PathBuf {
-        self.private_directory().join(DOGWOOD_DATABASE_FILE)
+        self.path_of(Folder::Private).join(DOGWOOD_DATABASE_FILE)
     }
 
     /// The lock that one run holds through teardown.
     pub(crate) fn lock(&self) -> PathBuf {
-        self.private_directory().join(LOCK_FILE)
+        self.path_of(Folder::Private).join(LOCK_FILE)
     }
 
-    /// Open this box's ownership lock through the retained private directory.
-    pub(crate) fn open_lock_file(&self) -> Result<std::fs::File, BoxError> {
-        Ok(self
-            .open_private_state_file(&self.lock(), true)?
-            .expect("creating the ownership lock returns one file"))
-    }
-
-    /// Refuse a box whose record, as committed before this run, and durable history disagree about
-    /// whether it has run.
-    pub(crate) fn verify_history_matches_record(&self) -> Result<(), BoxError> {
-        self.verify_identity()?;
-        let history = self.dogwood_database();
-        let found = match self.open_file_on_identity(&history, libc::O_RDONLY) {
-            Ok(file) => match file
-                .metadata()
-                .map_err(|source| LayoutError::ReadDirectory {
-                    path: history.clone(),
-                    source,
-                })?
-                .len()
-            {
-                0 => HistoryFound::Empty,
-                bytes => HistoryFound::Present { bytes },
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HistoryFound::Absent,
-            Err(source) => {
-                return Err(LayoutError::ReadDirectory {
-                    path: history,
-                    source,
-                }
-                .into());
-            }
-        };
-        match (self.committed_before_open, found) {
-            (true, HistoryFound::Present { .. })
-            | (false, HistoryFound::Absent | HistoryFound::Empty) => Ok(()),
-            (committed, found) => Err(Internal::HistoryDisagreesWithRecord {
-                committed,
-                history,
-                found,
-            }
-            .into()),
-        }
-    }
-
-    /// Open the durable history file through the retained private directory.
-    ///
-    /// Creating it syncs the private directory: the engine syncs the file's contents but not its
-    /// name, and a crash that kept the committed record but lost the name would leave a box that
-    /// no later start accepts.
-    pub(crate) fn open_dogwood_database(&self) -> Result<std::fs::File, BoxError> {
-        let path = self.dogwood_database();
-        if let Some(existing) = self.open_private_state_file(&path, false)? {
-            return Ok(existing);
-        }
-        let created = self
-            .open_private_state_file(&path, true)?
-            .expect("creating a private state file returns one file");
-        let private = self
-            .private_handle
-            .as_ref()
-            .ok_or_else(|| LayoutError::UnsafeDirectory {
-                path: self.private_directory(),
-                reason: "the private directory is not open".to_string(),
-            })?;
-        sync(private).map_err(|source| LayoutError::Create {
-            path: self.private_directory(),
-            source,
-        })?;
-        Ok(created)
-    }
-
-    /// Where per-run containment configs land.
     pub(crate) fn mcp_working_directory(&self) -> PathBuf {
         self.path_of(Folder::Mcp)
     }
@@ -704,406 +363,60 @@ impl BoxRoot {
         self.path_of(Folder::Trampoline)
             .join(format!("{digest}.bin"))
     }
-
-    /// Open the directory that holds validated trampoline images.
-    pub(crate) fn open_trampoline_cache(&self) -> Result<std::fs::File, BoxError> {
-        self.verify_identity()?;
-        let private =
-            self.private_handle
-                .as_deref()
-                .ok_or_else(|| LayoutError::UnsafeDirectory {
-                    path: self.private_directory(),
-                    reason: "the private directory is not open".to_string(),
-                })?;
-        let path = self.path_of(Folder::Trampoline);
-        let cache = open_child_directory(private, Folder::Trampoline.place().1, &path)?;
-        let metadata = cache
-            .metadata()
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: path.clone(),
-                source,
-            })?;
-        if !private_directory_metadata_is_safe(&metadata)
-            || private_directory_mode(&metadata) != 0o700
-            || !same_mount(private, &cache, &self.private_directory(), &path)?
-        {
-            return Err(LayoutError::UnsafeDirectory {
-                path,
-                reason: "it is not one private cache directory".to_string(),
-            }
-            .into());
-        }
-        self.verify_identity()?;
-        Ok(cache)
-    }
-
-    /// Open the local MCP working directory through the retained private directory.
-    pub(crate) fn open_mcp_working_directory(&self) -> Result<std::fs::File, BoxError> {
-        let working_directory = self.mcp_working_directory();
-        self.open_directory_handle(&working_directory)
-    }
-
-    /// Re-create one directory inside this box at mode 0700.
-    fn create_child_directory(&self, path: &Path) -> Result<(), BoxError> {
-        self.verify_identity()?;
-        if !path.starts_with(&self.root) {
-            return Err(LayoutError::NotADirectory {
-                path: path.to_path_buf(),
-            }
-            .into());
-        }
-        self.create_directory_on_identity(path)?;
-        self.verify_identity()
-    }
-
-    /// Whether one path below this root exists on the opened directory identity.
-    fn path_exists(&self, path: &Path) -> Result<bool, BoxError> {
-        self.verify_identity()?;
-        let result = match self.open_file_on_identity(path, libc::O_RDONLY) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(LayoutError::ReadDirectory {
-                path: path.to_path_buf(),
-                source,
-            }
-            .into()),
-        };
-        self.verify_identity()?;
-        result
-    }
-
-    /// List one Box-owned directory through its retained identity.
-    fn directory_entry_names(&self, path: &Path) -> Result<Vec<std::ffi::OsString>, BoxError> {
-        self.verify_identity()?;
-        let directory = self
-            .open_file_on_identity(path, libc::O_RDONLY | libc::O_DIRECTORY)
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        let entries = directory_entries(&directory, path)?;
-        self.verify_identity()?;
-        Ok(entries)
-    }
-
-    /// Open one Box-owned directory through its retained identity.
-    fn open_directory_handle(&self, path: &Path) -> Result<std::fs::File, BoxError> {
-        self.verify_identity()?;
-        let directory = self
-            .open_file_on_identity(path, libc::O_RDONLY | libc::O_DIRECTORY)
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        self.verify_identity()?;
-        Ok(directory)
-    }
-
-    /// Link `destination` to `source`, both below this root, through their retained parents.
-    fn link_file(&self, source: &Path, destination: &Path) -> Result<(), BoxError> {
-        self.verify_identity()?;
-        let create = |source| {
-            BoxError::from(LayoutError::Create {
-                path: destination.to_path_buf(),
-                source,
-            })
-        };
-        let (source_anchor, source_relative) = self.identity_anchor(source)?;
-        let (destination_anchor, destination_relative) = self.identity_anchor(destination)?;
-        link_relative_file(
-            source_anchor,
-            source_relative,
-            destination_anchor,
-            destination_relative,
-        )
-        .map_err(create)?;
-        self.verify_identity()
-    }
-
-    /// Place a private copy of `source` at `destination`: a clone where the volume clones, a byte
-    /// copy elsewhere, renamed into place so the name never names a partial file.
-    fn install_private_image(
-        &self,
-        source: &std::fs::File,
-        destination: &Path,
-        mode: u32,
-    ) -> Result<(), BoxError> {
-        self.verify_identity()?;
-        let create = |source| {
-            BoxError::from(LayoutError::Create {
-                path: destination.to_path_buf(),
-                source,
-            })
-        };
-        let name = destination
-            .file_name()
-            .ok_or_else(|| create(std::io::Error::other("the destination has no file name")))?;
-        let (anchor, relative) = self.identity_anchor(destination)?;
-        let (parent, _) = open_relative_parent(anchor, relative).map_err(create)?;
-        place_private_image(&parent, name, source, mode).map_err(create)?;
-        self.verify_identity()
-    }
-
-    /// The `(device, inode)` of one path below this root, or `None` when nothing is there.
-    fn file_identity(&self, path: &Path) -> Result<Option<(u64, u64)>, BoxError> {
-        self.verify_identity()?;
-        let result = match self.open_file_on_identity(path, libc::O_RDONLY) {
-            Ok(file) => file
-                .metadata()
-                .map(|metadata| Some((metadata.dev(), metadata.ino())))
-                .map_err(|source| LayoutError::ReadDirectory {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(LayoutError::ReadDirectory {
-                path: path.to_path_buf(),
-                source,
-            }),
-        };
-        self.verify_identity()?;
-        result.map_err(Into::into)
-    }
-
-    fn create_directory_on_identity(&self, path: &Path) -> Result<(), BoxError> {
-        let (anchor, relative) = self.identity_anchor(path)?;
-        ensure_relative_directory(anchor, relative, path)?;
-        Ok(())
-    }
-
-    fn open_file_on_identity(
-        &self,
-        path: &Path,
-        flags: libc::c_int,
-    ) -> std::io::Result<std::fs::File> {
-        let (anchor, relative) = self.identity_anchor(path).map_err(box_error_as_io)?;
-        open_relative(anchor, relative, flags)
-    }
-
-    fn open_private_state_file(
-        &self,
-        path: &Path,
-        create: bool,
-    ) -> Result<Option<std::fs::File>, BoxError> {
-        self.verify_identity()?;
-        let (anchor, relative) = self.identity_anchor(path)?;
-        let opened = open_relative_with_mode(
-            anchor,
-            relative,
-            libc::O_RDWR | if create { libc::O_CREAT } else { 0 },
-            0o600,
-        );
-        let file = match opened {
-            Ok(file) => file,
-            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(source) => {
-                return Err(LayoutError::Create {
-                    path: path.to_path_buf(),
-                    source,
-                }
-                .into());
-            }
-        };
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|source| LayoutError::Create {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        let metadata = file
-            .metadata()
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if !record_metadata_is_safe(&metadata) {
-            return Err(LayoutError::UnsafeDirectory {
-                path: path.to_path_buf(),
-                reason: "it is not one private state inode".to_string(),
-            }
-            .into());
-        }
-        self.verify_identity()?;
-        Ok(Some(file))
-    }
-
-    fn identity_anchor<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> Result<(&'a std::fs::File, &'a Path), BoxError> {
-        let relative = path
-            .strip_prefix(&self.root)
-            .map_err(|_| LayoutError::NotADirectory {
-                path: path.to_path_buf(),
-            })?;
-        if relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err(LayoutError::NotADirectory {
-                path: path.to_path_buf(),
-            }
-            .into());
-        }
-        if let Some(private) = self.private_handle.as_deref()
-            && let Ok(private_relative) = relative.strip_prefix(PRIVATE_DIRECTORY)
-        {
-            return Ok((private, private_relative));
-        }
-        Ok((&self.root_handle, relative))
-    }
-
-    /// Read one UTF-8 file below this root from the opened directory identity.
-    fn read_text(&self, path: &Path) -> Result<String, BoxError> {
-        self.verify_identity()?;
-        let result = self
-            .open_file_on_identity(path, libc::O_RDONLY)
-            .and_then(read_file_to_string)
-            .map_err(|source| {
-                ConfigError::Read {
-                    path: path.to_path_buf(),
-                    source,
-                }
-                .into()
-            });
-        self.verify_identity()?;
-        result
-    }
-
-    /// Read one file below this root from the opened directory identity.
-    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, BoxError> {
-        self.verify_identity()?;
-        let result = self
-            .open_file_on_identity(path, libc::O_RDONLY)
-            .and_then(|mut file| {
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
-                Ok(bytes)
-            })
-            .map_err(|source| {
-                BoxError::from(LayoutError::ReadDirectory {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            });
-        self.verify_identity()?;
-        result
-    }
-
-    /// Remove one file below this root from the opened directory identity.
-    fn remove_file(&self, path: &Path) -> Result<(), BoxError> {
-        self.verify_identity()?;
-        let (anchor, relative) = self.identity_anchor(path)?;
-        let result = match remove_relative_file(anchor, relative) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(LayoutError::Remove {
-                path: path.to_path_buf(),
-                source,
-            }
-            .into()),
-        };
-        self.verify_identity()?;
-        result
-    }
-
-    /// Read the stored policy text, or `None` when the box was configured without
-    /// one.
-    pub(crate) fn read_policy(&self) -> Result<Option<String>, BoxError> {
-        self.verify_identity()?;
-        let path = self.state_path(&StateFile::POLICY);
-        let result = match self.open_file_on_identity(&path, libc::O_RDONLY) {
-            Ok(file) => read_file_to_string(file).map(Some).map_err(|source| {
-                ConfigError::PolicyRead {
-                    path: path.clone(),
-                    source,
-                }
-                .into()
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(ConfigError::PolicyRead { path, source }.into()),
-        };
-        self.verify_identity()?;
-        result
-    }
-
-    /// Write one private file and retain the installed filesystem identity.
-    fn write_private_opened_file_with(
-        &self,
-        path: &Path,
-        contents: &str,
-        mode: u32,
-        persistence: Persistence,
-    ) -> Result<std::fs::File, BoxError> {
-        self.verify_identity()?;
-        let (anchor, relative) = self.identity_anchor(path)?;
-        let opened = write_relative_opened_file(
-            anchor,
-            relative,
-            path,
-            contents.as_bytes(),
-            mode,
-            persistence,
-        )?;
-        self.verify_identity()?;
-        Ok(opened)
-    }
-
-    fn verify_identity(&self) -> Result<(), BoxError> {
-        let handle = &self.root_handle;
-        let opened = handle
-            .metadata()
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: self.root.clone(),
-                source,
-            })?;
-        let current =
-            std::fs::symlink_metadata(&self.root).map_err(|source| LayoutError::ReadDirectory {
-                path: self.root.clone(),
-                source,
-            })?;
-        if current.file_type().is_symlink()
-            || opened.dev() != current.dev()
-            || opened.ino() != current.ino()
-        {
-            return Err(LayoutError::UnsafeDirectory {
-                path: self.root.clone(),
-                reason: "its identity changed after Box validated it".to_string(),
-            }
-            .into());
-        }
-        if let Some(private) = &self.private_handle {
-            verify_private_binding(handle, private, &self.root, &self.private_directory())?;
-        }
-        Ok(())
-    }
 }
 
 /// Files and folders, by name.
 impl BoxRoot {
     /// Write `text` as the whole of `file`, and keep the installed file open.
-    pub(crate) fn write(&self, file: &StateFile, text: &str) -> Result<std::fs::File, BoxError> {
-        self.write_private_opened_file_with(
-            &self.state_path(file),
-            text,
-            file.mode,
-            file.persistence,
-        )
+    pub(crate) fn write(&self, file: &StateFile, text: &str) -> Result<File, BoxError> {
+        self.at(file.folder, |folder| {
+            folder.replace(file.name, text.as_bytes(), file.mode, file.persistence)
+        })?
+        .map_err(LayoutError::creating(&self.state_path(file)))
     }
 
     pub(crate) fn read(&self, file: &StateFile) -> Result<String, BoxError> {
-        self.read_text(&self.state_path(file))
+        let text = self.at(file.folder, |folder| folder.read_text(file.name))?;
+        text.map_err(|source| {
+            ConfigError::Read {
+                path: self.state_path(file),
+                source,
+            }
+            .into()
+        })
+    }
+
+    /// Read the stored policy text, or `None` when the box was configured without
+    /// one.
+    pub(crate) fn read_policy(&self) -> Result<Option<String>, BoxError> {
+        let policy = StateFile::POLICY;
+        let text = self.at(policy.folder, |folder| folder.read_text(policy.name))?;
+        if_present(text).map_err(|source| {
+            ConfigError::PolicyRead {
+                path: self.state_path(&policy),
+                source,
+            }
+            .into()
+        })
     }
 
     /// Remove `file`, which can be absent.
     pub(crate) fn remove(&self, file: &StateFile) -> Result<(), BoxError> {
-        self.remove_file(&self.state_path(file))
+        self.remove_entry(file.folder, file.name)
+    }
+
+    fn remove_entry(&self, folder: Folder, name: &str) -> Result<(), BoxError> {
+        let removed = self.at(folder, |folder| folder.remove(name))?;
+        if_present(removed).map_err(|source| LayoutError::Remove {
+            path: self.path_of(folder).join(name),
+            source,
+        })?;
+        Ok(())
     }
 
     /// Make `folder` when it is absent, and set its mode.
     pub(crate) fn make(&self, folder: Folder) -> Result<(), BoxError> {
-        self.create_child_directory(&self.path_of(folder))
+        self.checked_around(|| self.make_folder(folder))
     }
 
     /// Remove every file in `folder` that can be removed.
@@ -1117,806 +430,394 @@ impl BoxRoot {
         folder: Folder,
         kept: &BTreeSet<OsString>,
     ) -> Result<(), BoxError> {
-        let path = self.path_of(folder);
-        for name in self.directory_entry_names(&path)? {
-            if !kept.contains(&name) {
-                let _ = self.remove_file(&path.join(name));
+        self.at(folder, |folder| {
+            for name in folder.names()? {
+                if !kept.contains(&name) {
+                    let _ = folder.remove(&name);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })?
+        .map_err(LayoutError::reading(&self.path_of(folder)))
     }
 
     /// The bytes of every file in the trust directory, or a refusal when one cannot be read.
     pub(crate) fn read_trust(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, BoxError> {
-        let trust = self.trust_directory();
-        let read = |name: OsString| {
-            let path = trust.join(name);
-            let bytes = self.read_bytes(&path)?;
-            Ok((path, bytes))
-        };
-        let names = self.directory_entry_names(&trust)?;
-        names.into_iter().map(read).collect()
+        let path = self.trust_directory();
+        let reading = LayoutError::reading(&path);
+        self.checked_around(|| {
+            let trust = self.open_folder(Folder::Trust).map_err(&reading)?;
+            let names = trust.names().map_err(&reading)?;
+            let read = |name: OsString| {
+                let mut bytes = Vec::new();
+                let path = path.join(&name);
+                trust
+                    .open_file(&name, libc::O_RDONLY)
+                    .and_then(|mut file| file.read_to_end(&mut bytes))
+                    .map_err(LayoutError::reading(&path))?;
+                Ok((path, bytes))
+            };
+            names.into_iter().map(read).collect()
+        })
+    }
+}
+
+/// Files that stay open.
+impl BoxRoot {
+    /// Open this box's ownership lock.
+    pub(crate) fn open_lock_file(&self) -> Result<File, BoxError> {
+        self.open_own_file(Folder::Private, LOCK_FILE, libc::O_RDWR, "state")
     }
 
-    /// Place this box's own copy of the installed alias image `source`.
-    pub(crate) fn install_alias_image(&self, source: &std::fs::File) -> Result<(), BoxError> {
-        self.install_private_image(source, &self.alias_image(), 0o500)
+    /// Open the default telemetry file, to append.
+    pub(crate) fn open_telemetry_file(&self) -> Result<File, BoxError> {
+        let flags = libc::O_WRONLY | libc::O_APPEND;
+        self.open_own_file(Folder::Telemetry, TELEMETRY_FILE, flags, "telemetry")
+    }
+
+    /// Create the public trust certificate, in place of an earlier one.
+    pub(crate) fn open_trust_certificate(&self) -> Result<File, BoxError> {
+        self.remove_entry(Folder::Trust, TRUST_CERTIFICATE_FILE)?;
+        let flags = libc::O_RDWR | libc::O_EXCL;
+        self.open_own_file(Folder::Trust, TRUST_CERTIFICATE_FILE, flags, "certificate")
+    }
+
+    /// Open the durable history file.
+    ///
+    /// Creating it syncs the private directory: the engine syncs the file's contents but not its
+    /// name, and a crash that kept the committed record but lost the name would leave a box that
+    /// no later start accepts.
+    pub(crate) fn open_dogwood_database(&self) -> Result<File, BoxError> {
+        let is_new = self.history_length()?.is_none();
+        let history = self.open_own_file(
+            Folder::Private,
+            DOGWOOD_DATABASE_FILE,
+            libc::O_RDWR,
+            "state",
+        )?;
+        if is_new {
+            let private = self.open_private()?;
+            let creating = LayoutError::creating(private.path());
+            private.sync().map_err(creating)?;
+        }
+        Ok(history)
+    }
+
+    /// Refuse a box whose record, as committed before this run, and durable history disagree about
+    /// whether it has run.
+    pub(crate) fn verify_history_matches_record(&self) -> Result<(), BoxError> {
+        let committed = matches!(
+            self.stage,
+            Stage::Committed {
+                by_this_run: false,
+                ..
+            }
+        );
+        let found = match self.history_length()? {
+            None => HistoryFound::Absent,
+            Some(0) => HistoryFound::Empty,
+            Some(bytes) => HistoryFound::Present { bytes },
+        };
+        if committed == matches!(found, HistoryFound::Present { .. }) {
+            return Ok(());
+        }
+        Err(Internal::HistoryDisagreesWithRecord {
+            committed,
+            history: self.dogwood_database(),
+            found,
+        }
+        .into())
+    }
+
+    fn history_length(&self) -> Result<Option<u64>, BoxError> {
+        let length = self.at(Folder::Private, |private| {
+            let history = private.open_file(DOGWOOD_DATABASE_FILE, libc::O_RDONLY)?;
+            Ok(history.metadata()?.len())
+        })?;
+        if_present(length).map_err(LayoutError::reading(&self.dogwood_database()))
+    }
+
+    /// Open the directory that holds validated trampoline images.
+    pub(crate) fn open_trampoline_cache(&self) -> Result<File, BoxError> {
+        let path = self.path_of(Folder::Trampoline);
+        let private = self.open_private()?;
+        let opened = self.at(Folder::Trampoline, |cache| {
+            let is_own = cache.is_owned_by_user()?
+                && cache.mode()? == FOLDER_MODE
+                && private.shares_mount(cache)?;
+            Ok((cache.to_file()?, is_own))
+        })?;
+        match opened.map_err(LayoutError::creating(&path))? {
+            (cache, true) => Ok(cache),
+            _ => Err(LayoutError::unsafe_directory(
+                &path,
+                "it is not one private cache directory",
+            )),
+        }
+    }
+
+    /// Open the local MCP working directory.
+    pub(crate) fn open_mcp_working_directory(&self) -> Result<File, BoxError> {
+        self.at(Folder::Mcp, PrivateDir::to_file)?
+            .map_err(LayoutError::reading(&self.mcp_working_directory()))
+    }
+
+    /// Open the file `name`, or create it unless it is there, and refuse one that is not private to
+    /// this user; `flags` with `O_EXCL` refuse one that is there.
+    fn open_own_file(
+        &self,
+        folder: Folder,
+        name: &str,
+        flags: libc::c_int,
+        what: &str,
+    ) -> Result<File, BoxError> {
+        let path = self.path_of(folder).join(name);
+        let opened = self.at(folder, |folder| {
+            let file = folder.open_file(name, flags | libc::O_CREAT)?;
+            file.set_permissions(Permissions::from_mode(FILE_MODE))?;
+            let is_own = is_private_file(&file)?;
+            Ok((file, is_own))
+        })?;
+        match opened.map_err(LayoutError::creating(&path))? {
+            (file, true) => Ok(file),
+            _ => Err(LayoutError::unsafe_directory(
+                &path,
+                format!("it is not one private {what} inode"),
+            )),
+        }
+    }
+}
+
+/// The aliases in `bin/`, and the broker's socket in `run/`.
+impl BoxRoot {
+    /// Place this box's own copy of the installed alias image `source`, renamed into place so the
+    /// name never names a partial file.
+    pub(crate) fn install_alias_image(&self, source: &File) -> Result<(), BoxError> {
+        self.at(Folder::Bin, |bin| {
+            image::place(bin, ALIAS_IMAGE_FILE, source, 0o500)
+        })?
+        .map_err(LayoutError::creating(&self.alias_image()))
     }
 
     /// Make the alias `name` a hard link to this box's alias image.
     pub(crate) fn link_alias(&self, name: &str) -> Result<(), BoxError> {
-        self.link_file(&self.alias_image(), &self.bin_directory().join(name))
+        self.at(Folder::Bin, |bin| bin.link(ALIAS_IMAGE_FILE, name))?
+            .map_err(LayoutError::creating(&self.bin_directory().join(name)))
     }
 
     /// The `(device, inode)` of one name in `bin/`, or `None` when nothing is there.
     pub(crate) fn alias_identity(&self, name: &str) -> Result<Option<(u64, u64)>, BoxError> {
-        self.file_identity(&self.bin_directory().join(name))
+        self.identity(Folder::Bin, name)
     }
 
     pub(crate) fn has_broker_socket(&self) -> Result<bool, BoxError> {
-        self.path_exists(&self.broker_socket())
+        Ok(self.identity(Folder::Run, BROKER_SOCKET)?.is_some())
     }
 
     pub(crate) fn remove_broker_socket(&self) -> Result<(), BoxError> {
-        self.remove_file(&self.broker_socket())
+        self.remove_entry(Folder::Run, BROKER_SOCKET)
+    }
+
+    /// Bind the broker socket in the open `run/`.
+    pub(crate) fn bind_broker_listener(&self) -> io::Result<UnixListener> {
+        let path = self.path_of(Folder::Run);
+        self.checked_around(|| {
+            let run = self.open_folder(Folder::Run);
+            let run = run.map_err(LayoutError::reading(&path))?;
+            Ok(bind_unix_listener_at(&run, OsStr::new(BROKER_SOCKET)))
+        })
+        .unwrap_or_else(|refusal| Err(io::Error::other(refusal.to_string())))
+    }
+
+    fn identity(&self, folder: Folder, name: &str) -> Result<Option<(u64, u64)>, BoxError> {
+        let identity = self.at(folder, |folder| {
+            let metadata = folder.open_file(name, libc::O_RDONLY)?.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        })?;
+        if_present(identity).map_err(LayoutError::reading(&self.path_of(folder).join(name)))
     }
 }
 
-fn first_use_identity(supplied: Option<&str>) -> Result<String, BoxError> {
-    match supplied {
-        Some(identity) => Ok(identity.to_string()),
-        None => new_box_identity(),
+/// The way from a name to an open folder.
+impl BoxRoot {
+    /// Act in `folder`, opened below the held directory, with the box's identity checked around it.
+    ///
+    /// The outer error is a refusal of the box, and the inner one the failure of the act.
+    fn at<T>(
+        &self,
+        folder: Folder,
+        act: impl FnOnce(&PrivateDir) -> io::Result<T>,
+    ) -> Result<io::Result<T>, BoxError> {
+        self.checked_around(|| Ok(self.open_folder(folder).and_then(|folder| act(&folder))))
+    }
+
+    /// Check the box's identity before `act` and after it; a changed identity wins over its outcome.
+    fn checked_around<T>(&self, act: impl FnOnce() -> Result<T, BoxError>) -> Result<T, BoxError> {
+        self.verify_identity()?;
+        let outcome = act();
+        self.verify_identity()?;
+        outcome
+    }
+
+    /// Refuse when the caller's path no longer leads to the open directory, or `private/` in it is
+    /// no longer the open one.
+    fn verify_identity(&self) -> Result<(), BoxError> {
+        let changed = "its identity changed after Box validated it";
+        let refuse = |path, reason| Err(LayoutError::unsafe_directory(path, reason));
+        let is_in_place = self.root.is_at_its_path();
+        if !is_in_place.map_err(LayoutError::reading(self.root()))? {
+            return refuse(self.root(), changed);
+        }
+        let Some(private) = self.private() else {
+            return Ok(());
+        };
+        let path = private.path();
+        let current = self.root.open_folder(PRIVATE_DIRECTORY);
+        let current = current.map_err(LayoutError::creating(path))?;
+        let reading = LayoutError::reading(path);
+        let is_known_mode = matches!(
+            private.mode().map_err(&reading)?,
+            FOLDER_MODE | commit::FIRST_USE_PRIVATE_MODE
+        );
+        if !is_known_mode
+            || !private.is_owned_by_user().map_err(&reading)?
+            || !private.is_same_folder(&current).map_err(&reading)?
+        {
+            return refuse(path, changed);
+        }
+        if !self.root.shares_mount(&current).map_err(&reading)? {
+            return refuse(path, "it crosses a mount boundary");
+        }
+        Ok(())
+    }
+
+    /// The open `private/`, once it exists.
+    fn private(&self) -> Option<&PrivateDir> {
+        match &self.stage {
+            Stage::Fresh => None,
+            Stage::FirstUse(first_use) => Some(&first_use.private),
+            Stage::Committed { private, .. } => Some(private),
+        }
+    }
+
+    fn open_private(&self) -> Result<&PrivateDir, BoxError> {
+        self.private().ok_or_else(|| {
+            let path = self.path_of(Folder::Private);
+            LayoutError::unsafe_directory(&path, "the private directory is not open")
+        })
+    }
+
+    fn open_folder(&self, folder: Folder) -> io::Result<PrivateDir> {
+        match (folder, self.private()) {
+            (Folder::Private, Some(private)) => Ok(private.clone()),
+            _ => self.open_above(folder)?.open_folder(folder.place().1),
+        }
+    }
+
+    fn open_above(&self, folder: Folder) -> io::Result<PrivateDir> {
+        match folder.place().0 {
+            None => Ok(self.root.clone()),
+            Some(above) => self.open_folder(above),
+        }
+    }
+
+    fn make_folder(&self, folder: Folder) -> Result<(), BoxError> {
+        if folder == Folder::Private && self.private().is_some() {
+            // Held open already: when its name is free again, a new one would be another box's.
+            return Ok(());
+        }
+        let path = self.path_of(folder);
+        let creating = LayoutError::creating(&path);
+        let name = folder.place().1;
+        let above = self.open_above(folder).map_err(&creating)?;
+        let made = match above.make_folder(name, FOLDER_MODE) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => above.open_folder(name),
+            made => made,
+        }
+        .map_err(&creating)?;
+        if !made
+            .is_owned_by_user()
+            .map_err(LayoutError::reading(&path))?
+        {
+            return Err(LayoutError::unsafe_directory(
+                &path,
+                "it is not a private directory owned by the current user",
+            ));
+        }
+        made.set_mode(FOLDER_MODE).map_err(creating)
+    }
+}
+
+/// `None` in place of the error for a file that is not there.
+fn if_present<T>(outcome: io::Result<T>) -> io::Result<Option<T>> {
+    match outcome {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        outcome => outcome.map(Some),
     }
 }
 
 fn new_box_identity() -> Result<String, BoxError> {
+    let source = Path::new("/dev/urandom");
     let mut bytes = [0_u8; 8];
-    std::fs::File::open("/dev/urandom")
+    File::open(source)
         .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|source| LayoutError::Create {
-            path: PathBuf::from("/dev/urandom"),
-            source,
-        })?;
-    let mut text = String::from("box-");
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(text, "{byte:02x}");
-    }
-    Ok(text)
-}
-
-fn open_directory_without_following(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-}
-
-fn box_error_as_io(error: BoxError) -> std::io::Error {
-    std::io::Error::other(error.to_string())
-}
-
-fn read_file_to_string(mut file: std::fs::File) -> std::io::Result<String> {
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
-}
-
-fn ensure_relative_directory(
-    anchor: &std::fs::File,
-    relative: &Path,
-    reported: &Path,
-) -> Result<(), BoxError> {
-    let mut parent = anchor
-        .try_clone()
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-    for component in relative.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(LayoutError::NotADirectory {
-                path: reported.to_path_buf(),
-            }
-            .into());
-        };
-        parent = ensure_child_directory(&parent, name, reported)?;
-    }
-    Ok(())
-}
-
-fn ensure_child_directory(
-    parent: &std::fs::File,
-    name: &std::ffi::OsStr,
-    reported: &Path,
-) -> Result<std::fs::File, BoxError> {
-    let name = c_name(name).map_err(|source| LayoutError::Create {
-        path: reported.to_path_buf(),
-        source,
-    })?;
-    // SAFETY: name is one valid component and mkdirat uses the retained parent.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == -1 {
-        let source = std::io::Error::last_os_error();
-        if source.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(LayoutError::Create {
-                path: reported.to_path_buf(),
-                source,
-            }
-            .into());
-        }
-    }
-    let directory = open_child_name(
-        parent,
-        name.as_c_str(),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )
-    .map_err(|source| LayoutError::Create {
-        path: reported.to_path_buf(),
-        source,
-    })?;
-    let metadata = directory
-        .metadata()
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-    if !private_directory_metadata_is_safe(&metadata) {
-        return Err(LayoutError::UnsafeDirectory {
-            path: reported.to_path_buf(),
-            reason: "it is not a private directory owned by the current user".to_string(),
-        }
-        .into());
-    }
-    directory
-        .set_permissions(std::fs::Permissions::from_mode(0o700))
-        .map_err(|source| LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-    Ok(directory)
-}
-
-fn open_relative(
-    anchor: &std::fs::File,
-    relative: &Path,
-    flags: libc::c_int,
-) -> std::io::Result<std::fs::File> {
-    if relative.as_os_str().is_empty() {
-        return anchor.try_clone();
-    }
-    let (parent, name) = open_relative_parent(anchor, relative)?;
-    let name = c_name(&name)?;
-    open_child_name(
-        &parent,
-        name.as_c_str(),
-        flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    )
-}
-
-fn open_relative_with_mode(
-    anchor: &std::fs::File,
-    relative: &Path,
-    flags: libc::c_int,
-    mode: libc::mode_t,
-) -> std::io::Result<std::fs::File> {
-    let (parent, name) = open_relative_parent(anchor, relative)?;
-    let name = c_name(&name)?;
-    // SAFETY: name is one valid component and openat returns one owned descriptor.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode as libc::c_uint,
-        )
-    };
-    if descriptor == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: openat returned one fresh descriptor.
-    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
-}
-
-fn open_relative_parent(
-    anchor: &std::fs::File,
-    relative: &Path,
-) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
-    let mut components = relative.components().peekable();
-    let mut parent = anchor.try_clone()?;
-    while let Some(component) = components.next() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path is not relative to the opened directory",
-            ));
-        };
-        if components.peek().is_none() {
-            return Ok((parent, name.to_os_string()));
-        }
-        let name = c_name(name)?;
-        parent = open_child_name(
-            &parent,
-            name.as_c_str(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )?;
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "path does not name a child",
-    ))
-}
-
-fn remove_relative_file(anchor: &std::fs::File, relative: &Path) -> std::io::Result<()> {
-    let (parent, name) = open_relative_parent(anchor, relative)?;
-    let name = c_name(&name)?;
-    // SAFETY: name is one valid component and unlinkat uses the retained parent.
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Replace `destination` with a hard link to `source`, each named below its retained parent.
-fn link_relative_file(
-    source_anchor: &std::fs::File,
-    source_relative: &Path,
-    destination_anchor: &std::fs::File,
-    destination_relative: &Path,
-) -> std::io::Result<()> {
-    let (source_parent, source_name) = open_relative_parent(source_anchor, source_relative)?;
-    let (destination_parent, destination_name) =
-        open_relative_parent(destination_anchor, destination_relative)?;
-    let source_name = c_name(&source_name)?;
-    let destination_name = c_name(&destination_name)?;
-    // SAFETY: destination_name is one valid component below the retained parent.
-    let _ = unsafe { libc::unlinkat(destination_parent.as_raw_fd(), destination_name.as_ptr(), 0) };
-    // SAFETY: both names are valid components below their own retained parents.
-    if unsafe {
-        libc::linkat(
-            source_parent.as_raw_fd(),
-            source_name.as_ptr(),
-            destination_parent.as_raw_fd(),
-            destination_name.as_ptr(),
-            0,
-        )
-    } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn write_relative_opened_file(
-    anchor: &std::fs::File,
-    relative: &Path,
-    reported: &Path,
-    contents: &[u8],
-    mode: u32,
-    persistence: Persistence,
-) -> Result<std::fs::File, BoxError> {
-    let (parent, name) =
-        open_relative_parent(anchor, relative).map_err(|source| LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-    static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let (staging_name, descriptor) = loop {
-        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let staging = std::ffi::OsString::from(format!(
-            ".{}.{}.{sequence}.tmp",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        let staging_name = c_name(&staging).map_err(|source| LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-        let descriptor = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                staging_name.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode,
-            )
-        };
-        if descriptor != -1 {
-            break (staging_name, descriptor);
-        }
-        let source = std::io::Error::last_os_error();
-        if source.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(LayoutError::Create {
-                path: reported.to_path_buf(),
-                source,
-            }
-            .into());
-        }
-    };
-    // SAFETY: openat returned one fresh descriptor.
-    let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
-    file.write_all(contents)
-        .and_then(|()| sync_for(&file, persistence))
-        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
-        .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
-        .map_err(|source| LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-    let name = c_name(&name).map_err(|source| LayoutError::Create {
-        path: reported.to_path_buf(),
-        source,
-    })?;
-    // SAFETY: both names are valid components below the retained parent.
-    if unsafe {
-        libc::renameat(
-            parent.as_raw_fd(),
-            staging_name.as_ptr(),
-            parent.as_raw_fd(),
-            name.as_ptr(),
-        )
-    } == -1
-    {
-        let source = std::io::Error::last_os_error();
-        return Err(LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        }
-        .into());
-    }
-    Ok(file)
-}
-
-fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
-    std::ffi::CString::new(name.as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path component contains NUL",
-        )
-    })
-}
-
-fn open_child_name(
-    parent: &std::fs::File,
-    name: &std::ffi::CStr,
-    flags: libc::c_int,
-) -> std::io::Result<std::fs::File> {
-    // SAFETY: name is one valid C string and openat returns one owned descriptor.
-    let descriptor = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-    if descriptor == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: openat returned one fresh descriptor.
-    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
-}
-
-fn open_child_name_with_mode(
-    parent: &std::fs::File,
-    name: &std::ffi::CStr,
-    flags: libc::c_int,
-    mode: libc::mode_t,
-) -> std::io::Result<std::fs::File> {
-    // SAFETY: name is one valid C string and openat returns one owned descriptor.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            flags,
-            mode as libc::c_uint,
-        )
-    };
-    if descriptor == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: openat returned one fresh descriptor.
-    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
-}
-
-fn verify_private_binding(
-    root: &std::fs::File,
-    private: &std::fs::File,
-    reported_root: &Path,
-    reported_private: &Path,
-) -> Result<(), BoxError> {
-    let current = open_child_directory(root, PRIVATE_DIRECTORY, reported_private)?;
-    let expected_metadata = private
-        .metadata()
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: reported_private.to_path_buf(),
-            source,
-        })?;
-    let current_metadata = current
-        .metadata()
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: reported_private.to_path_buf(),
-            source,
-        })?;
-    if !private_directory_metadata_is_safe(&expected_metadata)
-        || !matches!(
-            private_directory_mode(&expected_metadata),
-            0o700 | FIRST_USE_PRIVATE_MODE
-        )
-        || !same_file_identity(&expected_metadata, &current_metadata)
-    {
-        return Err(LayoutError::UnsafeDirectory {
-            path: reported_private.to_path_buf(),
-            reason: "its identity changed after Box validated it".to_string(),
-        }
-        .into());
-    }
-    if !same_mount(root, &current, reported_root, reported_private)? {
-        return Err(LayoutError::UnsafeDirectory {
-            path: reported_private.to_path_buf(),
-            reason: "it crosses a mount boundary".to_string(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
-fn directory_entries(
-    directory: &std::fs::File,
-    reported: &Path,
-) -> Result<Vec<std::ffi::OsString>, BoxError> {
-    with_directory_enumeration_lock(|| {
-        let enumeration = directory
-            .try_clone()
-            .map_err(|source| LayoutError::ReadDirectory {
-                path: reported.to_path_buf(),
-                source,
-            })?;
-        let descriptor = enumeration.into_raw_fd();
-        // SAFETY: fdopendir takes ownership of the fresh descriptor.
-        let stream = unsafe { libc::fdopendir(descriptor) };
-        if stream.is_null() {
-            let source = std::io::Error::last_os_error();
-            // SAFETY: fdopendir did not take ownership on failure.
-            unsafe { libc::close(descriptor) };
-            return Err(LayoutError::ReadDirectory {
-                path: reported.to_path_buf(),
-                source,
-            }
-            .into());
-        }
-        let mut entries = Vec::new();
-        loop {
-            // SAFETY: errno_slot returns this thread's errno storage.
-            unsafe { *errno_slot() = 0 };
-            // SAFETY: stream remains open and is used by this thread only.
-            let entry = unsafe { libc::readdir(stream) };
-            if entry.is_null() {
-                // SAFETY: errno_slot returns this thread's errno storage.
-                let read_error = unsafe { *errno_slot() };
-                // SAFETY: stream is open and rewinddir returns its shared offset to the start.
-                unsafe { libc::rewinddir(stream) };
-                // SAFETY: closed exactly once after fdopendir took ownership.
-                let close_result = unsafe { libc::closedir(stream) };
-                let close_error = (close_result == -1).then(std::io::Error::last_os_error);
-                if read_error != 0 {
-                    return Err(LayoutError::ReadDirectory {
-                        path: reported.to_path_buf(),
-                        source: std::io::Error::from_raw_os_error(read_error),
-                    }
-                    .into());
-                }
-                if let Some(source) = close_error {
-                    return Err(LayoutError::ReadDirectory {
-                        path: reported.to_path_buf(),
-                        source,
-                    }
-                    .into());
-                }
-                return Ok(entries);
-            }
-            // SAFETY: readdir returned a live dirent with a NUL-terminated d_name.
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            if name != b"." && name != b".." {
-                entries.push(std::ffi::OsStr::from_bytes(name).to_os_string());
-            }
-        }
-    })
-}
-
-fn with_directory_enumeration_lock<T>(operation: impl FnOnce() -> T) -> T {
-    let _enumeration_lock = DIRECTORY_ENUMERATION_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    operation()
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn errno_slot() -> *mut libc::c_int {
-    // SAFETY: the caller uses this thread's libc errno storage.
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn errno_slot() -> *mut libc::c_int {
-    // SAFETY: the caller uses this thread's libc errno storage.
-    unsafe { libc::__error() }
-}
-
-fn open_child_directory(
-    parent: &std::fs::File,
-    name: &str,
-    reported: &Path,
-) -> Result<std::fs::File, BoxError> {
-    open_child(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        reported,
-    )
-}
-
-/// Rename `from` to `to` below `parent`, then sync `parent` so the rename survives a crash.
-fn rename_child_file(
-    parent: &std::fs::File,
-    from: &str,
-    to: &str,
-    reported: &Path,
-) -> Result<(), BoxError> {
-    rename_child_file_unsynced(parent, from, to, reported)?;
-    sync(parent).map_err(|source| {
-        LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        }
-        .into()
-    })
-}
-
-/// Rename `from` to `to` below `parent`, for a caller whose crash recovery redoes the rename.
-fn rename_child_file_unsynced(
-    parent: &std::fs::File,
-    from: &str,
-    to: &str,
-    reported: &Path,
-) -> Result<(), BoxError> {
-    let from = std::ffi::CString::new(from).map_err(|_| LayoutError::NotADirectory {
-        path: reported.to_path_buf(),
-    })?;
-    let to = std::ffi::CString::new(to).map_err(|_| LayoutError::NotADirectory {
-        path: reported.to_path_buf(),
-    })?;
-    // SAFETY: both names are valid components below the retained parent.
-    if unsafe {
-        libc::renameat(
-            parent.as_raw_fd(),
-            from.as_ptr(),
-            parent.as_raw_fd(),
-            to.as_ptr(),
-        )
-    } == -1
-    {
-        return Err(LayoutError::Create {
-            path: reported.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
-fn create_child_directory(
-    parent: &std::fs::File,
-    name: &str,
-    reported: &Path,
-    mode: u32,
-) -> Result<std::fs::File, BoxError> {
-    let name = std::ffi::CString::new(name).map_err(|_| LayoutError::NotADirectory {
-        path: reported.to_path_buf(),
-    })?;
-    // SAFETY: name is a valid C string and mkdirat uses the retained parent descriptor.
-    let result = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
-    if result != 0 {
-        return Err(LayoutError::Create {
-            path: reported.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        }
-        .into());
-    }
-    let directory = open_child_directory(
-        parent,
-        name.to_str().expect("the internal directory name is UTF-8"),
-        reported,
-    )?;
-    directory
-        .set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(|source| LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        })?;
-    Ok(directory)
-}
-
-fn open_child_file(
-    parent: &std::fs::File,
-    name: &str,
-    reported: &Path,
-) -> Result<std::fs::File, BoxError> {
-    open_child(
-        parent,
-        name,
-        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        reported,
-    )
-}
-
-fn create_child_file(
-    parent: &std::fs::File,
-    name: &str,
-    reported: &Path,
-    mode: u32,
-) -> Result<std::fs::File, BoxError> {
-    let name = std::ffi::CString::new(name).map_err(|_| LayoutError::NotADirectory {
-        path: reported.to_path_buf(),
-    })?;
-    // SAFETY: name is a valid C string and the returned descriptor is checked.
-    let descriptor = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode,
-        )
-    };
-    if descriptor < 0 {
-        return Err(LayoutError::Create {
-            path: reported.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        }
-        .into());
-    }
-    // SAFETY: openat returned one owned descriptor.
-    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
-}
-
-fn open_child(
-    parent: &std::fs::File,
-    name: &str,
-    flags: libc::c_int,
-    reported: &Path,
-) -> Result<std::fs::File, BoxError> {
-    let name = std::ffi::CString::new(name).map_err(|_| LayoutError::NotADirectory {
-        path: reported.to_path_buf(),
-    })?;
-    // SAFETY: name is a valid C string and the returned descriptor is checked.
-    let descriptor = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-    if descriptor < 0 {
-        return Err(LayoutError::Create {
-            path: reported.to_path_buf(),
-            source: std::io::Error::last_os_error(),
-        }
-        .into());
-    }
-    // SAFETY: openat returned one owned descriptor.
-    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
-}
-
-fn private_directory_metadata_is_safe(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() }
-}
-
-fn private_directory_mode(metadata: &std::fs::Metadata) -> u32 {
-    metadata.permissions().mode() & 0o7777
-}
-
-fn record_metadata_is_safe(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file()
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.permissions().mode() & 0o777 == 0o600
-        && metadata.nlink() == 1
-}
-
-#[cfg(target_os = "linux")]
-fn same_mount(
-    left: &std::fs::File,
-    right: &std::fs::File,
-    left_path: &Path,
-    right_path: &Path,
-) -> Result<bool, BoxError> {
-    Ok(mount_id(left, left_path)? == mount_id(right, right_path)?)
-}
-
-#[cfg(target_os = "linux")]
-fn mount_id(file: &std::fs::File, reported: &Path) -> Result<u64, BoxError> {
-    mount::identity(file)
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: reported.to_path_buf(),
-            source,
-        })
-        .map_err(Into::into)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn same_mount(
-    left: &std::fs::File,
-    right: &std::fs::File,
-    left_path: &Path,
-    right_path: &Path,
-) -> Result<bool, BoxError> {
-    let left = left
-        .metadata()
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: left_path.to_path_buf(),
-            source,
-        })?;
-    let right = right
-        .metadata()
-        .map_err(|source| LayoutError::ReadDirectory {
-            path: right_path.to_path_buf(),
-            source,
-        })?;
-    Ok(left.dev() == right.dev())
-}
-
-fn same_file_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
-    left.dev() == right.dev() && left.ino() == right.ino()
+        .map_err(LayoutError::creating(source))?;
+    Ok(format!("box-{:016x}", u64::from_be_bytes(bytes)))
 }
 
 /// Create a caller-selected box directory that does not exist yet, at mode 0700, when its parent
-/// does. An existing directory is left for `open_directory` to judge.
+/// does. An existing directory is left for [`BoxRoot::lock_directory`] to judge.
 pub(crate) fn create_box_directory_if_absent(path: &Path) -> Result<(), BoxError> {
     if std::fs::symlink_metadata(path).is_ok() {
         return Ok(());
     }
-    let parent_exists = path.parent().is_some_and(|parent| parent.is_dir());
-    if !parent_exists {
-        return Err(LayoutError::Create {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "the box directory's parent does not exist; create it, because Box creates no \
-                 directory above the one `box_dir` names",
-            ),
-        }
-        .into());
+    let creating = LayoutError::creating(path);
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err(creating(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the box directory's parent does not exist; create it, because Box creates no \
+             directory above the one `box_dir` names",
+        )));
     }
-    create_private_directory(path)
-}
-
-/// Create `path` at mode 0700, refusing anything already there that is not a
-/// directory — including a symlink, which is refused rather than followed.
-fn create_private_directory(path: &Path) -> Result<(), BoxError> {
-    match std::fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let metadata =
-                std::fs::symlink_metadata(path).map_err(|source| LayoutError::Create {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(LayoutError::NotADirectory {
-                    path: path.to_path_buf(),
-                }
-                .into());
-            }
-        }
-        Err(source) => {
-            return Err(LayoutError::Create {
-                path: path.to_path_buf(),
-                source,
-            }
-            .into());
-        }
+    match std::fs::DirBuilder::new().mode(FOLDER_MODE).create(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        // The umask can take bits from the mode of a create.
+        made => made
+            .and_then(|()| PrivateDir::open(path)?.set_mode(FOLDER_MODE))
+            .map_err(creating),
     }
-    set_private_mode(path)
 }
 
-fn set_private_mode(path: &Path) -> Result<(), BoxError> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|source| {
-        LayoutError::Create {
-            path: path.to_path_buf(),
-            source,
-        }
-        .into()
-    })
-}
-
-/// Siting a box for tests in other modules.
+/// Boxes for tests, here and in other modules.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+
+    impl BoxRoot {
+        /// Open a box as a run does, and let its lock go.
+        pub(crate) fn open_directory(path: &Path) -> Result<Self, BoxError> {
+            Ok(Self::lock_directory(path)?.0)
+        }
+
+        /// Create a box at `root` with every folder and no record.
+        pub(crate) fn create_at(root: PathBuf, name: &str) -> Result<Self, BoxError> {
+            create_box_directory_if_absent(&root)?;
+            // Not opened as a run does, which refuses a path as long as some of these are.
+            let mut layout = Self {
+                root: PrivateDir::open(&root).map_err(LayoutError::creating(&root))?,
+                stage: Stage::Fresh,
+                operator_home: canonical(&operator_home_directory()?),
+                name: name.to_string(),
+            };
+            layout.initialize()?;
+            let private = layout.open_folder(Folder::Private);
+            layout.stage = Stage::FirstUse(FirstUse {
+                private: private.map_err(LayoutError::creating(&root))?,
+                record: None,
+            });
+            Ok(layout)
+        }
+    }
 
     /// Create a box beside `operator_home`, as a caller-supplied `box_dir` would be.
     pub(crate) fn box_root(operator_home: &Path, name: &str) -> BoxRoot {
@@ -1931,16 +832,24 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::io::{Seek as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
     use super::commit::{PENDING_RECORD_FILE, PRIVATE_COMMIT_FILE};
-    use super::image::{ALIAS_IMAGE_PENDING_FILE, copy_image};
+    use super::image::ALIAS_IMAGE_PENDING_FILE;
+    use super::private_dir::with_directory_enumeration_lock;
     use super::*;
+    use crate::record::config::Record;
     use crate::run::broker::protocol::SHELL_ALIAS_NAMES;
     use as_written::*;
-    use std::fs::OpenOptions;
 
     /// The inner calls of the swap and race tests, by the names those tests were written with, so
     /// that a change of the code under them never changes them.
     mod as_written {
+        use std::ffi::CStr;
+
         use super::*;
 
         pub(super) const POLICY_FILE: &str = StateFile::POLICY.name;
@@ -1948,6 +857,15 @@ mod tests {
         pub(super) const TRAMPOLINE_DIRECTORY: &str = Folder::Trampoline.place().1;
 
         impl BoxRoot {
+            pub(super) fn open_directory_inner_with(
+                path: &Path,
+                _exclusive: bool,
+                before_open: impl FnOnce(),
+            ) -> Result<(Self, RootLock), BoxError> {
+                before_open();
+                Self::lock_directory(path)
+            }
+
             pub(super) fn policy(&self) -> PathBuf {
                 self.state_path(&StateFile::POLICY)
             }
@@ -1956,15 +874,65 @@ mod tests {
                 self.state_path(&StateFile::LIVE)
             }
 
+            pub(super) fn private_directory(&self) -> PathBuf {
+                self.path_of(Folder::Private)
+            }
+
             pub(super) fn write_private_file(
                 &self,
                 path: &Path,
                 contents: &str,
                 mode: u32,
-            ) -> Result<std::fs::File, BoxError> {
+            ) -> Result<File, BoxError> {
                 assert_eq!((path, mode), (&*self.policy(), StateFile::POLICY.mode));
                 self.write(&StateFile::POLICY, contents)
             }
+        }
+
+        pub(super) fn open_directory_without_following(path: &Path) -> io::Result<PrivateDir> {
+            PrivateDir::open(path)
+        }
+
+        pub(super) fn directory_entries(
+            folder: &PrivateDir,
+            _reported: &Path,
+        ) -> io::Result<Vec<OsString>> {
+            folder.names()
+        }
+
+        pub(super) fn create_child_file(
+            parent: &File,
+            name: &str,
+            _reported: &Path,
+            mode: u32,
+        ) -> io::Result<File> {
+            let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+            PrivateDir::over(parent.try_clone()?, PathBuf::new()).open_at_mode(name, flags, mode)
+        }
+
+        pub(super) fn copy_image(
+            source: &File,
+            parent: &File,
+            name: &CStr,
+            mode: u32,
+        ) -> io::Result<()> {
+            let parent = PrivateDir::over(parent.try_clone()?, PathBuf::new());
+            image::copy(source, &parent, name.to_str().expect("a UTF-8 name"), mode)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn same_mount(
+            left: &File,
+            right: &File,
+            _left_path: &Path,
+            _right_path: &Path,
+        ) -> io::Result<bool> {
+            private_dir::same_mount(left, right)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn mount_id(file: &File, _reported: &Path) -> io::Result<u64> {
+            mount::identity(file)
         }
     }
 
@@ -2242,7 +1210,6 @@ mod tests {
         let private = opened
             .create_first_use_private()
             .expect("first-use private directory");
-        opened.private_handle = Some(Arc::clone(&private.handle));
         let written = private
             .write_record(&opened, &record.to_toml().expect("record text"))
             .expect("record write");
@@ -2327,6 +1294,7 @@ mod tests {
             include_str!("layout.rs"),
             include_str!("layout/commit.rs"),
             include_str!("layout/image.rs"),
+            include_str!("layout/private_dir.rs"),
             include_str!("layout/socket.rs"),
         ];
         assert_eq!(
@@ -3842,24 +2810,16 @@ mod tests {
     /// `configure` twice keeps the root and adds nothing to it.
     #[test]
     fn reconfiguring_adds_no_child() {
-        let operator_home = tempfile::tempdir().unwrap();
-        let root = boxes_parent(operator_home.path()).join("codex");
+        let operator_home = tempfile::tempdir().expect("operator home");
+        let parent = tempfile::tempdir().expect("box parent");
+        let (root, _) = configured_box(operator_home.path(), parent.path());
 
-        let first = with_operator_home(operator_home.path(), || {
-            BoxRoot::create_at(root.clone(), "codex")
-        })
-        .unwrap();
-        let second = with_operator_home(operator_home.path(), || {
-            BoxRoot::create_at(root.clone(), "codex")
-        })
-        .unwrap();
+        let mut opened = with_operator_home(operator_home.path(), || {
+            BoxRoot::open_directory(&root).expect("a configured box reopens")
+        });
+        opened.initialize().expect("a second start");
 
-        assert_eq!(second.root(), first.root());
-        assert_eq!(
-            children(second.root()),
-            ["bin", "private", "run", "trust"],
-            "a second create adds no child"
-        );
+        assert_eq!(children(&root), ["bin", "private", "run", "trust"]);
     }
 
     /// Two directories are two boxes, and the directory is what separates them now that no name
@@ -3879,43 +2839,29 @@ mod tests {
         assert_ne!(codex.broker_socket(), claude.broker_socket());
     }
 
+    /// **A folder of a stored box that became a link is refused, and nothing happens behind it.**
     #[test]
-    fn a_symlinked_alias_directory_is_refused() {
-        let operator_home = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let box_root = boxes_parent(operator_home.path()).join("codex");
-        std::fs::create_dir_all(&box_root).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), box_root.join("bin")).unwrap();
+    fn a_linked_folder_of_a_stored_box_is_refused_and_not_followed() {
+        for name in ["bin", "run", "trust", "private"] {
+            let operator_home = tempfile::tempdir().expect("operator home");
+            let parent = tempfile::tempdir().expect("box parent");
+            let (root, _) = configured_box(operator_home.path(), parent.path());
+            let elsewhere = parent.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).expect("the other folder");
+            std::fs::set_permissions(&elsewhere, Permissions::from_mode(0o755)).expect("its mode");
+            std::fs::rename(root.join(name), parent.path().join("moved")).expect("move the folder");
+            std::os::unix::fs::symlink(&elsewhere, root.join(name)).expect("link in its place");
 
-        let error = with_operator_home(operator_home.path(), || {
-            BoxRoot::create_at(box_root.clone(), "codex")
-        })
-        .expect_err("a symlinked alias directory must be refused, not followed");
+            let error = with_operator_home(operator_home.path(), || {
+                BoxRoot::open_directory(&root).and_then(|mut opened| opened.initialize())
+            })
+            .expect_err("the link must be refused");
 
-        assert!(
-            error.to_string().contains("not a directory"),
-            "unexpected error: {error}"
-        );
-    }
-
-    /// A symlinked `private/` is refused too.
-    #[test]
-    fn a_symlinked_private_tree_is_refused() {
-        let operator_home = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let box_root = boxes_parent(operator_home.path()).join("codex");
-        std::fs::create_dir_all(&box_root).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), box_root.join("private")).unwrap();
-
-        let error = with_operator_home(operator_home.path(), || {
-            BoxRoot::create_at(box_root.clone(), "codex")
-        })
-        .expect_err("a symlinked private tree must be refused");
-
-        assert!(
-            error.to_string().contains("not a directory"),
-            "unexpected error: {error}"
-        );
+            let named = root.join(name).display().to_string();
+            assert!(error.to_string().contains(&named), "{error}");
+            assert_eq!(children(&elsewhere), Vec::<String>::new(), "{name}");
+            assert_eq!(mode(&elsewhere), 0o755, "{name}");
+        }
     }
 
     #[test]

@@ -3,10 +3,10 @@
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
 
-use super::errno_slot;
+use super::private_dir::errno_slot;
 
 pub(super) fn bind_unix_listener_at(
-    directory: &std::fs::File,
+    directory: &impl std::os::fd::AsRawFd,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::os::unix::net::UnixListener> {
     let name = name.as_bytes();
