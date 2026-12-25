@@ -1,112 +1,95 @@
-//! Bind the broker's socket inside an open directory.
+//! Bind the broker's socket inside an open folder.
+//!
+//! `bind` takes a path and no folder, and the working directory belongs to the whole process. So a
+//! child process enters the open folder, binds the name alone, and exits.
 
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
+use std::os::unix::net::UnixListener;
 
-use super::private_dir::errno_slot;
+use super::private_dir::{FILE_MODE, checked, errno_slot};
 
+/// Bind the new socket `name` in `folder`, private to this user, and listen on it.
 pub(super) fn bind_unix_listener_at(
-    directory: &impl std::os::fd::AsRawFd,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<std::os::unix::net::UnixListener> {
+    folder: &impl AsRawFd,
+    name: &OsStr,
+) -> io::Result<UnixListener> {
+    let (address, length) = address_of(name)?;
+    let folder = folder.as_raw_fd();
+    let listener = new_socket()?;
+    let socket = listener.as_raw_fd();
+    // SAFETY: the child makes only system calls, on values made before the fork, and then exits.
+    let child = unsafe { libc::fork() };
+    checked(child)?;
+    if child == 0 {
+        // SAFETY: as above; both descriptors and the address outlive the child.
+        unsafe {
+            let address: *const libc::sockaddr_un = &address;
+            let is_bound = libc::fchdir(folder) == 0
+                && libc::bind(socket, address.cast(), length) == 0
+                && libc::fchmodat(
+                    folder,
+                    (*address).sun_path.as_ptr(),
+                    FILE_MODE as libc::mode_t,
+                    0,
+                ) == 0
+                && libc::listen(socket, 128) == 0;
+            libc::_exit(if is_bound { 0 } else { *errno_slot() });
+        }
+    }
+    match exit_status(child)? {
+        0 => Ok(UnixListener::from(listener)),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// The address of the socket `name` in the working directory.
+fn address_of(name: &OsStr) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
     let name = name.as_bytes();
-    // SAFETY: a zeroed sockaddr_un is valid after its family and path are set below.
+    // SAFETY: all zeros are a valid sockaddr_un, with an empty path.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if name.len() + 1 > address.sun_path.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+    if name.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "the broker socket name is too long",
         ));
     }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (destination, source) in address.sun_path.iter_mut().zip(name.iter().copied()) {
-        *destination = source as libc::c_char;
+    for (place, byte) in address.sun_path.iter_mut().zip(name) {
+        *place = *byte as libc::c_char;
     }
-    let address_length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1;
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1;
     #[cfg(target_os = "macos")]
     {
-        address.sun_len = u8::try_from(address_length).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the broker socket address is too long",
-            )
-        })?;
+        address.sun_len = length as u8;
     }
+    Ok((address, length as libc::socklen_t))
+}
 
-    // SAFETY: socket returns one fresh descriptor or -1.
+fn new_socket() -> io::Result<OwnedFd> {
+    // SAFETY: socket takes no pointer, and the result is checked.
     let descriptor = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if descriptor == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
+    checked(descriptor)?;
     // SAFETY: socket returned one fresh descriptor.
-    let socket = unsafe { std::fs::File::from_raw_fd(descriptor) };
-    // SAFETY: fcntl reads and updates flags on the socket descriptor.
-    let descriptor_flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
-    if descriptor_flags == -1
-        || unsafe {
-            libc::fcntl(
-                socket.as_raw_fd(),
-                libc::F_SETFD,
-                descriptor_flags | libc::FD_CLOEXEC,
-            )
-        } == -1
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fork duplicates this process; the child calls only system calls before _exit.
-    let child = unsafe { libc::fork() };
-    if child == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if child == 0 {
-        // SAFETY: these descriptors and pointers were prepared before fork.
-        unsafe {
-            let mut failure = 0;
-            if libc::fchdir(directory.as_raw_fd()) == -1 {
-                failure = *errno_slot();
-            }
-            if failure == 0
-                && libc::bind(
-                    socket.as_raw_fd(),
-                    std::ptr::from_ref(&address).cast::<libc::sockaddr>(),
-                    address_length as libc::socklen_t,
-                ) == -1
-            {
-                failure = *errno_slot();
-            }
-            if failure == 0
-                && libc::fchmodat(directory.as_raw_fd(), address.sun_path.as_ptr(), 0o600, 0) == -1
-            {
-                failure = *errno_slot();
-            }
-            if failure == 0 && libc::listen(socket.as_raw_fd(), 128) == -1 {
-                failure = *errno_slot();
-            }
-            libc::_exit(failure.clamp(0, u8::MAX.into()));
-        }
-    }
+    let socket = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    // SAFETY: fcntl sets the only descriptor flag of a socket this process owns.
+    checked(unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    Ok(socket)
+}
 
+/// Wait for `child`, and give the status that it exited with.
+fn exit_status(child: libc::pid_t) -> io::Result<libc::c_int> {
     let mut status = 0;
-    loop {
-        // SAFETY: child is the pid returned by fork and status points to live storage.
-        if unsafe { libc::waitpid(child, &mut status, 0) } != -1 {
-            break;
-        }
-        let source = std::io::Error::last_os_error();
-        if source.kind() != std::io::ErrorKind::Interrupted {
-            return Err(source);
+    // SAFETY: `child` is a child of this process, and `status` is live.
+    while let Err(error) = checked(unsafe { libc::waitpid(child, &mut status, 0) }) {
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
     if !libc::WIFEXITED(status) {
-        return Err(std::io::Error::other(
-            "the broker socket binding child failed",
-        ));
+        return Err(io::Error::other("the broker socket binding child failed"));
     }
-    let failure = libc::WEXITSTATUS(status);
-    if failure != 0 {
-        return Err(std::io::Error::from_raw_os_error(failure));
-    }
-    let descriptor = socket.into_raw_fd();
-    // SAFETY: ownership moves from File to UnixListener.
-    Ok(unsafe { std::os::unix::net::UnixListener::from_raw_fd(descriptor) })
+    Ok(libc::WEXITSTATUS(status))
 }
