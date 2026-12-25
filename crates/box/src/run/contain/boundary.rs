@@ -23,7 +23,7 @@ use crate::record::config::filesystem::{
 };
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
-use crate::record::layout::BoxRoot;
+use crate::record::layout::{BoxRoot, StateFile};
 use crate::run::contain::executable;
 use crate::run::contain::runtime_minimum::{self, MinimumCell};
 use crate::run::hosted::Attachment;
@@ -980,9 +980,8 @@ impl Boundary {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let containment_config = layout.containment_config("active");
-        let containment_config_file =
-            layout.write_private_opened_file(&containment_config, &config_json, 0o600)?;
+        let containment_config = layout.state_path(&StateFile::CONTAINMENT);
+        let containment_config_file = layout.write(&StateFile::CONTAINMENT, &config_json)?;
 
         // Only the spec's own arguments expand. The trailing argv is what the operator typed, and a
         // prompt holding `${...}` is prompt text rather than a token.
@@ -5386,7 +5385,7 @@ write = ["/Users/example/box-demo/aws-tmp"]
             assert!(
                 !leaf_cells
                     .iter()
-                    .any(|(path, _, _)| path.starts_with(fixture.root.run_directory())),
+                    .any(|(path, _, _)| path.starts_with(fixture.root.root().join("run"))),
                 "a leaf reaches nothing under the run directory: {leaf_cells:?}"
             );
             // A native-egress leaf may connect to any socket it can see, so the box directory must

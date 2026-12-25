@@ -11,6 +11,8 @@
 //! serving N boxes; with the `run` process owning its box, every path a box needs is under that
 //! box's root, and the lock proving who owns it is one of them.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,32 +49,13 @@ pub(crate) fn prepare_mount_inspection() -> std::io::Result<()> {
 /// by a path Box does not choose and the refusal is the only thing that bounds it.
 pub(crate) const BROKER_SOCKET_PATH_LIMIT: usize = 103;
 
-/// The workload's `PATH`, executed; macOS never reads its aliases, and Linux leaves them readable.
-const BIN_DIRECTORY: &str = "bin";
-
-/// Where the shim binds the socket the workload connects to.
-const RUN_DIRECTORY: &str = "run";
-
-/// The proxy's public CA certificate, read and never written.
-const TRUST_DIRECTORY: &str = "trust";
 const TRUST_CERTIFICATE_FILE: &str = "cert.pem";
 
 /// Everything no profile placeholder names.
 pub(crate) const PRIVATE_DIRECTORY: &str = "private";
 
-/// This box's own telemetry, below [`PRIVATE_DIRECTORY`].
-const TELEMETRY_DIRECTORY: &str = "telemetry";
-
 /// The one file the default target appends to.
 const TELEMETRY_FILE: &str = "records.jsonl";
-
-/// The box root's children, in the order this module creates them.
-const BOX_ROOT_CHILDREN: [&str; 4] = [
-    BIN_DIRECTORY,
-    RUN_DIRECTORY,
-    TRUST_DIRECTORY,
-    PRIVATE_DIRECTORY,
-];
 
 static DIRECTORY_ENUMERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -112,17 +95,8 @@ fn sync_for(file: &std::fs::File, persistence: Persistence) -> std::io::Result<(
     }
 }
 
-/// The policy text, copied by `configure` rather than referenced.
-pub(crate) const POLICY_FILE: &str = "policy.dw";
-
 /// The Dogwood database, below [`PRIVATE_DIRECTORY`].
 const DOGWOOD_DATABASE_FILE: &str = "dogwood.redb";
-
-/// Where a local MCP server is started, under `private/`.
-const MCP_WORKING_DIRECTORY: &str = "mcp";
-
-/// Records which installed image the placed aliases were copied from.
-const ALIAS_STAMP_FILE: &str = "alias-image.stamp";
 
 /// The box's own copy of the alias image, which every alias name in `bin/` links to.
 pub(crate) const ALIAS_IMAGE_FILE: &str = ".alias-image";
@@ -130,18 +104,88 @@ pub(crate) const ALIAS_IMAGE_FILE: &str = ".alias-image";
 /// The lock that serializes `configure` against itself and against `start`.
 const LOCK_FILE: &str = ".lock";
 
-/// A record of what is live: the daemon's pid at the machine root, one box's port in a box.
-const LIVE_FILE: &str = "live.json";
-
-/// Per-run containment configs, named by the digest the trampoline verifies.
-const CONTAINMENT_DIRECTORY: &str = "containment";
-
-/// The verified trampoline image, named by its content digest.
-const TRAMPOLINE_DIRECTORY: &str = "trampoline";
-
 // `run/broker/protocol.rs` owns the two alias name lists, because it is the one module the separate
 // `strands-box-sock-alias` binary can `#[path]`-include — so it cannot import from here, and one
 use crate::run::broker::protocol::BROKER_SOCKET;
+
+/// One of a box's folders, by what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Folder {
+    /// The workload's `PATH`, executed; macOS never reads its aliases, and Linux leaves them readable.
+    Bin,
+    /// Where the trusted process binds its socket.
+    Run,
+    /// The proxy's public CA certificate, read and never written.
+    Trust,
+    /// Everything no profile placeholder names.
+    Private,
+    /// The containment config of the program that starts next.
+    Containment,
+    /// The verified trampoline image, named by its content digest.
+    Trampoline,
+    /// Where a local MCP server is started.
+    Mcp,
+    /// This box's own telemetry.
+    Telemetry,
+}
+
+impl Folder {
+    /// The folder that holds this one, unless the box directory does, and the name in it.
+    const fn place(self) -> (Option<Self>, &'static str) {
+        match self {
+            Self::Bin => (None, "bin"),
+            Self::Run => (None, "run"),
+            Self::Trust => (None, "trust"),
+            Self::Private => (None, PRIVATE_DIRECTORY),
+            Self::Containment => (Some(Self::Private), "containment"),
+            Self::Trampoline => (Some(Self::Private), "trampoline"),
+            Self::Mcp => (Some(Self::Private), "mcp"),
+            Self::Telemetry => (Some(Self::Private), "telemetry"),
+        }
+    }
+}
+
+/// A file that Box writes whole: where it is, its mode, and whether a later start reads it.
+pub(crate) struct StateFile {
+    folder: Folder,
+    name: &'static str,
+    mode: u32,
+    persistence: Persistence,
+}
+
+impl StateFile {
+    /// The policy text, copied by `configure` rather than referenced.
+    pub(crate) const POLICY: Self = Self {
+        folder: Folder::Private,
+        name: "policy.dw",
+        mode: 0o400,
+        persistence: Persistence::Durable,
+    };
+
+    /// Which installed image the placed aliases were copied from.
+    pub(crate) const ALIAS_STAMP: Self = Self {
+        folder: Folder::Private,
+        name: "alias-image.stamp",
+        mode: 0o600,
+        persistence: Persistence::Durable,
+    };
+
+    /// The process that runs this box, and the port that its workload may reach.
+    pub(crate) const LIVE: Self = Self {
+        folder: Folder::Private,
+        name: "live.json",
+        mode: 0o600,
+        persistence: Persistence::ThisRun,
+    };
+
+    /// What the trampoline reads and verifies by its digest.
+    pub(crate) const CONTAINMENT: Self = Self {
+        folder: Folder::Containment,
+        name: "active.json",
+        mode: 0o600,
+        persistence: Persistence::Durable,
+    };
+}
 
 /// One box's filesystem: the root, and every path computed from it.
 #[derive(Debug, Clone)]
@@ -188,7 +232,7 @@ impl BoxRoot {
     #[cfg(test)]
     pub(crate) fn create_at(root: PathBuf, name: &str) -> Result<Self, BoxError> {
         create_private_directory(&root)?;
-        for child in BOX_ROOT_CHILDREN {
+        for child in ["bin", "run", "trust", PRIVATE_DIRECTORY] {
             create_private_directory(&root.join(child))?;
         }
 
@@ -214,12 +258,8 @@ impl BoxRoot {
             configured: false,
             committed_before_open: false,
         };
-        for directory in [
-            layout.containment_directory(),
-            layout.trampoline_directory(),
-            layout.mcp_working_directory(),
-        ] {
-            create_private_directory(&directory)?;
+        for folder in [Folder::Containment, Folder::Trampoline, Folder::Mcp] {
+            create_private_directory(&layout.path_of(folder))?;
         }
         Ok(layout)
     }
@@ -371,15 +411,16 @@ impl BoxRoot {
     /// Create the Box-owned layout after the caller-owned directory passes contract validation.
     pub(crate) fn initialize(&mut self) -> Result<(), BoxError> {
         self.verify_identity()?;
-        for child in BOX_ROOT_CHILDREN {
-            self.create_directory_on_identity(&self.root.join(child))?;
-        }
-        for directory in [
-            self.containment_directory(),
-            self.trampoline_directory(),
-            self.mcp_working_directory(),
+        for folder in [
+            Folder::Bin,
+            Folder::Run,
+            Folder::Trust,
+            Folder::Private,
+            Folder::Containment,
+            Folder::Trampoline,
+            Folder::Mcp,
         ] {
-            self.create_directory_on_identity(&directory)?;
+            self.create_directory_on_identity(&self.path_of(folder))?;
         }
         self.verify_identity()
     }
@@ -442,9 +483,20 @@ impl BoxRoot {
         Some(&self.operator_home)
     }
 
+    fn path_of(&self, folder: Folder) -> PathBuf {
+        match folder.place() {
+            (None, name) => self.root.join(name),
+            (Some(above), name) => self.path_of(above).join(name),
+        }
+    }
+
+    pub(crate) fn state_path(&self, file: &StateFile) -> PathBuf {
+        self.path_of(file.folder).join(file.name)
+    }
+
     /// The workload's `PATH`: execute-only, holding the Shell aliases.
     pub(crate) fn bin_directory(&self) -> PathBuf {
-        self.root.join(BIN_DIRECTORY)
+        self.path_of(Folder::Bin)
     }
 
     /// This box's own alias image, the one inode every alias name in `bin/` links to.
@@ -452,21 +504,16 @@ impl BoxRoot {
         self.bin_directory().join(ALIAS_IMAGE_FILE)
     }
 
-    /// Where the trusted process binds its sockets.
-    pub(crate) fn run_directory(&self) -> PathBuf {
-        self.root.join(RUN_DIRECTORY)
-    }
-
     /// The broker's socket, which the workload connects to and never binds.
     pub(crate) fn broker_socket(&self) -> PathBuf {
-        self.run_directory().join(BROKER_SOCKET)
+        self.path_of(Folder::Run).join(BROKER_SOCKET)
     }
 
     /// Bind the broker socket through the retained run-directory identity.
     pub(crate) fn bind_broker_listener(&self) -> std::io::Result<std::os::unix::net::UnixListener> {
         self.verify_identity().map_err(box_error_as_io)?;
         let run = self
-            .open_directory_handle(&self.run_directory())
+            .open_directory_handle(&self.path_of(Folder::Run))
             .map_err(box_error_as_io)?;
         let listener = bind_unix_listener_at(&run, std::ffi::OsStr::new(BROKER_SOCKET))?;
         self.verify_identity().map_err(box_error_as_io)?;
@@ -475,7 +522,7 @@ impl BoxRoot {
 
     /// Where the proxy writes its ephemeral CA's public certificate.
     pub(crate) fn trust_directory(&self) -> PathBuf {
-        self.root.join(TRUST_DIRECTORY)
+        self.path_of(Folder::Trust)
     }
 
     /// Create the public trust certificate through the retained trust-directory identity.
@@ -511,14 +558,9 @@ impl BoxRoot {
         Ok(file)
     }
 
-    /// Where this box's own telemetry lands when no target names a destination.
-    pub(crate) fn telemetry_directory(&self) -> PathBuf {
-        self.private_directory().join(TELEMETRY_DIRECTORY)
-    }
-
     /// The default file destination: one file per box, appended across runs.
     pub(crate) fn telemetry_file(&self) -> PathBuf {
-        self.telemetry_directory().join(TELEMETRY_FILE)
+        self.path_of(Folder::Telemetry).join(TELEMETRY_FILE)
     }
 
     /// Open the default telemetry file through the retained private directory.
@@ -558,11 +600,6 @@ impl BoxRoot {
         Ok(file)
     }
 
-    /// Where the alias image's stamp is written, so staleness costs one `stat`.
-    pub(crate) fn alias_stamp(&self) -> PathBuf {
-        self.private_directory().join(ALIAS_STAMP_FILE)
-    }
-
     /// Private to this module: eleven accessors below join a filename onto it, and each of those
     /// is the named way to reach that file. Public, it invited a caller to join a name itself and
     /// bypass the accessor — and the record, the policy, and the lock all live under here.
@@ -573,12 +610,6 @@ impl BoxRoot {
     /// The record `configure` writes: version, name, and the egress bindings.
     pub(crate) fn record(&self) -> PathBuf {
         self.private_directory().join(RECORD_FILE)
-    }
-
-    /// The policy text, copied at `configure` and opened by both the box and the
-    /// shim.
-    pub(crate) fn policy(&self) -> PathBuf {
-        self.private_directory().join(POLICY_FILE)
     }
 
     /// The durable Dogwood database.
@@ -592,8 +623,10 @@ impl BoxRoot {
     }
 
     /// Open this box's ownership lock through the retained private directory.
-    pub(crate) fn open_lock_file(&self, create: bool) -> Result<Option<std::fs::File>, BoxError> {
-        self.open_private_state_file(&self.lock(), create)
+    pub(crate) fn open_lock_file(&self) -> Result<std::fs::File, BoxError> {
+        Ok(self
+            .open_private_state_file(&self.lock(), true)?
+            .expect("creating the ownership lock returns one file"))
     }
 
     /// Refuse a box whose record, as committed before this run, and durable history disagree about
@@ -661,33 +694,15 @@ impl BoxRoot {
         Ok(created)
     }
 
-    /// This box's live record: the port it is served on, while it is loaded.
-    pub(crate) fn live_record(&self) -> PathBuf {
-        self.private_directory().join(LIVE_FILE)
-    }
-
     /// Where per-run containment configs land.
     pub(crate) fn mcp_working_directory(&self) -> PathBuf {
-        self.private_directory().join(MCP_WORKING_DIRECTORY)
-    }
-
-    pub(crate) fn containment_directory(&self) -> PathBuf {
-        self.private_directory().join(CONTAINMENT_DIRECTORY)
-    }
-
-    /// The containment config for `digest`.
-    pub(crate) fn containment_config(&self, digest: &str) -> PathBuf {
-        self.containment_directory().join(format!("{digest}.json"))
-    }
-
-    /// Where the verified trampoline image is cached.
-    fn trampoline_directory(&self) -> PathBuf {
-        self.private_directory().join(TRAMPOLINE_DIRECTORY)
+        self.path_of(Folder::Mcp)
     }
 
     /// The cached trampoline image for `digest`.
     pub(crate) fn trampoline_image(&self, digest: &str) -> PathBuf {
-        self.trampoline_directory().join(format!("{digest}.bin"))
+        self.path_of(Folder::Trampoline)
+            .join(format!("{digest}.bin"))
     }
 
     /// Open the directory that holds validated trampoline images.
@@ -700,8 +715,8 @@ impl BoxRoot {
                     path: self.private_directory(),
                     reason: "the private directory is not open".to_string(),
                 })?;
-        let path = self.trampoline_directory();
-        let cache = open_child_directory(private, TRAMPOLINE_DIRECTORY, &path)?;
+        let path = self.path_of(Folder::Trampoline);
+        let cache = open_child_directory(private, Folder::Trampoline.place().1, &path)?;
         let metadata = cache
             .metadata()
             .map_err(|source| LayoutError::ReadDirectory {
@@ -729,7 +744,7 @@ impl BoxRoot {
     }
 
     /// Re-create one directory inside this box at mode 0700.
-    pub(crate) fn create_child_directory(&self, path: &Path) -> Result<(), BoxError> {
+    fn create_child_directory(&self, path: &Path) -> Result<(), BoxError> {
         self.verify_identity()?;
         if !path.starts_with(&self.root) {
             return Err(LayoutError::NotADirectory {
@@ -742,7 +757,7 @@ impl BoxRoot {
     }
 
     /// Whether one path below this root exists on the opened directory identity.
-    pub(crate) fn path_exists(&self, path: &Path) -> Result<bool, BoxError> {
+    fn path_exists(&self, path: &Path) -> Result<bool, BoxError> {
         self.verify_identity()?;
         let result = match self.open_file_on_identity(path, libc::O_RDONLY) {
             Ok(_) => Ok(true),
@@ -758,10 +773,7 @@ impl BoxRoot {
     }
 
     /// List one Box-owned directory through its retained identity.
-    pub(crate) fn directory_entry_names(
-        &self,
-        path: &Path,
-    ) -> Result<Vec<std::ffi::OsString>, BoxError> {
+    fn directory_entry_names(&self, path: &Path) -> Result<Vec<std::ffi::OsString>, BoxError> {
         self.verify_identity()?;
         let directory = self
             .open_file_on_identity(path, libc::O_RDONLY | libc::O_DIRECTORY)
@@ -775,7 +787,7 @@ impl BoxRoot {
     }
 
     /// Open one Box-owned directory through its retained identity.
-    pub(crate) fn open_directory_handle(&self, path: &Path) -> Result<std::fs::File, BoxError> {
+    fn open_directory_handle(&self, path: &Path) -> Result<std::fs::File, BoxError> {
         self.verify_identity()?;
         let directory = self
             .open_file_on_identity(path, libc::O_RDONLY | libc::O_DIRECTORY)
@@ -787,16 +799,8 @@ impl BoxRoot {
         Ok(directory)
     }
 
-    /// Remove every file in one Box-owned directory.
-    pub(crate) fn clear_directory(&self, path: &Path) -> Result<(), BoxError> {
-        for entry in self.directory_entry_names(path)? {
-            let _ = self.remove_file(&path.join(entry));
-        }
-        Ok(())
-    }
-
     /// Link `destination` to `source`, both below this root, through their retained parents.
-    pub(crate) fn link_file(&self, source: &Path, destination: &Path) -> Result<(), BoxError> {
+    fn link_file(&self, source: &Path, destination: &Path) -> Result<(), BoxError> {
         self.verify_identity()?;
         let create = |source| {
             BoxError::from(LayoutError::Create {
@@ -818,7 +822,7 @@ impl BoxRoot {
 
     /// Place a private copy of `source` at `destination`: a clone where the volume clones, a byte
     /// copy elsewhere, renamed into place so the name never names a partial file.
-    pub(crate) fn install_private_image(
+    fn install_private_image(
         &self,
         source: &std::fs::File,
         destination: &Path,
@@ -841,7 +845,7 @@ impl BoxRoot {
     }
 
     /// The `(device, inode)` of one path below this root, or `None` when nothing is there.
-    pub(crate) fn file_identity(&self, path: &Path) -> Result<Option<(u64, u64)>, BoxError> {
+    fn file_identity(&self, path: &Path) -> Result<Option<(u64, u64)>, BoxError> {
         self.verify_identity()?;
         let result = match self.open_file_on_identity(path, libc::O_RDONLY) {
             Ok(file) => file
@@ -951,7 +955,7 @@ impl BoxRoot {
     }
 
     /// Read one UTF-8 file below this root from the opened directory identity.
-    pub(crate) fn read_text(&self, path: &Path) -> Result<String, BoxError> {
+    fn read_text(&self, path: &Path) -> Result<String, BoxError> {
         self.verify_identity()?;
         let result = self
             .open_file_on_identity(path, libc::O_RDONLY)
@@ -968,7 +972,7 @@ impl BoxRoot {
     }
 
     /// Read one file below this root from the opened directory identity.
-    pub(crate) fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, BoxError> {
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, BoxError> {
         self.verify_identity()?;
         let result = self
             .open_file_on_identity(path, libc::O_RDONLY)
@@ -988,7 +992,7 @@ impl BoxRoot {
     }
 
     /// Remove one file below this root from the opened directory identity.
-    pub(crate) fn remove_file(&self, path: &Path) -> Result<(), BoxError> {
+    fn remove_file(&self, path: &Path) -> Result<(), BoxError> {
         self.verify_identity()?;
         let (anchor, relative) = self.identity_anchor(path)?;
         let result = match remove_relative_file(anchor, relative) {
@@ -1008,7 +1012,7 @@ impl BoxRoot {
     /// one.
     pub(crate) fn read_policy(&self) -> Result<Option<String>, BoxError> {
         self.verify_identity()?;
-        let path = self.policy();
+        let path = self.state_path(&StateFile::POLICY);
         let result = match self.open_file_on_identity(&path, libc::O_RDONLY) {
             Ok(file) => read_file_to_string(file).map(Some).map_err(|source| {
                 ConfigError::PolicyRead {
@@ -1024,39 +1028,7 @@ impl BoxRoot {
         result
     }
 
-    /// Write `contents` to `path` at `mode`, replacing whatever was there.
-    pub(crate) fn write_private_file(
-        &self,
-        path: &Path,
-        contents: &str,
-        mode: u32,
-    ) -> Result<(), BoxError> {
-        self.write_private_opened_file(path, contents, mode)?;
-        Ok(())
-    }
-
-    /// Write `contents` to `path` at `mode` like [`Self::write_private_file`], without a disk sync,
-    /// for a file that no later start reads.
-    pub(crate) fn write_this_run_file(
-        &self,
-        path: &Path,
-        contents: &str,
-        mode: u32,
-    ) -> Result<(), BoxError> {
-        self.write_private_opened_file_with(path, contents, mode, Persistence::ThisRun)?;
-        Ok(())
-    }
-
     /// Write one private file and retain the installed filesystem identity.
-    pub(crate) fn write_private_opened_file(
-        &self,
-        path: &Path,
-        contents: &str,
-        mode: u32,
-    ) -> Result<std::fs::File, BoxError> {
-        self.write_private_opened_file_with(path, contents, mode, Persistence::Durable)
-    }
-
     fn write_private_opened_file_with(
         &self,
         path: &Path,
@@ -1105,6 +1077,88 @@ impl BoxRoot {
             verify_private_binding(handle, private, &self.root, &self.private_directory())?;
         }
         Ok(())
+    }
+}
+
+/// Files and folders, by name.
+impl BoxRoot {
+    /// Write `text` as the whole of `file`, and keep the installed file open.
+    pub(crate) fn write(&self, file: &StateFile, text: &str) -> Result<std::fs::File, BoxError> {
+        self.write_private_opened_file_with(
+            &self.state_path(file),
+            text,
+            file.mode,
+            file.persistence,
+        )
+    }
+
+    pub(crate) fn read(&self, file: &StateFile) -> Result<String, BoxError> {
+        self.read_text(&self.state_path(file))
+    }
+
+    /// Remove `file`, which can be absent.
+    pub(crate) fn remove(&self, file: &StateFile) -> Result<(), BoxError> {
+        self.remove_file(&self.state_path(file))
+    }
+
+    /// Make `folder` when it is absent, and set its mode.
+    pub(crate) fn make(&self, folder: Folder) -> Result<(), BoxError> {
+        self.create_child_directory(&self.path_of(folder))
+    }
+
+    /// Remove every file in `folder` that can be removed.
+    pub(crate) fn clear(&self, folder: Folder) -> Result<(), BoxError> {
+        self.remove_all_but(folder, &BTreeSet::new())
+    }
+
+    /// Remove every file in `folder` that can be removed and that `kept` does not name.
+    pub(crate) fn remove_all_but(
+        &self,
+        folder: Folder,
+        kept: &BTreeSet<OsString>,
+    ) -> Result<(), BoxError> {
+        let path = self.path_of(folder);
+        for name in self.directory_entry_names(&path)? {
+            if !kept.contains(&name) {
+                let _ = self.remove_file(&path.join(name));
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes of every file in the trust directory, or a refusal when one cannot be read.
+    pub(crate) fn read_trust(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, BoxError> {
+        let trust = self.trust_directory();
+        let read = |name: OsString| {
+            let path = trust.join(name);
+            let bytes = self.read_bytes(&path)?;
+            Ok((path, bytes))
+        };
+        let names = self.directory_entry_names(&trust)?;
+        names.into_iter().map(read).collect()
+    }
+
+    /// Place this box's own copy of the installed alias image `source`.
+    pub(crate) fn install_alias_image(&self, source: &std::fs::File) -> Result<(), BoxError> {
+        self.install_private_image(source, &self.alias_image(), 0o500)
+    }
+
+    /// Make the alias `name` a hard link to this box's alias image.
+    pub(crate) fn link_alias(&self, name: &str) -> Result<(), BoxError> {
+        self.link_file(&self.alias_image(), &self.bin_directory().join(name))
+    }
+
+    /// The `(device, inode)` of one name in `bin/`, or `None` when nothing is there.
+    pub(crate) fn alias_identity(&self, name: &str) -> Result<Option<(u64, u64)>, BoxError> {
+        self.file_identity(&self.bin_directory().join(name))
+    }
+
+    pub(crate) fn has_broker_socket(&self) -> Result<bool, BoxError> {
+        self.path_exists(&self.broker_socket())
+    }
+
+    pub(crate) fn remove_broker_socket(&self) -> Result<(), BoxError> {
+        self.remove_file(&self.broker_socket())
     }
 }
 
@@ -1881,7 +1935,38 @@ mod tests {
     use super::image::{ALIAS_IMAGE_PENDING_FILE, copy_image};
     use super::*;
     use crate::run::broker::protocol::SHELL_ALIAS_NAMES;
+    use as_written::*;
     use std::fs::OpenOptions;
+
+    /// The inner calls of the swap and race tests, by the names those tests were written with, so
+    /// that a change of the code under them never changes them.
+    mod as_written {
+        use super::*;
+
+        pub(super) const POLICY_FILE: &str = StateFile::POLICY.name;
+        pub(super) const RUN_DIRECTORY: &str = Folder::Run.place().1;
+        pub(super) const TRAMPOLINE_DIRECTORY: &str = Folder::Trampoline.place().1;
+
+        impl BoxRoot {
+            pub(super) fn policy(&self) -> PathBuf {
+                self.state_path(&StateFile::POLICY)
+            }
+
+            pub(super) fn live_record(&self) -> PathBuf {
+                self.state_path(&StateFile::LIVE)
+            }
+
+            pub(super) fn write_private_file(
+                &self,
+                path: &Path,
+                contents: &str,
+                mode: u32,
+            ) -> Result<std::fs::File, BoxError> {
+                assert_eq!((path, mode), (&*self.policy(), StateFile::POLICY.mode));
+                self.write(&StateFile::POLICY, contents)
+            }
+        }
+    }
 
     fn valid_record(layout: &BoxRoot) -> String {
         valid_record_at(
@@ -2284,11 +2369,11 @@ mod tests {
     #[test]
     fn a_this_run_file_is_installed_without_a_disk_sync() {
         let (_home, _parent, opened) = first_used_box();
-        let path = opened.live_record();
+        let path = opened.state_path(&StateFile::LIVE);
 
         let before = syncs_on_this_thread();
         opened
-            .write_this_run_file(&path, "this run", 0o600)
+            .write(&StateFile::LIVE, "this run")
             .expect("the file is written");
         assert_eq!(syncs_on_this_thread() - before, 0, "nothing is synced");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "this run");
@@ -2296,14 +2381,13 @@ mod tests {
 
         let before = syncs_on_this_thread();
         opened
-            .write_private_file(&path, "durable", 0o600)
-            .expect("the file is replaced");
+            .write(&StateFile::ALIAS_STAMP, "durable")
+            .expect("the other file is written");
         assert_eq!(
             syncs_on_this_thread() - before,
             1,
-            "a durable write of the same file syncs it, so the count sees this path"
+            "a file that a later start reads is synced, so the count sees this path"
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "durable");
     }
 
     #[test]
@@ -2316,7 +2400,7 @@ mod tests {
 
         let before = syncs_on_this_thread();
         opened
-            .install_private_image(&source, &image, 0o500)
+            .install_alias_image(&source)
             .expect("the image is placed");
         assert_eq!(syncs_on_this_thread() - before, 1, "one sync per image");
         assert_eq!(std::fs::read(&image).unwrap(), vec![7_u8; 200 * 1024]);
@@ -3089,7 +3173,7 @@ mod tests {
             ["bin", "private", "run", "trust"],
             "one child per reachability class: execute, none, connect, read"
         );
-        for child in BOX_ROOT_CHILDREN {
+        for child in ["bin", "run", "trust", "private"] {
             assert_eq!(
                 mode(&layout.root().join(child)),
                 0o700,
@@ -3098,27 +3182,37 @@ mod tests {
         }
     }
 
-    /// Nothing the box owns lives under `$TMPDIR`.
+    /// A stored box has these names and modes, so a build that changes one loses the box.
     #[test]
-    fn every_path_is_under_the_one_box_root() {
+    fn every_file_of_a_stored_box_keeps_its_place_and_mode() {
         let (layout, _fixture) = layout("codex");
 
-        for path in [
-            &layout.bin_directory(),
-            &layout.broker_socket(),
-            &layout.trust_directory(),
-            &layout.record(),
-            &layout.policy(),
-            &layout.dogwood_database(),
-            &layout.live_record(),
-            &layout.containment_config("abc"),
-            &layout.trampoline_image("abc"),
+        for (file, place, mode) in [
+            (StateFile::POLICY, "private/policy.dw", 0o400),
+            (StateFile::ALIAS_STAMP, "private/alias-image.stamp", 0o600),
+            (StateFile::LIVE, "private/live.json", 0o600),
+            (
+                StateFile::CONTAINMENT,
+                "private/containment/active.json",
+                0o600,
+            ),
         ] {
-            assert!(
-                path.starts_with(layout.root()),
-                "{} escapes the box root",
-                path.display()
-            );
+            layout.write(&file, "text").expect("the file is written");
+            assert_eq!(layout.state_path(&file), layout.root().join(place));
+            assert_eq!(self::mode(&layout.root().join(place)), mode, "{place}");
+        }
+        for (path, place) in [
+            (layout.record(), "private/box.toml"),
+            (layout.dogwood_database(), "private/dogwood.redb"),
+            (layout.lock(), "private/.lock"),
+            (layout.telemetry_file(), "private/telemetry/records.jsonl"),
+            (layout.mcp_working_directory(), "private/mcp"),
+            (layout.trampoline_image("abc"), "private/trampoline/abc.bin"),
+            (layout.alias_image(), "bin/.alias-image"),
+            (layout.broker_socket(), "run/box.sock"),
+            (layout.trust_directory(), "trust"),
+        ] {
+            assert_eq!(path, layout.root().join(place));
         }
     }
 
@@ -3151,7 +3245,7 @@ mod tests {
         // The placement path renames the pending file over the final name and leaves no pending
         // file behind, whichever of clone or copy produced it.
         layout
-            .install_private_image(&source, &layout.alias_image(), 0o500)
+            .install_alias_image(&source)
             .expect("the image is placed");
         assert_eq!(
             std::fs::read(layout.alias_image()).expect("the image reads"),
@@ -3387,28 +3481,6 @@ mod tests {
         assert_eq!(
             layout.dogwood_database(),
             layout.private_directory().join("dogwood.redb")
-        );
-    }
-
-    /// Two runs with different inputs get different containment files.
-    #[test]
-    fn containment_configs_are_named_by_their_digest() {
-        let (layout, _fixture) = layout("codex");
-
-        assert_ne!(
-            layout.containment_config("aaaa"),
-            layout.containment_config("bbbb")
-        );
-        assert_eq!(
-            layout.containment_config("aaaa"),
-            layout.containment_config("aaaa"),
-            "the same inputs name the same file, so identical runs share it"
-        );
-        assert!(
-            layout
-                .containment_config("aaaa")
-                .starts_with(layout.private_directory()),
-            "the workload must not be able to read or name its own containment config"
         );
     }
 

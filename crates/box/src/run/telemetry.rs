@@ -1365,8 +1365,7 @@ pub(crate) fn open(
     stored: &crate::record::config::Record,
     secrets: &crate::run::secret_sources::TelemetrySecrets,
 ) -> Result<Arc<Collector>, BoxError> {
-    let directory = layout.telemetry_directory();
-    layout.create_child_directory(&directory)?;
+    layout.make(crate::record::layout::Folder::Telemetry)?;
 
     let mut request = crate::record::config::telemetry::config_for(
         &stored.box_id,

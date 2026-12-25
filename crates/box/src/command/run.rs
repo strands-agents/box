@@ -930,10 +930,7 @@ fn prepare_contract(
 
 fn acquire_run_lock(root: &BoxRoot) -> Result<Lock, BoxError> {
     let path = root.lock();
-    let file = root
-        .open_lock_file(true)?
-        .expect("creating the ownership lock returns one file");
-    Lock::try_acquire_file(file, &path)?.ok_or_else(|| {
+    Lock::try_acquire_file(root.open_lock_file()?, &path)?.ok_or_else(|| {
         DaemonError::AlreadyRunning {
             name: root.name().to_string(),
         }
