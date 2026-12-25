@@ -76,8 +76,10 @@ jobs:
               - 'crates/cli/**/!(*.md)'
               - 'resources/**'
               - 'test-corpus/**'
-              # CLI incoming-mount integration tests use this Core publisher fixture.
+              # CLI incoming-mount integration tests use these Core fixtures.
+              - 'crates/box/tests/support/incoming_mounts.rs'
               - 'crates/box/tests/support/incoming_mounts_probe.py'
+              - 'crates/box/tests/support/mount_publisher.rs'
               - 'crates/box/tests/support/namespace_launcher.rs'
               # crates/cli/app/src/profile_tests.rs reads it.
               - 'docs/cli/troubleshooting.md'
