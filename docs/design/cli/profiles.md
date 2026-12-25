@@ -271,6 +271,17 @@ modes wrong until the agent happens to redraw everything. When `box` stops readi
 writes to its terminal synchronously waits in that write. Claude Code does not: it runs on Bun,
 which queues the write, so it keeps working and its output waits in its own memory.
 
+Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an
+agent asks for itself, and `box` takes the key instead. It stops the process group that leads the agent's
+session and the one that gets the keys, gives the terminal its own modes back, and stops its own process group,
+so that the shell sees a stopped job. After `fg` it puts the agent's modes back. An agent on the alternate
+screen also gets a change of its window size for a moment, which makes it redraw. An agent that draws in line
+gets one only when it draws nothing by itself, because Claude Code draws when it continues, and clears the
+shell's lines for a change of its window. When the run is woken to end, as by `kill %1` or a closed window,
+`box` leaves the terminal alone. Policy, egress and the Shell stop with `box`, so nothing new passes them
+during a pause. Each tool and each stdio MCP server has a process group of its own and goes on, inside its
+sandbox.
+
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
 calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long
 answer. At the streaming rate, 1 MiB takes about six minutes and 16 MiB about 100 minutes of

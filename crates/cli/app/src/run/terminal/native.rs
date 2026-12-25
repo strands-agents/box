@@ -3,6 +3,10 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 /// The mouse modes an agent can turn on, which the activity view replaces while it is open.
 const MOUSE_MODES: [u16; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
 
+/// The input modes an agent can turn on that change what the shell would read while the run is paused:
+/// cursor keys, focus reports, bracketed paste, color scheme reports and resize reports.
+const INPUT_MODES: [u16; 5] = [1, 1004, 2004, 2031, 2048];
+
 /// The agent's output state that `box` needs before it writes its own bytes between the agent's.
 #[derive(Default)]
 pub(super) struct OutputState {
@@ -13,6 +17,15 @@ pub(super) struct OutputState {
     cursor_hidden: bool,
     synchronized: bool,
     mouse: [bool; MOUSE_MODES.len()],
+    input: [bool; INPUT_MODES.len()],
+    /// `ESC =`, which not every terminal also takes as a mode.
+    keypad: bool,
+    no_wrap: bool,
+    /// The keyboard protocol's flags on the main and the alternate screen, innermost last.
+    keyboard: [Vec<u8>; 2],
+    /// xterm's `modifyOtherKeys`.
+    other_keys: u8,
+    cursor_style: u8,
 }
 
 #[derive(Default, PartialEq)]
@@ -69,6 +82,45 @@ impl OutputState {
         });
     }
 
+    /// The bytes that take the agent's input modes off the host, before `restore_screen`.
+    pub(super) fn leave_modes(&self, output: &mut Vec<u8>) {
+        for (mode, on) in INPUT_MODES.iter().zip(self.input) {
+            if on {
+                output.extend_from_slice(format!("\x1b[?{mode}l").as_bytes());
+            }
+        }
+        if self.other_keys != 0 {
+            output.extend_from_slice(b"\x1b[>4m");
+        }
+        // Each screen has flags of its own
+        output.extend_from_slice(b"\x1b[=0u");
+    }
+
+    /// The bytes that put the agent's screen and modes back on the host after `leave_modes`.
+    pub(super) fn enter_modes(&self, output: &mut Vec<u8>) {
+        let flags = |screen: usize| self.keyboard[screen].last().copied().unwrap_or_default();
+        output.extend_from_slice(format!("\x1b[={}u", flags(0)).as_bytes());
+        if let Some(mode) = self.alternate {
+            output.extend_from_slice(format!("\x1b[?{mode}h\x1b[={}u", flags(1)).as_bytes());
+        }
+        for (mode, on) in INPUT_MODES.iter().zip(self.input) {
+            if on {
+                output.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
+            }
+        }
+        if self.keypad {
+            output.extend_from_slice(b"\x1b=");
+        }
+        if self.no_wrap {
+            output.extend_from_slice(b"\x1b[?7l");
+        }
+        if self.other_keys != 0 {
+            output.extend_from_slice(format!("\x1b[>4;{}m", self.other_keys).as_bytes());
+        }
+        output.extend_from_slice(format!("\x1b[{} q", self.cursor_style).as_bytes());
+        self.restore_modes(output);
+    }
+
     fn byte(&mut self, byte: u8) {
         self.sequence = match std::mem::take(&mut self.sequence) {
             Sequence::Ground => {
@@ -86,6 +138,10 @@ impl OutputState {
                 }
             }
             Sequence::Escape => match byte {
+                b'=' | b'>' => {
+                    self.keypad = byte == b'=';
+                    Sequence::Ground
+                }
                 b'[' => {
                     self.parameters.clear();
                     Sequence::Csi
@@ -132,6 +188,22 @@ impl OutputState {
     }
 
     fn csi(&mut self, action: u8) {
+        match action {
+            b'u' => return self.keyboard_flags(),
+            b'm' => {
+                if let Some(value) = self.parameters.strip_prefix(b">4") {
+                    self.other_keys = number(value.strip_prefix(b";").unwrap_or(b"")).unwrap_or(0);
+                }
+                return;
+            }
+            b'q' => {
+                if let Some(style) = self.parameters.strip_suffix(b" ") {
+                    self.cursor_style = number(style).unwrap_or(0);
+                }
+                return;
+            }
+            _ => {}
+        }
         let Some(modes) = self.parameters.strip_prefix(b"?") else {
             return;
         };
@@ -150,21 +222,67 @@ impl OutputState {
                 47 | 1047 | 1049 => self.alternate = on.then_some(mode),
                 25 => self.cursor_hidden = !on,
                 2026 => self.synchronized = on,
+                66 => self.keypad = on,
+                7 => self.no_wrap = !on,
                 _ => {
                     if let Some(index) = MOUSE_MODES.iter().position(|&known| known == mode) {
                         self.mouse[index] = on;
+                    }
+                    if let Some(index) = INPUT_MODES.iter().position(|&known| known == mode) {
+                        self.input[index] = on;
                     }
                 }
             }
         }
     }
 
-    fn reset(&mut self) {
-        self.alternate = None;
-        self.cursor_hidden = false;
-        self.synchronized = false;
-        self.mouse = Default::default();
+    /// `CSI > flags u` pushes, `CSI < count u` pops, and `CSI = flags ; how u` sets, adds or removes.
+    fn keyboard_flags(&mut self) {
+        /// The entries that the protocol asks a terminal to keep at least.
+        const LIMIT: usize = 32;
+        let Some((&form, rest)) = self.parameters.split_first() else {
+            return;
+        };
+        let mut fields = rest.split(|&byte| byte == b';').map(number);
+        let first = fields.next().flatten();
+        let stack = &mut self.keyboard[usize::from(self.alternate.is_some())];
+        match form {
+            b'>' => {
+                if stack.len() == LIMIT {
+                    stack.remove(0);
+                }
+                stack.push(first.unwrap_or(0));
+            }
+            b'<' => {
+                let count = usize::from(first.unwrap_or(1));
+                stack.truncate(stack.len().saturating_sub(count));
+            }
+            b'=' => {
+                let flags = first.unwrap_or(0);
+                if stack.is_empty() {
+                    stack.push(0);
+                }
+                let current = stack.last_mut().expect("an entry");
+                *current = match fields.next().flatten() {
+                    Some(2) => *current | flags,
+                    Some(3) => *current & !flags,
+                    _ => flags,
+                };
+            }
+            _ => {}
+        }
     }
+
+    fn reset(&mut self) {
+        *self = Self {
+            sequence: std::mem::take(&mut self.sequence),
+            ..Self::default()
+        };
+    }
+}
+
+fn number(digits: &[u8]) -> Option<u8> {
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 #[derive(Default)]
@@ -335,6 +453,33 @@ mod tests {
                 .unwrap()
                 .ends_with("\x1b[?1016l\x1b[?25h")
         );
+    }
+
+    /// **A paused agent leaves the shell plain keys, and gets back the modes it had.** A terminal keeps
+    /// the keyboard protocol's flags for each screen on its own.
+    #[test]
+    fn a_pause_takes_the_input_modes_off_and_puts_them_back() {
+        let mut state = OutputState::default();
+        state.process(
+            b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[>7u\x1b[<u\x1b[=2;2u\x1b[?2004;1004h\x1b[?1004l\x1b=\x1b[?7l\x1b[>4;2m\x1b[31m\x1b[5 q\x1b[?25l",
+        );
+        let mut leave = Vec::new();
+        state.leave_modes(&mut leave);
+        assert_eq!(leave, b"\x1b[?2004l\x1b[>4m\x1b[=0u");
+        let mut enter = Vec::new();
+        state.enter_modes(&mut enter);
+        let enter = String::from_utf8(enter).unwrap();
+        assert!(
+            enter.starts_with(
+                "\x1b[=1u\x1b[?1049h\x1b[=7u\x1b[?2004h\x1b=\x1b[?7l\x1b[>4;2m\x1b[5 q"
+            ),
+            "{enter:?}"
+        );
+        assert!(enter.ends_with("\x1b[?25l"), "{enter:?}");
+        state.process(b"\x1bc");
+        let mut enter = Vec::new();
+        state.enter_modes(&mut enter);
+        assert!(enter.starts_with(b"\x1b[=0u\x1b[0 q"), "a reset ends them");
     }
 
     #[test]

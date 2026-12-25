@@ -13,6 +13,8 @@ pub(super) struct Input {
     pub(super) available: bool,
     /// A request to open or close the activity view.
     pub(super) toggle_view: bool,
+    /// A request to pause the run and give the terminal to the shell.
+    pub(super) suspend: bool,
     pub(super) navigation: usize,
     pub(super) toggle_policy: bool,
     pub(super) reload_policy: bool,
@@ -53,6 +55,7 @@ impl Input {
             open: false,
             available: true,
             toggle_view: false,
+            suspend: false,
             navigation: 0,
             toggle_policy: false,
             reload_policy: false,
@@ -152,6 +155,10 @@ impl Input {
             if pressed {
                 self.toggle();
             }
+            return;
+        }
+        if shortcut(&[b"\x1a"], 122, 5) {
+            self.suspend |= pressed;
             return;
         }
         if !self.open {
@@ -324,6 +331,23 @@ mod tests {
         assert_eq!(agent, keys);
         assert!(!input.toggle_view && !input.toggle_policy && !input.reload_policy);
         assert!(input.actions.is_empty());
+    }
+
+    /// **Only a press of Ctrl+Z pauses the run**, in each form a terminal sends it.
+    #[test]
+    fn a_press_of_ctrl_z_pauses_the_run_and_a_paste_does_not() {
+        for (bytes, pauses) in [
+            (b"\x1a".as_slice(), true),
+            (b"\x1b[122;5u", true),
+            (b"\x1b[27;5;122~", true),
+            (b"\x1b[122;5:3u", false),
+            (b"\x1b[200~a\x1ab\x1b[201~", false),
+        ] {
+            for mut input in [Input::new(), open()] {
+                input.route(bytes, &mut Vec::new());
+                assert_eq!(input.suspend, pauses, "{bytes:?}");
+            }
+        }
     }
 
     #[test]

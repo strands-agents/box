@@ -118,6 +118,16 @@ even while the run goes on. Click the command to copy it, and run it in another 
 `BOX_HOME` moves the box home, the command starts with `BOX_HOME=<path>`, so it works in a
 terminal that doesn't set it.
 
+### Pause a run
+
+Press **Ctrl+Z** to get your shell back, and run `fg` when you want to go on. The agent stops, and so does
+`box`: a request to the model, a connection, and the next command in the box's shell wait for `fg`. A
+program that the box's shell already started goes on, such as a build or a `git push`, and so does a
+process that the agent runs in the background. To stop one of those, stop the agent or the program first.
+
+Keep a pause short while the model is answering. `box` ends each request five minutes after it began, paused
+or not, and the agent then has to ask again.
+
 ### Run a profile file
 
 A project can keep its profile beside its source. Give `box run` the file's path: a value that
