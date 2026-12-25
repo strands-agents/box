@@ -39,6 +39,7 @@ use crate::storage_sync::{
     self, Copied, SYNC_LOCK_WAIT, copy_files, copy_state, is_link, is_real_path, remove_link,
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
+use strands_box_cli_profile::optional_routes::OptionalRoutes;
 
 mod banner;
 #[cfg(test)]
@@ -531,8 +532,10 @@ pub struct Launch {
     profile: PathBuf,
     config: PathBuf,
     skipped: Vec<(String, String)>,
+    optional_routes: Option<String>,
     journal: PathBuf,
     not_copied: Vec<(String, String)>,
+    gave_way: Option<String>,
     synced: Vec<String>,
     mcp_unstarted: Vec<(String, String)>,
     mcp_servers: Vec<(String, String, String)>,
@@ -1320,7 +1323,9 @@ impl Launcher {
                 config,
                 journal: compiled.journal,
                 skipped: resolved.tools.skipped,
+                optional_routes: resolved.optional_routes.line(),
                 not_copied,
+                gave_way: resolved.optional_routes.gave_way_line(),
                 synced,
                 mcp_unstarted: compiled.unstarted,
                 mcp_servers: resolved.servers.detected_lines(home),
@@ -1682,6 +1687,8 @@ pub struct Preview {
     pub warnings: Vec<String>,
     /// Each route with no secret, which only opens its hosts, as `(route, destinations)`.
     pub open_routes: Vec<(String, Vec<String>)>,
+    /// The optional routes, whose keys the shell that runs `box` holds or lacks.
+    pub optional_routes: OptionalRoutes,
 }
 
 impl Preview {
@@ -1751,6 +1758,15 @@ impl Preview {
             "open_routes": rows(&self.open_routes, |(route, destinations)| {
                 json!({"route": route, "destinations": destinations})
             }),
+            "optional_routes": {
+                "kept": rows(&self.optional_routes.kept, |(route, key)| {
+                    json!({"route": route, "key": key})
+                }),
+                "left_out": self.optional_routes.left_out,
+                "gave_way": rows(&self.optional_routes.gave_way, |(route, key)| {
+                    json!({"route": route, "key": key})
+                }),
+            },
             "copies": rows(&self.copies, |(source, target, action)| {
                 json!({"source": source, "target": target, "action": action})
             }),
@@ -1804,6 +1820,12 @@ impl Preview {
         }
         if !self.policies.is_empty() {
             lines.push(("policies", self.policies.join(", ")));
+        }
+        if let Some(line) = self.optional_routes.line() {
+            lines.push(("optional", line));
+        }
+        if let Some(line) = self.optional_routes.gave_way_line() {
+            lines.push(("optional", line));
         }
         lines.push(("storage", self.storage.display().to_string()));
         lines.push(("project", self.project_row().to_string()));
@@ -1917,6 +1939,7 @@ impl Launcher {
         Ok(Preview {
             warnings,
             open_routes: crate::compile::open_routes(&resolved.egress),
+            optional_routes: resolved.optional_routes.clone(),
             mcp_unstarted: compiled.unstarted.clone(),
             packs,
             plugins,
@@ -2442,9 +2465,19 @@ impl Launch {
         &self.skipped
     }
 
+    /// Which optional routes are in the box, and how many are not, for a profile that has any.
+    pub fn optional_routes(&self) -> Option<&str> {
+        self.optional_routes.as_deref()
+    }
+
     /// Each link or entry that a copy into storage left out, with the reason.
     pub fn not_copied(&self) -> &[(String, String)] {
         &self.not_copied
+    }
+
+    /// Which optional routes have a key and stay out of the box all the same.
+    pub fn gave_way(&self) -> Option<&str> {
+        self.gave_way.as_deref()
     }
 
     /// Each line about a copy that this run brought up to date with the host.
@@ -2584,6 +2617,12 @@ impl Launch {
         }
         for (tool, why) in self.skipped() {
             eprintln!("box: skipped tool {tool}: {why}");
+        }
+        if let Some(line) = self.optional_routes() {
+            eprintln!("box: optional routes: {line}");
+        }
+        if let Some(line) = self.gave_way() {
+            eprintln!("box: optional routes: {line}");
         }
         if let Some(line) = self.limits_dropped() {
             eprintln!("box: warning: ignored {line}");
@@ -3022,6 +3061,10 @@ mod tests {
     /// A preview with one distinct row in each list, and `box_toml` as its `box.toml`.
     fn preview(box_toml: &str) -> Preview {
         let text = |text: &str| text.to_string();
+        let mut optional_routes = OptionalRoutes::default();
+        optional_routes.kept = vec![(text("groq"), text("GROQ_API_KEY"))];
+        optional_routes.left_out = 1;
+        optional_routes.gave_way = vec![(text("minimax"), text("MINIMAX_API_KEY"))];
         Preview {
             box_toml: text(box_toml),
             policy: text("@id(\"own\") permit (principal, action, resource);\n"),
@@ -3086,6 +3129,7 @@ mod tests {
                 text("login"),
                 vec![text("login.example.com"), text("auth.example.com:8443")],
             )],
+            optional_routes,
         }
     }
 
@@ -3126,6 +3170,11 @@ mod tests {
                 "route": "login",
                 "destinations": ["login.example.com", "auth.example.com:8443"],
             }],
+            "optional_routes": {
+                "kept": [{"route": "groq", "key": "GROQ_API_KEY"}],
+                "left_out": 1,
+                "gave_way": [{"route": "minimax", "key": "MINIMAX_API_KEY"}],
+            },
             "copies": [{
                 "source": "~/.claude/rules",
                 "target": "config/rules",

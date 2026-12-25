@@ -4,9 +4,18 @@ name = "@box/openai"
 version = 1
 kind = "support"
 
+# A profile whose agent finds its provider by key, as OpenCode does, sets this: then a box whose
+# host lacks OPENAI_API_KEY starts with no route here, as the agent on the host starts with no such
+# provider, instead of stopping (B0104).
+[inputs.openai.optional]
+description = "Leave this provider out of a box whose host lacks its key, instead of stopping the box."
+type = "bool"
+default = false
+
 # The box adds your API key to each request, as `Authorization: Bearer`. The agent gets a stand-in
 # value that starts with sk-, so a harness that checks the key's format accepts it.
 [egress.openai]
+optional = "${{ inputs.openai.optional }}"
 destinations = ["api.openai.com"]
 secret.ref = "env://OPENAI_API_KEY"
 secret.phantom_prefix = "sk-"

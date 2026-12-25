@@ -809,14 +809,24 @@ refuses the same names. It writes or prints a source's value only when a choice'
 or an input's `pattern` or `values` accepts it, and a `bool` input gets only `true` or `false`
 ([detection](detection.md#what-detection-never-reads)).
 
-**Rejected.** Detect a provider by whether its key is set: it would detect the Anthropic API,
-whose only sign is its key, but a source that reads a key's presence can read its value.
+No pack or starter source reads whether a key is set: only `box`'s route check does. Each run
+leaves out an [optional route](profile-language.md#optional-routes) whose key the environment of
+`box run` lacks, so an agent that finds each provider by its key, such as OpenCode, gets each
+provider of its profile whose key the operator holds. The check reads only the route's own
+variable and the ones that its `key-variables` names, and its only output is whether the route
+stays: it writes no value into the profile, the report, or the box.
 
-**Cost.** The check knows only the variables that the profile routes as credentials, or that a
+**Rejected.** Detect a provider by whether its key is set through a starter source: a source is
+data that a pack writes, and one that reads a key's presence can read its value. This entry first
+rejected every such check, so a profile held the one provider that the operator picked at create.
+
+**Cost.** The refusal knows only the variables that the profile routes as credentials, or that a
 secret source passes, when the profile merges. A key that an imported MCP server reads from a variable is not among them. An input
 or an entry that reads another variable that holds a secret gives that secret to the agent, and an
-unrouted secret that fits an input's `pattern` is written into the profile and the report. The
-Anthropic API is not detected.
+unrouted secret that fits an input's `pattern` is written into the profile and the report. A
+starter does not detect the Anthropic API. The routes of a box follow the environment of each run,
+so the agent learns which optional keys the operator holds, and two runs of one profile can reach
+different model hosts.
 
 <a id="an-input-in-a-command-or-route-is-bounded"></a>
 ### An input in `command` or in a route's host needs `pattern` or `values`

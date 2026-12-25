@@ -41,8 +41,9 @@ workflow and the rules that an agent breaks most often.
 3. **Pair the agent with a provider.** A provider pack is a `support` pack that holds the route
    to a model host and its `secret.ref`, and declares nothing else. An agent pack (a pack that
    declares `[agent] command`, or extends an agent pack) declares nothing for it either: a
-   profile names one agent pack and one provider beside it, and `box` does not check the
-   provider.
+   profile names one agent pack and one provider beside it, or for an agent that finds each
+   provider by its key, such as OpenCode, several whose routes set `optional`. `box` does not
+   check the provider.
    A setting the agent needs for one provider stays in the agent pack, behind an `<agent>.host`
    input and a `{ variable, equals }` `when`. See
    [Providers](../../../docs/cli/packs-reference.md#providers).
@@ -116,7 +117,8 @@ Each rule links to the section of the reference that states it in full.
 - A later layer replaces a whole `command`. To change one flag, write the complete `command`.
   See [Merge order](../../../docs/cli/profiles-reference.md#merge-order).
 - Two packs cannot declare the same `[egress.<name>]`, and two packs cannot read the same
-  `env://` variable. A profile names one provider.
+  `env://` variable. A profile names one provider, unless its agent finds each provider by its
+  key: then each provider's route sets `optional`.
 - An `[egress.<name>]` route with an `env://` `secret.ref` puts the key on each host in
   `destinations`. Two routes of one pack, or of the profile, that read one variable need the same
   `secret.phantom_prefix`, or none on both. A route that

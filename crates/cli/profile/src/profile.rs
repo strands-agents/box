@@ -93,6 +93,8 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
+    #[serde(skip)]
+    pub optional_routes: crate::optional_routes::OptionalRoutes,
 }
 
 /// The experimental features a profile can select.

@@ -1824,6 +1824,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "dropped",
         "limits_ignored",
         "open_routes",
+        "optional_routes",
         "copies",
         "links",
         "parts",
@@ -2242,6 +2243,51 @@ env.STATE = "${{ storage.state }}"
         "box creates nothing in the workspace but the Linux .box"
     );
     assert_only_the_linux_project_configuration(&configuration);
+}
+
+/// **A key that the host names and that does not work stops the run, with the reason**, because the
+/// agent would go on with another provider. A host that names no key starts without the provider.
+#[test]
+fn a_key_that_the_host_names_and_that_fails_stops_the_run() {
+    let scene = Scene::new();
+    let aws = scene.home().join(".aws");
+    std::fs::create_dir_all(&aws).expect("a folder");
+    std::fs::write(
+        aws.join("config"),
+        "[profile work]\ncredential_process = /usr/bin/false\n",
+    )
+    .expect("the AWS configuration");
+    scene.profile(
+        "bedrock",
+        &format!("packs = [\"@box/bedrock\"]\n{PROBE}[options]\nbedrock.optional = true\n"),
+        PROBE_POLICY,
+    );
+    let run = |variables: &[(&str, &str)]| {
+        scene
+            .command(&scene.workspace(), "bedrock", &["-c", "echo started"])
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .envs(variables.iter().copied())
+            .output()
+            .expect("box runs")
+    };
+    let without = run(&[]);
+    succeeded(&without);
+    assert_eq!(stdout(&without), "started\n");
+    assert!(
+        stderr(&without).contains("optional routes: none in the box; 1 without a key here"),
+        "{}",
+        stderr(&without)
+    );
+    let stopped = run(&[("AWS_PROFILE", "work")]);
+    assert!(!stopped.status.success(), "{}", stderr(&stopped));
+    assert_eq!(stdout(&stopped), "", "the agent started");
+    for part in ["B0104", "bedrock", "credential_process"] {
+        assert!(
+            stderr(&stopped).contains(part),
+            "{part}: {}",
+            stderr(&stopped)
+        );
+    }
 }
 
 /// On Linux, `.box` is the empty directory `box` creates so the run can deny it. Elsewhere it

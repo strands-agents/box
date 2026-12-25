@@ -189,10 +189,13 @@ A provider pack is a support pack with the `[egress.<name>]` route to a model ho
 `secret.ref` for its key, such as `@box/bedrock`. It declares nothing else to say that it is one.
 [Write a provider pack](packs.md#write-a-provider-pack) shows one.
 
-A profile names one provider beside its agent pack. `box` adds no check that the two work
-together, and `box profile create` never picks a provider. A profile still fails to resolve when a
-pack reads an input that no pack declares, when two packs declare one route, or when two packs'
-routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
+A profile names one provider beside its agent pack, or several for an agent that finds each
+provider by its key, such as OpenCode: each of their routes sets
+[`optional`](profiles-reference.md#routes-and-other-hosts), so a run leaves out each one whose key
+your shell lacks. One pack can hold many such routes. `box` adds no check that the packs work
+together, and `box profile create` picks a provider only from `--with` or the starter. A profile
+still fails to resolve when a pack reads an input that no pack declares, when two packs declare one
+route, or when two packs' routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
 its model requests to a host that the profile does not route.
 
 ## `[[mcp-servers]]` in a pack

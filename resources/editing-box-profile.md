@@ -193,7 +193,13 @@ rules are in [Model providers and network access](#model-providers-and-network-a
    side, and its `values` list names what the agent accepts.
 2. Put exactly one provider pack in `packs`, and set the agent's input to match it in `[options]`.
    Remove the provider pack that is no longer used. `box` does not refuse two provider packs, so
-   the check passes with both: read the routes in its output yourself.
+   the check passes with both: read the routes in its output yourself. An agent that finds each
+   provider by its key, such as OpenCode, has no such input: its profile keeps each provider pack
+   with `<provider>.optional = true` in `[options]`, and each run routes the providers whose key
+   the shell holds. `@box/model-providers` has such a route for each of about 300 more providers.
+   For a provider that no pack has, add a route with `optional = true`.
+   `key-variables` lists the variables of which the shell must set one, for a provider that the
+   agent finds by a variable that is not the route's secret.
 3. Set the provider's own inputs, such as `bedrock.region`.
 4. The route's `secret.ref` names where the key comes from: `env://<NAME>` is a variable in the
    shell that runs `box`, and `aws://<profile>` is an AWS profile. Tell the operator which one to
@@ -203,8 +209,9 @@ rules are in [Model providers and network access](#model-providers-and-network-a
    [File boundaries and merge rules](#file-boundaries-and-merge-rules) states.
 
 `box` does not check that the agent works with the provider, and neither does this guide. Do
-[Check a change](#check-a-change). The output must hold one model route and no route of the
-provider that was removed.
+[Check a change](#check-a-change). The output must hold no route of the provider that was removed, and
+one model route. With optional routes, it holds one for each provider whose key this shell has instead,
+and its `optional` line counts the rest.
 
 ## Edit stored files
 
@@ -750,7 +757,8 @@ entries, not on the MCP table.
 Changing a model provider may require both a different provider pack or route and a different
 agent option, such as `claude.host`. Read their declarations together. Box does not verify that
 an agent/provider combination works; a profile can resolve yet send requests to an unrouted
-host. Keep one intended provider and remove obsolete settings through their owning files.
+host. Keep one intended provider, or for an agent that finds each provider by its key, each
+provider pack with its `optional` input on. Remove obsolete settings through their owning files.
 
 Routes declare the destinations the box permits and, optionally, a credential that Box Core
 adds to requests. A profile can override an existing route key or declare a route:
@@ -768,10 +776,11 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
 | `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
 | `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
+| `optional` | `true` or a bool input's placeholder: leave the route out when the shell that runs `box` sets no key for it, instead of stopping the box. The key is the `env://` variable; for `aws://` in `@box/bedrock`, one of its `key-variables`, such as `AWS_PROFILE`, never a profile in the AWS files. A value of only whitespace counts as unset. Any other route stays, and a key that is set and does not work stops the run |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
-also forward the credential in `env` or through an input. Give a credentialed route one
-destination; Box Core does not attach credentials to a route with two hosts.
+also forward the credential in `env` or through an input. A credentialed route sends its key to each
+of its destinations, so list only hosts of that key's provider.
 Credentialed destinations may specify a port or path; `*.example.com` matches subdomains.
 Destinations are not URLs.
 
