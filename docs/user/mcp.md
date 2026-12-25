@@ -133,17 +133,6 @@ An invalid absolute target fails without falling back to `PATH`.
 The filename comes from the path as written. A symbolic link named `uvx` keeps that name even
 when its target is named `uv`.
 
-Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
-in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
-otherwise, because a process that can write the program, such as one in a project's `.venv` or
-`node_modules`, chooses what the server runs. See
-[configured command integrity](config.md#configured-command-integrity).
-
-Box checks only the first element of `command`. It doesn't check a script that a later element names,
-the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's `workspace`,
-which is the agent's workspace unless you set it. If the agent can write there, name the directory in
-`deny_write`, or give the server a `workspace` outside every write grant.
-
 Selecting a path adds no filesystem grants beyond the command's implicit executable grant and the
 runtime minimum. Declare the server's other files and directories in
 [`filesystem`](#filesystem), including any required [script interpreters on Linux](config.md#script-commands-on-linux).
@@ -152,6 +141,28 @@ An absolute MCP executable path requires record version 28 or newer.
 Older builds refuse versions they do not support. To return to an older build, select a bare
 program name and follow the
 [stored configuration rollback steps](native-filesystem-policy.md#stored-configuration-and-rollback).
+
+### Keep the server's code from the agent
+
+Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
+in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
+otherwise, because a process that can write the program, such as one in a project's `.venv` or
+`node_modules`, chooses what the server runs. See
+[configured command integrity](config.md#configured-command-integrity).
+
+Box checks only the first element of `command`. It doesn't check a script that a later element names,
+the interpreter in a `#!` line, a module, or a package that `npx` finds in its cache or in
+`node_modules` of the server's `workspace` or of a directory above it. The `workspace` is the agent's
+unless you set it. If the agent can write such a file, do one of these:
+
+- Name the directory that holds the file in `deny_write` of each table that can write it.
+- When the file is in the `workspace`, give the server one of its own outside every write grant. For
+  `npx`, no `node_modules` there or in a directory above it may link into a write grant, as the one at
+  the root of a monorepo can.
+
+Strands Shell and Monty follow the policy, and not these lists. If a `permit` lets them change that
+directory, add the [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that `deny_write`
+needs.
 
 ### Share a launcher
 
