@@ -209,6 +209,7 @@ impl PrivateDir {
         persistence: Persistence,
     ) -> io::Result<File> {
         static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        entry_name(name)?;
         let (staged, mut file) = loop {
             let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let staged = format!(".{name}.{}.{sequence}.tmp", std::process::id());

@@ -1304,6 +1304,29 @@ mod tests {
         );
     }
 
+    /// A power cut must not keep the marker and lose the record that it names.
+    #[test]
+    fn a_first_use_syncs_the_record_and_its_marker() {
+        let home = tempfile::tempdir().expect("operator home");
+        let parent = tempfile::tempdir().expect("box parent");
+        let root = parent.path().join("box");
+        create_box_directory_if_absent(&root).expect("an empty box directory");
+        let mut opened = with_operator_home(home.path(), || BoxRoot::open_directory(&root))
+            .expect("the empty box opens");
+        opened.settle_identity(None).expect("box identity");
+        let record = record_for(&opened);
+
+        let before = syncs_on_this_thread();
+        opened
+            .initialize_first_use(&record)
+            .expect("first use completes");
+        assert_eq!(
+            syncs_on_this_thread() - before,
+            3,
+            "the record, the marker, and the marker's name"
+        );
+    }
+
     #[test]
     fn creating_the_history_file_makes_its_name_durable() {
         let (_home, _parent, opened) = first_used_box();
@@ -1501,6 +1524,49 @@ mod tests {
                 .join(PENDING_RECORD_FILE)
                 .exists()
         );
+    }
+
+    /// **A name is one entry of the open folder**, so no act leaves the folder by the name it gets.
+    #[test]
+    fn no_name_leads_out_of_an_open_folder() {
+        let parent = tempfile::tempdir().expect("the folder above");
+        let beside = parent.path().join("beside");
+        std::fs::write(&beside, "kept").expect("a file beside the folder");
+        std::fs::create_dir(parent.path().join("folder")).expect("the folder");
+        let folder = PrivateDir::open(&parent.path().join("folder")).expect("the open folder");
+        std::fs::write(folder.path().join("own"), "own").expect("a file in it");
+
+        for name in [
+            "",
+            ".",
+            "..",
+            "../beside",
+            "../new",
+            "./own",
+            "own/",
+            "/etc/hosts",
+            "own\0",
+        ] {
+            let create = libc::O_RDWR | libc::O_CREAT;
+            for refused in [
+                folder.open_file(name, create).map(drop),
+                folder.make_folder(name, FOLDER_MODE).map(drop),
+                folder
+                    .replace(name, b"new", FILE_MODE, Persistence::ThisRun)
+                    .map(drop),
+                folder.rename(name, "to"),
+                folder.rename("own", name),
+                folder.link(name, "to"),
+                folder.link("own", name),
+                folder.remove(name),
+            ] {
+                let error = refused.expect_err(name);
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+            }
+        }
+        assert_eq!(children(parent.path()), ["beside", "folder"]);
+        assert_eq!(std::fs::read_to_string(&beside).expect("the file"), "kept");
+        assert_eq!(children(folder.path()), ["own"]);
     }
 
     #[test]
@@ -2450,6 +2516,41 @@ mod tests {
             layout.dogwood_database(),
             layout.private_directory().join("dogwood.redb")
         );
+    }
+
+    /// **A file that Box keeps open is refused under a second name**, which the workload can hold.
+    #[test]
+    fn a_second_name_of_a_file_that_stays_open_is_refused() {
+        type Open = fn(&BoxRoot) -> Result<File, BoxError>;
+        let files: [(&str, Open); 3] = [
+            ("private/.lock", BoxRoot::open_lock_file),
+            ("private/dogwood.redb", BoxRoot::open_dogwood_database),
+            (
+                "private/telemetry/records.jsonl",
+                BoxRoot::open_telemetry_file,
+            ),
+        ];
+        let (layout, _fixture) = layout("codex");
+        layout
+            .make(Folder::Telemetry)
+            .expect("the telemetry folder");
+        for (name, open) in files {
+            open(&layout).expect("the file is made");
+            open(&layout).expect("the file opens again");
+            std::fs::hard_link(
+                layout.root().join(name),
+                layout.bin_directory().join("second"),
+            )
+            .expect("a second name");
+
+            let error = open(&layout).expect_err("the file has two names");
+
+            assert!(
+                error.to_string().contains("it is not one private"),
+                "{error}"
+            );
+            std::fs::remove_file(layout.bin_directory().join("second")).expect("its removal");
+        }
     }
 
     #[test]

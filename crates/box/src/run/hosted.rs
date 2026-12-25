@@ -1429,6 +1429,27 @@ mod tests {
         require_no_private_key(&root).expect_err("missing trust directory is refused");
     }
 
+    #[test]
+    fn a_private_key_or_an_unreadable_file_in_the_trust_directory_is_refused() {
+        let home = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(home.path(), "trust-contents");
+        let trust = root.trust_directory();
+        std::fs::write(trust.join("cert.pem"), "BEGIN CERTIFICATE").expect("a certificate");
+        require_no_private_key(&root).expect("a certificate is public");
+
+        let other = trust.join("other");
+        std::fs::write(&other, b"\xff BEGIN EC PRIVATE KEY").expect("a key");
+        let error = require_no_private_key(&root).expect_err("a key is refused");
+        assert!(
+            error.to_string().contains("other holds a private key"),
+            "{error}"
+        );
+
+        std::fs::remove_file(&other).expect("the key is removed");
+        std::os::unix::fs::symlink(trust.join("cert.pem"), &other).expect("a link");
+        require_no_private_key(&root).expect_err("a file that Box cannot open is refused");
+    }
+
     /// A record declaring every server named, so each gets an alias.
     fn record_with_mcp(root: &BoxRoot, mcp: Vec<crate::record::config::mcp::McpServer>) -> Record {
         Record {
