@@ -628,7 +628,7 @@ impl Starter {
                 "`[starter] name` is {written:?}, and the folder holds {name}"
             ));
         }
-        let label = required_string(starter, "label", "[starter]")?;
+        let label = prompt::plain(&required_string(starter, "label", "[starter]")?);
         let policy = match starter.get("policy") {
             None => None,
             Some(toml::Value::String(name)) => {

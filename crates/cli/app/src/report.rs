@@ -61,6 +61,12 @@ impl Report {
             .join("\n")
     }
 
+    /// The lines of `text` from a file of the host, with a space for each control character.
+    pub fn plain(text: &str) -> String {
+        let lines: Vec<String> = text.lines().map(crate::prompt::plain).collect();
+        lines.join("\n")
+    }
+
     /// A command title.
     pub fn heading(self, title: &str) -> String {
         let title = format!("{} {}\n", self.accent("box:"), self.bold(title));

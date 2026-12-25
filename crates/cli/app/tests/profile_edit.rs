@@ -473,6 +473,67 @@ fn a_terminal_that_draws_no_menu_asks_the_same_with_lines() {
 }
 
 #[test]
+fn a_label_is_one_line_of_text_wherever_box_prints_or_saves_it() {
+    let host = Host::new(true);
+    let root = host.home.join(".strands/box");
+    let write = |file: &str, text: &str| {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let label = r#"label = "Two\u001b[2J\nlines""#;
+    write(
+        "starters/helper/starter.toml",
+        &format!("[starter]\nname = \"helper\"\n{label}\npacks = [\"helper\"]\n"),
+    );
+    write(
+        "starters/torn/starter.toml",
+        "[starter]\nname = \"\u{1b}[2J",
+    );
+    write(
+        "policies/mine/policy.toml",
+        &format!("[policy]\nname = \"mine\"\n{label}\ndescription = \"Mine\"\n"),
+    );
+    write("policies/mine/policy.dw", "// mine\n");
+    write("profiles/torn/profile.toml", "packs = [\"\u{1b}[2J");
+    write(
+        "config.toml",
+        "[starters]\nonly = [\"helper\", \"torn\"]\n[policy-starters]\nonly = [\"mine\"]\n",
+    );
+    let run = |args: &[&str], exit| {
+        let output = host
+            .command(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        text
+    };
+
+    let created = run(&["profile", "create", "helper", "--policy", "mine"], 0);
+    assert!(
+        created.contains("  Two [2J lines (mine), copied to "),
+        "{created}"
+    );
+    assert!(
+        created.contains("Start Two [2J lines in the box"),
+        "{created}"
+    );
+    let listed = run(&["profile", "list"], 0);
+    assert!(listed.contains("  helper  Two [2J lines\n"), "{listed}");
+    assert_eq!(listed.matches("! invalid:").count(), 2, "{listed}");
+    // the saved rules hold the label in a comment, and they load
+    run(&["profile", "show", "helper"], 0);
+    let broken = run(&["profile", "show", "torn"], 1);
+    assert!(broken.contains("[2J"), "{broken}");
+}
+
+#[test]
 fn bare_profile_prints_help_at_a_terminal() {
     let host = Host::new(true);
     let screen = host.drive(&["profile"], &[], 2);

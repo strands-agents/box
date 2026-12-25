@@ -241,6 +241,10 @@ In a question, `prompt::plain` replaces each control character of a label from a
 name, or a value from the host before the terminal gets it. So no such text can move the cursor or
 clear the screen.
 
+`box` replaces the control characters in the label of a starter or a policy starter when it reads
+the file. So the label is one line in `box profile list`, in the create report, and in the comment
+of a saved `policy.dw` too.
+
 `NewProfile::guided` shows the questions as one view with sections. Its setup is a plain function
 that asks its questions in order and holds no way back. When the operator goes to an earlier
 question, the setup runs again. `Guide` gives the answers before that question without a prompt, and

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::Error;
 use crate::lang::{Lookup, VENDORED};
 use crate::profile::ProjectAccess;
-use crate::prompt::{Entry, Question, Start, Terminal};
+use crate::prompt::{Entry, Question, Start, Terminal, plain};
 use crate::starter::{CONFIG_FILE, columns, read_toml, resources_root, string_list};
 
 /// The folder beside the packs that holds one folder for each policy starter.
@@ -200,7 +200,7 @@ impl PolicyStarter {
         };
         Ok(Self {
             name: written,
-            label: text_of("label")?,
+            label: plain(&text_of("label")?),
             description: text_of("description")?,
             project,
             folder,

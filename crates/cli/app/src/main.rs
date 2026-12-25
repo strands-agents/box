@@ -1294,6 +1294,7 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
                 if guided {
                     report.wrap(&error.to_string(), 4)
                 } else {
+                    let error = Report::plain(&error.to_string());
                     format!("{} {error}", styled(color, "31", "! invalid:"))
                 },
             ),
@@ -1339,9 +1340,10 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
                 Err(reason) => {
                     let _ = writeln!(
                         output,
-                        "  {:<width$}  {} {reason}",
+                        "  {:<width$}  {} {}",
                         starter.name,
-                        styled(color, "31", "! invalid:")
+                        styled(color, "31", "! invalid:"),
+                        Report::plain(&reason)
                     );
                 }
             }
