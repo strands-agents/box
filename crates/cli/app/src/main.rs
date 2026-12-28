@@ -1276,7 +1276,7 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
     for entry in listed {
         let (name_style, status, detail) = match entry.profile {
             Ok(profile) => {
-                let packs = profile.packs().join(", ");
+                let packs = Report::plain(&profile.packs().join(", "));
                 let detail = if guided {
                     format!("Packs  {}", report.wrap(&packs, 11))
                 } else {
@@ -1313,6 +1313,7 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
     let starters = match Launcher::from_host().starters() {
         Ok(starters) => starters,
         Err(error) => {
+            let error = Report::plain(&error.to_string());
             let _ = writeln!(output, "\nStarters: invalid: {error}");
             return Ok(());
         }
@@ -1329,19 +1330,19 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
             .max()
             .unwrap_or_default();
         for starter in starters {
+            let name = format!("{:<width$}", Report::plain(&starter.name));
             match starter.label {
                 Ok(description) => {
                     let _ = writeln!(
                         output,
                         "  {}  {description}",
-                        styled(color, Report::ACCENT, &format!("{:<width$}", starter.name))
+                        styled(color, Report::ACCENT, &name)
                     );
                 }
                 Err(reason) => {
                     let _ = writeln!(
                         output,
-                        "  {:<width$}  {} {}",
-                        starter.name,
+                        "  {name}  {} {}",
                         styled(color, "31", "! invalid:"),
                         Report::plain(&reason)
                     );

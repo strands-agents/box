@@ -496,9 +496,13 @@ fn a_label_is_one_line_of_text_wherever_box_prints_or_saves_it() {
     );
     write("policies/mine/policy.dw", "// mine\n");
     write("profiles/torn/profile.toml", "packs = [\"\u{1b}[2J");
+    let odd = r#""odd\u001b[2J""#;
+    write("profiles/odd/profile.toml", &format!("packs = [{odd}]\n"));
     write(
         "config.toml",
-        "[starters]\nonly = [\"helper\", \"torn\"]\n[policy-starters]\nonly = [\"mine\"]\n",
+        &format!(
+            "[starters]\nonly = [\"helper\", \"torn\", {odd}]\n[policy-starters]\nonly = [\"mine\"]\n"
+        ),
     );
     let run = |args: &[&str], exit| {
         let output = host
@@ -525,12 +529,18 @@ fn a_label_is_one_line_of_text_wherever_box_prints_or_saves_it() {
         "{created}"
     );
     let listed = run(&["profile", "list"], 0);
-    assert!(listed.contains("  helper  Two [2J lines\n"), "{listed}");
-    assert_eq!(listed.matches("! invalid:").count(), 2, "{listed}");
+    assert!(listed.contains("  helper   Two [2J lines\n"), "{listed}");
+    assert!(listed.contains("packs odd [2J\n"), "{listed}");
+    assert_eq!(listed.matches("! invalid:").count(), 3, "{listed}");
     // the saved rules hold the label in a comment, and they load
     run(&["profile", "show", "helper"], 0);
     let broken = run(&["profile", "show", "torn"], 1);
     assert!(broken.contains("[2J"), "{broken}");
+
+    write("config.toml", &format!("[starters]\n{odd} = true\n"));
+    let listed = run(&["profile", "list"], 0);
+    assert!(listed.contains("Starters: invalid: "), "{listed}");
+    assert!(listed.contains("odd [2J"), "{listed}");
 }
 
 #[test]
