@@ -336,7 +336,7 @@ mod tests {
                 vec![git()],
                 r#"forbid (principal, action in Tool::git::Action::"*", resource)
                    when { context.input has credential_reads
-                          && context.input.credential_reads.contains("/home/a/.git-credentials") };"#,
+                          && context.input.credential_reads.contains("~/.netrc") };"#,
                 None,
             ),
             (

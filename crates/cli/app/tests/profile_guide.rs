@@ -626,7 +626,7 @@ fn the_policy_table_names_fields_that_the_policy_check_accepts() {
          context.input.body_bytes > 1000000 && context.input.intercepted }};\n\
          @id(\"n\") forbid (principal, action == Box::Action::\"shell:spawn\", resource) when {{ \
          context.input has credential_reads && \
-         context.input.credential_reads.contains(\"x\") }};\n\
+         context.input.credential_reads.contains(\"~/.aws\") }};\n\
          @id(\"o\") forbid (principal, action == Box::Action::\"mcp:call\", resource) when {{ \
          context.input has prompt && context.input.prompt == \"p\" && \
          context.input has uri && context.input.uri like \"file:///etc/*\" }};\n"

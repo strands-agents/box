@@ -279,7 +279,10 @@ pub enum Request<'a> {
         /// operator's home, canonical elsewhere. The effect runs against the identity the Shell
         /// decided, never against this value and never against a re-resolution through `PATH`.
         program_path: &'a str,
-        /// Exact credential path spellings this leaf receives.
+        /// The credential stores this leaf receives, each by its `~/…` name under the operator's
+        /// home, as `containment::credential_store_names` gives it, also for a store that is a link
+        /// or that is in a folder that is a link. The load refuses a rule that compares this
+        /// field with a path outside that home.
         credential_reads: &'a [String],
         /// The command's arguments, after expansion, without the program.
         args: &'a [String],

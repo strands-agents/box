@@ -142,7 +142,7 @@ pub enum Outcome<'a> {
         program: &'a str,
         /// The absolute path of the binary that executed.
         program_path: &'a str,
-        /// Exact credential path spellings this leaf received.
+        /// The credential stores this leaf received, spelled as on the request.
         credential_reads: &'a [String],
         /// The arguments it ran with, without the program.
         args: &'a [String],

@@ -179,7 +179,14 @@ more:
 | Field | Type | Meaning |
 |---|---|---|
 | `program_path` | String | The resolved binary, spelled `~/…` under the operator's home and absolute elsewhere. |
-| `credential_reads?` | Set of String | The credential stores that `box.toml` names for this program under its `[tool.<name>]` table, such as `~/.aws`. |
+| `credential_reads?` | Set of String | The credential stores that `box.toml` names for this program under its `[tool.<name>]` table, or under the `[mcp.<name>]` table when the program is a local MCP server, each spelled `~/…` under the operator's home, such as `~/.aws`. |
+
+In `credential_reads`, the entries `~/.aws`, `~/.aws/`, and `/home/dev/.aws` all read as `~/.aws` when
+the home is `/home/dev`. A rule that compares the field with
+another spelling, or with a path outside the home, [refuses to load](../policy.md#a-literal-that-nothing-can-match). Each member is the
+name of the store and the rest of the path inside it, so the entry `~/.aws/credentials` reads as
+`~/.aws/credentials`, and a rule on `~/.aws` doesn't match it. In a rule, write the name of the store, such as `~/.aws`, also when
+`~/.aws` is a link to another folder and `box.toml` names that folder.
 
 On `shell:spawn`, `cwd` names the program's launch directory. For programs launched through
 Strands Shell, the selected `[tool.<name>]` or `[agent]` table's `workspace` takes precedence.
@@ -290,7 +297,7 @@ Every action of a grammar carries these fields, and `unmodeled` carries only the
 | `cwd` | String | The program's selected launch directory, as an absolute path. See [directory selection](#shell). |
 | `args` | Set of String | Every word after the program. |
 | `effects` | Set of `Tool::<name>::Effect` | The effects of this command. A grammar that declares no effect has no `effects` field. |
-| `credential_reads?` | Set of String | The credential stores that the program's `[tool.<name>]` lists name, as on `shell:spawn`. |
+| `credential_reads?` | Set of String | The credential stores that the program's `[tool.<name>]` lists name, spelled as on `shell:spawn`. |
 
 Each other action also carries one field for each of its options and operands, named by its key in
 `options` or `operands`:

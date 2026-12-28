@@ -14,7 +14,9 @@ use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
 use crate::schema::action::FS_OTHER;
-use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
+use crate::schema::attr::{
+    CREDENTIAL_READS, CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI,
+};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
@@ -341,11 +343,16 @@ pub(crate) fn judge_naming(
             }
         }
         if let Some(attribute) = unjudged_read(&scope, &est["conditions"], &found.judged) {
+            let advice = if attribute == CREDENTIAL_READS {
+                "compare it with string literals using .contains, .containsAny, .containsAll, ==, \
+                 or !=, or test it with .isEmpty"
+            } else {
+                "compare it with a string literal using ==, !=, or like, or a set of literals \
+                 using .contains, .containsAny, or .containsAll"
+            };
             let text = format!(
                 "{rule} reads context.input.{attribute} in a condition whose spelling cannot be \
-                 judged, so a literal no decision can equal would load unnoticed; compare it \
-                 with a string literal using ==, !=, or like, or a set of literals using \
-                 .contains, .containsAny, or .containsAll"
+                 judged, so a literal no decision can equal would load unnoticed; {advice}"
             );
             let rules = rule_of(policy.id().as_ref()).into_iter().collect();
             return Err(Refused::new(
@@ -529,8 +536,7 @@ fn input_across_families(policy: &Policy, rule: &str, conditions: &Value) -> Opt
 /// The prefix before `:` of a `Box::Action`, the action type of a tool grammar action, or the whole
 /// action for any other.
 fn input_family(uid: &EntityUid) -> String {
-    let mut namespace = uid.type_name().namespace_components();
-    if namespace.next() == Some(crate::grammar::TOOL_NAMESPACE) && namespace.next().is_some() {
+    if is_grammar_action(uid) {
         return uid.type_name().to_string();
     }
     let id = uid.id().escaped();
@@ -542,6 +548,12 @@ fn input_family(uid: &EntityUid) -> String {
     uid.to_string()
 }
 
+/// Whether `uid` is an action of a tool grammar, such as `Tool::git::Action::"push"`.
+fn is_grammar_action(uid: &EntityUid) -> bool {
+    let mut namespace = uid.type_name().namespace_components();
+    namespace.next() == Some(crate::grammar::TOOL_NAMESPACE) && namespace.next().is_some()
+}
+
 /// The judged family a rule's scope names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -549,6 +561,8 @@ enum Scope {
     Shell,
     Network,
     Mcp,
+    /// The actions of a tool grammar.
+    Tool,
 }
 
 /// Which judgements apply to one attribute under one scope.
@@ -558,20 +572,14 @@ struct Checks {
 }
 
 impl Scope {
-    /// The scope of `policy`, or `None` when it constrains no action, or names an action outside
-    /// `Box::Action` or of no judged family.
+    /// The scope of `policy`, or `None` when it constrains no action, or names an action of no
+    /// judged family.
     fn of(policy: &Policy) -> Option<Self> {
         let uids = match policy.action_constraint() {
             ActionConstraint::Any => return None,
             ActionConstraint::Eq(uid) => vec![uid],
             ActionConstraint::In(uids) => uids,
         };
-        if uids
-            .iter()
-            .any(|uid| uid.type_name().to_string() != BOX_ACTION_TYPE)
-        {
-            return None;
-        }
         let first = Self::family(uids.first()?)?;
         uids.iter()
             .all(|uid| Self::family(uid) == Some(first))
@@ -579,6 +587,12 @@ impl Scope {
     }
 
     fn family(uid: &EntityUid) -> Option<Self> {
+        if is_grammar_action(uid) {
+            return Some(Self::Tool);
+        }
+        if uid.type_name().to_string() != BOX_ACTION_TYPE {
+            return None;
+        }
         let id = uid.id().escaped();
         if id.starts_with("fs:") {
             Some(Self::Filesystem)
@@ -596,9 +610,9 @@ impl Scope {
 
     fn checks(self, attribute: &str) -> Option<Checks> {
         match (self, attribute) {
-            (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
-                Some(Checks { path: true })
-            }
+            (Self::Filesystem, PATH)
+            | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD | CREDENTIAL_READS)
+            | (Self::Tool, PROGRAM_PATH | CREDENTIAL_READS) => Some(Checks { path: true }),
             (Self::Network, HOST | IP4 | IP6) | (Self::Mcp, URI) => Some(Checks { path: false }),
             _ => None,
         }
@@ -621,6 +635,13 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
         } else {
             Finding::Sound
         };
+    }
+    if attribute == CREDENTIAL_READS && !is_below_home(literal, homes) {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with \"{literal}\", and a credential store is \
+             named from the operator home as ~/…, also when it is a link; write the name of the \
+             store, such as \"~/.aws\""
+        ));
     }
     if checks.path && !is_anchored(literal) {
         return Finding::Inert(format!(
@@ -1313,6 +1334,18 @@ fn home_prefix<'h>(literal: &str, homes: &'h [String]) -> Option<&'h str> {
         .map(String::as_str)
 }
 
+/// Whether `literal`, in any spelling, names a path below the operator home and not the home itself.
+fn is_below_home(literal: &str, homes: &[String]) -> bool {
+    if let Some(rest) = literal.strip_prefix("~/") {
+        return resolved_under_home(rest).is_some_and(|resolved| !resolved.is_empty());
+    }
+    let normalized = crate::path::normalize_virtual(literal);
+    let normalized = normalized.to_string_lossy();
+    literal.starts_with('/')
+        && home_prefix(&normalized, homes)
+            .is_some_and(|home| home_relative(&normalized, home, false) != "~")
+}
+
 /// `literal` respelled `~/…` under `home`; a pattern prefix keeps its trailing slash.
 fn home_relative(literal: &str, home: &str, keep_trailing_slash: bool) -> String {
     let rest = if home == "/" {
@@ -1528,6 +1561,9 @@ fn has_dot_segment(text: &str, starts: bool, ends: bool) -> bool {
     })
 }
 
+/// What to write in place of a relative path literal that no pattern can replace.
+const ROOTED_ADVICE: &str = "write \"/…\" or \"~/…\"";
+
 /// What to write in place of a relative path literal.
 fn relative_advice(literal: &str) -> String {
     let named = !literal.is_empty()
@@ -1537,11 +1573,10 @@ fn relative_advice(literal: &str) -> String {
     if named {
         let escaped = literal.replace('*', "\\*");
         format!(
-            "write \"/…\" or \"~/…\", or compare with like \"*/{escaped}\" to match it in any \
-             directory"
+            "{ROOTED_ADVICE}, or compare with like \"*/{escaped}\" to match it in any directory"
         )
     } else {
-        "write \"/…\" or \"~/…\"".to_string()
+        ROOTED_ADVICE.to_string()
     }
 }
 
@@ -1637,7 +1672,8 @@ struct Collected {
 /// A record or a set around both operands is the comparison it wraps: records compare field by
 /// field, and a set holds the attribute when any of its members equals the literal. `contains`,
 /// `containsAny`, and `containsAll` compare each member of the set they are called on with each
-/// member they are given.
+/// member they are given. `context.input.credential_reads` is a set itself, so [`collect_members`]
+/// reads what its members are compared with.
 fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
@@ -1668,8 +1704,55 @@ fn collect(node: &Value, out: &mut Collected) {
                 }
             }
             fields.values().for_each(|value| collect(value, out));
+            collect_members(fields, out);
         }
         _ => {}
+    }
+}
+
+/// The literals that a set method in `fields` compares the members of `credential_reads` with.
+fn collect_members(fields: &serde_json::Map<String, Value>, out: &mut Collected) {
+    if let Some(operands) = fields.get("contains") {
+        compare_members(
+            &operands["left"],
+            std::slice::from_ref(&operands["right"]),
+            out,
+        );
+    }
+    for method in ["containsAny", "containsAll"] {
+        if let Some(operands) = fields.get(method) {
+            compare_sets(&operands["left"], &operands["right"], out);
+        }
+    }
+    if let Some(operand) = fields.get("isEmpty") {
+        compare_members(&operand["arg"], &[], out);
+    }
+}
+
+/// [`compare_members`] for whichever side is a set literal.
+fn compare_sets(left: &Value, right: &Value, out: &mut Collected) {
+    for (side, other) in [(left, right), (right, left)] {
+        if let Some(members) = other.get("Set").and_then(Value::as_array) {
+            compare_members(side, members, out);
+        }
+    }
+}
+
+/// Collect `members` when `side` reads `credential_reads` and every member is a string literal.
+fn compare_members(side: &Value, members: &[Value], out: &mut Collected) {
+    if let Some(attribute) = input_attribute(side)
+        && attribute == CREDENTIAL_READS
+        && let Some(literals) = members
+            .iter()
+            .map(string_value)
+            .collect::<Option<Vec<String>>>()
+    {
+        out.judged.insert(std::ptr::from_ref(side));
+        out.comparisons.extend(
+            literals
+                .into_iter()
+                .map(|literal| (attribute.clone(), Comparison::Equals(literal))),
+        );
     }
 }
 
@@ -1684,6 +1767,7 @@ fn compare(left: &Value, right: &Value, out: &mut Collected) {
                 .push((attribute, Comparison::Equals(literal)));
         }
     }
+    compare_sets(left, right, out);
     if let (Some(Value::Object(left_fields)), Some(Value::Object(right_fields))) =
         (left.get("Record"), right.get("Record"))
     {
@@ -1728,12 +1812,24 @@ fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) ->
     }
 }
 
-/// The checked attribute when `node` reads a path, program, host, address, or resource uri under
-/// `context.input`.
+/// The checked attribute when `node` reads a path, program, host, address, resource uri, or the
+/// credential stores under `context.input`.
 fn input_attribute(node: &Value) -> Option<String> {
     let access = node.get(".")?;
     let attribute = access.get("attr")?.as_str()?;
-    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6, URI].contains(&attribute) {
+    if ![
+        PATH,
+        PROGRAM_PATH,
+        PROGRAM,
+        CWD,
+        CREDENTIAL_READS,
+        HOST,
+        IP4,
+        IP6,
+        URI,
+    ]
+    .contains(&attribute)
+    {
         return None;
     }
     is_context_input(access.get("left")?).then(|| attribute.to_string())

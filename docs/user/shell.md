@@ -148,7 +148,7 @@ of `shell:exec`, with these differences:
 |---|---|---|---|
 | `context.input.program` | String | Always | The first word after expansion, such as `git` or `./target/debug/app`. |
 | `context.input.program_path` | String | Always | The file that runs, with every link resolved. A path under the operator's home starts with `~/`. |
-| `context.input.credential_reads` | Set of String | When the matching `[tool.<name>]` lists name a credential store | Each credential store those lists name, such as `~/.aws`. Test it with `has` first. |
+| `context.input.credential_reads` | Set of String | When the matching `[tool.<name>]` lists name a credential store | Each credential store those lists name, such as `~/.aws`, spelled as [the action reference](policy/actions.md#shell) says. Test it with `has` first. |
 | `context.input.cwd` | String | Always | The program's launch directory, with the same home-relative spelling as `shell:exec`. |
 
 Box selects this directory before policy decides, following the `workspace` rule in
