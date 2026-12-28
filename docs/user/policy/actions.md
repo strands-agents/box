@@ -132,7 +132,7 @@ with `expected ipaddr but saw String`.
 | `host` | String | The destination host, spelled as in `net:connect`. |
 | `port` | Long | The destination port. |
 | `method` | String | `GET`, `POST`, and so on. |
-| `path` | String | The URL path in canonical form, without the query. |
+| `path` | String | The URL path in canonical form, without the query. It holds a character such as `@` or `:` as itself, never as its percent-escape. |
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
 

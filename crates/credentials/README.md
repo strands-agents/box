@@ -140,6 +140,16 @@ protocol version, and with one `credential/list`, that each named credential exi
 `session_credentials` for a `signed` name or `access_token` for a `tokens` one. The client
 addresses credsd by credential name, as credsd 0.2 requires; it sends no `environment` member.
 
+`aws_helper_files(reference, folders, left_out)` answers which `credential_process` helper gives an
+`aws://` reference its credentials: the name of the AWS profile and each file that the helper's line
+names, or `None` when no helper runs. The files can be missing or symbolic links. The helper runs outside
+every sandbox, so call it for each `aws://` reference before the workload starts. Keep the files,
+`folders`, and each folder of the operator's `PATH` that doesn't exist from the workload. `folders`
+becomes the `PATH` of the helper, and `left_out` holds each folder of the operator's `PATH` that a
+workload can write, with the reason that the error for a helper found only there gives. From the first
+call on, the process runs a helper only when a call answered for its profile and its line. A line that is
+more than a program with its arguments is an error.
+
 A soft outcome means the vault comes up and the route appears in `skipped()`. A hard one aborts
 the open. A present value is always judged on content, so an empty, whitespace-only, non-UTF-8,
 or control-character value is hard whatever the scheme. Open the vault **before** the caller

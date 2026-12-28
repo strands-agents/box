@@ -65,7 +65,7 @@ native filesystem policy will change.
 `~/.local/bin` and its own install folders, and its own rules keep the box's shell out of them.
 But it doesn't check the rules in your policy. A rule that permits writes across your home lets
 the shell change the rest of it, such as an agent's settings, with no warning. That includes another
-folder on your `PATH`, unless the box signs with `aws://` or starts an MCP server. Keep write rules
+folder on your `PATH`, unless the box starts an MCP server. Keep write rules
 to the folders the agent needs, or add a `forbid` beside a broad
 one ([Keep write rules narrow](policies.md#keep-write-rules-narrow)).
 
@@ -86,7 +86,7 @@ after a run:
 | `node_modules`, `.venv`, cargo's `target`, `.cache`, and other folders that a tool fills | `npm`, `pnpm`, `yarn`, and `bun` run programs from `node_modules`, and `uv` starts the Python in `.venv`. `cargo` can run what was built in `target`. The next box run reuses `.cache`. |
 | `.envrc` | `direnv`, as soon as you `cd` into the project. |
 | `.vscode/` (`tasks.json`, `settings.json`, `launch.json`) | VS Code. |
-| A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | `strands-box policy generate-schema`, if you run it to write MCP tool rules, because it starts each server outside the box, in the folder you run it from. |
+| A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | Your agent, the next time you run it outside the box, because it starts the server there. |
 | A program, its `#!` interpreter, or a file that a [secret source](plugins.md) of one of your profiles names | Box Core, outside the box, when a box with that profile starts in another folder. `box` refuses such a program only in the project of the run, so keep it outside every project. |
 
 The table isn't complete, and the check below can miss a change, such as one hidden in `.git`. If
@@ -166,6 +166,16 @@ git apply --stat ~/agent.patch
 `--stat` lists each file in the patch and marks a binary one, which you can't check by reading.
 Read the whole patch, as in step 3, then run `git apply ~/agent.patch` in your project. To leave out
 a file, such as a binary one you don't expect, add `--exclude=<path>`.
+
+## The agent writes to your terminal
+
+When the agent puts text on your clipboard (OSC 52), `box` passes it to your terminal and prints
+nothing about it. The text can hold a command, so read a copied command before you paste it into a
+shell.
+
+With the activity banner off, your terminal also decides whether the agent can read your clipboard.
+Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
+set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
 
 ## File times on macOS
 
@@ -368,22 +378,73 @@ opens:
   header, or `${GITHUB_TOKEN}` in `env`. For a local server, put keys in `env`, not in arguments:
   `box` fills in `env` from your shell, but a variable in an argument reaches the server as
   literal text.
-- **The sign-in of your vault stays out, with two gaps.** With a
+- **The sign-in of your vault stays out, with some gaps.** With a
   [plugin](plugins.md) in the profile, `box` leaves out a server that reads or sets
-  a variable that the plugin keeps from the agent, such as `OP_SERVICE_ACCOUNT_TOKEN`, or a local server
-  whose `env` or arguments hold your value of it, and the agent's copy of that server's settings
-  loses its `env` or its arguments. `box` doesn't look for that value in a remote server's
-  header or URL, so don't paste one there. And a server that the box saved with its `env` or
-  arguments before you listed the plugin keeps them, and `box` reports the saved settings as
-  different. To drop them, follow the [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+  a variable that the plugin keeps from the agent, such as `OP_SERVICE_ACCOUNT_TOKEN`, and a server
+  whose settings hold your value of it. For a local server, that is its `env`, variable names
+  included, its arguments, its `command`, and any other setting, such as `cwd` or `url`. For a
+  remote server, that is a header, the URL, and any other setting. The agent's copy of that server's
+  settings loses each setting that holds the value, and a server whose URL holds it isn't in the
+  copy. `box` also leaves out a remote server that takes its key from another variable with that
+  value.
+
+  `box` finds the value in these forms only:
+
+  - As you wrote it.
+  - In percent-encoded form, such as `%2F` for `/` in a URL.
+  - In base64, such as the `user:password` of an `Authorization: Basic` header, a query value, a
+    part of a URL path, or one part of a dotted token.
+  - In an `env` value, a `command`, or the key of a remote server after `box` fills in a variable,
+    such as `ops_${TAIL}` in a header. The agent's copy keeps that setting as you wrote it, with
+    the variable and not its value. A variable that the box sets itself, such as `USER`, is
+    dropped instead, and its server comes in.
+  - In any setting with each `${NAME:-default}` or `{env:NAME:-default}` read as `default`, such
+    as `ops_${TAIL:-real}` or `ops_${A:-${B:-real}}`.
+
+  `box` doesn't find the value in these forms:
+
+  - Encoded twice, such as `%252F` or base64 inside base64.
+  - In hex or another encoding.
+  - In base64 that is split over lines, or joined to other text by a letter, a digit, `+`, `-`,
+    or `_`.
+  - In base64 that holds a `/`, written as `/` or as `%2F`, in a URL path.
+  - In JSON text that a setting holds as a string, where `\/` stands for `/`.
+  - With `+` for a space.
+  - Completed by a default that a pack writes in another variable syntax.
+  - Split across two settings or two arguments.
+  - Split by a variable in an argument or in another setting that `box` doesn't fill in, such as
+    `ops_${TAIL}` in `cwd`.
+  - As a number that isn't in quotes.
+  - In the name of the server itself.
+  - In a file that a setting names, such as an env file. A value in that file stays where the
+    server can read it.
+
+  So don't paste the value there in another form. `box` compares your whole value as text,
+  whatever its length, so a value of only a few characters is found in many settings, and each of
+  those servers is left out.
+
+  A server that the box saved before you listed the plugin keeps the settings it was saved with
+  until you refresh it. `box` reports the saved settings as different; follow the
+  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it). The
+  agent could already read the saved value, so replace the vault sign-in after you refresh.
 - **A declared server holds your real key, and the agent doesn't.** A remote server's key goes
   only over HTTPS: the agent holds a placeholder key, and the box adds your key on the way to the
   server. Use `https://` for every remote server, because a key written into an `http://` server's
   settings goes out unencrypted. A local server holds your key as it does on your machine.
-- **Project code can run with a local server's keys.** A server can load code from your project,
-  such as a package that `npx` or `bunx` picks from it. If the agent replaces that package, its
-  code runs with the server's keys. A server whose `HOME` is in your project keeps what it writes
-  there, such as a cached token, where the agent can read it.
+- **Project code can run with a local server's keys.** A server can load code from your project. If
+  the agent replaces that code, it runs with the server's keys. `bunx` takes a package that your
+  project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
+  finds in your agent's settings takes neither. One that your profile declares itself does, until
+  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. So
+  does an entry with an option that points into your project, such as `--prefix`.
+  `box` skips an `npx` server when its package, or an option before it, has a variable, which the
+  agent fills in, and when its package is a path into the project. It also skips one when the project
+  has a local package of that name, or when only the project's `.npmrc` names the registry. But the
+  agent can remove or change what the project holds, such as that line, and then npx downloads what the
+  entry says from the public registry, as it does outside the project. A version in the entry, or
+  `-p` with a version, makes the choice of the package yours, and `npm_config_registry` in its `env`
+  the choice of the registry. A server whose `HOME` is in your project keeps what it writes there,
+  such as a cached token, where the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
@@ -398,6 +459,9 @@ opens:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
     under a name that doesn't end like the name of a path. A program looks for it in your project.
+    With `BUNDLE_GEMFILE=Gemfile` or `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or
+    make it, and the server runs it with its own keys. `box` can't tell such a value from
+    `NODE_ENV=test` or `TZ=America/New_York`. Write a full path outside your project instead.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
@@ -449,6 +513,13 @@ in with the rest:
 - Sensitive work, such as a project with credentials or customer data.
 - Work for someone else whose instructions or memory shouldn't reach your other projects.
 
+A separate profile doesn't protect an AWS sign-in helper. A box with an `aws://work` route runs the
+`credential_process` program of your AWS profile `work`, such as `~/tools/aws-login`, outside the box.
+If another profile has `write = ["~/tools"]`, a box of that profile can change the program, and the next
+box with the route runs the changed one. Nothing checks for this across profiles: Box looks
+only at what the box that starts can write. Keep the helper outside every folder that any of your
+profiles can write.
+
 ## Hosts with your own certificate authority
 
 The box checks each server's certificate against a built-in set of public certificate authorities,
@@ -488,10 +559,15 @@ the files its tool keeps private, such as a saved login
 covers the tools whose packs you use, and the files those packs name.
 
 A grant you add in your profile is yours. `box` checks it against the places Box Core always
-refuses, such as `~/.ssh` and `~/.aws`, and against the `deny` entries of your packs. It has no
+refuses, such as `~/.ssh` and `~/.aws`
+([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)), and against
+the `deny` entries of your packs. It has no
 list of every program's private files, so a `read` on a folder that another program keeps a token
 in goes through. Before you add a folder, look at what's in it, and grant the subfolder you need
 instead of its parent. `box profile show --full <profile>` prints every grant of a run.
+
+For a tool with no pack, [write one](packs.md#keep-a-tools-own-files-from-the-agent) in place of
+grants on the tool's folders in your profile.
 
 A pack's `deny` entries don't decide the box's shell or Python. Those follow your policy
 ([Where file rules apply](file-rules.md)), so a rule that permits reading a folder also permits

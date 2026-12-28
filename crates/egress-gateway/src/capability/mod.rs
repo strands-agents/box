@@ -4,11 +4,13 @@
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, and on the streamed path before `for_status` drops a form |
+//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
 
 mod credential;
 mod host;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use credentials::{DestinationPattern, ResponseRedactor};
 
@@ -43,14 +45,31 @@ enum RequestMode {
 /// The response checks from the capabilities matched by this exchange's request.
 pub(crate) enum ExchangeResponse {
     Unmatched,
-    Matched(Vec<ResponseRedactor>),
+    Matched {
+        redactors: Vec<ResponseRedactor>,
+        /// Whether a partial response is refused.
+        whole: bool,
+    },
 }
 
 impl ExchangeResponse {
     fn capture(&mut self, redactor: Option<ResponseRedactor>) {
         match self {
-            Self::Unmatched => *self = Self::Matched(redactor.into_iter().collect()),
-            Self::Matched(redactors) => redactors.extend(redactor),
+            Self::Unmatched => {
+                *self = Self::Matched {
+                    redactors: redactor.into_iter().collect(),
+                    whole: false,
+                };
+            }
+            Self::Matched { redactors, .. } => redactors.extend(redactor),
+        }
+    }
+
+    /// Record that [`controls`](Self::controls) refuses a partial response.
+    fn expect_whole(&mut self) {
+        self.capture(None);
+        if let Self::Matched { whole, .. } = self {
+            *whole = true;
         }
     }
 
@@ -70,13 +89,20 @@ impl ExchangeResponse {
         status: u16,
         headers: &mut HeaderMap,
     ) -> std::result::Result<ResponseControls, ResponseRefusal> {
-        let Self::Matched(redactors) = self else {
+        let Self::Matched { redactors, whole } = self else {
             return Ok(ResponseControls::default());
         };
         // Names are checked first, against every form: a name is short, so the forms kept for an
         // error response only are searched for on every status.
         if names_hold_a_credential(&redactors, headers) {
             return Err(ResponseRefusal::HeaderName);
+        }
+        // A response refused for both reasons reports the header name, here and in
+        // `CapabilitySet::apply_to_response`.
+        if whole && let Some(what) = credential::partial_response(status, headers) {
+            return Err(ResponseRefusal::Partial(
+                credential::partial_response_refusal(what),
+            ));
         }
         // Some forms are scanned only in an error response, where an upstream echoes the request.
         let redactors: Vec<ResponseRedactor> = redactors
@@ -102,6 +128,9 @@ impl ExchangeResponse {
 pub(crate) enum ResponseRefusal {
     /// A header name holds a credential the response is scanned for.
     HeaderName,
+    /// The response is a range of bytes on an exchange whose response must be whole, for a reason
+    /// that stays out of the response.
+    Partial(String),
     /// The header edits could not be applied, for a reason that stays out of the response.
     Edit(String),
 }
@@ -113,7 +142,7 @@ impl ResponseRefusal {
     pub(crate) fn body(&self) -> &'static [u8] {
         match self {
             Self::HeaderName => HEADER_NAME_REFUSAL.as_bytes(),
-            Self::Edit(_) => b"response blocked by egress control",
+            Self::Partial(_) | Self::Edit(_) => b"response blocked by egress control",
         }
     }
 }
@@ -152,7 +181,6 @@ fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Muta
 }
 
 /// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
-#[cfg(feature = "tls-intercept")]
 fn written_host(pattern: &credentials::DestinationPattern) -> String {
     let written = pattern.as_written();
     let end = written.find([':', '/']).unwrap_or(written.len());
@@ -172,13 +200,18 @@ pub(crate) struct ResponseControls {
 #[derive(Default)]
 pub struct CapabilitySet {
     credentials: Vec<CredentialCapability>,
+    /// The route hosts whose removed range fields the operator has been told about.
+    range_notices: Mutex<BTreeSet<String>>,
 }
 
 impl CapabilitySet {
     /// The set of `credentials`. [`validate`](Self::validate) refuses one vault registered twice on
     /// one pattern.
     pub fn new(credentials: Vec<CredentialCapability>) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            range_notices: Mutex::default(),
+        }
     }
 
     /// Check path scope before any credential lookup, signing or edits for this exchange.
@@ -191,7 +224,8 @@ impl CapabilitySet {
         websocket: bool,
         check_policy: impl FnOnce(crate::HttpPathContext<'_>) -> std::io::Result<()>,
     ) -> std::result::Result<ExchangeResponse, String> {
-        let dest = request.target.as_destination();
+        let compared = request.target.compared();
+        let dest = compared.as_destination();
         if let Some(spelling) = crate::HttpPathContext::ambiguous_spelling(dest.path) {
             if self
                 .credentials
@@ -271,28 +305,36 @@ impl CapabilitySet {
         self.apply_request_edits(req, RequestMode::Paired)
     }
 
-    fn apply_request_edits(
-        &self,
+    fn apply_request_edits<'s>(
+        &'s self,
         req: &mut InterceptedRequest,
         mode: RequestMode,
     ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
-        let mut evaluate = |credential: &CredentialCapability, req: &InterceptedRequest| {
+        // The first route whose response must be whole, and whether its edits remove the
+        // request's range fields.
+        let mut whole: Option<&'s DestinationPattern> = None;
+        let mut range_fields_removed = false;
+        let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req, mode)?;
             response.capture(edits.redactor);
+            if edits.whole_response && whole.is_none() {
+                whole = Some(credential.pattern());
+            }
+            range_fields_removed |= edits.range_fields_removed;
             advisory.extend(edits.advisory);
             Ok(edits.mutations)
         };
         // A signer signs the headers that leave, so it runs after every other credential of the
         // destination has attached, over the request those credentials produced.
         let (signers, attachers): (Vec<_>, Vec<_>) = self
-            .matching(&req.target.as_destination())
+            .matching(&req.target.compared().as_destination())
             .into_iter()
             .partition(|credential| credential.signs(req));
         let mut outcomes: Vec<(&DestinationPattern, Outcome)> = attachers
             .iter()
-            .map(|credential| (credential.pattern(), evaluate(credential, req)))
+            .map(|&credential| (credential.pattern(), evaluate(credential, req)))
             .collect();
         if !signers.is_empty() {
             // A signer signs the request as the attachers leave it. With no attacher, it signs
@@ -314,17 +356,60 @@ impl CapabilitySet {
             let signed = staged.as_ref().unwrap_or(req);
             let signatures: Vec<_> = signers
                 .iter()
-                .map(|credential| (credential.pattern(), evaluate(credential, signed)))
+                .map(|&credential| (credential.pattern(), evaluate(credential, signed)))
                 .collect();
             outcomes.extend(signatures);
         }
-        for mutation in fold_by_pattern(outcomes)? {
+        let edits = fold_by_pattern(outcomes)?;
+        if let Some(route) = whole {
+            response.expect_whole();
+            // Read before the edits remove them.
+            let removed: Vec<&str> = credential::RANGE_FIELDS
+                .into_iter()
+                .filter(|name| range_fields_removed && req.headers.contains(name))
+                .collect();
+            if let Some(line) = self.range_notice(route, &removed) {
+                let _ =
+                    std::io::Write::write_all(&mut diagnostics::stderr().lock(), line.as_bytes());
+                #[cfg(test)]
+                PRINTED_NOTICES.with(|printed| printed.borrow_mut().push(line));
+            }
+        }
+        for mutation in edits {
             mutation.apply(&mut req.headers, &mut req.target);
         }
         if !advisory.is_empty() {
             req.advisory_note = Some(advisory.join("; "));
         }
         Ok(response)
+    }
+
+    /// The warning line for the first request on `route`'s host that leaves without the range
+    /// fields in `removed`, naming that host as written and the fields, never a value or a target.
+    fn range_notice(&self, route: &DestinationPattern, removed: &[&str]) -> Option<String> {
+        if removed.is_empty() {
+            return None;
+        }
+        let host = written_host(route);
+        let first = self
+            .range_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(host.clone());
+        first.then(|| {
+            // Not `diag!`: the crate's source constant exists only with `tls-intercept`, and a coded
+            // message names its code's source.
+            diagnostics::text(
+                diagnostics::Source::StrandsBox,
+                diagnostics::Kind::Coded(diagnostics::Code::B0602),
+                format_args!(
+                    "{host}: a request on this credential route was sent without {fields}, so \
+                     the server returns the whole response. A resumed or ranged download on this \
+                     route fetches the whole body. Reported once for this host.",
+                    fields = removed.join(", ")
+                ),
+            )
+        })
     }
 
     /// Sign a re-routed request for its backend, AFTER the gateway has rewritten the `Host` to the
@@ -395,7 +480,7 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        let matching = self.matching(&target.as_destination());
+        let matching = self.matching(&target.compared().as_destination());
         let redactors: Vec<ResponseRedactor> = matching
             .iter()
             .filter_map(|credential| credential.response_redactor(target))
@@ -442,6 +527,13 @@ impl CapabilitySet {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The range warnings printed on this thread, so a test reads the line without capturing stderr.
+    static PRINTED_NOTICES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Fold the outcomes of each capability, keyed by its pattern. Every attachment forces
@@ -791,17 +883,21 @@ mod tests {
 
     /// A response is scrubbed only by the credential its request's target matches. Over a shared
     /// vault, another credential would emit a second scrub that collides and refuses the response.
-    /// The scrub lands on both the headers and the body.
+    /// The scrub lands on both the headers and the body, and an escaped spelling of the path matches.
     #[test]
     fn only_the_matching_credential_scrubs_a_response() {
-        let (credentials, _) = shared_vault(&["api.github.com", "api.stripe.com"], "real-secret");
+        let (credentials, _) =
+            shared_vault(&["api.github.com/@octo/", "api.stripe.com"], "real-secret");
         let set = CapabilitySet::new(credentials);
         let mut headers = HeaderMap::new();
         headers.append("X-Echo", "real-secret");
         let mut res = InterceptedResponse::http(200, headers, b"real-secret".to_vec());
 
-        set.apply_to_response(&mut res, &Target::new("api.github.com", 443))
-            .unwrap();
+        let target = Target {
+            path: "/%40octo/notes".to_string(),
+            ..Target::new("api.github.com", 443)
+        };
+        set.apply_to_response(&mut res, &target).unwrap();
 
         assert_eq!(res.headers.get("x-echo"), Some("[REDACTED]"));
         assert_eq!(res.body, b"[REDACTED]");
@@ -995,10 +1091,281 @@ mod tests {
         assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
     }
 
+    /// A request that an optional credential skips still leaves without its range fields.
+    #[test]
+    fn a_request_an_optional_credential_skips_still_loses_its_range_fields() {
+        let (app, _) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Optional);
+        let set = CapabilitySet::new(vec![app]);
+        let mut headers = HeaderMap::new();
+        headers.append("Range", "bytes=0-9");
+        headers.append("If-Range", "\"v1\"");
+        let mut req = request("api.datadoghq.com", headers);
+
+        set.apply_to_request(&mut req).unwrap();
+
+        let left: Vec<(&str, &str)> = req.headers.iter().collect();
+        assert_eq!(left, [("accept-encoding", "identity")]);
+    }
+
+    /// A request that loses a range field prints the whole warning line once for its route's host,
+    /// and a request that carries none prints nothing.
+    #[test]
+    fn a_request_that_loses_a_range_field_prints_one_warning_line() {
+        let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+        let set = CapabilitySet::new(vec![capability]);
+        let send = |range: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            headers.append("X-Trace", "bytes=7-9");
+            if let Some(range) = range {
+                headers.append("range", range);
+            }
+            let mut req = request("api.example.com", headers);
+            set.apply_to_request(&mut req).unwrap();
+            PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut()))
+        };
+
+        assert_eq!(send(None), Vec::<String>::new());
+        assert_eq!(
+            send(Some("bytes=0-9")),
+            [
+                "strands-box: warning[B0602]: api.example.com: a request on this credential \
+                 route was sent without Range, so the server returns the whole response. A \
+                 resumed or ranged download on this route fetches the whole body. Reported once \
+                 for this host.\n"
+            ]
+        );
+        assert_eq!(send(Some("bytes=10-19")), Vec::<String>::new());
+    }
+
+    /// A write keeps its range fields and prints no warning, and a later `GET` on the same host
+    /// still prints one.
+    #[test]
+    fn a_write_that_keeps_its_range_fields_prints_no_warning() {
+        let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+        let set = CapabilitySet::new(vec![capability]);
+        let send = |method: &str| {
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            headers.append("x-ms-range", "bytes=0-9");
+            let mut req = request("api.example.com", headers);
+            req.method = method.to_string();
+            set.apply_to_request(&mut req).unwrap();
+            let printed =
+                PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut()));
+            (req.headers.get("x-ms-range").map(str::to_string), printed)
+        };
+
+        assert_eq!(send("PUT"), (Some("bytes=0-9".to_string()), Vec::new()));
+        let (left, printed) = send("GET");
+        assert_eq!(left, None);
+        assert_eq!(
+            printed,
+            [
+                "strands-box: warning[B0602]: api.example.com: a request on this credential \
+                 route was sent without x-ms-range, so the server returns the whole response. A \
+                 resumed or ranged download on this route fetches the whole body. Reported once \
+                 for this host.\n"
+            ]
+        );
+    }
+
+    /// The operator is told once for each route host, with the names of the fields removed and
+    /// nothing from the request, and is told nothing when no field was removed.
+    #[test]
+    fn removed_range_fields_are_reported_once_for_each_host() {
+        let set = CapabilitySet::default();
+        let api = DestinationPattern::parse("api.example.com:8443/v1/").unwrap();
+        let wild = DestinationPattern::parse("*.example.net").unwrap();
+
+        assert_eq!(set.range_notice(&api, &[]), None);
+        assert_eq!(
+            set.range_notice(&api, &["Range", "If-Range"]).as_deref(),
+            Some(
+                "strands-box: warning[B0602]: api.example.com: a request on this credential \
+                 route was sent without Range, If-Range, so the server returns the whole \
+                 response. A resumed or ranged download on this route fetches the whole body. \
+                 Reported once for this host.\n"
+            )
+        );
+        assert_eq!(set.range_notice(&api, &["Range"]), None);
+        // Another route of the same host is the same host.
+        let other_path = DestinationPattern::parse("api.example.com/v2/").unwrap();
+        assert_eq!(set.range_notice(&other_path, &["Range"]), None);
+        assert_eq!(
+            set.range_notice(&wild, &["x-ms-range"]).as_deref(),
+            Some(
+                "strands-box: warning[B0602]: *.example.net: a request on this credential route \
+                 was sent without x-ms-range, so the server returns the whole response. A \
+                 resumed or ranged download on this route fetches the whole body. Reported once \
+                 for this host.\n"
+            )
+        );
+    }
+
     #[cfg(feature = "tls-intercept")]
     mod streaming {
         use super::*;
         use crate::capability::credential::tests::advisory_header_capability;
+
+        /// The reason a partial response is refused, naming `what` made it partial.
+        fn partial_refusal(what: &str) -> String {
+            format!(
+                "the response to a request on a credential route is partial ({what}); \
+                 it is refused rather than delivered in part"
+            )
+        }
+
+        /// The response of a request on a credential route is refused when it is partial in any
+        /// of the three ways, whether or not the request carried a range field.
+        #[test]
+        fn a_partial_response_to_a_request_on_a_credential_route_is_refused() {
+            let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            for with_range in [true, false] {
+                for (status, name, value, what) in [
+                    (
+                        206,
+                        "X-Other",
+                        "1",
+                        "status 206 with no Content-Range field",
+                    ),
+                    (
+                        200,
+                        "Content-Range",
+                        "bytes 0-9/40",
+                        "a Content-Range field in bytes",
+                    ),
+                    (
+                        200,
+                        "Content-Type",
+                        "multipart/byteranges; boundary=part",
+                        "a multipart/byteranges body",
+                    ),
+                ] {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Authorization", format!("Bearer {phantom}"));
+                    if with_range {
+                        headers.append("Range", "bytes=0-9");
+                    }
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None);
+
+                    let mut reply = HeaderMap::new();
+                    reply.append(name, value);
+                    assert_eq!(
+                        response.controls(status, &mut reply).unwrap_err(),
+                        ResponseRefusal::Partial(partial_refusal(what)),
+                        "with a range field: {with_range}"
+                    );
+                }
+                // A whole response is delivered, and so is one whose range counts rows.
+                for (status, content_range) in [
+                    (200, None),
+                    (200, Some("0-14/*")),
+                    (206, Some("0-24/3573458")),
+                    (206, Some("posts 0-24/319")),
+                ] {
+                    let mut headers = HeaderMap::new();
+                    headers.append("Authorization", format!("Bearer {phantom}"));
+                    if with_range {
+                        headers.append("Range", "0-24");
+                        headers.append("Range-Unit", "items");
+                    }
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None);
+                    assert_eq!(req.headers.get("range-unit"), with_range.then_some("items"));
+
+                    let mut reply = HeaderMap::new();
+                    if let Some(value) = content_range {
+                        reply.append("Content-Range", value);
+                    }
+                    assert!(
+                        response.controls(status, &mut reply).is_ok(),
+                        "{status} {content_range:?}"
+                    );
+                }
+            }
+        }
+
+        /// A partial response whose header name also holds the route's credential is refused
+        /// for the header name on both response paths.
+        #[test]
+        fn a_partial_response_with_a_credential_in_a_header_name_reports_the_header_name() {
+            let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            let mut headers = HeaderMap::new();
+            headers.append("Authorization", format!("Bearer {phantom}"));
+            let mut req = request("api.example.com", headers);
+            let response = set.apply_exchange_request(&mut req).unwrap();
+
+            let mut reply = HeaderMap::new();
+            reply.append("Content-Range", "bytes 0-9/40");
+            reply.append("x-fake-value-0001", "1");
+            let mut res = InterceptedResponse::http(206, reply.clone(), b"part".to_vec());
+            assert_eq!(
+                response.controls(206, &mut reply).unwrap_err(),
+                ResponseRefusal::HeaderName
+            );
+            assert_eq!(
+                set.apply_to_response(&mut res, &Target::new("api.example.com", 443)),
+                Err(
+                    "credential denied: a response header name holds a credential the response \
+                     is scanned for, which cannot be replaced in place; the response is refused"
+                        .to_string()
+                )
+            );
+        }
+
+        /// The response of a write on a credential route is refused when it is partial, though
+        /// the write kept its range fields.
+        #[test]
+        fn a_partial_response_to_a_write_on_a_credential_route_is_refused() {
+            let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            for method in ["PUT", "POST"] {
+                let mut headers = HeaderMap::new();
+                headers.append("Authorization", format!("Bearer {phantom}"));
+                headers.append("x-ms-range", "bytes=0-9");
+                let mut req = request("api.example.com", headers);
+                req.method = method.to_string();
+                let response = set.apply_exchange_request(&mut req).unwrap();
+                assert_eq!(req.headers.get("x-ms-range"), Some("bytes=0-9"), "{method}");
+
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                assert_eq!(
+                    response.controls(200, &mut reply).unwrap_err(),
+                    ResponseRefusal::Partial(partial_refusal("a Content-Range field in bytes")),
+                    "{method}"
+                );
+            }
+        }
+
+        /// A partial response is delivered when no route matched the request, and when the
+        /// exchange is not marked as one whose response must be whole.
+        #[test]
+        fn a_partial_response_on_an_exchange_not_marked_whole_is_delivered() {
+            let (capability, _phantom) = header_capability("api.example.com", "fake-value-0001");
+            let set = CapabilitySet::new(vec![capability]);
+            let mut headers = HeaderMap::new();
+            headers.append("Range", "bytes=0-9");
+            let mut req = request("example.org", headers);
+            let unmatched = set.apply_exchange_request(&mut req).unwrap();
+            assert_eq!(req.headers.get("range"), Some("bytes=0-9"));
+
+            let mut kept = ExchangeResponse::Unmatched;
+            kept.capture(None);
+
+            for response in [unmatched, kept] {
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                reply.append("Content-Type", "multipart/byteranges; boundary=part");
+                assert!(response.controls(206, &mut reply).is_ok());
+            }
+        }
 
         // Build the response state without the request fold, which refuses two attachments as a
         // collision (`two_attaching_controls_in_one_set_collide_and_record_no_note`). The gateway
@@ -1160,6 +1527,201 @@ mod tests {
                 .controls(200, &mut headers)
                 .unwrap();
             assert_eq!(headers, expected);
+        }
+
+        /// An optional bearer token route to `api.example.com` whose stand-in daemon gives
+        /// `first` for five seconds and then `second`, with its vault and the placeholder.
+        fn token_route_set(first: &str, second: &str) -> (CapabilitySet, Arc<Vault>, String) {
+            use std::io::{BufRead, BufReader, Write};
+            use std::sync::atomic::{AtomicU32, Ordering};
+            use std::time::{Duration, SystemTime};
+
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let socket = std::env::temp_dir().join(format!(
+                "box-test-names-{}-{}.sock",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_file(&socket);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let tokens = [first.to_owned(), second.to_owned()];
+            std::thread::spawn(move || {
+                for (index, token) in tokens.into_iter().enumerate() {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    let _ =
+                        BufReader::new(stream.try_clone().unwrap()).read_until(b'\n', &mut request);
+                    let expires_at = if index == 0 {
+                        let since_epoch = SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .unwrap();
+                        let utc = rcgen::date_time_ymd(1970, 1, 1)
+                            + Duration::from_secs(since_epoch.as_secs() + 5);
+                        format!(
+                            "{}T{:02}:{:02}:{:02}Z",
+                            utc.date(),
+                            utc.hour(),
+                            utc.minute(),
+                            utc.second()
+                        )
+                    } else {
+                        "2099-01-01T00:00:00Z".to_owned()
+                    };
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"echo\",\
+                         \"material\":{{\"type\":\"access_token\",\"token\":\"{token}\",\
+                         \"token_type\":\"Bearer\"}},\"expires_at\":\"{expires_at}\"}}}}\n"
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            let opened = Vault::open(
+                VaultConfig::new(Backend::local(), "tenant")
+                    .credsd_socket(socket)
+                    .route(
+                        RouteSpec::opaque(
+                            DestinationPattern::parse("api.example.com").unwrap(),
+                            credentials::Locator::parse_uri("credsd://echo").unwrap(),
+                            InjectMode::header("Bearer {}", None).unwrap(),
+                        )
+                        .phantom_check(PhantomCheck::Optional),
+                    ),
+            )
+            .unwrap();
+            let placeholder = opened.phantoms()[0].token().to_owned();
+            let store = Arc::new(opened.into_vault());
+            let set = CapabilitySet::new(vec![CredentialCapability::new(
+                DestinationPattern::parse("api.example.com").unwrap(),
+                Arc::clone(&store),
+            )]);
+            (set, store, placeholder)
+        }
+
+        /// The token `store` attaches to a request to `api.example.com` that holds `placeholder`.
+        fn attached_token(store: &Vault, placeholder: &str) -> Option<String> {
+            let headers = [("authorization".to_owned(), format!("Bearer {placeholder}"))];
+            let outbound = credentials::Outbound {
+                destination: credentials::Destination {
+                    host: "api.example.com",
+                    port: 443,
+                    path: "/",
+                },
+                method: "GET",
+                url: "https://api.example.com/",
+                query: "",
+                headers: &headers,
+                body: &[],
+            };
+            let (attachment, _) = store.attach_with_redactor(outbound).ok()??;
+            let (_, value) = attachment.set_headers().next()?;
+            Some(value.as_str().trim_start_matches("Bearer ").to_owned())
+        }
+
+        /// Whether a reply with a header named `name` is refused by the whole-response path and
+        /// by a streamed response whose request was sent now.
+        fn name_is_refused(set: &CapabilitySet, target: &Target, name: &str) -> [bool; 2] {
+            let mut headers = HeaderMap::new();
+            headers.append("content-type", "text/plain");
+            headers.append(name, "1");
+            let mut whole = InterceptedResponse::http(200, headers.clone(), Vec::new());
+            let whole = set.apply_to_response(&mut whole, target)
+                == Err(
+                    "credential denied: a response header name holds a credential the response \
+                     is scanned for, which cannot be replaced in place; the response is refused"
+                        .to_string(),
+                );
+            let streamed = matches!(
+                overlapping_response(set, target).controls(200, &mut headers),
+                Err(ResponseRefusal::HeaderName)
+            );
+            [whole, streamed]
+        }
+
+        /// A reply whose header name holds a token that a credsd token route keeps is refused on
+        /// both paths: the held token, a token read after the request was sent, and an earlier
+        /// token within its 30 seconds.
+        #[test]
+        fn a_kept_credsd_token_in_a_header_name_is_refused_on_both_paths() {
+            let (first, second) = (
+                "fake-first-token-0123456789",
+                "fake-second-token-0123456789",
+            );
+            let (set, store, placeholder) = token_route_set(first, second);
+            let target = Target::new("api.example.com", 443);
+            let (first_name, second_name) = (format!("x-{first}"), format!("X-{second}-Echo"));
+            assert_eq!(name_is_refused(&set, &target, &first_name), [true; 2]);
+            assert_eq!(name_is_refused(&set, &target, &second_name), [false; 2]);
+            // This request is sent while the first token is the only one Box holds.
+            let sent_before = overlapping_response(&set, &target);
+
+            // The first token expires within five seconds, and a request then reads the second.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while attached_token(&store, &placeholder).as_deref() != Some(second) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the second token is read"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(name_is_refused(&set, &target, &second_name), [true; 2]);
+            // The first token is an earlier one now, kept for 30 seconds past its expiry.
+            assert_eq!(name_is_refused(&set, &target, &first_name), [true; 2]);
+            assert_eq!(
+                name_is_refused(&set, &target, "x-fake-first-token-012345678"),
+                [false; 2],
+                "part of a token"
+            );
+            // The headers of the earlier request arrive after the read.
+            let mut headers = HeaderMap::new();
+            headers.append(second_name, "1");
+            assert_eq!(
+                sent_before.controls(200, &mut headers).unwrap_err(),
+                ResponseRefusal::HeaderName
+            );
+        }
+
+        /// A credsd token route asks for the whole response like any credential route, with and
+        /// without the placeholder in the request: the range field is removed, a partial reply
+        /// is refused, and a partial reply whose header name holds the token reports the name.
+        #[test]
+        fn a_partial_response_on_a_credsd_token_route_is_refused() {
+            let first = "fake-first-token-0123456789";
+            let (set, _store, placeholder) = token_route_set(first, "fake-second-token-0123456789");
+            for with_placeholder in [true, false] {
+                let exchange = || {
+                    let mut headers = HeaderMap::new();
+                    if with_placeholder {
+                        headers.append("Authorization", format!("Bearer {placeholder}"));
+                    }
+                    headers.append("Range", "bytes=0-9");
+                    let mut req = request("api.example.com", headers);
+                    let response = set.apply_exchange_request(&mut req).unwrap();
+                    assert_eq!(req.headers.get("range"), None, "{with_placeholder}");
+                    response
+                };
+                let mut reply = HeaderMap::new();
+                reply.append("Content-Range", "bytes 0-9/40");
+                assert_eq!(
+                    exchange().controls(206, &mut reply).unwrap_err(),
+                    ResponseRefusal::Partial(partial_refusal("a Content-Range field in bytes")),
+                    "with the placeholder: {with_placeholder}"
+                );
+                reply.append(format!("x-{first}"), "1");
+                assert_eq!(
+                    exchange().controls(206, &mut reply).unwrap_err(),
+                    ResponseRefusal::HeaderName,
+                    "with the placeholder: {with_placeholder}"
+                );
+                // A whole reply that holds the token in a value is delivered with it replaced.
+                let mut whole = HeaderMap::new();
+                whole.append("x-echo", first);
+                assert!(exchange().controls(200, &mut whole).is_ok());
+                assert_eq!(
+                    whole.get("x-echo"),
+                    Some("[REDACTED]"),
+                    "{with_placeholder}"
+                );
+            }
         }
 
         /// A `basic_auth` route to `api.example.com` whose stored `user:password` text is `pair`.

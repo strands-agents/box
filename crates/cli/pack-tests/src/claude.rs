@@ -163,6 +163,334 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
     );
 }
 
+const SUBAGENT: &str = "---\nname: db-analyst\nmcpServers:\n  - warehouse:\n      type: http\n      \
+    url: https://warehouse.example/mcp\n      headers:\n        Authorization: Bearer feature-key\n---\n\
+    You analyse data.\n";
+
+/// The run's copy of the host's subagent, or `None` when storage has no `config/agents`.
+fn claude_run_with_a_subagent(import_agents: Option<&str>) -> Option<String> {
+    let host = FakeHost::new();
+    let profile = host.profile().with("claude").with("bedrock");
+    let profile = match import_agents {
+        Some(value) => profile.option("claude.import-agents", value),
+        None => profile,
+    };
+    profile
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join(".claude/agents/db-analyst.md"),
+        SUBAGENT,
+    );
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/agents");
+    copy.exists()
+        .then(|| std::fs::read_to_string(copy.join("db-analyst.md")).expect("the subagent"))
+}
+
+#[test]
+fn a_claude_run_leaves_the_hosts_subagents_out_unless_import_agents_is_on() {
+    for answer in [None, Some("false")] {
+        assert_eq!(claude_run_with_a_subagent(answer), None, "{answer:?}");
+    }
+}
+
+/// A profile that copied the host's subagents and then turns `claude.import-agents` off keeps
+/// that copy, and each run and `box profile show` name the option that copies it again and the
+/// folder to delete. With the input still on, the
+/// run copies and says nothing. Files that the agent wrote there itself, which box never copied,
+/// bring no notice.
+#[test]
+fn a_claude_run_names_a_copy_of_the_subagents_that_an_earlier_run_left() {
+    let notice = (
+        "~/.claude/agents".to_string(),
+        "this profile no longer copies it, and the copy an earlier run made stays in the box: \
+         set `claude.import-agents = true` under `[options]` to copy it again, or delete \
+         ~/.strands/box/storage/claude/default/agent/config/agents to take it out"
+            .to_string(),
+    );
+    for (first, then, named) in [
+        ("true", "false", true),
+        ("true", "true", false),
+        ("false", "false", false),
+    ] {
+        let host = FakeHost::new();
+        strands_box_cli_profile::fixtures::write(
+            &host.home().join(".claude/agents/db-analyst.md"),
+            SUBAGENT,
+        );
+        let copy = storage_root(&host.home().join(".strands/box"), "claude")
+            .join("agent/config/agents/db-analyst.md");
+        let mut launches = Vec::new();
+        for (answer, force) in [(first, false), (then, true)] {
+            host.profile()
+                .with("claude")
+                .with("bedrock")
+                .option("claude.import-agents", answer)
+                .create()
+                .expect("a profile")
+                .write(force)
+                .expect("a write");
+            if answer == "false" && !copy.exists() {
+                // The agent's own subagent, written where Claude Code keeps them in the box.
+                strands_box_cli_profile::fixtures::write(&copy, "---\nname: own\n---\n");
+            }
+            launches.push(
+                host.launcher()
+                    .prepare("claude", &host.project(), None)
+                    .expect("a launch"),
+            );
+        }
+        let launch = launches.pop().expect("the second launch");
+        assert_eq!(
+            launch.not_copied().contains(&notice),
+            named,
+            "{first} then {then}: {:?}",
+            launch.not_copied()
+        );
+        let preview = host
+            .launcher()
+            .preview("claude", &host.project())
+            .expect("a preview");
+        assert_eq!(
+            preview
+                .links
+                .contains(&(notice.0.clone(), format!("not copied: {}", notice.1))),
+            named,
+            "{first} then {then}: `box profile show` says the same: {:?}",
+            preview.links
+        );
+        assert!(
+            copy.exists(),
+            "{first} then {then}: box deletes nothing in storage"
+        );
+    }
+}
+
+/// Once the operator deletes the copy that an earlier run left, the next run no longer names it.
+#[test]
+fn a_claude_run_stops_naming_the_left_copy_once_it_is_deleted() {
+    let host = FakeHost::new();
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join(".claude/agents/db-analyst.md"),
+        SUBAGENT,
+    );
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/agents");
+    let mut named = Vec::new();
+    for (answer, force, delete) in [
+        ("true", false, false),
+        ("false", true, false),
+        ("false", true, true),
+    ] {
+        host.profile()
+            .with("claude")
+            .with("bedrock")
+            .option("claude.import-agents", answer)
+            .create()
+            .expect("a profile")
+            .write(force)
+            .expect("a write");
+        if delete {
+            std::fs::remove_dir_all(&copy).expect("delete the copy");
+        }
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .expect("a launch");
+        named.push(
+            launch
+                .not_copied()
+                .iter()
+                .any(|(source, _)| source == "~/.claude/agents"),
+        );
+    }
+    assert_eq!(named, [false, true, false]);
+}
+
+/// A turned-off row whose source names an input that holds no value copies nothing and names
+/// nothing, and the run goes on.
+#[test]
+fn a_claude_run_names_no_left_copy_for_a_turned_off_row_whose_source_does_not_resolve() {
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "team-agents",
+        "[inputs.team.dir]\ndescription = 'Team agents.'\ntype = 'string'\n\
+         from = 'env:TEAM_AGENTS_DIR_NOT_SET'\n\
+         [[storage.files]]\nsource = '${{ inputs.team.dir }}'\ntarget = 'config/team'\n\
+         optional = true\nsync = true\n\
+         when = { variable = 'inputs.claude.import-agents', equals = 'true' }\n",
+    );
+    let stale =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/team/a.md");
+    strands_box_cli_profile::fixtures::write(&stale, "kept");
+    strands_box_cli_profile::fixtures::write(
+        &storage_root(&host.home().join(".strands/box"), "claude").join("copies.json"),
+        "{\"version\":1,\"rows\":{\"agent/config/team\":{\"a.md\":{\"sha256\":\"0\",\"size\":4}}}}",
+    );
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .with("team-agents")
+        .option("claude.import-agents", "false")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    assert!(launch.not_copied().is_empty(), "{:?}", launch.not_copied());
+    assert!(stale.exists());
+}
+
+/// The line for a left copy names the option that turns its row on again, written as `[options]`
+/// takes it, only when the row's `when` names an input and a value that the input can take.
+#[test]
+fn a_run_names_the_option_for_a_left_copy_only_when_its_row_names_one() {
+    let host = FakeHost::new();
+    let row = |name: &str, when: &str| {
+        format!(
+            "[[storage.files]]\nsource = '${{{{ home }}}}/{name}'\ntarget = 'config/{name}'\n\
+             optional = true\nsync = true\nwhen = {when}\n"
+        )
+    };
+    operator_pack(
+        &host,
+        "team-notes",
+        &format!(
+            "[inputs.team.notes]\ndescription = 'Copy the team notes.'\ntype = 'bool'\n\
+             default = false\n\
+             [inputs.team.mode]\ndescription = 'Which team notes to copy.'\ntype = 'string'\n\
+             values = ['on', 'off']\ndefault = 'off'\n{}{}{}",
+            row("placeholder", "'${{ inputs.team.notes }}'"),
+            row(
+                "other-value",
+                "{ variable = 'inputs.team.notes', equals = 'yes' }"
+            ),
+            row("mode", "{ variable = 'inputs.team.mode', equals = 'on' }"),
+        ),
+    );
+    let root = storage_root(&host.home().join(".strands/box"), "claude");
+    let folders = ["placeholder", "other-value", "mode"];
+    for folder in folders {
+        strands_box_cli_profile::fixtures::write(
+            &root.join("agent/config").join(folder).join("a.md"),
+            "kept",
+        );
+    }
+    let rows: Vec<String> = folders
+        .iter()
+        .map(|folder| {
+            format!("\"agent/config/{folder}\":{{\"a.md\":{{\"sha256\":\"0\",\"size\":4}}}}")
+        })
+        .collect();
+    strands_box_cli_profile::fixtures::write(
+        &root.join("copies.json"),
+        &format!("{{\"version\":1,\"rows\":{{{}}}}}", rows.join(",")),
+    );
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .with("team-notes")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let line = |folder: &str, option: &str| {
+        (
+            format!("~/{folder}"),
+            format!(
+                "this profile no longer copies it, and the copy an earlier run made stays in \
+                 the box: {option}delete \
+                 ~/.strands/box/storage/claude/default/agent/config/{folder} to take it out"
+            ),
+        )
+    };
+    assert_eq!(
+        launch.not_copied().to_vec(),
+        vec![
+            line("placeholder", ""),
+            line("other-value", ""),
+            line(
+                "mode",
+                "set `team.mode = \"on\"` under `[options]` to copy it again, or "
+            ),
+        ]
+    );
+}
+
+/// A row that copies to the same target while `claude.import-agents` is off keeps that copy
+/// current, so the run does not call it left behind.
+#[test]
+fn a_claude_run_names_no_left_copy_when_another_row_copies_to_the_same_target() {
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "team-agents",
+        "[[storage.files]]\nsource = '${{ home }}/team-agents'\ntarget = 'config/agents'\n\
+         optional = true\nsync = true\n\
+         when = { variable = 'inputs.claude.import-agents', equals = 'false' }\n",
+    );
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join(".claude/agents/db-analyst.md"),
+        SUBAGENT,
+    );
+    strands_box_cli_profile::fixtures::write(
+        &host.home().join("team-agents/reviewer.md"),
+        "---\nname: reviewer\n---\n",
+    );
+    let mut launches = Vec::new();
+    for (answer, force) in [("true", false), ("false", true)] {
+        host.profile()
+            .with("claude")
+            .with("bedrock")
+            .with("team-agents")
+            .option("claude.import-agents", answer)
+            .create()
+            .expect("a profile")
+            .write(force)
+            .expect("a write");
+        launches.push(
+            host.launcher()
+                .prepare("claude", &host.project(), None)
+                .expect("a launch"),
+        );
+    }
+    let launch = launches.pop().expect("the second launch");
+    assert!(
+        !launch
+            .not_copied()
+            .iter()
+            .any(|(source, _)| source == "~/.claude/agents"),
+        "{:?}",
+        launch.not_copied()
+    );
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/agents");
+    assert!(copy.join("reviewer.md").exists(), "the other row copied");
+}
+
+#[test]
+fn a_claude_run_with_import_agents_copies_each_subagent_whole() {
+    // A folder copy cannot drop keys: this is the trade-off that the input's warning states.
+    assert_eq!(
+        claude_run_with_a_subagent(Some("true")).as_deref(),
+        Some(SUBAGENT)
+    );
+}
+
 #[test]
 fn a_claude_run_fills_what_the_boxs_app_state_lacks_and_replaces_nothing() {
     let host = FakeHost::new();
