@@ -350,125 +350,165 @@ pub(super) fn validate(
 ) -> Result<EnrichmentNames, ConfigError> {
     let names = names(entries)?;
     for (name, entry) in entries {
-        let refuse = |reason: String| ConfigError::Enrichment {
-            name: name.clone(),
-            reason,
-        };
-        if entry.protocol != PROTOCOL {
-            return Err(refuse(format!(
-                "names protocol {:?}; write `protocol = {PROTOCOL:?}`",
-                entry.protocol
-            )));
-        }
-        match entry.command.first() {
-            None => return Err(refuse("has an empty command".to_string())),
-            Some(program) if !Path::new(program).is_absolute() => {
-                return Err(refuse(format!(
-                    "names the program {program:?}; write its absolute path, because Box \
-                     searches no PATH for a helper"
-                )));
-            }
-            Some(_) => {}
-        }
-        if entry
-            .command
-            .iter()
-            .any(|word| word.chars().any(char::is_control))
-        {
-            return Err(refuse(
-                "has a control character in its command; write the command without one".to_string(),
-            ));
-        }
-        if entry.labels.is_empty() || entry.labels.len() > MAXIMUM_LABELS {
-            return Err(refuse(format!(
-                "labels names {} labels; name from 1 to {MAXIMUM_LABELS}, the labels a rule reads",
-                entry.labels.len()
-            )));
-        }
-        let mut seen = BTreeSet::new();
-        if let Some(label) = entry
-            .labels
-            .iter()
-            .find(|label| !is_label(label) || !seen.insert(label.as_str()))
-        {
-            return Err(refuse(format!(
-                "labels names {label:?} more than once, or it is not a lowercase letter then at \
-                 most {} lowercase letters, digits, or '_'",
-                MAXIMUM_LABEL - 1
-            )));
-        }
-        for variable in &entry.pass_env {
-            if variable.is_empty()
-                || !variable
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
-            {
-                return Err(refuse(format!(
-                    "pass-env names {variable:?}, which is not a variable name"
-                )));
-            }
-            if matches!(variable.as_str(), "PATH" | "HOME") {
-                return Err(refuse(format!(
-                    "pass-env names {variable}, which every helper receives from Box"
-                )));
-            }
-        }
-        let mut subjects = BTreeSet::new();
-        if entry.subjects.is_empty()
-            || !entry
-                .subjects
-                .iter()
-                .all(|subject| subjects.insert(subject.as_str()))
-            || (entry.asks(Subject::Host) && entry.subjects.len() > 1)
-        {
-            return Err(refuse(
-                "names its subjects empty, twice, or `host` with another; write `subject = \
-                 \"host\"`, `\"body\"`, `\"response\"`, or `[\"body\", \"response\"]`"
-                    .to_string(),
-            ));
-        }
-        match (entry.reads_bodies(), entry.max_body_bytes) {
-            (false, Some(_)) => {
-                return Err(refuse(
-                    "names max-body-bytes, which only a table whose subject is `body` or \
-                     `response` reads"
-                        .to_string(),
-                ));
-            }
-            (true, Some(bytes)) if !(1..=MAXIMUM_BODY_BYTES).contains(&bytes) => {
-                return Err(refuse(format!(
-                    "names max-body-bytes = {bytes}; name from 1 to {MAXIMUM_BODY_BYTES}, the \
-                     most the egress gateway holds of a body before policy decides"
-                )));
-            }
-            _ => {}
-        }
-        if !entry.skip_hosts.is_empty() && !entry.reads_bodies() {
-            return Err(refuse(
-                "names skip-hosts, which only a table whose subject is `body` or `response` reads"
-                    .to_string(),
-            ));
-        }
-        let mut skipped = BTreeSet::new();
-        if let Some(host) = entry
-            .skip_hosts
-            .iter()
-            .find(|host| !is_host_name(host) || !skipped.insert(host.to_ascii_lowercase()))
-        {
-            return Err(refuse(format!(
-                "names skip-hosts entry {host:?}, which is not a DNS name such as \
-                 \"model.example.com\", or names it twice"
-            )));
-        }
-        for entry_path in &entry.reads {
-            if let Some(advice) = super::secret_source::unprotectable(entry_path) {
-                return Err(refuse(format!(
-                    "`reads` entry {entry_path:?} is not a path that Box can protect; {advice}"
-                )));
-            }
-        }
+        refuse_command(entry)
+            .and_then(|()| refuse_labels(entry))
+            .and_then(|()| refuse_pass_env(entry))
+            .and_then(|()| refuse_subjects(entry))
+            .and_then(|()| refuse_body_keys(entry))
+            .and_then(|()| refuse_reads(entry))
+            .map_err(|reason| ConfigError::Enrichment {
+                name: name.clone(),
+                reason,
+            })?;
     }
     Ok(names)
+}
+
+/// Refuse a protocol other than [`PROTOCOL`], and a command that is empty, names a relative
+/// program, or holds a control character.
+fn refuse_command(entry: &EnrichmentEntry) -> Result<(), String> {
+    if entry.protocol != PROTOCOL {
+        return Err(format!(
+            "names protocol {:?}; write `protocol = {PROTOCOL:?}`",
+            entry.protocol
+        ));
+    }
+    match entry.command.first() {
+        None => return Err("has an empty command".to_string()),
+        Some(program) if !Path::new(program).is_absolute() => {
+            return Err(format!(
+                "names the program {program:?}; write its absolute path, because Box searches no \
+                 PATH for a helper"
+            ));
+        }
+        Some(_) => {}
+    }
+    if entry
+        .command
+        .iter()
+        .any(|word| word.chars().any(char::is_control))
+    {
+        return Err(
+            "has a control character in its command; write the command without one".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse no labels, more than [`MAXIMUM_LABELS`], and a label named twice or not spelled as one.
+fn refuse_labels(entry: &EnrichmentEntry) -> Result<(), String> {
+    if entry.labels.is_empty() || entry.labels.len() > MAXIMUM_LABELS {
+        return Err(format!(
+            "labels names {} labels; name from 1 to {MAXIMUM_LABELS}, the labels a rule reads",
+            entry.labels.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    match entry
+        .labels
+        .iter()
+        .find(|label| !is_label(label) || !seen.insert(label.as_str()))
+    {
+        Some(label) => Err(format!(
+            "labels names {label:?} more than once, or it is not a lowercase letter then at most \
+             {} lowercase letters, digits, or '_'",
+            MAXIMUM_LABEL - 1
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a `pass-env` entry that is not a variable name, or that names `PATH` or `HOME`.
+fn refuse_pass_env(entry: &EnrichmentEntry) -> Result<(), String> {
+    for variable in &entry.pass_env {
+        if variable.is_empty()
+            || !variable
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            return Err(format!(
+                "pass-env names {variable:?}, which is not a variable name"
+            ));
+        }
+        if matches!(variable.as_str(), "PATH" | "HOME") {
+            return Err(format!(
+                "pass-env names {variable}, which every helper receives from Box"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse subjects that are empty, name one twice, or name `host` with another.
+fn refuse_subjects(entry: &EnrichmentEntry) -> Result<(), String> {
+    let mut subjects = BTreeSet::new();
+    if entry.subjects.is_empty()
+        || !entry
+            .subjects
+            .iter()
+            .all(|subject| subjects.insert(subject.as_str()))
+        || (entry.asks(Subject::Host) && entry.subjects.len() > 1)
+    {
+        return Err(
+            "names its subjects empty, twice, or `host` with another; write `subject = \
+             \"host\"`, `\"body\"`, `\"response\"`, or `[\"body\", \"response\"]`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse `max-body-bytes` and `skip-hosts` on a table that reads no body, a `max-body-bytes`
+/// beyond [`MAXIMUM_BODY_BYTES`], and a `skip-hosts` entry named twice or not a DNS name.
+fn refuse_body_keys(entry: &EnrichmentEntry) -> Result<(), String> {
+    match (entry.reads_bodies(), entry.max_body_bytes) {
+        (false, Some(_)) => {
+            return Err(
+                "names max-body-bytes, which only a table whose subject is `body` or `response` \
+                 reads"
+                    .to_string(),
+            );
+        }
+        (true, Some(bytes)) if !(1..=MAXIMUM_BODY_BYTES).contains(&bytes) => {
+            return Err(format!(
+                "names max-body-bytes = {bytes}; name from 1 to {MAXIMUM_BODY_BYTES}, the most \
+                 the egress gateway holds of a body before policy decides"
+            ));
+        }
+        _ => {}
+    }
+    if !entry.skip_hosts.is_empty() && !entry.reads_bodies() {
+        return Err(
+            "names skip-hosts, which only a table whose subject is `body` or `response` reads"
+                .to_string(),
+        );
+    }
+    let mut skipped = BTreeSet::new();
+    match entry
+        .skip_hosts
+        .iter()
+        .find(|host| !is_host_name(host) || !skipped.insert(host.to_ascii_lowercase()))
+    {
+        Some(host) => Err(format!(
+            "names skip-hosts entry {host:?}, which is not a DNS name such as \
+             \"model.example.com\", or names it twice"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a `reads` entry that Box cannot protect.
+fn refuse_reads(entry: &EnrichmentEntry) -> Result<(), String> {
+    match entry
+        .reads
+        .iter()
+        .find_map(|path| super::secret_source::unprotectable(path).map(|advice| (path, advice)))
+    {
+        Some((path, advice)) => Err(format!(
+            "`reads` entry {path:?} is not a path that Box can protect; {advice}"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Each `reads` entry of `entries`, which no grant may reach.
