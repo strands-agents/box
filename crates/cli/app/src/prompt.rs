@@ -23,11 +23,11 @@ mod text;
 
 pub(crate) use guide::{Guide, Stage};
 pub(crate) use menu::{Entry, Question, Start};
-pub(crate) use screen::size;
-pub(crate) use text::{Paragraph, Tone, plain, wrap};
+pub(crate) use screen::columns;
+pub(crate) use text::{Paragraph, Tone, plain, wrap_line};
 
 use menu::{Answer, Ask, List, Press, Prompt};
-use screen::{RawInput, Screen};
+use screen::{RawInput, Screen, size};
 use text::{Line, MEASURE};
 
 /// A name that the operator gives.
@@ -403,7 +403,8 @@ impl<'a> Terminal<'a> {
         let mut lines = vec![Line::new(Tone::Plain, title)];
         if !ask.question.details.is_empty() {
             lines.push(Line::default());
-            lines.extend(text::lines(&ask.question.details, usize::MAX));
+            let columns = columns().min(MEASURE);
+            lines.extend(text::lines(&ask.question.details, columns));
             lines.push(Line::default());
         }
         let default = match &ask.list {
@@ -441,10 +442,7 @@ impl<'a> Terminal<'a> {
                 });
             };
             let answer = match &ask.list {
-                List::Pick { entries, start, .. } => match start.index() {
-                    Some(index) if line.is_empty() => Answer::entry(entries, index),
-                    _ => menu::picked(entries, &line),
-                },
+                List::Pick { entries, start, .. } => menu::picked(entries, *start, &line),
                 List::Name { existing } => Answer {
                     entry: existing.iter().position(|entry| entry.label == line),
                     text: line,

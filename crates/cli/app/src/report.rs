@@ -35,7 +35,7 @@ impl Report {
 
     /// The terminal width, or 80 columns when no size is available.
     pub fn columns(self) -> usize {
-        crate::prompt::size().map(|(width, _)| width).unwrap_or(80)
+        crate::prompt::columns()
     }
 
     /// Text wrapped to the terminal, with room for a prefix on its first line.
@@ -50,7 +50,7 @@ impl Report {
                 } else {
                     line.len() - line.trim_start().len()
                 };
-                let wrapped = crate::prompt::wrap(line.trim_start(), indent, width).join("\n");
+                let wrapped = crate::prompt::wrap_line(line.trim_start(), indent, width).join("\n");
                 if index == 0 {
                     wrapped.trim_start().to_string()
                 } else {
@@ -427,10 +427,10 @@ impl CreatedProfile {
                     Some(value) => format!("{}: {value}", line.label),
                     None => line.label.clone(),
                 };
-                for text in crate::prompt::wrap(&answer, 2, width) {
+                for text in crate::prompt::wrap_line(&answer, 2, width) {
                     let _ = writeln!(out, "{text}");
                 }
-                for text in crate::prompt::wrap(&line.text, 4, width) {
+                for text in crate::prompt::wrap_line(&line.text, 4, width) {
                     let _ = writeln!(out, "{}", paint.dim(&text));
                 }
             }

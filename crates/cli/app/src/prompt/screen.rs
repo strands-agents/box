@@ -118,6 +118,11 @@ pub(crate) fn size() -> io::Result<(usize, usize)> {
     ))
 }
 
+/// The columns of the terminal, or 80 when no size is available.
+pub(crate) fn columns() -> usize {
+    size().map_or(80, |(columns, _)| columns)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Key {
     Up,

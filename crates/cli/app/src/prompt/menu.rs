@@ -262,7 +262,7 @@ impl<'a> Prompt<'a> {
     fn enter(&mut self) -> Press {
         let text = self.typed.trim();
         let answer = match self.list {
-            List::Pick { entries, .. } if self.typing() => picked(entries, text),
+            List::Pick { entries, start, .. } if self.typing() => picked(entries, *start, text),
             List::Pick { entries, .. } => Answer::entry(entries, self.at),
             List::Name { existing } if self.at < existing.len() => Answer::entry(existing, self.at),
             List::Text { .. } if self.suggests() => match self.shown().get(self.at) {
@@ -317,7 +317,7 @@ impl<'a> Prompt<'a> {
     /// Whether Enter takes the typed text.
     pub(super) fn typing(&self) -> bool {
         match self.list {
-            List::Pick { .. } => !self.typed.trim().is_empty(),
+            List::Pick { .. } => !self.typed.is_empty(),
             List::Name { existing } => self.at == existing.len(),
             List::Text { .. } => true,
         }
@@ -349,11 +349,15 @@ impl<'a> Prompt<'a> {
     }
 }
 
-/// The typed `text`, with the entry that it picks.
-pub(super) fn picked(entries: &[Entry], text: &str) -> Answer {
-    let number = text.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+/// The typed `text`, with the entry that it picks; an empty text picks what `start` takes.
+pub(super) fn picked(entries: &[Entry], start: Start, text: &str) -> Answer {
+    // `02` is no clear answer to a question that deletes
+    let clear = |number: &usize| !matches!(start, Start::Safe(_)) || number.to_string() == text;
+    let number = text.parse().ok().filter(clear);
+    let taken = start.index().filter(|_| text.is_empty());
     let word = text.to_lowercase();
-    number
+    taken
+        .or(number.and_then(|number| number.checked_sub(1)))
         .filter(|index| *index < entries.len())
         .or_else(|| {
             entries.iter().position(|entry| match entry.words {

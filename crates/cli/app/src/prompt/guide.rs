@@ -99,21 +99,22 @@ impl Guide {
         self.at < self.from
     }
 
-    /// The answer that `ask` had.
+    /// The answer that `ask` had, after dropping the answers to the questions that this pass skipped.
     pub(super) fn saved(&mut self, ask: &Ask) -> Option<Answer> {
         let later = self.answers[self.at..]
             .iter()
             .position(|(known, _)| known == ask)?;
-        // this pass did not ask for the answers before it
         self.answers.drain(self.at..self.at + later);
         Some(self.answers[self.at].1.clone())
     }
 
     /// Keep the answer to `ask` and go to the next question.
     pub(super) fn accept(&mut self, ask: Ask, answer: Answer) {
-        let known = self.answers.get(self.at);
-        let same_question = known.is_some_and(|(known, _)| *known == ask);
-        if !known.is_some_and(|known| same_question && known.1 == answer) {
+        let (same_question, same_answer) = match self.answers.get(self.at) {
+            Some((known, saved)) => (*known == ask, *saved == answer),
+            None => (false, false),
+        };
+        if !(same_question && same_answer) {
             // A new answer can change what later sections ask.
             self.sections[self.stage as usize + 1..].fill(None);
             self.answers.splice(

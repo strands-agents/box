@@ -125,9 +125,9 @@ impl Paragraph {
         let leads = if width(lead) == column {
             vec![lead.clone()]
         } else {
-            wrap(lead, 2, column.saturating_sub(1))
+            wrap_line(lead, 2, column.saturating_sub(1))
         };
-        let texts = wrap(text, 0, columns - column);
+        let texts = wrap_line(text, 0, columns - column);
         (0..leads.len().max(texts.len()))
             .map(|row| {
                 let lead = leads.get(row).map_or("", String::as_str);
@@ -186,7 +186,7 @@ pub(super) fn tail(text: &str, columns: usize) -> &str {
 }
 
 /// `text` in lines of less than `columns`, each after `indent` spaces, broken at a space where one fits.
-pub(crate) fn wrap(text: &str, indent: usize, columns: usize) -> Vec<String> {
+pub(crate) fn wrap_line(text: &str, indent: usize, columns: usize) -> Vec<String> {
     let text = plain(text);
     let mut rest = text.as_str();
     let mut lines = Vec::new();
