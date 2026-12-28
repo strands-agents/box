@@ -319,8 +319,8 @@ impl Entry {
     }
 
     /// This body entry's answer about a request or response body `content`: unanswered with no
-    /// question for a body Box does not hold whole, over the entry's `max-body-bytes`, or with a
-    /// content coding, so no helper judges part of a body.
+    /// question for a body Box does not hold whole, over the entry's `max-body-bytes`, with a
+    /// content coding, or a range of a larger body, so no helper judges part of a body.
     fn body_answer(&self, content: BodyContent<'_>) -> EnrichmentAnswer {
         let Some(source) = &self.source else {
             return EnrichmentAnswer::unanswered();
@@ -332,6 +332,9 @@ impl Entry {
             }
             BodyContent::Streamed => {
                 return EnrichmentAnswer::unanswered_because(EnrichmentHow::Streamed);
+            }
+            BodyContent::Partial => {
+                return EnrichmentAnswer::unanswered_because(EnrichmentHow::Partial);
             }
             _ => return EnrichmentAnswer::unanswered_because(EnrichmentHow::Large),
         };
@@ -711,6 +714,7 @@ mod tests {
             (BodyContent::Streamed, EnrichmentHow::Streamed),
             (BodyContent::Unread, EnrichmentHow::Large),
             (BodyContent::Encoded, EnrichmentHow::Encoded),
+            (BodyContent::Partial, EnrichmentHow::Partial),
         ] {
             let answer = entry_of(&enricher.enrich_response("api.example", content));
             assert!(!answer.is_answered(), "{content:?}");

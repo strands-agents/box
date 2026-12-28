@@ -14,9 +14,9 @@ use credentials::{
     Backend, DestinationPattern, InjectMode, Locator, RouteSpec, Vault, VaultConfig,
 };
 use egress_gateway::{
-    AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
-    EffectOutcome, EffectPermit, EgressDecision, Emitter, McpFrame, MitmConfig, MitmInterceptor,
-    PROXY_ORIGIN_HEADER, RequestContent, StubEmitter,
+    AuditDecision, BodyContent, CapabilitySet, CredentialCapability, EffectAttempt,
+    EffectInterceptor, EffectOutcome, EffectPermit, EgressDecision, Emitter, McpFrame, MitmConfig,
+    MitmInterceptor, PROXY_ORIGIN_HEADER, StubEmitter,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
@@ -65,15 +65,17 @@ enum BodySeen {
     Encoded,
     Streamed,
     Unread,
+    Partial,
 }
 
 impl BodySeen {
-    fn of(content: &RequestContent<'_>) -> Self {
+    fn of(content: &BodyContent<'_>) -> Self {
         match content {
-            RequestContent::Held(bytes) => Self::Held(bytes.to_vec()),
-            RequestContent::Encoded => Self::Encoded,
-            RequestContent::Streamed => Self::Streamed,
-            RequestContent::Unread => Self::Unread,
+            BodyContent::Held(bytes) => Self::Held(bytes.to_vec()),
+            BodyContent::Encoded => Self::Encoded,
+            BodyContent::Streamed => Self::Streamed,
+            BodyContent::Unread => Self::Unread,
+            BodyContent::Partial => Self::Partial,
             _ => panic!("unexpected future body content"),
         }
     }
@@ -255,7 +257,7 @@ impl EffectPermit for RecordingPermit {
         self.response_limit
     }
 
-    fn label_response(&mut self, content: RequestContent<'_>) {
+    fn label_response(&mut self, content: BodyContent<'_>) {
         self.events
             .lock()
             .unwrap()
@@ -3210,7 +3212,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
         path: "/v1",
         body_bytes: 42,
         // The lent body never reaches a rendering of the attempt.
-        body: RequestContent::Held(BODY),
+        body: BodyContent::Held(BODY),
         intercepted: true,
         websocket: false,
         mcp: None,
@@ -3239,7 +3241,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
             method: "POST",
             path: "/mcp",
             body_bytes: 64,
-            body: RequestContent::Held(b""),
+            body: BodyContent::Held(b""),
             intercepted: false,
             websocket: false,
             mcp: Some(McpFrame::ToolCall {
@@ -3592,4 +3594,147 @@ fn a_reply_the_server_holds_open_finishes_once_its_answer_arrives() {
         "the observer finishes while the stream is still open"
     );
     drop(sender);
+}
+
+/// A ranged `GET` to a host whose responses are labelled leaves without its range fields, so the
+/// helper reads the whole body rather than a fragment the workload chose.
+#[test]
+fn a_ranged_read_of_a_labelled_response_asks_for_the_whole_body() {
+    let host = "range-whole.test";
+    let (upstream, handle, events) = labelling_gateway(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n123-45-6789",
+        1024,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request(
+        "GET",
+        "/page",
+        &[("Range", "bytes=0-4"), ("If-Range", "\"v1\"")],
+        b"",
+    );
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range"), None, "{}", seen.raw);
+    assert_eq!(seen.header("if-range"), None, "{}", seen.raw);
+    assert_eq!(label_of(&events), BodySeen::Held(b"123-45-6789".to_vec()));
+}
+
+/// A response that is a range of a larger body reads as partial, so no helper judges a fragment as
+/// a whole body, even when the request method keeps its range fields.
+#[test]
+fn a_partial_response_is_labelled_partial_not_held() {
+    let host = "range-partial.test";
+    let (upstream, handle, events) = labelling_gateway(
+        host,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/11\r\nContent-Length: 5\r\n\
+          Connection: close\r\n\r\n123-4",
+        1024,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/blob", &[("Range", "bytes=0-4")], b"x");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 206 "), "{response}");
+    assert_eq!(
+        upstream.last_request().header("range").as_deref(),
+        Some("bytes=0-4"),
+        "a write keeps its range fields"
+    );
+    assert_eq!(label_of(&events), BodySeen::Partial);
+}
+
+/// A compressed reply on a credentialed route is refused, and its labelled permit still records
+/// the request's outcome, labelled as encoded, rather than dropping with no outcome.
+#[test]
+fn a_refused_compressed_reply_on_a_credential_route_records_its_label_and_outcome() {
+    let host = "encoded-credential.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\nConnection: close\r\n\r\nzip",
+    );
+    let (controls, authorization) = credential_route(host, upstream.port(), "fake-secret-0009");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::labelling(events.clone(), 1024)),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/up", &[("Authorization", &authorization)], b"x");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    assert_eq!(label_of(&events), BodySeen::Encoded);
+    let events = events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Outcome(
+                EffectKind::HttpRequest,
+                EffectOutcome::Replied { status: 200, .. }
+            )
+        )),
+        "{:?}",
+        event_names(&events)
+    );
+    assert!(
+        !events.contains(&Event::MarkedIndeterminate(EffectKind::HttpRequest)),
+        "{:?}",
+        event_names(&events)
+    );
+}
+
+/// A respelled MCP `resources/read` is forwarded as its canonical frame, and the request attempt
+/// lends those forwarded bytes, so a body helper judges what leaves.
+#[test]
+fn a_rewritten_mcp_frame_lends_the_bytes_it_forwards() {
+    let host = "mcp-canonical.test";
+    let upstream = TlsUpstream::start(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+            ..config_for(host, &upstream)
+        },
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+    let respelled = br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///tmp/../etc/passwd"}}"#;
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/mcp", &[], respelled);
+    assert_eq!(client.read_status(), 200);
+    let raw = upstream.last_request().raw;
+    let forwarded = raw.split_once("\r\n\r\n").expect("a request body").1;
+    assert!(forwarded.contains("file:///etc/passwd"), "{forwarded}");
+    let lent: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lent, vec![BodySeen::Held(forwarded.as_bytes().to_vec())]);
+}
+
+/// A ranged `GET` whose server answers with a fragment anyway, despite the removed range fields,
+/// reads as partial, so the fragment never passes as a whole body with no label.
+#[test]
+fn a_ranged_read_answered_in_part_anyway_reads_partial() {
+    let host = "range-anyway.test";
+    let (upstream, handle, events) = labelling_gateway(
+        host,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/11\r\nContent-Length: 5\r\n\
+          Connection: close\r\n\r\n123-4",
+        1024,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("GET", "/page", &[("Range", "bytes=0-4")], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 206 "), "{response}");
+    assert_eq!(upstream.last_request().header("range"), None);
+    assert_eq!(label_of(&events), BodySeen::Partial);
 }

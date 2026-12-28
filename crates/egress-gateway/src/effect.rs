@@ -108,7 +108,7 @@ impl std::fmt::Debug for McpSource<'_> {
 /// body before it reaches the workload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum RequestContent<'a> {
+pub enum BodyContent<'a> {
     /// The whole body, as the workload sent it or as it would receive it.
     Held(&'a [u8]),
     /// The body declares a content coding, so its bytes are not its content.
@@ -117,15 +117,18 @@ pub enum RequestContent<'a> {
     Unread,
     /// The response is an event stream, which holding would stall; it streams unread.
     Streamed,
+    /// The response is a range of a larger body, so its bytes are not the whole content.
+    Partial,
 }
 
-impl std::fmt::Debug for RequestContent<'_> {
+impl std::fmt::Debug for BodyContent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Held(body) => write!(f, "Held(<{} bytes>)", body.len()),
             Self::Encoded => f.write_str("Encoded"),
             Self::Unread => f.write_str("Unread"),
             Self::Streamed => f.write_str("Streamed"),
+            Self::Partial => f.write_str("Partial"),
         }
     }
 }
@@ -165,9 +168,10 @@ pub enum EffectAttempt<'a> {
         path: &'a str,
         /// The request body length.
         body_bytes: usize,
-        /// The request body as the workload sent it, lent for this decision only; no credential edit
-        /// changes a request body, so it holds no secret of the box.
-        body: RequestContent<'a>,
+        /// The request body the gateway forwards, lent for this decision only: the workload's own
+        /// bytes, or the canonical frame of a rewritten MCP message. No credential edit changes a
+        /// request body, so it holds no secret of the box.
+        body: BodyContent<'a>,
         /// Whether the plaintext was seen through TLS interception. A CONNECT/TLS route terminates
         /// TLS to inspect the request, so it is `true`; a plain-HTTP route was never encrypted, so it
         /// is `false`. Feeds the policy's `intercepted` input, so a rule can distinguish the two.
@@ -331,7 +335,7 @@ pub trait EffectPermit: Send {
 
     /// Label the response body `content` before this permit's outcome records it, and before the
     /// workload receives any of it.
-    fn label_response(&mut self, _content: RequestContent<'_>) {}
+    fn label_response(&mut self, _content: BodyContent<'_>) {}
 }
 
 /// Receives a copy of one request's reply body, after redaction, as it passes to the workload.
@@ -373,7 +377,7 @@ impl ClaimedEffectPermit {
         self.permit.as_ref()?.response_limit()
     }
 
-    pub(crate) fn label_response(&mut self, content: RequestContent<'_>) {
+    pub(crate) fn label_response(&mut self, content: BodyContent<'_>) {
         if let Some(permit) = self.permit.as_mut() {
             permit.label_response(content);
         }

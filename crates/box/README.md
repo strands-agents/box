@@ -50,8 +50,8 @@ descriptions. It writes `actions.cedarschema`, with the Box action schema, the a
 grammar the configuration installs, and each generated server schema, and `events.dwschema`, with the event kinds available to temporal policy, into
 `--output-dir`. When the configuration declares `[enrichment.<name>]` tables, the Box action schema
 in `actions.cedarschema` gives `net:connect` the `enrichment` record that a run's policy reads, with
-`answered` and `labels` for each host table, and `http:request` the same record for each body
-table. A configuration with zero declared servers receives both canonical files. It starts
+`answered` and one Bool for each declared label for each host table, and `http:request` the same
+record for each body table, in its input, and for each response table, in its output. A configuration with zero declared servers receives both canonical files. It starts
 each `stdio` server outside containment, from the trusted process, which `run` never does. Runtime
 policy staging uses live server discovery.
 
@@ -116,12 +116,14 @@ path, a wildcard, or an IP address is a load error. See
 
 `[enrichment.<name>]` declares an enrichment helper: a host program that Box starts once per run,
 outside every sandbox, and asks about each DNS name the workload connects to, before policy decides
-its `net:connect`, or with `subject = "body"` about each HTTP request body, before policy decides its
-`http:request`, over JSON lines on its stdin and stdout. The answer reaches the rule as
-`context.input.enrichment.<name>`, with `answered` and `labels`, and the rule decides; the table
-grants nothing. `protocol`, `command`, `subject`, and `labels` are required; `min-confidence`,
-`timeout`, `start-timeout`, `max-age`, `pass-env`, `reads`, and, for a body table,
-`max-body-bytes` are optional. Box checks the
+its `net:connect`, with `"body"` in `subject` about each HTTP request body, before policy decides its
+`http:request`, or with `"response"` about each HTTP response body, before the workload receives it,
+over JSON lines on its stdin and stdout. The answer reaches the rule as
+`context.input.enrichment.<name>`, or for a response the `http:request` outcome's
+`output.enrichment.<name>`, with `answered` and one Bool for each declared label, and the rule
+decides; the table grants nothing. `protocol`, `command`, `subject`, and `labels` are required;
+`min-confidence`, `timeout`, `start-timeout`, `max-age`, `pass-env`, `reads`, and, for a body or
+response table, `max-body-bytes` and `skip-hosts` are optional. Box checks the
 helper's program as it checks a secret source's, before it stores the record. A table stores the
 record at version 47. Box asks a helper only when a rule reads its entry and the answer can change
 the decision, and prints one `B0217` line for each table at startup. See

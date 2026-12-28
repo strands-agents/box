@@ -652,7 +652,7 @@ impl EgressEffectPermit for ObservingPermit {
         self.inner.response_limit()
     }
 
-    fn label_response(&mut self, content: egress_gateway::RequestContent<'_>) {
+    fn label_response(&mut self, content: egress_gateway::BodyContent<'_>) {
         self.inner.label_response(content);
     }
 
@@ -1411,7 +1411,7 @@ mod tests {
             fn response_limit(&self) -> Option<usize> {
                 Some(77)
             }
-            fn label_response(&mut self, content: egress_gateway::RequestContent<'_>) {
+            fn label_response(&mut self, content: egress_gateway::BodyContent<'_>) {
                 self.0.lock().unwrap().push(format!("{content:?}"));
             }
         }
@@ -1439,7 +1439,7 @@ mod tests {
             record: ToolCallSlot::default(),
         });
         assert_eq!(permit.response_limit(), Some(77));
-        permit.label_response(egress_gateway::RequestContent::Held(b"ok"));
+        permit.label_response(egress_gateway::BodyContent::Held(b"ok"));
         assert_eq!(*labelled.lock().unwrap(), ["Held(<2 bytes>)"]);
     }
 
@@ -2219,7 +2219,7 @@ mod tests {
                 method: "GET",
                 path: "/",
                 body_bytes: 0,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: egress_gateway::BodyContent::Held(b""),
                 intercepted: true,
                 websocket: false,
                 mcp: None,
@@ -2311,7 +2311,7 @@ mod tests {
                 method: "GET",
                 path: "/v1/messages",
                 body_bytes: 0,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: egress_gateway::BodyContent::Held(b""),
                 intercepted: true,
                 websocket: false,
                 mcp: None,
@@ -2335,7 +2335,7 @@ mod tests {
                 method: "GET",
                 path: "/v1/realtime",
                 body_bytes: 0,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: egress_gateway::BodyContent::Held(b""),
                 intercepted: true,
                 websocket: true,
                 mcp: None,
@@ -2425,7 +2425,7 @@ mod tests {
                 method: "DELETE",
                 path: "/v1/items/7",
                 body_bytes: 0,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: egress_gateway::BodyContent::Held(b""),
                 intercepted: true,
                 websocket: false,
                 mcp: None,
@@ -2494,7 +2494,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 method: "GET",
                 path: "/v1/realtime",
                 body_bytes: 0,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: egress_gateway::BodyContent::Held(b""),
                 intercepted: true,
                 websocket: true,
                 mcp: None,
@@ -2594,7 +2594,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             method,
             path,
             body_bytes: 0,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: egress_gateway::BodyContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3173,7 +3173,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             method: "POST",
             path: "/mcp",
             body_bytes: arguments.len(),
-            body: egress_gateway::RequestContent::Held(b""),
+            body: egress_gateway::BodyContent::Held(b""),
             intercepted: false,
             mcp_source: Some(egress_gateway::McpSource {
                 endpoint: [1; 32],

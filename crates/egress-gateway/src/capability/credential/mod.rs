@@ -21,7 +21,7 @@ pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range"
 const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
 
 /// Whether `method` is one of [`READ_METHODS`], in any letter case.
-fn reads(method: &str) -> bool {
+pub(super) fn reads(method: &str) -> bool {
     READ_METHODS
         .iter()
         .any(|read| read.eq_ignore_ascii_case(method))

@@ -63,7 +63,7 @@ impl EffectPermit for Logged {
         self.0.as_ref().map(|_| LABEL_LIMIT)
     }
 
-    fn label_response(&mut self, content: egress_gateway::RequestContent<'_>) {
+    fn label_response(&mut self, content: egress_gateway::BodyContent<'_>) {
         if let Some((entry, log)) = &self.0 {
             log.lock()
                 .unwrap()

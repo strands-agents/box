@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use egress_gateway::{
-    EffectAttempt as EgressEffectAttempt, EffectInterceptor as EgressEffectInterceptor,
-    EffectOutcome as EgressEffectOutcome, EffectPermit as EgressEffectPermit, McpFrame,
-    McpListReply, McpSource, ReplyObserver as EgressReplyObserver, RequestContent,
+    BodyContent as EgressBodyContent, EffectAttempt as EgressEffectAttempt,
+    EffectInterceptor as EgressEffectInterceptor, EffectOutcome as EgressEffectOutcome,
+    EffectPermit as EgressEffectPermit, McpFrame, McpListReply, McpSource,
+    ReplyObserver as EgressReplyObserver,
 };
 
 use crate::GovernedBox;
@@ -232,8 +233,8 @@ impl EgressPolicyInterceptor {
     }
 
     /// What the enricher says about `host`, or every entry unanswered with no source asked when the
-    /// installed rules refuse this `net:connect` whatever a source says, so no source learns a
-    /// name that policy refuses anyway.
+    /// installed rules decide this `net:connect` alike whatever a source says, so no source learns
+    /// a name whose answer cannot matter.
     fn asked(&self, host: &str, ip: Option<IpAddr>, port: u16) -> EnrichmentFacts {
         let request = Request::Connect {
             host,
@@ -243,7 +244,7 @@ impl EgressPolicyInterceptor {
         };
         match self
             .policy
-            .refused_whatever_answered(&self.principal, &request)
+            .alike_whatever_answered(&self.principal, &request)
         {
             Some(skipped) => self.enricher.skipped(skipped),
             None => self.enricher.enrich(host),
@@ -275,7 +276,7 @@ impl EgressPolicyInterceptor {
         };
         match self
             .policy
-            .refused_whatever_answered(&self.principal, &decided)
+            .alike_whatever_answered(&self.principal, &decided)
         {
             Some(skipped) => self.enricher.skipped(skipped),
             None => self.enricher.enrich_body(request),
@@ -1189,18 +1190,12 @@ impl EgressEffectPermit for LocalPolicyEffectPermit {
         self.enricher.as_ref().map(|(_, limit, _)| *limit)
     }
 
-    fn label_response(&mut self, content: RequestContent<'_>) {
+    fn label_response(&mut self, content: EgressBodyContent<'_>) {
         let Some((enricher, _, host)) = &self.enricher else {
             return;
         };
-        let content = match content {
-            RequestContent::Held(bytes) => BodyContent::Held(bytes),
-            RequestContent::Encoded => BodyContent::Encoded,
-            RequestContent::Streamed => BodyContent::Streamed,
-            _ => BodyContent::Unread,
-        };
         self.response = enricher
-            .enrich_response(host, content)
+            .enrich_response(host, body_content(content))
             .declared(self.policy.enrichment_names());
     }
 
@@ -1310,12 +1305,20 @@ fn body_request<'a>(effect: &EgressEffectAttempt<'a>) -> Option<BodyRequest<'a>>
         host,
         method,
         path,
-        content: match body {
-            RequestContent::Held(bytes) => BodyContent::Held(bytes),
-            RequestContent::Encoded => BodyContent::Encoded,
-            _ => BodyContent::Unread,
-        },
+        content: body_content(body),
     })
+}
+
+/// What policy's helpers are told of a body the gateway holds, or does not.
+fn body_content(content: EgressBodyContent<'_>) -> BodyContent<'_> {
+    match content {
+        EgressBodyContent::Held(bytes) => BodyContent::Held(bytes),
+        EgressBodyContent::Encoded => BodyContent::Encoded,
+        EgressBodyContent::Streamed => BodyContent::Streamed,
+        EgressBodyContent::Partial => BodyContent::Partial,
+        // A form added upstream is one the helper cannot be shown, so it reads as unread.
+        _ => BodyContent::Unread,
+    }
 }
 
 fn authorize(
@@ -1486,7 +1489,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: EgressBodyContent::Held(b""),
                 mcp: None,
                 mcp_source: None,
             })
@@ -1692,7 +1695,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: EgressBodyContent::Held(b""),
                 mcp: None,
                 mcp_source: None,
             });
@@ -1730,7 +1733,7 @@ mod tests {
             body_bytes: 0,
             intercepted: true,
             websocket: false,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             mcp: None,
             mcp_source: None,
         };
@@ -1817,7 +1820,7 @@ mod tests {
             method: "POST",
             path: "/mcp",
             body_bytes: 32,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted: false,
             mcp_source: Some(McpSource {
                 endpoint: [1; 32],
@@ -1840,7 +1843,7 @@ mod tests {
             method: "POST",
             path: "/mcp",
             body_bytes: 64,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted: false,
             mcp_source: Some(McpSource {
                 endpoint: [1; 32],
@@ -3239,7 +3242,7 @@ mod tests {
                 method: "POST",
                 path: "/v1/messages",
                 body_bytes: 42,
-                body: egress_gateway::RequestContent::Held(b""),
+                body: EgressBodyContent::Held(b""),
                 intercepted: true,
                 mcp_source: None,
                 websocket: false,
@@ -3271,7 +3274,7 @@ mod tests {
             method: "GET",
             path: "/",
             body_bytes: 0,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3364,7 +3367,7 @@ mod tests {
             method: "GET",
             path: "/",
             body_bytes: 0,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3435,7 +3438,7 @@ mod tests {
             method: "GET",
             path: "/",
             body_bytes: 0,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3564,7 +3567,7 @@ mod tests {
             method: "POST",
             path: "/v1/messages",
             body_bytes,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3598,7 +3601,7 @@ mod tests {
             method: "POST",
             path: "/v1/messages",
             body_bytes: 0,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted,
             mcp_source: None,
             websocket: false,
@@ -3640,7 +3643,7 @@ mod tests {
             method: "POST",
             path: "/v1/messages",
             body_bytes: 0,
-            body: egress_gateway::RequestContent::Held(b""),
+            body: EgressBodyContent::Held(b""),
             intercepted,
             mcp_source: None,
             websocket: false,

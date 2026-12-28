@@ -294,7 +294,7 @@ impl Authority {
     /// unanswered when the installed rules decide it alike whatever a read entry answers, and
     /// `None` when an answer can change the decision.
     #[cfg(feature = "egress-adapter")]
-    pub(super) fn refused_whatever_answered(
+    pub(super) fn alike_whatever_answered(
         &self,
         principal: &Principal,
         request: &Request<'_>,

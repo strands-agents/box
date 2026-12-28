@@ -21,7 +21,9 @@ The root freeze covers this facade.
 - Keep the `host.box.internal` spelling aligned with Box. Its loopback plaintext credential
   exception requires exact routes and no backend; it does not generalize to arbitrary HTTP hosts.
 - Log the pre-mutation `workload_path`, never the credential-bearing rewritten target. Attempts
-  carry no secret headers or bodies. Avoid `Debug` on request/header containers.
+  carry no secret headers. An HTTP attempt lends the body it forwards, and a permit may label the
+  response body; neither holds a secret, because no credential edit changes a body and the response
+  is lent after redaction. Avoid `Debug` on request/header containers.
 - Keep `escapes_backend_prefix` strict under a backend `path_prefix`. Policy judges the canonical
   path, but a backend can fold a spelling the gateway keeps into `..` after the join. So the rule
   refuses every segment that starts with `..` once each `%20`, `%2B`, and `+` is removed, whatever

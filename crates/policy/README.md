@@ -98,9 +98,10 @@ reach. A policy the engine cannot load is refused there, before the box stores i
 `validate_with_grammars`, `check_with_grammars`, and `open_staged_file_with_grammars` also take the
 box's `EnrichmentNames`, and so does `validate_staged_with_grammars`, the staged validation a box
 with an MCP server runs before it stores its policy. With one or more, the `net:connect` input
-declares a required `enrichment` record with `answered: Bool` and `labels: Set<String>` for each
-`EnrichmentSubject::Host` name, and the `http:request` input one for each `EnrichmentSubject::Body`
-name. All four refuse a policy in which a rule reads an entry no name declares. With none, the
+declares a required `enrichment` record with `answered: Bool` and one `Bool` for each label the
+name declares, for each `EnrichmentSubject::Host` name, and the `http:request` input one for each
+`EnrichmentSubject::Body` name. An `EnrichmentSubject::Response` name adds the same record to the
+`http:request` output, which only a `when temporal` clause reads. All four refuse a policy in which a rule reads an entry no name declares. With none, the
 composed schema is the shipped one. `PolicyEngine::read_enrichment` names the declared entries that
 some rule reads, and `reload` refuses a policy whose rules read a different set, or that adds or
 removes a `when temporal` clause reading an entry.

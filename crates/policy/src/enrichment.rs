@@ -218,6 +218,8 @@ pub enum EnrichmentHow {
     /// Box did not ask, because the body declares a content coding, so its bytes are not its
     /// content.
     Encoded,
+    /// Box did not ask, because the response is a range of a larger body.
+    Partial,
 }
 
 impl EnrichmentHow {
@@ -237,6 +239,7 @@ impl EnrichmentHow {
             Self::Large => "large",
             Self::Streamed => "streamed",
             Self::Encoded => "encoded",
+            Self::Partial => "partial",
         }
     }
 }
@@ -389,11 +392,12 @@ impl FromIterator<(String, EnrichmentAnswer)> for EnrichmentFacts {
     }
 }
 
-/// What the gateway holds of a request body when policy decides the request.
+/// What the gateway holds of a request body when policy decides the request, or of a response
+/// body before the workload receives it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BodyContent<'a> {
-    /// The whole body, as the workload sent it.
+    /// The whole body, as the gateway forwards it or as the workload would receive it.
     Held(&'a [u8]),
     /// The body declares a content coding, so its bytes are not its content.
     Encoded,
@@ -401,6 +405,8 @@ pub enum BodyContent<'a> {
     Unread,
     /// The response is an event stream, which holding would stall; it streams unread.
     Streamed,
+    /// The response is a range of a larger body, so its bytes are not the whole content.
+    Partial,
 }
 
 impl std::fmt::Debug for BodyContent<'_> {
@@ -410,6 +416,7 @@ impl std::fmt::Debug for BodyContent<'_> {
             Self::Encoded => formatter.write_str("Encoded"),
             Self::Unread => formatter.write_str("Unread"),
             Self::Streamed => formatter.write_str("Streamed"),
+            Self::Partial => formatter.write_str("Partial"),
         }
     }
 }

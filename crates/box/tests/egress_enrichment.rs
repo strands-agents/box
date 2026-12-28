@@ -403,6 +403,144 @@ fn a_body_answer_decides_its_request_and_stays_out_of_every_record() {
     }
 }
 
+/// A box that refuses a follow-up request once a response it received was labelled `secret`, and
+/// another once a response no helper could judge read `answered: false`.
+const RESPONSE_POLICY: &str = r#"
+permit(principal, action == Box::Action::"net:connect", resource);
+permit(principal, action == Box::Action::"http:request", resource);
+@id("secret_seen")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.path == "/after-secret" }
+when temporal { formerly within 3600s (Box::Action::"http:request"::response{ output.enrichment.pii.secret: true }) };
+@id("unanswered_seen")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.path == "/after-unanswered" }
+when temporal { formerly within 3600s (Box::Action::"http:request"::response{ output.enrichment.pii.answered: false }) };
+"#;
+
+/// A loopback plain-HTTP upstream: `/secret` answers with [`SECRET`], `/ranged` answers with
+/// [`SECRET`] whole but with its first five bytes as a `206` when asked for a range, `/fragment`
+/// always answers with a `206` fragment, and every other path answers with a clean body.
+fn answering_upstream() -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let port = listener.local_addr().expect("upstream addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let mut head = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                head.push(std::mem::take(&mut line));
+            }
+            let path = head
+                .first()
+                .and_then(|request| request.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            let ranged = head
+                .iter()
+                .any(|field| field.to_ascii_lowercase().starts_with("range:"));
+            let whole = format!("{{\"ssn\":\"{SECRET}\"}}");
+            let whole_length = whole.len();
+            let (status, body) = match (path.rsplit('/').next().unwrap_or(""), ranged) {
+                ("secret", _) | ("ranged", false) => ("200 OK", whole),
+                ("ranged", true) | ("fragment", _) => ("206 Partial Content", whole[..5].into()),
+                _ => ("200 OK", "{\"note\":\"clean\"}".to_string()),
+            };
+            let range = if status.starts_with("206") {
+                format!("Content-Range: bytes 0-4/{whole_length}\r\n")
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                &stream,
+                "HTTP/1.1 {status}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+/// A response entry asks its helper about each response before the workload receives it, and a
+/// temporal rule reads its answer: a labelled response refuses a later request, a ranged read is
+/// asked for and judged as its whole body, and a fragment the server sends anyway reads
+/// `answered: false`, which the fail-closed rule refuses on; a clean response refuses nothing.
+#[test]
+fn a_response_answer_reaches_history_and_a_fragment_reads_unanswered() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    std::fs::write(&helper.blocklist, format!("{SECRET} secret\n")).expect("the blocklist writes");
+    let table = helper
+        .table("pii", &[], "max-body-bytes = 256\n")
+        .replace("subject = \"host\"", "subject = \"response\"")
+        .replace("labels = [\"malware\"]", "labels = [\"secret\"]");
+    let port = answering_upstream();
+    let url = |path: &str| format!("http://127.0.0.1:{port}/{path}");
+    let get = |path: &str| serde_json::json!({ "url": url(path) });
+    let statuses = |box_: &fixture::Configured, requests: serde_json::Value| {
+        let output = box_.run(&[
+            env!("CARGO_BIN_EXE_box-egress-probe"),
+            "trace-requests",
+            &requests.to_string(),
+        ]);
+        let statuses: Vec<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|reply| reply["status"].as_u64().unwrap_or_default())
+            .collect();
+        (statuses, seen(&output))
+    };
+
+    let clean = Request::with_config("enrichment-response-clean", RESPONSE_POLICY, &table).expect();
+    let (replies, output) = statuses(
+        &clean,
+        serde_json::json!([get("clean"), get("after-secret"), get("after-unanswered")]),
+    );
+    assert_eq!(
+        replies,
+        [200, 200, 200],
+        "a clean response refuses nothing: {output}"
+    );
+
+    let ranged =
+        Request::with_config("enrichment-response-ranged", RESPONSE_POLICY, &table).expect();
+    let mut read = get("ranged");
+    read["headers"] = serde_json::json!({ "Range": "bytes=0-4" });
+    let (replies, output) = statuses(
+        &ranged,
+        serde_json::json!([
+            read,
+            get("fragment"),
+            get("after-secret"),
+            get("after-unanswered")
+        ]),
+    );
+    assert_eq!(
+        replies.first(),
+        Some(&200),
+        "the ranged read leaves without its range field, so the whole body returns: {output}"
+    );
+    assert_eq!(replies.get(1), Some(&206), "{output}");
+    assert_eq!(
+        replies.get(2),
+        Some(&403),
+        "the whole body was labelled: {output}"
+    );
+    assert_eq!(
+        replies.get(3),
+        Some(&403),
+        "the fragment read unanswered: {output}"
+    );
+    let refused = rules(&ranged.root());
+    for rule in ["secret_seen", "unanswered_seen"] {
+        assert!(refused.contains(&rule.into()), "{rule}: {refused:?}");
+    }
+}
+
 /// A table no rule reads starts no helper and gets no name: its entry reads unanswered on the
 /// decision even for a host its blocklist labels, and stderr says it is unused.
 #[test]

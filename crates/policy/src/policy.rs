@@ -734,15 +734,16 @@ impl PolicyEngine {
         )
     }
 
-    /// Every declared enrichment entry unanswered when the installed rules refuse the `net:connect`
-    /// `request` whatever a read entry answers, and `None` when an answer can change the decision.
+    /// Every declared entry of the subject of the `net:connect` or `http:request` `request`
+    /// unanswered when the installed rules decide it alike whatever a read entry answers, whether
+    /// they allow or refuse it, and `None` when an answer can change the decision.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn refused_whatever_answered(
+    pub(crate) fn alike_whatever_answered(
         &self,
         principal: &Principal,
         request: &Request<'_>,
     ) -> Option<crate::EnrichmentFacts> {
-        self.authority.refused_whatever_answered(principal, request)
+        self.authority.alike_whatever_answered(principal, request)
     }
 
     /// The per-tool refinement for one `tools/call`, and the `::response` an allowed call owes.

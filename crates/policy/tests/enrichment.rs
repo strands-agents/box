@@ -441,7 +441,7 @@ fn a_box_with_no_entry_composes_the_shipped_schema() {
 #[cfg(feature = "egress-adapter")]
 mod adapter {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use egress_gateway::{EffectAttempt, EffectInterceptor, EffectOutcome};
@@ -1209,14 +1209,14 @@ when temporal { formerly within 3600s (Box::Action::"net:connect"::response{ inp
         (policy, interceptor, directory)
     }
 
-    fn post<'a>(host: &'a str, body: egress_gateway::RequestContent<'a>) -> EffectAttempt<'a> {
+    fn post<'a>(host: &'a str, body: egress_gateway::BodyContent<'a>) -> EffectAttempt<'a> {
         post_to(host, "POST", body)
     }
 
     fn post_to<'a>(
         host: &'a str,
         method: &'a str,
-        body: egress_gateway::RequestContent<'a>,
+        body: egress_gateway::BodyContent<'a>,
     ) -> EffectAttempt<'a> {
         EffectAttempt::HttpRequest {
             host,
@@ -1224,7 +1224,7 @@ when temporal { formerly within 3600s (Box::Action::"net:connect"::response{ inp
             method,
             path: "/v1/upload",
             body_bytes: match body {
-                egress_gateway::RequestContent::Held(bytes) => bytes.len(),
+                egress_gateway::BodyContent::Held(bytes) => bytes.len(),
                 _ => 1 << 20,
             },
             body,
@@ -1258,14 +1258,14 @@ when { context.input.host != "model.example" && (context.input.enrichment.pii.se
             interceptor.as_ref(),
             &post(
                 "api.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ),
         );
         assert!(refused.contains("pii_out"), "{refused}");
         interceptor
             .intercept(&post(
                 "api.example",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
             ))
             .expect("a clean body is admitted");
         assert_eq!(
@@ -1286,7 +1286,7 @@ when { context.input.host != "model.example" && (context.input.enrichment.pii.se
         interceptor
             .intercept(&post(
                 "model.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ))
             .expect("the exempt host is admitted");
         assert_eq!(enricher.asked(), 0, "no helper read the exempt body");
@@ -1309,7 +1309,7 @@ when { context.input.host != "model.example" && (context.input.enrichment.pii.se
             method: "POST",
             path: "/mcp",
             body_bytes: body.len(),
-            body: egress_gateway::RequestContent::Held(body.as_bytes()),
+            body: egress_gateway::BodyContent::Held(body.as_bytes()),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -1352,8 +1352,8 @@ unless {{ context.input.enrichment.pii.answered }};
         let enricher = Arc::new(Bodies::default());
         let (_policy, interceptor, _history) = pii_box(&text, enricher.clone());
         for body in [
-            egress_gateway::RequestContent::Encoded,
-            egress_gateway::RequestContent::Unread,
+            egress_gateway::BodyContent::Encoded,
+            egress_gateway::BodyContent::Unread,
         ] {
             let refused = refusal(interceptor.as_ref(), &post("api.example", body));
             assert!(refused.contains("require_answer"), "{refused}");
@@ -1383,7 +1383,7 @@ when temporal {{ formerly within 3600s (Box::Action::"http:request"::response{{ 
         interceptor
             .intercept(&post(
                 "model.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ))
             .expect("the exempt host is admitted");
         assert_eq!(enricher.asked(), 1, "the exempt body was read for history");
@@ -1404,17 +1404,14 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ in
         interceptor
             .intercept(&post(
                 "api.example",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
             ))
             .expect("the first answered request is admitted")
             .record_outcome(EffectOutcome::Completed(CLEAN_BODY.len()))
             .expect("the outcome records");
         let after = refusal(
             interceptor.as_ref(),
-            &post(
-                "api.example",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
-            ),
+            &post("api.example", egress_gateway::BodyContent::Held(CLEAN_BODY)),
         );
         assert!(
             after.contains("after_an_answered_request"),
@@ -1473,7 +1470,7 @@ when { context.input.enrichment.pii.secret && context.input.method != "GET" };
                         .intercept(&post_to(
                             host,
                             method,
-                            egress_gateway::RequestContent::Held(CLEAN_BODY),
+                            egress_gateway::BodyContent::Held(CLEAN_BODY),
                         ))
                         .is_ok();
                     if enricher.asked() != 0 {
@@ -1529,7 +1526,7 @@ unless { context.input.enrichment.pii.answered };
         interceptor
             .intercept(&post(
                 "api.example",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
             ))
             .expect("an answered body is admitted");
         assert_eq!(enricher.asked(), 1);
@@ -1555,14 +1552,14 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::request{ inp
             .intercept(&post_to(
                 "api.example",
                 "GET",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
             ))
             .expect("a clean GET is admitted");
         let refused = refusal(
             interceptor.as_ref(),
             &post(
                 "api.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ),
         );
         assert!(refused.contains("pii_after_a_get"), "{refused}");
@@ -1588,7 +1585,7 @@ when { context.input.enrichment.pii.government_id && context.input.body_bytes * 
             interceptor.as_ref(),
             &post(
                 "api.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ),
         );
         assert_eq!(enricher.asked(), 1);
@@ -1637,7 +1634,7 @@ when temporal { formerly within 3600s (Box::Action::"net:connect"::request{ inpu
             interceptor.as_ref(),
             &post(
                 "unlisted.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ),
         );
         let deleted = refusal(
@@ -1645,7 +1642,7 @@ when temporal { formerly within 3600s (Box::Action::"net:connect"::request{ inpu
             &post_to(
                 "api.example",
                 "DELETE",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ),
         );
         assert!(deleted.contains("no_delete"), "{deleted}");
@@ -1673,7 +1670,7 @@ permit (principal, action == Box::Action::"websocket:connect", resource);
                 method: "GET",
                 path: "/v1/stream",
                 body_bytes: SECRET_BODY.len(),
-                body: egress_gateway::RequestContent::Held(SECRET_BODY),
+                body: egress_gateway::BodyContent::Held(SECRET_BODY),
                 intercepted: true,
                 mcp_source: None,
                 websocket: true,
@@ -1713,7 +1710,7 @@ when {{ context.input.host == "upload.example" }};
             interceptor.as_ref(),
             &post(
                 "upload.example",
-                egress_gateway::RequestContent::Held(SECRET_BODY),
+                egress_gateway::BodyContent::Held(SECRET_BODY),
             ),
         );
         assert!(refused.contains("pii_out"), "{refused}");
@@ -1743,6 +1740,7 @@ when {{ context.input.host == "upload.example" }};
     #[derive(Default)]
     struct Responses {
         asked: AtomicUsize,
+        seen: Mutex<Vec<&'static str>>,
     }
 
     impl RequestEnricher for Responses {
@@ -1760,6 +1758,13 @@ when {{ context.input.host == "upload.example" }};
             content: policy::BodyContent<'_>,
         ) -> EnrichmentFacts {
             self.asked.fetch_add(1, Ordering::SeqCst);
+            self.seen.lock().expect("the list is not poisoned").push(match content {
+                policy::BodyContent::Held(_) => "held",
+                policy::BodyContent::Partial => "partial",
+                policy::BodyContent::Encoded => "encoded",
+                policy::BodyContent::Streamed => "streamed",
+                _ => "unread",
+            });
             pii(match content {
                 policy::BodyContent::Held(body) => EnrichmentAnswer::answered(
                     String::from_utf8_lossy(body)
@@ -1806,11 +1811,11 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
             let mut permit = interceptor
                 .intercept(&post(
                     "api.example",
-                    egress_gateway::RequestContent::Held(CLEAN_BODY),
+                    egress_gateway::BodyContent::Held(CLEAN_BODY),
                 ))
                 .expect("the request is admitted");
             assert_eq!(permit.response_limit(), Some(1024));
-            permit.label_response(egress_gateway::RequestContent::Held(response));
+            permit.label_response(egress_gateway::BodyContent::Held(response));
             permit
                 .record_outcome(EffectOutcome::Replied {
                     accepted_bytes: CLEAN_BODY.len(),
@@ -1842,7 +1847,7 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
         let permit = interceptor(&policy, responses as _)
             .intercept(&post(
                 "api.example",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
             ))
             .expect("the request is admitted");
         assert_eq!(
@@ -1850,6 +1855,61 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
             None,
             "no rule reads a response entry"
         );
+    }
+
+    /// The documented fail-closed rule: a response no helper could judge, such as a fragment or a
+    /// compressed body, reads `answered: false` in history and ends later egress, while a response
+    /// the helper judged clean leaves egress alone.
+    #[test]
+    fn an_unanswered_response_ends_later_egress_under_a_fail_closed_rule() {
+        let fail_closed = PII_READ.replace(
+            "output.enrichment.pii.government_id: true",
+            "output.enrichment.pii.answered: false",
+        );
+        for (content, lent, refused) in [
+            (
+                egress_gateway::BodyContent::Held(br#"{"note":"hello"}"#),
+                "held",
+                false,
+            ),
+            (egress_gateway::BodyContent::Partial, "partial", true),
+            (egress_gateway::BodyContent::Encoded, "encoded", true),
+            (egress_gateway::BodyContent::Streamed, "streamed", true),
+            (egress_gateway::BodyContent::Unread, "unread", true),
+        ] {
+            let responses = Arc::new(Responses::default());
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let policy = Arc::new(
+                open(&fail_closed, &pii_both_names(), directory.path()).expect("the policy opens"),
+            );
+            let interceptor = interceptor(&policy, Arc::clone(&responses) as _);
+            let mut permit = interceptor
+                .intercept(&post(
+                    "api.example",
+                    egress_gateway::BodyContent::Held(CLEAN_BODY),
+                ))
+                .expect("the request is admitted");
+            permit.label_response(content);
+            assert_eq!(
+                *responses.seen.lock().expect("the list is not poisoned"),
+                [lent],
+                "the enricher is told how the gateway holds the response: {content:?}"
+            );
+            permit
+                .record_outcome(EffectOutcome::Replied {
+                    accepted_bytes: CLEAN_BODY.len(),
+                    status: 200,
+                })
+                .expect("the outcome records");
+            let other = interceptor.intercept(&resolve("other.example"));
+            assert_eq!(other.is_err(), refused, "{content:?}");
+            if let Err(error) = other {
+                assert!(
+                    error.to_string().contains("pii_read_ends_egress"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     /// A host whose responses the enricher asks about none, such as the model's, is never held
@@ -1867,7 +1927,7 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
         let permit = interceptor
             .intercept(&post(
                 "model.example",
-                egress_gateway::RequestContent::Held(CLEAN_BODY),
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
             ))
             .expect("the request is admitted");
         assert_eq!(permit.response_limit(), None);

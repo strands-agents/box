@@ -80,9 +80,9 @@ HTTP routing fields carry no credential header. `path` excludes the
 query string and is the path the workload sent, captured before any credential
 edit. It holds a character such as `@` or `:` as itself where the workload sent its
 percent-escape; the server receives the escape. `HttpRequest::body_bytes` is the complete
-request body length. `HttpRequest::body` is a `RequestContent`: `Held` lends the body bytes as the
-workload sent them, which no credential edit changes, when the gateway holds the whole body (up to
-its 16 MiB read limit); `Encoded` when the body declares a `Content-Encoding` other than
+request body length. `HttpRequest::body` is a `BodyContent`: `Held` lends the body bytes the
+gateway forwards, which no credential edit changes, when it holds the whole body (up to its 16 MiB
+read limit). Those are the workload's own bytes, or the canonical frame of a rewritten MCP message; `Encoded` when the body declares a `Content-Encoding` other than
 `identity`; and `Unread` when the body streams past the read limit. Its `Debug` prints only the
 length. Response release requires no upfront body length.
 
