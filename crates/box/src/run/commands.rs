@@ -22,7 +22,9 @@ use crate::record::layout::{
 };
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
-use super::contain::executable::{candidates, resolve, shebang_interpreter_chain, shebang_line};
+use super::contain::executable::{
+    candidates, read_shebang, resolve, shebang_interpreter_chain, shebang_line,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
@@ -577,9 +579,13 @@ pub(super) fn with_interpreters(mut files: Vec<PathBuf>, search_path: &OsStr) ->
     let mut next = 0;
     while let Some(file) = files.get(next) {
         let line = shebang_line(file).unwrap_or_default();
-        let named = paths_in(&line).into_iter().map(|path| from_root(&path));
+        let paths = paths_in(&String::from_utf8_lossy(&line)).into_iter();
+        let named = paths.map(|path| from_root(&path));
+        // there or not, because a process of the box could make it later
+        let interpreter = read_shebang(file).map(|(path, _)| Path::new("/").join(path));
         let found = shebang_interpreter_chain(file, search_path).into_iter();
-        for path in named.chain(found.filter(|path| path.is_absolute())) {
+        let found = found.filter(|path| path.is_absolute());
+        for path in interpreter.into_iter().chain(named).chain(found) {
             if !files.contains(&path) {
                 files.push(path);
             }
@@ -635,6 +641,8 @@ fn is_stream(path: &str) -> bool {
 /// The words of `text` as a shell splits them, without their quotes, and the words of each one that a
 /// quote keeps together, because it can be a script too.
 fn shell_words(text: &str) -> Vec<String> {
+    // no other blank ends a word
+    let is_blank = |next: char| matches!(next, ' ' | '\t'..='\r');
     let (mut words, mut word, mut quote) = (Vec::new(), String::new(), None);
     let mut rest = text.chars();
     while let Some(next) = rest.next() {
@@ -642,14 +650,14 @@ fn shell_words(text: &str) -> Vec<String> {
             _ if quote == Some(next) => quote = None,
             '"' | '\'' if quote.is_none() => quote = Some(next),
             '\\' if quote != Some('\'') => word.extend(rest.next()),
-            _ if quote.is_none() && (next.is_whitespace() || "`;|&<>()".contains(next)) => {
+            _ if quote.is_none() && (is_blank(next) || "`;|&<>()".contains(next)) => {
                 words.push(std::mem::take(&mut word));
             }
             _ => word.push(next),
         }
     }
     words.push(word);
-    let is_script = |word: &&String| word.contains(char::is_whitespace);
+    let is_script = |word: &&String| word.contains(is_blank);
     let inside: Vec<_> = words
         .iter()
         .filter(is_script)
@@ -1163,8 +1171,8 @@ mod tests {
         }
     }
 
-    /// A `#!` line names a path from `/`, where the program starts, and `env` reads quotes and `${HOME}` in
-    /// it.
+    /// A `#!` line ends where the kernel ends it, and names a path from `/`, where the program starts.
+    /// `env` reads quotes and `${HOME}` in it.
     #[test]
     fn a_first_line_names_each_path_from_the_root() {
         let directory = tempfile::tempdir().expect("directory");
@@ -1172,9 +1180,9 @@ mod tests {
         let [script, python, next] = ["vault", "python", "next"].map(|name| directory.join(name));
         let from_root = |path: &Path| path.display().to_string()[1..].to_string();
         std::fs::write(&python, format!("#!{}\n", from_root(&next))).expect("a script");
-        let quoted = directory.join("my venv/python");
-        let home = operator_home_directory().expect("a home");
-        for (line, named) in [
+        let [quoted, blanks, missing] = ["my venv", "R&D\u{3000}a\u{a0}b", "absent"]
+            .map(|name| directory.join(name).join("python"));
+        let lines = [
             ("src/lib.rs".into(), vec![Path::new("/src/lib.rs")]),
             (from_root(&python), vec![&python, &next]),
             (
@@ -1185,17 +1193,84 @@ mod tests {
                 format!("/usr/bin/env -S \"{}\" -u", quoted.display()),
                 vec![&quoted],
             ),
+            (format!("{} -u", missing.display()), vec![&missing]),
+            (format!("\t{}\t-u", blanks.display()), vec![&blanks]),
             (
-                "/usr/bin/env -S ${HOME}/absent/python".into(),
-                vec![&home.join("absent/python")],
+                "/usr/bin/env -S${HOME}/absent/python".into(),
+                vec![&missing],
             ),
-        ] {
-            std::fs::write(&script, format!("#!{line}\n")).expect("a script");
-            let files = with_interpreters(vec![script.clone()], "/usr/bin:/bin".as_ref());
-            let found = named.iter().all(|path| files.contains(&path.to_path_buf()));
-            assert!(found, "{line}: {files:?}");
-            assert!(files.iter().all(|path| path.is_absolute()), "{files:?}");
+            (
+                "/usr/bin/env -vS ${HOME}/absent/python".into(),
+                vec![&missing],
+            ),
+        ];
+        let ends: &[&[u8]] = match cfg!(target_os = "macos") {
+            true => &[b"\n", b" -\xe9\n", b"\0x\n", b"#x\n"],
+            false => &[b"\n", b" -\xe9\n", b"\0x\n"],
+        };
+        crate::test_support::with_operator_home(&directory, || {
+            for ((line, named), end) in lines
+                .iter()
+                .flat_map(|it| ends.iter().map(move |end| (it, end)))
+            {
+                std::fs::write(&script, [b"#!", line.as_bytes(), end].concat()).expect("a script");
+                let files = with_interpreters(vec![script.clone()], "/usr/bin:/bin".as_ref());
+                let found = named.iter().all(|path| files.contains(&path.to_path_buf()));
+                assert!(found, "{line}, {end:?}: {files:?}");
+                assert!(files.iter().all(|path| path.is_absolute()), "{files:?}");
+            }
+        });
+    }
+
+    /// Each file that the kernel, `env` or `sh` really runs for a line of these pieces is one that Box read
+    /// in the line before the file was there.
+    #[test]
+    fn a_line_runs_only_files_that_box_reads_in_it() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let home = tempfile::tempdir().expect("a home");
+        let home = home.path().canonicalize().expect("a real path");
+        let script = home.join("script").display().to_string();
+        std::fs::write(&script, "").expect("a script");
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&script, mode).expect("a program");
+        let mut ran = 0;
+        for (start, is_first_line) in [("", true), ("/usr/bin/env -S ", true), ("", false)] {
+            for folder in ["@/", "${HOME}//", "~//"] {
+                for (name, quote) in [
+                    ("o p", "'"),
+                    ("o p", "\""),
+                    ("o\u{3000}p", ""),
+                    ("o\u{3000}p", "'"),
+                ] {
+                    let line = format!("{start}{quote}{folder}{name}/echo{quote}");
+                    let line = line.replace('@', &home.display().to_string());
+                    let first_line = [b"#!", line.as_bytes(), b" \xe9\n"].concat();
+                    std::fs::write(&script, first_line).expect("a first line");
+                    let arguments = match is_first_line {
+                        true => vec![script.clone()],
+                        false => vec!["sh".into(), "-c".into(), line.clone()],
+                    };
+                    let mut record = source_record(Path::new("/usr/bin/env"));
+                    let source = record.secret_source.get_mut("op").expect("the source");
+                    source.command.extend(arguments.clone());
+                    let read = || OnDemand::secret_sources(&record.secret_source);
+                    let read = crate::test_support::with_operator_home(&home, read);
+                    let places = &read[0].places;
+                    let program = home.join(name).join("echo");
+                    std::fs::create_dir_all(home.join(name)).expect("a folder");
+                    symlink("/bin/echo", &program).expect("a program");
+                    let mut command = std::process::Command::new("/usr/bin/env");
+                    let command = command.args(arguments).current_dir("/").env("HOME", &home);
+                    let output = command.output().expect("`env` runs");
+                    std::fs::remove_file(&program).expect("no program");
+                    if !output.stdout.is_empty() {
+                        assert!(places.contains(&program), "{line}: {places:?}");
+                        ran += 1;
+                    }
+                }
+            }
         }
+        assert!(ran >= 10, "{ran} lines ran a program");
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.

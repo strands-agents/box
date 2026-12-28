@@ -257,20 +257,22 @@ fn link_target(pointer: &Path, target: PathBuf) -> PathBuf {
         .join(target)
 }
 
-/// Read a script's shebang into `(interpreter, remaining tokens)`, or `None` when it has none.
-fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+/// Read a script's shebang into `(interpreter, remaining tokens)`, split at spaces and tabs alone as
+/// the kernel does, or `None` when it has none.
+pub(crate) fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+    use std::os::unix::ffi::OsStrExt as _;
     let line = shebang_line(path)?;
-    let mut tokens = line.split_whitespace();
-    let interpreter = tokens.next()?;
-    Some((
-        PathBuf::from(interpreter),
-        tokens.map(str::to_owned).collect(),
-    ))
+    let mut tokens = line
+        .split(|byte| matches!(byte, b' ' | b'\t'))
+        .filter(|token| !token.is_empty());
+    let interpreter = OsStr::from_bytes(tokens.next()?).into();
+    let rest = tokens.map(|token| String::from_utf8_lossy(token).into_owned());
+    Some((interpreter, rest.collect()))
 }
 
 /// What follows the `#!` of a script, or `None` when `path` is no regular file or has no such first
 /// line. Reads only the head, so a large binary is not slurped.
-pub(crate) fn shebang_line(path: &Path) -> Option<String> {
+pub(crate) fn shebang_line(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     // A single `read` may return short, truncating the shebang line; `take` + `read_to_end` fills up
@@ -287,8 +289,11 @@ pub(crate) fn shebang_line(path: &Path) -> Option<String> {
         .read_to_end(&mut head)
         .ok()?;
     let rest = head.strip_prefix(b"#!")?;
-    let line = rest.split(|&byte| byte == b'\n').next()?;
-    Some(std::str::from_utf8(line).ok()?.trim().to_owned())
+    // the kernel stops at a NUL too, and the one of macOS at a `#`
+    let is_end =
+        |byte: &u8| matches!(byte, b'\n' | 0) || cfg!(target_os = "macos") && *byte == b'#';
+    let line = rest.split(is_end).next()?;
+    Some(line.to_vec())
 }
 
 /// Resolve the real interpreter behind a `#!/usr/bin/env <interp>` shebang, or `None` when the
