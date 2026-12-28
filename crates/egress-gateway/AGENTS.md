@@ -45,8 +45,8 @@ The root freeze covers this facade.
 - A WebSocket relay requires a validated handshake and matching `101` response. Keep ordinary
   responses `Connection: close`; hyper's `keep_alive(false)` also disables upgrades. Accept TLS
   on `Upgraded`, retaining hyper's buffered bytes or the early ClientHello disappears.
-- Shutdown must self-connect over `BoundTransport`. Reducing it to a TCP port deadlocks `Drop`
-  when the listener is an AF_UNIX socket.
+- Shutdown must connect to its own listener: `Drop` joins the accept thread, which only a connection
+  wakes.
 
 Keep remote MCP catalogs scoped to the forwarded endpoint and protocol session. Match each catalog reply to its request identifier.
 

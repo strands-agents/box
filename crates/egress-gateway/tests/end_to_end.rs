@@ -20,8 +20,6 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -113,7 +111,7 @@ fn adapter_starts_and_surfaces_handle_wiring() {
     )
     .unwrap();
 
-    let bound_port = handle.port().expect("TCP mode always has a port");
+    let bound_port = handle.port();
     assert!(bound_port > 0, "bound an ephemeral localhost port");
     let env: std::collections::HashMap<_, _> = handle.env_vars().into_iter().collect();
     let proxy = format!("http://127.0.0.1:{bound_port}");
@@ -142,8 +140,7 @@ fn a_plaintext_upstream_is_no_longer_reachable_un_inspected() {
     )
     .unwrap();
 
-    let mut client =
-        TcpStream::connect(("127.0.0.1", handle.port().expect("TCP mode has a port"))).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", handle.port())).unwrap();
     let connect = format!(
         "CONNECT {host}:{} HTTP/1.1\r\nHost: {host}\r\n\r\n",
         upstream.port()
@@ -237,7 +234,7 @@ fn challenged() -> (String, Option<String>) {
 fn only_the_expected_proxy_credentials_pass_on_both_paths() {
     let (upstream, accepted) = spawn_echo_upstream();
     let handle = gateway_expecting("tok").unwrap();
-    let proxy = handle.port().expect("TCP mode has a port");
+    let proxy = handle.port();
     let target = format!("127.0.0.1:{}", upstream.port());
     let connect = format!("CONNECT {target}");
     let plain = format!("GET http://{target}/");
@@ -296,7 +293,7 @@ fn only_the_expected_proxy_credentials_pass_on_both_paths() {
 #[test]
 fn a_plain_websocket_handshake_meets_the_caller_check_first() {
     let handle = gateway_expecting("tok").unwrap();
-    let proxy = handle.port().expect("TCP mode has a port");
+    let proxy = handle.port();
     let handshake = |credentials: &str| {
         exchange(
             proxy,
@@ -320,7 +317,7 @@ fn a_plain_websocket_handshake_meets_the_caller_check_first() {
 #[test]
 fn a_refused_plain_caller_is_answered_before_its_body_is_read() {
     let handle = gateway_expecting("tok").unwrap();
-    let proxy = handle.port().expect("TCP mode has a port");
+    let proxy = handle.port();
 
     // Each request states a body of 1024 bytes and sends none of it.
     let answers = [
@@ -371,7 +368,7 @@ fn only_a_caller_that_presents_other_credentials_is_recorded_and_none_reaches_po
         None,
     )
     .unwrap();
-    let proxy = handle.port().expect("TCP mode has a port");
+    let proxy = handle.port();
     let recorded = || -> Vec<_> {
         emitter
             .records()
@@ -522,8 +519,7 @@ fn a_name_resolving_to_link_local_is_refused_on_the_pinned_address() {
     let handle =
         MitmInterceptor::start(config, CapabilitySet::default(), refuse_link_local()).unwrap();
 
-    let mut client =
-        TcpStream::connect(("127.0.0.1", handle.port().expect("TCP mode has a port"))).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", handle.port())).unwrap();
     client
         .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\n\r\n").as_bytes())
         .unwrap();
@@ -563,106 +559,13 @@ fn config_load_visibility_gate() {
     assert!(set.validate().is_ok());
 }
 
-// ============================================================================================
-// AF_UNIX egress pin: the proxy binds ONLY a UnixListener and serves the identical
-// CONNECT/tunnel protocol over it. std::os::unix::net is available on macOS, so these run on the
-// dev host with no cross-compile.
-// ============================================================================================
-
-/// A short, unique AF_UNIX socket path under the temp dir. Kept short because `sun_path` is capped
-/// (~104 bytes on macOS, 108 on Linux); pid + a per-process counter keep parallel runs from
-/// colliding on the same file.
-fn unique_sock_path() -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let n = N.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!("slc-e2e-{}-{n}.sock", std::process::id()))
-}
-
-/// With `unix_socket_path` set, the adapter binds ONLY an AF_UNIX socket (no TCP
-/// port exists) and serves the same opaque-tunnel CONNECT path a TCP client would get: a `UnixStream`
-/// client CONNECTs, the proxy pins + tunnels to the plaintext upstream, and the reply comes back.
+/// A bind failure (another listener holds the address) returns `ProxyError::Bind` and spawns no
+/// accept loop, rather than silently degrading.
 #[test]
-fn af_unix_pin_serves_connect_end_to_end() {
-    let (upstream, _) = spawn_echo_upstream();
-    let host = "127.0.0.1";
-    let sock = unique_sock_path();
-    // A stale socket file from a crashed prior run would fail bind; clear it first (best-effort).
-    let _ = std::fs::remove_file(&sock);
-
+fn a_bind_failure_returns_a_bind_error() {
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = MitmConfig {
-        unix_socket_path: Some(sock.clone()),
-        ..MitmConfig::default()
-    };
-    let handle =
-        MitmInterceptor::start(config, CapabilitySet::default(), permit_everything()).unwrap();
-
-    // The AF_UNIX pin has no TCP port; the socket path is what the supervisor points the workload at.
-    assert_eq!(handle.port(), None, "AF_UNIX pin exposes no TCP port");
-    assert_eq!(
-        handle.unix_socket_path(),
-        Some(sock.as_path()),
-        "AF_UNIX pin reports its socket path"
-    );
-
-    // Act as the contained workload: connect over the AF_UNIX socket and speak the same CONNECT.
-    // The CONNECT protocol is byte-identical to the TCP path; termination then applies equally, so
-    // the exchange that follows is TLS rather than a plaintext splice.
-    let mut client = UnixStream::connect(&sock).unwrap();
-    let connect = format!(
-        "CONNECT {host}:{} HTTP/1.1\r\nHost: {host}\r\n\r\n",
-        upstream.port()
-    );
-    client.write_all(connect.as_bytes()).unwrap();
-
-    let mut resp = [0u8; 128];
-    let n = client.read(&mut resp).unwrap();
-    let head = String::from_utf8_lossy(&resp[..n]);
-    assert!(
-        head.contains("200 Connection Established"),
-        "CONNECT ack over AF_UNIX: {head}"
-    );
-}
-
-/// The decision on the pinned address holds identically on the AF_UNIX client path.
-#[test]
-fn af_unix_refuses_a_name_resolving_to_link_local() {
-    let sock = unique_sock_path();
-    let _ = std::fs::remove_file(&sock);
-    let host = "benign.afunix.test";
-    let config = MitmConfig {
-        unix_socket_path: Some(sock.clone()),
-        dns_overrides: vec![(host.to_string(), "169.254.169.254".parse().unwrap())],
-        ..MitmConfig::default()
-    };
-    let handle =
-        MitmInterceptor::start(config, CapabilitySet::default(), refuse_link_local()).unwrap();
-
-    let mut client = UnixStream::connect(&sock).unwrap();
-    client
-        .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\n\r\n").as_bytes())
-        .unwrap();
-    let mut reply = Vec::new();
-    let _ = client.read_to_end(&mut reply);
-    let reply = String::from_utf8_lossy(&reply);
-    assert!(
-        reply.contains("403") && !reply.contains("200 Connection Established"),
-        "the pinned-address decision must hold over AF_UNIX: {reply:?}"
-    );
-
-    handle.shutdown();
-    let _ = std::fs::remove_file(&sock);
-}
-
-/// A bind failure (the path already exists as a regular file, not a socket) returns
-/// `ProxyError::Bind` and spawns no accept loop, rather than silently degrading.
-#[test]
-fn af_unix_bind_failure_returns_bind_error() {
-    // A regular file where the socket should go → UnixListener::bind fails with EADDRINUSE/ENOTSOCK.
-    let sock = unique_sock_path();
-    std::fs::write(&sock, b"not a socket").unwrap();
-
-    let config = MitmConfig {
-        unix_socket_path: Some(sock.clone()),
+        bind_addr: held.local_addr().unwrap(),
         ..MitmConfig::default()
     };
     // `MitmHandle` is not `Debug`, so describe the outcome from the error side (or a plain "Ok")
@@ -670,34 +573,6 @@ fn af_unix_bind_failure_returns_bind_error() {
     match MitmInterceptor::start(config, CapabilitySet::default(), permit_everything()) {
         Err(egress_gateway::ProxyError::Bind(_)) => {}
         Err(other) => panic!("expected ProxyError::Bind, got a different error: {other:?}"),
-        Ok(_) => panic!("binding onto an existing non-socket file must fail closed, not succeed"),
+        Ok(_) => panic!("binding a held address must fail closed, not succeed"),
     }
-    let _ = std::fs::remove_file(&sock);
-}
-
-/// The bound AF_UNIX socket file is created mode `0600`: owner-only, since DAC is the entire
-/// access-control mechanism for the pin (nothing else gates connect()).
-#[test]
-fn af_unix_socket_mode_is_0600() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let sock = unique_sock_path();
-    let _ = std::fs::remove_file(&sock);
-    let config = MitmConfig {
-        unix_socket_path: Some(sock.clone()),
-        ..MitmConfig::default()
-    };
-    let handle =
-        MitmInterceptor::start(config, CapabilitySet::default(), permit_everything()).unwrap();
-
-    let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
-    assert_eq!(
-        mode & 0o777,
-        0o600,
-        "AF_UNIX socket must be owner-only (0600); got {:o}",
-        mode & 0o777
-    );
-
-    handle.shutdown();
-    let _ = std::fs::remove_file(&sock);
 }

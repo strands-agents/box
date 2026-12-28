@@ -235,7 +235,7 @@ fn config_for(host: &str, upstream: &TlsUpstream) -> MitmConfig {
 }
 
 fn proxy_port(handle: &egress_gateway::MitmHandle) -> u16 {
-    handle.port().expect("test proxy uses TCP")
+    handle.port()
 }
 
 /// A capability set that injects nothing — the transport-only composition.

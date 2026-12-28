@@ -82,7 +82,7 @@ fn interrupt_shutdown(attempt: usize) {
         Arc::new(RefuseEffects),
     )
     .unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 1], handle.port().unwrap()));
+    let address = SocketAddr::from(([127, 0, 0, 1], handle.port()));
     let returned = Arc::new(AtomicBool::new(false));
     let (begin, started) = mpsc::channel();
     let (finished, completion) = mpsc::channel();

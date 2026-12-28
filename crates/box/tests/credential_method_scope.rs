@@ -96,7 +96,7 @@ fn a_bound_host_with_a_get_only_permit_refuses_delete_before_the_upstream_and_le
         None,
     )
     .expect("the gateway starts");
-    let proxy_port = handle.port().expect("a TCP gateway has a port");
+    let proxy_port = handle.port();
     let authorization = format!("Bearer {phantom}");
 
     let mut get = WorkloadClient::connect(proxy_port, HOST, port);
@@ -211,7 +211,7 @@ fn a_secret_that_a_declared_program_read_rides_a_permitted_request() {
         None,
     )
     .expect("the gateway starts");
-    let proxy_port = handle.port().expect("a TCP gateway has a port");
+    let proxy_port = handle.port();
 
     let mut get = WorkloadClient::connect(proxy_port, HOST, port);
     get.send_request(

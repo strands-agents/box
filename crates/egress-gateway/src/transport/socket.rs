@@ -22,55 +22,11 @@ pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output> {
 }
 
 /// A blocking socket from the accept loop, made async inside the connection's runtime.
-pub(crate) trait Socket {
-    type Async: AsyncRead + AsyncWrite + Unpin + Send + 'static;
-
-    fn into_async(self) -> io::Result<Self::Async>;
-
-    fn shutdown_handle(&self) -> io::Result<SocketShutdown>;
-}
-
-impl Socket for std::net::TcpStream {
-    type Async = tokio::net::TcpStream;
-
-    fn shutdown_handle(&self) -> io::Result<SocketShutdown> {
-        self.try_clone().map(SocketShutdown::Tcp)
-    }
-
-    fn into_async(self) -> io::Result<Self::Async> {
-        self.set_nonblocking(true)?;
-        // Best-effort: Nagle's algorithm off. The crate's `AGENTS.md` records the measurement.
-        let _ = self.set_nodelay(true);
-        tokio::net::TcpStream::from_std(self)
-    }
-}
-
-impl Socket for std::os::unix::net::UnixStream {
-    type Async = tokio::net::UnixStream;
-
-    fn shutdown_handle(&self) -> io::Result<SocketShutdown> {
-        self.try_clone().map(SocketShutdown::Unix)
-    }
-
-    fn into_async(self) -> io::Result<Self::Async> {
-        self.set_nonblocking(true)?;
-        tokio::net::UnixStream::from_std(self)
-    }
-}
-
-/// An owned socket reference that can interrupt its connection without reusing a descriptor.
-pub(crate) enum SocketShutdown {
-    Tcp(std::net::TcpStream),
-    Unix(std::os::unix::net::UnixStream),
-}
-
-impl SocketShutdown {
-    pub(crate) fn shutdown(&self) {
-        let _ = match self {
-            Self::Tcp(socket) => socket.shutdown(std::net::Shutdown::Both),
-            Self::Unix(socket) => socket.shutdown(std::net::Shutdown::Both),
-        };
-    }
+pub(crate) fn into_async(socket: std::net::TcpStream) -> io::Result<tokio::net::TcpStream> {
+    socket.set_nonblocking(true)?;
+    // Best-effort: Nagle's algorithm off. The crate's `AGENTS.md` records the measurement.
+    let _ = socket.set_nodelay(true);
+    tokio::net::TcpStream::from_std(socket)
 }
 
 /// What one stream accepted for writing, and how its writes ended.
@@ -352,7 +308,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, _peer) = listener.accept().unwrap();
-        let nodelay = block_on(async { accepted.into_async().unwrap().nodelay().unwrap() });
+        let nodelay = block_on(async { into_async(accepted).unwrap().nodelay().unwrap() });
         assert!(
             nodelay.unwrap(),
             "Nagle's algorithm is off on the accepted socket"

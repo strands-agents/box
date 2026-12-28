@@ -575,7 +575,7 @@ fn read_head_and_body(stream: &mut TcpStream, deadline: Instant) -> BoundedRead 
 // ============================================================================================
 
 fn proxy_port(handle: &MitmHandle) -> u16 {
-    handle.port().expect("TCP-mode test always has a port")
+    handle.port()
 }
 
 fn start(config: MitmConfig, policy: Arc<RecordingPolicy>) -> MitmHandle {

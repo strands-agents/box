@@ -1008,9 +1008,7 @@ impl HostedBox {
                 ::diagnostics::diag!(B0205, "reading the host's trust store: {error}");
             }
         }
-        let proxy_port = proxy
-            .port()
-            .ok_or_else(|| BoxError::from(DaemonError::NoProxyPort))?;
+        let proxy_port = proxy.port();
         require_no_private_key(root, &trust)?;
         let trust_bundle = proxy
             .intercept_ca_path()

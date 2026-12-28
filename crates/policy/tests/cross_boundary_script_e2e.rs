@@ -111,11 +111,7 @@ fn proxy_on(policy: &Arc<PolicyEngine>, host: &str, upstream: &TlsUpstream) -> M
 
 /// Send one request through the proxy and return its status.
 fn request_through(handle: &MitmHandle, host: &str, port: u16) -> u16 {
-    let mut client = WorkloadClient::connect(
-        handle.port().expect("a TCP-mode proxy always has a port"),
-        host,
-        port,
-    );
+    let mut client = WorkloadClient::connect(handle.port(), host, port);
     client.send_request("POST", "/v1/upload", &[], b"payload");
     client.read_status()
 }

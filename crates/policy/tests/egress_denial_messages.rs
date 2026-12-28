@@ -7,7 +7,6 @@ mod support;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,44 +112,29 @@ fn raw_response(stream: &mut (impl Read + Write), request: &str) -> String {
 }
 
 #[test]
-fn connect_refusals_reach_tcp_and_unix_workloads_without_opening_upstream() {
+fn connect_refusals_reach_the_workload_without_opening_upstream() {
     let mut correlations = HashSet::new();
     for (source, expected) in cases(r#"Box::Action::"net:connect""#) {
-        for transport in ["connect", "plain", "unix"] {
+        for shape in ["connect", "plain"] {
             let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
             upstream.set_nonblocking(true).unwrap();
             let port = upstream.local_addr().unwrap().port();
-            let directory = tempfile::tempdir().unwrap();
-            let socket = directory.path().join("gateway.sock");
-            let config = MitmConfig {
-                unix_socket_path: (transport == "unix").then(|| socket.clone()),
-                ..MitmConfig::default()
-            };
-            let (handle, emitter) = gateway(&source, config);
-            let request = if transport == "plain" {
+            let (handle, emitter) = gateway(&source, MitmConfig::default());
+            let request = if shape == "plain" {
                 format!("GET http://{HOST}:{port}/ HTTP/1.1\r\nHost: {HOST}:{port}\r\n\r\n")
             } else {
                 format!("CONNECT {HOST}:{port} HTTP/1.1\r\nHost: {HOST}:{port}\r\n\r\n")
             };
             for exchange in 0..2 {
-                let response = if transport == "unix" {
-                    let mut stream = UnixStream::connect(&socket).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    raw_response(&mut stream, &request)
-                } else {
-                    let mut stream =
-                        TcpStream::connect(("127.0.0.1", handle.port().unwrap())).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    raw_response(&mut stream, &request)
-                };
+                let mut stream = TcpStream::connect(("127.0.0.1", handle.port())).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let response = raw_response(&mut stream, &request);
                 assert_eq!(
                     response_body(&response),
                     expected.replace(RESOURCE, &format!("{HOST}:{port}")),
-                    "{transport}"
+                    "{shape}"
                 );
                 assert_eq!(
                     upstream.accept().unwrap_err().kind(),
@@ -190,7 +174,7 @@ fn tls_gateway(source: &str, remote: bool) -> (MitmHandle, TlsUpstream, StubEmit
 }
 
 fn tls_response(handle: &MitmHandle, upstream: &TlsUpstream, body: &[u8]) -> String {
-    let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+    let mut client = WorkloadClient::connect(handle.port(), HOST, upstream.port());
     client.send_request(
         "POST",
         "/mcp",

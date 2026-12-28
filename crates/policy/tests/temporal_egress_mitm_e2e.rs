@@ -50,7 +50,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"net:connect", re
 "#;
 
 fn proxy_port(handle: &MitmHandle) -> u16 {
-    handle.port().expect("a TCP-mode proxy always has a port")
+    handle.port()
 }
 
 fn budget_policy() -> Arc<PolicyEngine> {

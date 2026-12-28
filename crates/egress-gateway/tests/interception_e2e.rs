@@ -264,10 +264,8 @@ fn recompute_sigv4(
 }
 
 /// The proxy's TCP port. Every scenario in this file drives the default TCP transport, so
-/// `port()` (now `Option<u16>` after the AF_UNIX-pin migration) is always `Some` here; a `None`
-/// would mean a test wired up the AF_UNIX pin by mistake, so unwrap with a pointed message.
 fn proxy_port(handle: &egress_gateway::MitmHandle) -> u16 {
-    handle.port().expect("TCP-mode test always has a port")
+    handle.port()
 }
 
 /// Start the gateway trusting `upstream`'s CA, pinning `host` to loopback so the workload can address
