@@ -122,10 +122,10 @@ its `run` is alive: on macOS, the kernel kills a shell or Python call of that bo
 loses a name during its security assessment.
 
 <a id="protect-other-boxes"></a>
-### Keep other boxes' configuration and state outside write access
+### Keep other boxes' configuration and state outside read and write access
 
 Keep each box's configuration, policy, and generated state in locations controlled by the operator.
-Do not grant a workload write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
+Do not grant a workload read or write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
 Keep each policy file outside every other box's filesystem grants.
 Review the filesystem lists for the agent, tools, and local MCP servers before starting a workload.
 
@@ -155,6 +155,7 @@ Protect each other box's `box_dir` and the directories that hold its configurati
 Cover each directory and its descendants for [`fs:read`, `fs:write`, `fs:delete`, and `fs:move`](policy/actions.md#filesystem).
 Also forbid `fs:move` on enclosing directories that could relocate these protected paths.
 
+Within the [hosted filesystem roots](#hosted-filesystem-roots), a `permit` on `fs:read` with no path condition covers reads of another box's `box_dir`, configuration, and policy by Strands Shell and Monty, and a `permit` on `fs:write` with no path condition covers changes to files there.
 A `forbid` overrides matching permits. Adding a narrower permit leaves any broader permit active.
 A native `filesystem.deny` entry does not restrict these requests through the box's trusted process.
 
@@ -761,6 +762,18 @@ Apply the same interpreter grants under `[mcp.<name>.filesystem]` for a local se
 A tool interpreter granted through `read` or `read_file` can still need separate read grants for
 non-system libraries. Interpreter discovery does not automatically grant those libraries.
 
+<a id="libraries-another-table-can-write"></a>
+
+A process also needs read grants for a library that another table can write, such as a tool's
+library folder inside an `[agent.filesystem]` `write` entry. Box reads a program's library list on
+its own only while no table's `write` or `write_file` entry reaches the program, a library, or a
+link on the way to one. Otherwise the process fails with `dependencies lack read access`: the
+agent at startup, and a tool or a local server when it starts. A library that has a second hard
+link counts as reached by any table's `write` directory on the same filesystem. The message names each library and
+lists the other tables' write grants. Add the named files to `read_file` in the affected table, or
+keep its libraries outside every table's write entries or inside a directory that table lists in
+`deny_write`.
+
 Alternatively, put the native interpreter in `command[0]` and grant read access to the script:
 
 ```toml
@@ -1220,6 +1233,18 @@ Ordinary local mounts can retain this exception when their ownership rules agree
 Remapped ownership, nested mounts, unrecognized filesystem types, and inconclusive checks can still require explicit execution permission.
 Tools and local MCP servers retain their broader execution permission for their own filesystem grants.
 Their filesystem tables reject `exec`; only `[agent.filesystem]` accepts that list.
+
+<a id="dependency-must-be-a-library"></a>
+
+Box grants an automatically discovered dependency only when the file is a shared library.
+Linux accepts a 64-bit little-endian ELF shared object, and macOS accepts a 64-bit Mach-O dynamic library.
+A position-independent executable such as `/usr/bin/git` is not a shared library.
+For any other file, the process is refused with `<program> needs <path>, which is not a shared library` on Linux
+or `<program> loads <path>, which is not a shared library` on macOS.
+A `read` or `read_file` entry does not resolve this error.
+On a library chain that a table can write, `dependencies lack read access` is reported first;
+check that each file it names is a library before granting it.
+Correct the program's library list or its search path.
 
 ## `[tool.<name>]` selection
 

@@ -872,9 +872,10 @@ Box generates policy for the project (as `[project] access` allows), declared st
 servers. It also forbids writes to protected Box configuration and `~/.local/bin`, and additional permits cannot
 override those forbids. The copied `policy.dw` holds the rules Box does not generate: the shell's
 `shell_commands` permit and the `/dev/null` permit. Keep them unless the operator asks otherwise;
-without `shell_commands` the shell runs no command. Box generates no cloud metadata block. A
-`@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
-metadata `forbid` is the operator's to add. Box refuses write grants to trusted
+without `shell_commands` the shell runs no command. Box generates no cloud metadata block. Each
+shipped policy forbids link-local addresses, which covers the common metadata address, in a rule
+whose `@id` ends in `_link_local`; keep it. A Scoped or Locked copy made by an earlier `box` lacks
+that rule, so check, and offer to add it. Any other metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
 
@@ -1004,8 +1005,9 @@ Active rows cannot have equal or nested targets. A profile row does not replace 
 row. Disable the pack's copy through its controlling input before adding your own for that
 target. For example, `claude.import-settings = false` disables the shipped Claude settings copy.
 
-Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A folder's links
-are followed only when their targets pass the same checks; unreadable entries are omitted and
+Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A source reached
+through a link there counts as absent when `optional = true`, and is an error otherwise, unless storage
+already holds a copy and the row has no `sync` or `fill`. A folder's links are followed only when their targets and each step on the way pass the same checks; unreadable entries are omitted and
 reported. Box does not inspect files for credentials. Copy selected safe keys from mixed
 settings files rather than copying credential files or entire credential-bearing folders.
 
@@ -1175,7 +1177,9 @@ An exact command takes precedence when a call also matches a wildcard command.
 
 ### Refresh saved MCP configuration
 
-The host configuration is read on every run to decide permissions. Editing the saved agent
+The host configuration is read on every run to decide permissions. A host file reached through a link
+in the project or in a location writable by the workload is not read, and the run reports why.
+Editing the saved agent
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 
