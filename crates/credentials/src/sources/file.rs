@@ -6,7 +6,6 @@ use std::io::ErrorKind;
 use zeroize::Zeroizing;
 
 use crate::sources::SecretSource;
-use crate::sources::uri_reference;
 use crate::{CredentialError, Locator, Result, Secret, redact_credential_ref};
 
 /// The scheme this source claims.
@@ -40,10 +39,10 @@ impl SecretSource for FileSource {
     }
 
     fn fetch(&self, loc: &Locator) -> Result<Secret> {
-        // Own the parse: file:// takes a URI-form reference whose body is an absolute path.
+        // Own the parse: the body of a file:// reference is an absolute path.
         // The canonical form is `file:///path`, so after the scheme the remaining `/path` is the
         // filesystem path; a non-empty body is required.
-        let reference = uri_reference(loc, SCHEME)?;
+        let reference = loc.as_str();
         let path = reference
             .strip_prefix("file://")
             .filter(|p| !p.is_empty())
@@ -156,20 +155,6 @@ mod tests {
     fn empty_path_is_rejected_hard() {
         let err = FileSource::new().fetch(&locator("file://")).unwrap_err();
         assert!(!err.is_soft());
-    }
-
-    #[test]
-    fn structured_reference_is_refused() {
-        let fields = [("source", "file"), ("path", "/etc/token")]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let loc = Locator::structured(fields).unwrap();
-        let err = FileSource::new().fetch(&loc).unwrap_err();
-        assert!(
-            !err.is_soft(),
-            "a structured block to file:// is a hard config error"
-        );
     }
 
     #[test]

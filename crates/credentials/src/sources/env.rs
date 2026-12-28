@@ -5,7 +5,6 @@ use std::env;
 use zeroize::Zeroizing;
 
 use crate::sources::SecretSource;
-use crate::sources::uri_reference;
 use crate::{CredentialError, Locator, Result, Secret, redact_credential_ref};
 
 /// The scheme this source claims.
@@ -47,8 +46,8 @@ impl SecretSource for EnvSource {
     }
 
     fn fetch(&self, loc: &Locator) -> Result<Secret> {
-        // Own the parse: env:// takes a URI-form reference whose body is the variable name.
-        let reference = uri_reference(loc, SCHEME)?;
+        // Own the parse: the body of an env:// reference is the variable name.
+        let reference = loc.as_str();
         let var = reference
             .strip_prefix("env://")
             .filter(|v| !v.is_empty())
@@ -165,20 +164,6 @@ mod tests {
         let loc = Locator::Uri("env://".to_string());
         let err = EnvSource::new().fetch(&loc).unwrap_err();
         assert!(!err.is_soft());
-    }
-
-    #[test]
-    fn structured_reference_is_refused() {
-        let fields = [("source", "env"), ("var", "GITHUB_TOKEN")]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let loc = Locator::structured(fields).unwrap();
-        let err = EnvSource::new().fetch(&loc).unwrap_err();
-        assert!(
-            !err.is_soft(),
-            "a structured block to env:// is a hard config error"
-        );
     }
 
     #[test]

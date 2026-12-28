@@ -9,8 +9,8 @@ use crate::model::RouteKind;
 use crate::rotating::{CachedToken, Clock, RotatingToken, TokenSource};
 
 use crate::sources::{
-    AmbientFallbackPolicy, AwsCredentialProvider, CREDSD_SCHEME, CredsdClient, credsd_access_token,
-    default_aws_provider, is_bare_aws_default_chain, resolve_credsd_socket,
+    AwsCredentialProvider, CREDSD_SCHEME, CredsdClient, credsd_access_token, default_aws_provider,
+    is_bare_aws_default_chain, resolve_credsd_socket,
 };
 use crate::{
     Backend, CredentialDiagnostic, CredentialError, Destination, DestinationPattern, InjectMode,
@@ -87,10 +87,9 @@ fn attach_fixed(
 
 /// One resolved opaque binding: the secret, how it attaches, and the phantom standing in for it.
 pub(crate) struct OpaqueBinding {
-    /// How the real secret attaches to the outbound request.
+    /// How the real secret attaches to the outbound request, and where the harness placed the
+    /// phantom that it replaces.
     inject: InjectMode,
-    /// Where the harness placed the phantom, so it can be recognised and stripped.
-    harness: InjectMode,
     /// The resolved secret, wiped on drop and validated at construction
     /// (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
     secret: BoundSecret,
@@ -109,9 +108,9 @@ impl OpaqueBinding {
         self.secret.attach(&self.inject, attachment, paired)
     }
 
-    /// Where the harness placed the phantom, so it can be recognised and stripped.
-    pub(crate) fn harness(&self) -> &InjectMode {
-        &self.harness
+    /// Where the harness placed the phantom, and where the real secret replaces it.
+    pub(crate) fn inject(&self) -> &InjectMode {
+        &self.inject
     }
 
     /// The phantom minted to stand in for this secret (non-secret, unguessable).
@@ -131,7 +130,6 @@ impl std::fmt::Debug for OpaqueBinding {
         // phantom is non-secret, so it prints — a diagnostic can pair it with the secret it stands for.
         f.debug_struct("OpaqueBinding")
             .field("inject", &self.inject)
-            .field("harness", &self.harness)
             .field("secret", &"[REDACTED]")
             .field("phantom", &self.phantom)
             .field("phantom_check", &self.phantom_check)
@@ -188,14 +186,10 @@ pub struct Vault {
     box_owned: Vec<(DestinationPattern, BoxOwnedBinding)>,
     /// destination pattern → strip-phantom binding (strip the placeholder, attach nothing).
     strip: Vec<(DestinationPattern, StripBinding)>,
-    /// destination pattern → the structured AWS config a signed route signs with.
+    /// destination pattern → the reference a signed route signs with.
     signed_aws: Vec<(DestinationPattern, SignedAwsRoute)>,
     /// The backend that resolves fixed secrets at open.
     backend: Backend,
-    /// Whether a signed route may fall back to the ambient AWS provider chain when it declares no
-    /// scoped profile. Held here because the resolve happens per request, so the policy has to outlive
-    /// the open that chose it.
-    ambient_policy: AmbientFallbackPolicy,
     /// The AWS credential provider a signed route resolves through. Defaults to the process-wide
     /// shared SDK worker; a test injects a fake. An injectable field, so signing runs through the
     /// vault rather than a hardcoded global, which both restores the end-to-end `sign_aws` test seam
@@ -247,8 +241,7 @@ impl Vault {
         emitter: Box<dyn crate::Emitter>,
         aws_provider: Arc<dyn AwsCredentialProvider>,
     ) -> Result<Opened> {
-        let (backend, tenant, routes, missing, ambient_policy, credsd_socket_config) =
-            config.into_parts();
+        let (backend, tenant, routes, missing, credsd_socket_config) = config.into_parts();
         let mut vault = Self {
             tenant,
             opaque: Vec::new(),
@@ -256,7 +249,6 @@ impl Vault {
             strip: Vec::new(),
             signed_aws: Vec::new(),
             backend,
-            ambient_policy,
             aws_provider,
             emitter: Arc::from(emitter),
             credsd_socket: None,
@@ -337,7 +329,6 @@ impl Vault {
                 // An opaque route resolves a real secret and mints a phantom to stand in for it.
                 RouteKind::Opaque {
                     inject,
-                    harness,
                     phantom_check,
                     phantom_prefix,
                 } => {
@@ -383,7 +374,6 @@ impl Vault {
                             route.destination().clone(),
                             OpaqueBinding {
                                 inject: inject.clone(),
-                                harness: harness.clone(),
                                 secret,
                                 phantom,
                                 phantom_check: *phantom_check,
@@ -414,17 +404,15 @@ impl Vault {
 
         // Eagerly validate the bare default chain at open, so a broken chain (an unreadable profile,
         // an SSO-only default, a stuck `credential_process` within the resolve timeout) fails at
-        // `box run` rather than on the first signed request. Only when a bare `aws://` route exists
-        // and ambient fallback is allowed: a named-profile-only vault, a `credsd://` vault, or one
-        // under `require_scoped_aws_profile` does no resolve at open, so a box that never signs a
-        // bare route forces no credentials to exist. The resolve primes the shared provider cache,
-        // `audit_aws_resolve` emits the one prepare-step record, and the vault warns once here for each
-        // bare route.
-        if vault.ambient_policy != AmbientFallbackPolicy::Deny
-            && let Some(locator) = vault
-                .signed_aws
-                .iter()
-                .find_map(|(_, (loc, _))| is_bare_aws_default_chain(loc).then(|| loc.clone()))
+        // `box run` rather than on the first signed request. Only when a bare `aws://` route exists:
+        // a named-profile-only vault or a `credsd://` vault does no resolve at open, so a box that
+        // never signs a bare route forces no credentials to exist. The resolve primes the shared
+        // provider cache, `audit_aws_resolve` emits the one prepare-step record, and the vault warns
+        // once here for each bare route.
+        if let Some(locator) = vault
+            .signed_aws
+            .iter()
+            .find_map(|(_, (loc, _))| is_bare_aws_default_chain(loc).then(|| loc.clone()))
         {
             let resolution = vault.audit_aws_resolve(&locator)?;
             if let Some(warning) = resolution.acquisition.warning() {
@@ -460,7 +448,7 @@ impl Vault {
                     "secret_not_found",
                     &err,
                     route.destination_display(),
-                    &route.reference_display(),
+                    route.credential_ref().as_str(),
                     format!("{err}"),
                     "ensure the referenced secret exists before opening the vault",
                 )));
@@ -508,7 +496,7 @@ impl Vault {
             self.emitter.as_ref(),
             &self.tenant,
             locator.scheme(),
-            &route.reference_display(),
+            locator.as_str(),
             &RequestId::new(LOAD_CORRELATION),
             || {
                 if locator.scheme() != CREDSD_SCHEME {
@@ -552,7 +540,7 @@ impl Vault {
             self.emitter.as_ref(),
             &self.tenant,
             locator.scheme(),
-            &route.reference_display(),
+            locator.as_str(),
             &RequestId::new(LOAD_CORRELATION),
             || self.backend.resolve_secret(locator),
         )
@@ -578,11 +566,6 @@ impl Vault {
     /// The audit sink, for the per-request signing resolve in `legs`.
     pub(crate) fn emitter(&self) -> &dyn crate::Emitter {
         self.emitter.as_ref()
-    }
-
-    /// The ambient-fallback policy a signed route's credentials are resolved under.
-    pub(crate) fn ambient_policy(&self) -> AmbientFallbackPolicy {
-        self.ambient_policy
     }
 
     /// The AWS provider a signed route resolves through, for the per-request signing resolve in
@@ -863,7 +846,6 @@ pub(crate) fn drain_captured_warnings() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use super::*;
@@ -932,14 +914,6 @@ mod tests {
             a_ref(),
             header_mode(),
         )
-    }
-
-    fn aws_config(profile: &str) -> Locator {
-        let fields: BTreeMap<String, String> = [("source", "aws"), ("profile", profile)]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        Locator::structured(fields).unwrap()
     }
 
     fn dest<'a>(host: &'a str, port: u16, path: &'a str) -> Destination<'a> {
@@ -1126,7 +1100,7 @@ mod tests {
             VaultConfig::new(backend_with(Box::new(FixedSource("x"))), "t").route(
                 RouteSpec::signed_aws(
                     DestinationPattern::parse("*.amazonaws.com").unwrap(),
-                    aws_config("prod"),
+                    Locator::parse_uri("aws://prod").unwrap(),
                 ),
             ),
         )
@@ -1144,7 +1118,7 @@ mod tests {
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
                     DestinationPattern::parse("*.amazonaws.com").unwrap(),
-                    aws_config("prod"),
+                    Locator::parse_uri("aws://prod").unwrap(),
                 ),
             ),
         )
@@ -1166,14 +1140,14 @@ mod tests {
 
     /// A bare `aws://` route is eagerly validated at open, so a broken chain fails `box run` rather
     /// than the first signed request. The failing provider turns that eager resolve into a hard
-    /// error; `aws_config("")` is the bare form (`is_bare_aws_default_chain` holds).
+    /// error.
     #[test]
     fn a_broken_bare_aws_chain_fails_the_open() {
         let error = Vault::open_with_aws_provider(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
                     DestinationPattern::parse("*.amazonaws.com").unwrap(),
-                    aws_config(""),
+                    Locator::parse_uri("aws://").unwrap(),
                 ),
             ),
             Arc::new(FailingAwsProvider),
@@ -1194,7 +1168,7 @@ mod tests {
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
                     DestinationPattern::parse("*.amazonaws.com").unwrap(),
-                    aws_config("prod"),
+                    Locator::parse_uri("aws://prod").unwrap(),
                 ),
             ),
             Arc::new(FailingAwsProvider),
@@ -1233,7 +1207,7 @@ mod tests {
             )
             .route(RouteSpec::signed_aws(
                 DestinationPattern::parse(host).unwrap(),
-                aws_config("prod"),
+                Locator::parse_uri("aws://prod").unwrap(),
             ))
             .route(opaque_route(host)),
             Arc::new(SessionAwsProvider),

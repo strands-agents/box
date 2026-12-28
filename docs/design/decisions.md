@@ -2800,8 +2800,7 @@ plaintext; and a workload with write access to `~/.aws` can name a `credential_p
 trusted process runs outside the sandbox at the next start, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
-host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
-the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
+host's ambient identity, so the box warns once at startup, and no setting refuses it. For both, the
 operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
 `credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
 that no process of the box can write. Box starts no helper that the configuration gained after the box
@@ -2815,10 +2814,10 @@ route. `phantom` fails closed and refuses a request with an absent or mismatched
 warns and attaches the real secret anyway, for a harness that writes its own credential file and
 that the box therefore cannot seed the phantom into, or a client that sends its first request with
 no credential. `always` relaxes only the phantom check. Destination matching, ambiguity refusal, and
-stripping at foreign locations remain unchanged. An `always` route drops the one check that proves a
-request came from the box's own binding, and the only signals are a per-request warning on stderr
-and a journalled allow record. The key names what happens to the secret, not how the phantom is
-checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
+the removal of the workload's own value remain unchanged. An `always` route drops the one check that
+proves a request came from the box's own binding, and the only signals are a per-request warning on
+stderr and a journalled allow record. The key names what happens to the secret, not how the phantom
+is checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
 `required = false` relaxes only the absent case, and a request with a mismatched phantom still fails
 closed; see
 [A route attaches several credentials](#a-route-attaches-several-credentials-through-a-named-credential-table).

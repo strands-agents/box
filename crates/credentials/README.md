@@ -41,8 +41,7 @@ let opened = Vault::open(
 
 The library name is `credentials`; the package name is `strands-box-credentials`.
 `VaultConfig` is a consuming builder, so each method returns the config. `routes(iter)`
-adds many at once. `require_scoped_aws_profile()` denies the ambient AWS identity: a signed
-route that names no profile then fails at signing time, per request, rather than at `open`.
+adds many at once.
 
 `require_every_route` makes an absent secret abort the open instead of appearing in
 `skipped()`. Use it when a destination left reachable and uncredentialed is worse
@@ -56,12 +55,8 @@ at one location, standing behind a phantom. **Signed AWS**
 location with no phantom; and **strip-phantom** (`RouteSpec::strip_phantom`) mints a placeholder the
 workload presents and strips it, attaching nothing (a re-routed destination's own secret). A signed
 route takes no inject location and mints no phantom, because nothing is placed for
-the vault to recognize. Add `harness_location(mode)` to an opaque route when the
-workload presents the phantom somewhere other than where the real secret attaches. It returns
-`Result<RouteSpec>`, and it refuses a `mode` of a different *kind* from the inject mode. The two
-may differ in details: a phantom in `x-phantom` with the secret into `Authorization` is legal,
-because both are header placements. A `url_path` harness with a `header` inject is not. On a
-signed route the call is accepted and changes nothing, because there is no inject location.
+the vault to recognize. On an opaque route, the workload presents the phantom where the real secret
+attaches.
 
 ## Request path
 

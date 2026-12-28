@@ -92,11 +92,6 @@ impl Attachment {
         self.set_query.push((name.into(), value));
     }
 
-    /// Whether this attachment already rewrites the request path.
-    pub(crate) fn rewrites_path(&self) -> bool {
-        self.rewrite_path.is_some()
-    }
-
     /// Header names to remove, before the sets are applied.
     pub fn strip_headers(&self) -> impl Iterator<Item = &str> {
         self.strip_headers.iter().map(String::as_str)

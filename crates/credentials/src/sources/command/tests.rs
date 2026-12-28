@@ -687,24 +687,6 @@ fn a_malformed_reference_is_refused_before_the_program_starts() {
     assert_eq!(program.runs(), 0);
 }
 
-#[test]
-fn a_structured_reference_is_refused_before_the_program_starts() {
-    let program = StandIn::new("structured", "printf ok");
-    let backend = backend(program.declaration("vault"));
-    let fields = [("source", "vault"), ("item", "GitHub")]
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .into_iter()
-        .collect();
-    let error = backend
-        .resolve(&Locator::structured(fields).expect("a tagged block"))
-        .expect_err("a command source reads a URI");
-    assert_eq!(
-        error.to_string(),
-        "credential error: vault:// source expects a URI-form reference, not a structured block"
-    );
-    assert_eq!(program.runs(), 0);
-}
-
 // --- The output -------------------------------------------------------------------------------
 
 /// A stand-in that prints what its argument names, so one program serves each case.

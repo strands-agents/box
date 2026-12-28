@@ -24,7 +24,7 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   tokens. Header-name lists and the hashed string-to-sign do not. Preserve that distinction.
 - Keep destination matching inside `attach_for`; splitting resolution from phantom checking makes
   validation optional for callers. Advisory phantoms relax the placeholder check only, never the
-  destination binding. Strip the harness location even on an advisory route.
+  destination binding. Strip the workload's own value even on an advisory route.
 - Query parameter injection appends. Strip the existing key first; percent-encoded aliases must
   resolve to the same key. Host suffix and path prefix checks need label/segment boundaries.
 - `env://`'s source denylist and Box's reserved workload environment answer different questions.
@@ -32,10 +32,6 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 
 ## AWS identity and refresh
 
-- For the AWS SDK signing path, use
-  `AwsSource::with_provider(self.aws_provider(), self.ambient_policy())`.
-  Using `new()` or `Default` there would select `AllowWithWarning` and bypass
-  `require_scoped_aws_profile`.
 - Named profiles use the profile-only SDK provider. `DefaultCredentialsChain::profile_name` still
   tries environment keys first and can fall through to metadata, signing as the wrong identity.
   Preserve `named_profile_ignores_ambient_env_and_refuses_a_missing_profile`.

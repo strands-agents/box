@@ -59,9 +59,8 @@ pub(crate) mod test_env {
 }
 
 pub(crate) use aws::{
-    AWS_SCHEME, AmbientFallbackPolicy, AwsAcquisition, AwsCredentialProvider, AwsResolution,
-    AwsSource, credsd_session_credentials, default_aws_provider, is_bare_aws_default_chain,
-    sign_request,
+    AWS_SCHEME, AwsAcquisition, AwsCredentialProvider, AwsResolution, AwsSource,
+    credsd_session_credentials, default_aws_provider, is_bare_aws_default_chain, sign_request,
 };
 pub(crate) use command::CommandSource;
 pub use credential_process::aws_helper_files;
@@ -72,16 +71,6 @@ pub(crate) use credsd::{
 };
 pub(crate) use env::{EnvSource, SCHEME as ENV_SCHEME};
 pub(crate) use file::{FileSource, SCHEME as FILE_SCHEME};
-
-/// Return the raw URI-form reference string (`scheme://body`) for a URI-form locator.
-pub(crate) fn uri_reference<'a>(loc: &'a Locator, scheme: &str) -> Result<&'a str> {
-    match loc {
-        Locator::Uri(s) => Ok(s.as_str()),
-        Locator::Structured(_) => Err(CredentialError::Credential(format!(
-            "{scheme}:// source expects a URI-form reference, not a structured block"
-        ))),
-    }
-}
 
 /// A credential *source*: the extension point for *where* a static secret is fetched from.
 pub(crate) trait SecretSource: Send + Sync {
@@ -215,29 +204,11 @@ mod tests {
             }),
         ]);
 
-        // A `Uri` reference routes on its scheme prefix …
         let env_ref = Locator::parse_uri("env://GITHUB_TOKEN").unwrap();
         assert_eq!(reg.fetch(&env_ref).unwrap().as_str(), "env-secret");
 
         let file_ref = Locator::parse_uri("file:///etc/token").unwrap();
         assert_eq!(reg.fetch(&file_ref).unwrap().as_str(), "file-secret");
-    }
-
-    /// A structured reference routes on its `source` tag, exactly like a URI scheme — the registry
-    /// treats both surface forms uniformly.
-    #[test]
-    fn registry_routes_structured_reference_by_source_tag() {
-        let reg = registry_with(vec![Box::new(StubSource {
-            scheme: "aws",
-            secret: "aws-secret",
-        })]);
-
-        let fields = [("source", "aws"), ("profile", "prod")]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let aws_ref = Locator::structured(fields).unwrap();
-        assert_eq!(reg.fetch(&aws_ref).unwrap().as_str(), "aws-secret");
     }
 
     /// An unclaimed scheme is a hard, fail-closed error — never a guess or a silent skip.
