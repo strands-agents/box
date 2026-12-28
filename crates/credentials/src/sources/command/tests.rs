@@ -875,10 +875,9 @@ fn a_declared_backend_resolves_each_declared_scheme_through_its_program() {
 }
 
 #[test]
-fn a_declared_op_takes_the_place_of_the_built_in_source() {
+fn a_declared_op_reads_through_its_program() {
     let program = StandIn::new("declared-op", "printf \"declared:$1\"");
     let backend = Backend::declared([program.checked("op")]).expect("op is free to declare");
-    // The built-in source refuses a reference with two segments, and never reads `{ref}`.
     assert_eq!(secret(&backend, "op://vault/item"), "declared:vault/item");
     assert_eq!(
         format!("{backend:?}"),
@@ -888,19 +887,17 @@ fn a_declared_op_takes_the_place_of_the_built_in_source() {
 }
 
 #[test]
-fn a_declared_backend_keeps_the_built_in_op_when_no_declaration_names_op() {
-    let program = StandIn::new("built-in-op", "printf ok");
+fn an_op_reference_is_refused_when_no_declaration_names_op() {
+    let program = StandIn::new("undeclared-op", "printf ok");
     let backend = Backend::declared([program.checked("vault")]).expect("valid");
-    // The built-in source refuses this reference before it starts `op`.
     assert_eq!(
-        refusal(&backend, "op://vault/item"),
-        "credential error: malformed op:// reference (must have at least 3 segments \
-         (vault/item/field)): \"op://[REDACTED]\""
+        refusal(&backend, "op://vault/item/field"),
+        "credential error: no credential source registered for scheme \"op\""
     );
     assert_eq!(
         format!("{backend:?}"),
         "Backend { profile: Declared { registry: SourceRegistry { schemes: [\"env\", \"file\", \
-         \"op\", \"vault\"] } } }"
+         \"vault\"] } } }"
     );
 }
 

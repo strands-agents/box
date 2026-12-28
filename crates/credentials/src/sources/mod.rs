@@ -14,7 +14,6 @@ mod credsd;
 mod env;
 mod file;
 mod helper_line;
-mod op;
 mod vm_generation;
 
 /// Shared test support for the few source tests that mutate the process environment, which is
@@ -73,7 +72,6 @@ pub(crate) use credsd::{
 };
 pub(crate) use env::{EnvSource, SCHEME as ENV_SCHEME};
 pub(crate) use file::{FileSource, SCHEME as FILE_SCHEME};
-pub(crate) use op::OnePasswordSource;
 
 /// Return the raw URI-form reference string (`scheme://body`) for a URI-form locator.
 pub(crate) fn uri_reference<'a>(loc: &'a Locator, scheme: &str) -> Result<&'a str> {
@@ -108,8 +106,7 @@ pub(crate) struct SourceRegistry {
 }
 
 impl SourceRegistry {
-    /// An empty registry. Register the v1 sources (`env` / `file` / `op`) — and any deferred ones —
-    /// with [`register`](Self::register).
+    /// An empty registry.
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -129,11 +126,6 @@ impl SourceRegistry {
     /// Close each registered source.
     pub(crate) fn close(&self) {
         self.sources.values().for_each(|source| source.close());
-    }
-
-    /// Whether a source is registered for `scheme` (the routing key, not a full reference).
-    pub(crate) fn contains(&self, scheme: &str) -> bool {
-        self.sources.contains_key(scheme)
     }
 
     /// Route `loc` to the source whose scheme matches [`Locator::scheme`], and fetch.
@@ -295,16 +287,6 @@ mod tests {
         let env_ref = Locator::parse_uri("env://GITHUB_TOKEN").unwrap();
         let err = reg.fetch(&env_ref).unwrap_err();
         assert!(err.is_soft(), "a source's soft miss must stay soft");
-    }
-
-    #[test]
-    fn contains_reports_registered_schemes() {
-        let reg = registry_with(vec![Box::new(StubSource {
-            scheme: "env",
-            secret: "x",
-        })]);
-        assert!(reg.contains("env"));
-        assert!(!reg.contains("op"));
     }
 
     /// `Debug` lists only the (non-secret) schemes and never reaches into a source's material.

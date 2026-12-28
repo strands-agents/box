@@ -473,9 +473,8 @@ accepted**, and the config load refuses the rest by name. `file://` resolves hos
 variable for a placeholder, so the box cannot deliver a credential that the workload must present.
 `op://` is accepted only when a `[secret-source.op]` table declares it. `secret.env` then names the
 variable that holds the phantom. `cmd://` and `oauth2://` have no mint path at all. The vault still
-dereferences `file://` and its built-in `op://` source for callers that need one secret and no
-placeholder, such as an ingress front door. This rule narrows the config surface of the box, not
-the surface of the crate.
+dereferences `file://` for callers that need one secret and no placeholder, such as an ingress front
+door. This rule narrows the config surface of the box, not the surface of the crate.
 
 A credential whose value is empty, only whitespace, or carrying a control character
 is refused — at the config load for `env://`, and by the vault at box load for any

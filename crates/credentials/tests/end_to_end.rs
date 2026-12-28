@@ -9,9 +9,8 @@
 //! sees it.
 //!
 //! It exercises the in-process sources (`env://`, `file://`) through the real [`Backend::local`], so it
-//! needs no network, no `op` CLI, and no AWS credentials — it is hermetic and runs on any host. The
-//! subprocess-backed `op://` source and the AWS provider chain cannot run hermetically; their
-//! parse/spawn/redaction behaviour is proven by their own in-crate unit tests.
+//! needs no network and no AWS credentials — it is hermetic and runs on any host. The AWS provider
+//! chain cannot run hermetically; its behaviour is proven by its own in-crate unit tests.
 
 use std::io::Write;
 

@@ -6,15 +6,14 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::sources::{
-    AWS_SCHEME, CommandSource, EnvSource, FileSource, OnePasswordSource, SecretSource,
-    SourceRegistry,
+    AWS_SCHEME, CommandSource, EnvSource, FileSource, SecretSource, SourceRegistry,
 };
 use crate::{CredentialError, Locator, Result, Secret, SecretSourceCommand};
 
 /// Which compiled source set a [`Backend`] is.
 #[derive(Debug)]
 enum Profile {
-    /// The local source set (`env://` / `file://` / `op://`), plus structured AWS.
+    /// The local source set (`env://` / `file://`), plus structured AWS.
     Local {
         /// The opaque-secret sources, routed by [`Locator::scheme`].
         registry: SourceRegistry,
@@ -34,14 +33,13 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// The local source set: `env://`, `file://`, and `op://`.
+    /// The local source set: `env://` and `file://`.
     #[must_use]
     pub fn local() -> Self {
         let mut registry = SourceRegistry::new();
         for source in [
             Box::new(EnvSource::new()) as Box<dyn SecretSource>,
             Box::new(FileSource::new()),
-            Box::new(OnePasswordSource::new()),
         ] {
             registry
                 .register(source)
@@ -53,8 +51,7 @@ impl Backend {
     }
 
     /// The local source set plus one source for each declaration and the opened program file that
-    /// the caller checked for it, where a declared `op` takes the place of the built-in `op://`
-    /// source.
+    /// the caller checked for it.
     pub fn declared(
         declarations: impl IntoIterator<Item = (SecretSourceCommand, File)>,
     ) -> Result<Self> {
@@ -81,10 +78,6 @@ impl Backend {
         registry.register(Box::new(FileSource::new()))?;
         for source in sources {
             registry.register(Box::new(source))?;
-        }
-        let built_in = OnePasswordSource::new();
-        if !registry.contains(built_in.scheme()) {
-            registry.register(Box::new(built_in))?;
         }
         Ok(Self {
             profile: Arc::new(Profile::Declared { registry }),
@@ -198,13 +191,12 @@ mod tests {
         assert!(err.is_soft(), "a genuinely absent secret is the soft miss");
     }
 
-    /// The local profile holds the `env`, `file`, and `op` schemes, and nothing else.
+    /// The local profile holds the `env` and `file` schemes, and nothing else.
     #[test]
-    fn local_holds_the_env_file_and_op_schemes() {
+    fn local_holds_the_env_and_file_schemes() {
         assert_eq!(
             format!("{:?}", Backend::local()),
-            "Backend { profile: Local { registry: SourceRegistry { schemes: [\"env\", \"file\", \
-             \"op\"] } } }"
+            "Backend { profile: Local { registry: SourceRegistry { schemes: [\"env\", \"file\"] } } }"
         );
     }
 

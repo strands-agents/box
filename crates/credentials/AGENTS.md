@@ -90,8 +90,8 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 - Match redactions against original captured bytes, including overlap and a truncated prefix.
   Sequential text replacement leaks overlapping values. Stderr can still contain an unknown secret
   or only part of a reference; do not claim complete redaction or complete heap wiping.
-- The declared-source JSON-object check is stricter than built-in `op://`; deeply nested JSON that
-  exceeds parser limits can still be treated as text. Keep that limit separate from `#FIELD` checks.
+- The declared-source JSON-object check treats deeply nested JSON that exceeds parser limits as
+  text. Keep that limit separate from `#FIELD` checks.
 
 ## Verification beyond the root gates
 

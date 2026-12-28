@@ -486,8 +486,8 @@ impl Vault {
         if let Some(reason) = unsupported {
             return Err(CredentialError::Credential(format!(
                 "{destination} names a `{scheme}://` credential, which this vault cannot produce: \
-                 {reason}, so the route would send an uncredentialed request. Use an `env://`, \
-                 `file://`, or `op://` reference instead.",
+                 {reason}, so the route would send an uncredentialed request. Use an `env://` or \
+                 `file://` reference instead.",
                 destination = route.destination_display(),
             )));
         }
