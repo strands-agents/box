@@ -209,7 +209,7 @@ fn a_repository_above_the_project_is_absent_and_every_other_name_is_refused() {
     std::fs::write(root.join("package.json"), "{}").expect("a file above the grant");
     let mut probes = Vec::new();
     for directory in [home, &root] {
-        for name in [".git", ".hg", ".svn", ".jj"] {
+        for name in [".git", ".hg", ".svn", ".jj", "elsewhere/.git"] {
             probes.push(format!(
                 "expect-deny:exists-stat:{}",
                 directory.join(name).display()
