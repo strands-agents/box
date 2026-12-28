@@ -24,7 +24,8 @@ project. Both are yours: change them, and the next run uses them.
 
 - Hosts on your local network are reachable.
 - A few metadata endpoints sit outside link-local and stay reachable: AWS's IPv6 `fd00:ec2::254`,
-  Azure's WireServer `168.63.129.16`, and Alibaba Cloud's `100.100.100.200`. On those clouds, add a
-  `forbid` for them to your copy, as Box Core's
+  Azure's WireServer `168.63.129.16`, Alibaba Cloud's `100.100.100.200`, and Volcengine's
+  `100.96.0.96`. On those clouds, add a `forbid` for them to your copy, as Box Core's
   [policy guide](https://github.com/strands-agents/box/blob/main/docs/user/policy.md) shows for
-  `metadata_addresses`.
+  `metadata_addresses`. This list is not complete, so check your cloud's documentation for its
+  metadata address.

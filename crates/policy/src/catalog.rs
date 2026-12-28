@@ -9,7 +9,7 @@
 //! | the connection that listed closes | [`ToolCatalogs::connection_closed`] |
 //! | every server of one kind is terminal | [`ToolCatalogs::kind_done`] |
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -22,6 +22,10 @@ pub const MAXIMUM_LIST_PAGES: usize = 256;
 
 /// The most response text one `tools/list` can contain.
 pub const MAXIMUM_LIST_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most remote list outcomes kept for the box to take. A box takes them after each reply, so
+/// it holds at most one for each reply in flight, and its gateway serves 256 connections.
+const MAXIMUM_KEPT_OUTCOMES: usize = 1024;
 
 /// The most discovery data one run retains.
 const MAXIMUM_RETAINED_BYTES: usize = 32 * 1024 * 1024;
@@ -137,6 +141,37 @@ pub enum CatalogStage {
     },
 }
 
+/// What one remote server's tool list did, with its address and session as a number for this run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteListOutcome {
+    /// The list's tools are accepted.
+    Accepted {
+        /// The configured server name.
+        server: String,
+        /// The number of the source that listed.
+        source: u64,
+        /// The number of accepted tools.
+        tools: usize,
+        /// The number of listed tools that staging left out.
+        left_out: usize,
+        /// Whether the list replaced one this source had accepted.
+        replaced: bool,
+    },
+    /// The list was refused.
+    Refused {
+        /// The configured server name.
+        server: String,
+        /// The number of the source that listed.
+        source: u64,
+        /// The failure, and the refusal's own text when it has one.
+        reason: String,
+        /// Whether this source had accepted tools when the list arrived.
+        had_accepted: bool,
+        /// Whether this source still has them.
+        keeps_accepted: bool,
+    },
+}
+
 /// Why a `tools/call` is refused before policy decides it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogRefusal {
@@ -164,6 +199,7 @@ pub struct ToolCatalogs {
     inner: Mutex<Catalogs>,
     staging: Mutex<()>,
     omitted: Mutex<BTreeMap<String, Vec<crate::OmittedTool>>>,
+    remote_outcomes: Mutex<VecDeque<RemoteListOutcome>>,
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -395,6 +431,7 @@ impl ToolCatalogs {
             }),
             staging: Mutex::new(()),
             omitted: Mutex::new(BTreeMap::new()),
+            remote_outcomes: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -406,6 +443,65 @@ impl ToolCatalogs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(server)
             .unwrap_or_default()
+    }
+
+    /// Each remote list accepted, replaced, or refused since the last call, oldest first, for the
+    /// box to record. At most 1,024 are kept. Past that, the oldest is dropped.
+    pub fn take_remote_outcomes(&self) -> Vec<RemoteListOutcome> {
+        let mut kept = self
+            .remote_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *kept).into()
+    }
+
+    /// Keep one outcome for the box to take, dropping the oldest past the cap.
+    fn keep_outcome(&self, outcome: RemoteListOutcome) {
+        let mut kept = self
+            .remote_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() >= MAXIMUM_KEPT_OUTCOMES {
+            kept.pop_front();
+        }
+        kept.push_back(outcome);
+    }
+
+    /// Keep the refusal of one list from `source`, stating whether its accepted tools are still
+    /// there.
+    fn keep_refusal(&self, key: &CatalogKey, source: u64, had_accepted: bool, reason: String) {
+        self.keep_outcome(RemoteListOutcome::Refused {
+            server: key.server.clone(),
+            source,
+            reason,
+            had_accepted,
+            keeps_accepted: self.standing(key) == Some((source, true)),
+        });
+    }
+
+    /// Keep the refusal of a reply that completed no list, numbering a source that was not cached
+    /// `before`.
+    #[cfg(feature = "egress-adapter")]
+    fn keep_failed_reply(
+        &self,
+        key: &CatalogKey,
+        before: Option<(u64, bool)>,
+        failure: DiscoveryFailure,
+    ) {
+        let (source, had_accepted) = before.unwrap_or_else(|| {
+            let mut inner = self.lock();
+            inner.next_generation = inner.next_generation.saturating_add(1);
+            (inner.next_generation, false)
+        });
+        self.keep_refusal(key, source, had_accepted, failure.to_string());
+    }
+
+    /// The number of the cached source behind `key`, and whether it has accepted tools.
+    fn standing(&self, key: &CatalogKey) -> Option<(u64, bool)> {
+        self.lock()
+            .servers
+            .get(key)
+            .map(|entry| (entry.generation, entry.accepted.is_some()))
     }
 
     /// Observe one reply to a client's `tools/list` on `connection`.
@@ -537,16 +633,23 @@ impl ToolCatalogs {
             .lock()
             .map_err(|_| DiscoveryFailure::PolicyStaging)?;
         let key = CatalogKey::remote(server, source);
-        if !self.track_remote_source(&key, cursor.is_none())? {
-            return Ok(ListPage::Ignored);
+        let tracked = self.track_remote_source(&key, cursor.is_none());
+        let before = self.standing(&key);
+        let page = match tracked {
+            Ok(true) => self.observe_catalog_page(
+                key.clone(),
+                source.session.unwrap_or_default(),
+                cursor,
+                response,
+                bytes,
+            ),
+            Ok(false) => Ok(ListPage::Ignored),
+            Err(failure) => Err(failure),
+        };
+        if let Err(failure) = &page {
+            self.keep_failed_reply(&key, before, *failure);
         }
-        self.observe_catalog_page(
-            key,
-            source.session.unwrap_or_default(),
-            cursor,
-            response,
-            bytes,
-        )
+        page
     }
 
     #[cfg(feature = "egress-adapter")]
@@ -749,8 +852,10 @@ impl ToolCatalogs {
         let Ok(_staging) = self.staging.lock() else {
             return;
         };
-        let mut inner = self.lock();
-        Self::fail_locked(&mut inner, &CatalogKey::remote(server, source), failure);
+        let key = CatalogKey::remote(server, source);
+        let before = self.standing(&key);
+        Self::fail_locked(&mut self.lock(), &key, failure);
+        self.keep_failed_reply(&key, before, failure);
     }
 
     #[cfg(feature = "egress-adapter")]
@@ -797,6 +902,37 @@ impl ToolCatalogs {
             .staging
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if catalog.key.source.is_none() {
+            return self.stage_locked(catalog);
+        }
+        let key = CatalogKey::clone(&catalog.key);
+        let (source, listed) = (catalog.generation, catalog.tool_count());
+        let had_accepted = self.standing(&key) == Some((source, true));
+        let staged = self.stage_locked(catalog);
+        match &staged {
+            Ok(CatalogStage::Accepted { tools }) => {
+                self.keep_outcome(RemoteListOutcome::Accepted {
+                    server: key.server,
+                    source,
+                    tools: *tools,
+                    left_out: listed - tools,
+                    replaced: had_accepted,
+                });
+            }
+            Ok(CatalogStage::Unchanged) => {}
+            Ok(CatalogStage::Rejected { failure, reason }) => {
+                self.keep_refusal(&key, source, had_accepted, format!("{failure}: {reason}"));
+            }
+            Err(error) => {
+                let failure = DiscoveryFailure::PolicyStaging;
+                self.keep_refusal(&key, source, had_accepted, format!("{failure}: {error}"));
+            }
+        }
+        staged
+    }
+
+    /// [`Self::stage`], under the staging lock its caller holds.
+    fn stage_locked(&self, catalog: CompleteCatalog) -> Result<CatalogStage, PolicyStagingError> {
         let key = *catalog.key;
         let server = &key.server;
         {
@@ -2421,5 +2557,256 @@ mod tests {
         );
         drop(inner);
         assert_remote_retention(&fixture.catalogs);
+    }
+
+    #[cfg(feature = "egress-adapter")]
+    fn session(name: &str) -> egress_gateway::McpSource<'_> {
+        egress_gateway::McpSource {
+            endpoint: [0; 32],
+            session: Some(name),
+        }
+    }
+
+    /// List `response` from `source`, stage it, and take what that left to record.
+    #[cfg(feature = "egress-adapter")]
+    fn list_remote(
+        catalogs: &ToolCatalogs,
+        source: egress_gateway::McpSource<'_>,
+        response: &Value,
+    ) -> Vec<RemoteListOutcome> {
+        let catalog = complete_remote(catalogs, "demo", source, response, 100);
+        catalogs.stage(catalog).expect("staging runs");
+        catalogs.take_remote_outcomes()
+    }
+
+    #[cfg(feature = "egress-adapter")]
+    fn accepted(source: u64, tools: usize, replaced: bool) -> RemoteListOutcome {
+        RemoteListOutcome::Accepted {
+            server: "demo".to_string(),
+            source,
+            tools,
+            left_out: 0,
+            replaced,
+        }
+    }
+
+    #[cfg(feature = "egress-adapter")]
+    fn refused(source: u64, reason: &str, had: bool, keeps: bool) -> RemoteListOutcome {
+        RemoteListOutcome::Refused {
+            server: "demo".to_string(),
+            source,
+            reason: reason.to_string(),
+            had_accepted: had,
+            keeps_accepted: keeps,
+        }
+    }
+
+    /// A first and a changed remote list each leave one outcome, taken once, and an unchanged one
+    /// leaves none.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_list_leaves_an_outcome_when_it_is_accepted_or_replaced() {
+        let fixture = fixture(McpServerKind::Http);
+        let source = session("a");
+        assert_eq!(
+            list_remote(&fixture.catalogs, source, &page(&["read"], None)),
+            [accepted(1, 1, false)]
+        );
+        assert_eq!(fixture.catalogs.take_remote_outcomes(), []);
+        assert_eq!(
+            list_remote(&fixture.catalogs, source, &page(&["read"], None)),
+            []
+        );
+        assert_eq!(
+            list_remote(&fixture.catalogs, source, &page(&["read", "write"], None)),
+            [accepted(1, 2, true)]
+        );
+    }
+
+    /// A page with more to come, a page of no captured list, and a list that policy denies leave no
+    /// outcome.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_page_that_completes_no_list_leaves_no_outcome() {
+        let fixture = fixture(McpServerKind::Http);
+        let observe = |cursor, response: &Value| {
+            fixture
+                .catalogs
+                .observe_remote_page("demo", session("a"), cursor, response, 100)
+        };
+        assert!(matches!(
+            observe(None, &page(&["read"], Some("next"))),
+            Ok(ListPage::More)
+        ));
+        assert!(matches!(
+            observe(Some("other"), &page(&["write"], None)),
+            Ok(ListPage::Ignored)
+        ));
+        fixture.catalogs.remote_list_denied("demo", session("a"));
+        assert_eq!(fixture.catalogs.take_remote_outcomes(), []);
+    }
+
+    /// A reply that is no list, and a page that is no catalog, each leave one refusal that says
+    /// whether the source had accepted tools.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_reply_that_is_no_list_leaves_a_refusal() {
+        let fixture = fixture(McpServerKind::Http);
+        let catalogs = &fixture.catalogs;
+        let repeated = page(&["read", "read"], None);
+        let no_list =
+            || catalogs.remote_list_failed("demo", session("a"), DiscoveryFailure::CatalogCapture);
+        let bad_page = || {
+            catalogs
+                .observe_remote_page("demo", session("a"), None, &repeated, 100)
+                .expect_err("a repeated tool is no catalog")
+        };
+
+        no_list();
+        bad_page();
+        assert_eq!(
+            catalogs.take_remote_outcomes(),
+            [
+                refused(1, "catalog capture", false, false),
+                refused(2, "catalog capture", false, false)
+            ]
+        );
+        list_remote(catalogs, session("a"), &page(&["read"], None));
+        no_list();
+        assert_eq!(
+            catalogs.take_remote_outcomes(),
+            [refused(3, "catalog capture", true, false)]
+        );
+        list_remote(catalogs, session("a"), &page(&["read"], None));
+        bad_page();
+        assert_eq!(
+            catalogs.take_remote_outcomes(),
+            [refused(4, "catalog capture", true, false)]
+        );
+    }
+
+    /// A change past the limit leaves a refusal that says the accepted tools are kept.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_change_past_the_restage_limit_leaves_a_refusal_that_keeps_the_tools() {
+        let fixture = fixture(McpServerKind::Http);
+        for index in 0..=MAXIMUM_RESTAGES {
+            let tool = format!("tool-{index}");
+            list_remote(
+                &fixture.catalogs,
+                session("a"),
+                &page(&[tool.as_str()], None),
+            );
+        }
+        assert_eq!(
+            list_remote(&fixture.catalogs, session("a"), &page(&["last"], None)),
+            [refused(
+                1,
+                "policy staging: MCP server \"demo\" changed its catalog more than 16 times, so \
+                 its accepted catalog stays",
+                true,
+                true
+            )]
+        );
+    }
+
+    /// A list whose schema the policy history cannot save leaves a refusal that keeps the tools.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_list_that_the_history_cannot_save_leaves_a_refusal() {
+        let fixture = fixture(McpServerKind::Http);
+        list_remote(&fixture.catalogs, session("a"), &page(&["read"], None));
+        fixture.policy.poison_store_for_test();
+        let changed = complete_remote(
+            &fixture.catalogs,
+            "demo",
+            session("a"),
+            &page(&["write"], None),
+            100,
+        );
+        let error = fixture
+            .catalogs
+            .stage(changed)
+            .expect_err("the store is down");
+        assert_eq!(
+            fixture.catalogs.take_remote_outcomes(),
+            [refused(1, &format!("policy staging: {error}"), true, true)]
+        );
+    }
+
+    /// A list from a source too large to cache leaves a refusal.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_list_from_a_source_past_the_budget_leaves_a_refusal() {
+        let fixture = fixture(McpServerKind::Http);
+        let name = "s".repeat(MAXIMUM_RETAINED_BYTES);
+        fixture
+            .catalogs
+            .observe_remote_page("demo", session(&name), None, &page(&["read"], None), 100)
+            .expect_err("the source does not fit");
+        assert_eq!(
+            fixture.catalogs.take_remote_outcomes(),
+            [refused(1, "run retention", false, false)]
+        );
+    }
+
+    /// Each source has its own number, and one that is evicted and lists again has a new number and
+    /// a first list. A list that completes after its source left is refused under the old number.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn a_remote_source_keeps_its_number_until_it_is_evicted() {
+        let fixture = fixture(McpServerKind::Http);
+        let read = page(&["read"], None);
+        assert_eq!(
+            list_remote(&fixture.catalogs, session("a"), &read),
+            [accepted(1, 1, false)]
+        );
+        let late = complete_remote(&fixture.catalogs, "demo", session("a"), &read, 100);
+        for other in 2..=65 {
+            assert_eq!(
+                list_remote(&fixture.catalogs, session(&other.to_string()), &read),
+                [accepted(other, 1, false)]
+            );
+        }
+        assert_eq!(
+            list_remote(&fixture.catalogs, session("a"), &read),
+            [accepted(66, 1, false)]
+        );
+        fixture.catalogs.stage(late).expect("staging runs");
+        assert_eq!(
+            fixture.catalogs.take_remote_outcomes(),
+            [refused(
+                1,
+                "catalog capture: MCP server \"demo\" catalog belongs to an evicted source",
+                false,
+                false
+            )]
+        );
+    }
+
+    /// The stdio path writes its own record, so a stdio list leaves no outcome.
+    #[test]
+    fn a_stdio_list_leaves_no_remote_outcome() {
+        let fixture = fixture(McpServerKind::Stdio);
+        let catalog = complete(&fixture.catalogs, "a", &page(&["read"], None));
+        fixture.catalogs.stage(catalog).expect("staging runs");
+        assert_eq!(fixture.catalogs.take_remote_outcomes(), []);
+    }
+
+    /// Outcomes that nobody takes stop at the cap, and the oldest leaves first.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn untaken_remote_outcomes_stop_at_the_cap() {
+        let fixture = fixture(McpServerKind::Http);
+        for _ in 0..=MAXIMUM_KEPT_OUTCOMES {
+            fixture.catalogs.remote_list_failed(
+                "demo",
+                session("a"),
+                DiscoveryFailure::CatalogCapture,
+            );
+        }
+        let kept = fixture.catalogs.take_remote_outcomes();
+        assert_eq!(kept.len(), MAXIMUM_KEPT_OUTCOMES);
+        assert_eq!(kept[0], refused(2, "catalog capture", false, false));
     }
 }

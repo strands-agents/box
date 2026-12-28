@@ -104,6 +104,8 @@ impl PreparedFilesystemPath {
         let path = path.as_ref();
         let original = absolute_path(path)?;
         let resolved = canonicalize_existing(&original)?;
+        #[cfg(all(test, target_os = "linux"))]
+        tests::after_canonical_lookup();
         #[cfg(target_os = "linux")]
         let pin = ObjectPin::open(&resolved)?;
         #[cfg(target_os = "linux")]
@@ -178,20 +180,14 @@ impl Eq for ObjectPin {}
 
 #[cfg(target_os = "linux")]
 impl ObjectPin {
+    /// Pin the object at a canonical path.
     fn open(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let open = || -> std::io::Result<_> {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-                .open(path)?;
-            Self::from_file(file)
-        };
-        open().map_err(|source| ContainmentError::PathCanonicalization {
-            path: path.to_path_buf(),
-            source,
-        })
+        open_canonical(path)
+            .and_then(Self::from_file)
+            .map_err(|source| ContainmentError::PathCanonicalization {
+                path: path.to_path_buf(),
+                source,
+            })
     }
 
     pub(crate) fn from_file(file: File) -> std::io::Result<Self> {
@@ -212,6 +208,99 @@ impl ObjectPin {
             .take();
         Ok(())
     }
+}
+
+/// Pin the resolved path without following a link in any component.
+#[cfg(target_os = "linux")]
+fn open_canonical(path: &Path) -> std::io::Result<File> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: Zero initializes the fields of the kernel's open_how structure.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: Both pointers remain valid until the synchronous call returns.
+    let opened = open_grant_fd(|| unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            &how,
+            size_of::<libc::open_how>(),
+        ) as std::os::fd::RawFd
+    });
+    match opened {
+        // SAFETY: openat2 returned a new descriptor that File now owns.
+        Ok(fd) => Ok(unsafe { File::from_raw_fd(fd) }),
+        Err(error) => canonical_open_error(path, error),
+    }
+}
+
+/// Retry an interrupted open without retrying a refusal.
+#[cfg(target_os = "linux")]
+fn open_grant_fd(
+    mut open: impl FnMut() -> std::os::fd::RawFd,
+) -> std::io::Result<std::os::fd::RawFd> {
+    loop {
+        let fd = open();
+        if fd >= 0 {
+            return Ok(fd);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn canonical_open_error(path: &Path, error: std::io::Error) -> std::io::Result<File> {
+    match error.raw_os_error() {
+        Some(libc::ENOSYS | libc::EPERM) => open_canonical_components(path),
+        Some(libc::ELOOP) => Err(std::io::Error::other(
+            "a path component became a link while the path was looked up",
+        )),
+        _ => Err(error),
+    }
+}
+
+/// Pin each component when the system does not permit openat2.
+#[cfg(target_os = "linux")]
+fn open_canonical_components(path: &Path) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+
+    let open_at = |directory: RawFd, name: &std::ffi::OsStr| {
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `name` is a NUL-terminated string that outlives the call.
+        let fd = open_grant_fd(|| unsafe { libc::openat(directory, name.as_ptr(), flags) })?;
+        // SAFETY: openat returned a new descriptor that File now owns.
+        Ok::<_, std::io::Error>(unsafe { File::from_raw_fd(fd) })
+    };
+
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut held = open_at(libc::AT_FDCWD, "/".as_ref())?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        held = open_at(held.as_raw_fd(), name)?;
+        // `O_PATH` with `O_NOFOLLOW` opens the link itself instead of refusing it.
+        if held.metadata()?.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} became a link while the path was looked up",
+                Path::new(name).display()
+            )));
+        }
+    }
+    Ok(held)
 }
 
 /// One opened regular file whose identity must remain unavailable to writes.
@@ -1046,6 +1135,160 @@ mod traversal_node_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_open_uses_its_compatibility_path_only_when_required() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("file");
+        std::fs::write(&path, b"test").unwrap();
+        let identity = ObjectIdentity::from_metadata(&path.metadata().unwrap());
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            let opened =
+                canonical_open_error(&path, std::io::Error::from_raw_os_error(errno)).unwrap();
+            assert_eq!(
+                ObjectIdentity::from_metadata(&opened.metadata().unwrap()),
+                identity
+            );
+        }
+        let refused = canonical_open_error(&path, std::io::Error::from_raw_os_error(libc::ELOOP))
+            .unwrap_err();
+        assert!(refused.to_string().contains("became a link"));
+        let denied = canonical_open_error(&path, std::io::Error::from_raw_os_error(libc::EACCES))
+            .unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(libc::EACCES));
+    }
+
+    #[test]
+    fn an_interrupted_open_is_retried_and_a_refusal_is_not() {
+        for (errno, expected_calls) in [(libc::EINTR, 2), (libc::ELOOP, 1), (libc::EPERM, 1)] {
+            let mut calls = 0;
+            let opened = open_grant_fd(|| {
+                calls += 1;
+                if calls > 1 {
+                    return 7;
+                }
+                // SAFETY: errno is this thread's own writable integer.
+                unsafe { *libc::__errno_location() = errno };
+                -1
+            });
+            assert_eq!(calls, expected_calls, "errno {errno}");
+            if errno == libc::EINTR {
+                assert_eq!(opened.unwrap(), 7);
+            } else {
+                assert_eq!(opened.unwrap_err().raw_os_error(), Some(errno));
+            }
+        }
+    }
+
+    #[test]
+    fn the_component_lookup_opens_only_link_free_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/file"), b"test").unwrap();
+        std::os::unix::fs::symlink("dir", root.join("alias")).unwrap();
+        for path in [root.join("alias"), root.join("alias/file")] {
+            let error = open_canonical_components(&path).unwrap_err();
+            assert!(error.to_string().contains("became a link"));
+        }
+        assert!(open_canonical_components(&root.join("dir/file")).is_ok());
+    }
+
+    thread_local! {
+        static AFTER_CANONICAL_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs one test's change between the lookup that names a path and the open that pins it.
+    pub(super) fn after_canonical_lookup() {
+        if let Some(change) = AFTER_CANONICAL_LOOKUP.with(|hook| hook.borrow_mut().take()) {
+            change();
+        }
+    }
+
+    /// Replace `path` with a link to `target` after the next lookup names it.
+    fn replace_with_a_link_after_the_lookup(path: &Path, target: &Path) {
+        let (path, target) = (path.to_path_buf(), target.to_path_buf());
+        AFTER_CANONICAL_LOOKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&path, path.with_extension("original")).expect("move the original");
+                std::os::unix::fs::symlink(&target, &path).expect("put a link in its place");
+            }));
+        });
+    }
+
+    /// Preparation refuses a path that becomes a link after Box resolves it.
+    #[test]
+    fn a_path_that_becomes_a_link_during_the_lookup_is_refused() {
+        for changed in ["project/tools/helper", "project/tools", "project"] {
+            let temp = tempfile::tempdir().expect("temporary directory");
+            let root = temp.path().canonicalize().expect("canonical");
+            for tree in ["project", "other"] {
+                std::fs::create_dir_all(root.join(tree).join("tools")).expect("create the tree");
+                std::fs::write(root.join(tree).join("tools/helper"), tree).expect("write helper");
+            }
+            let helper = root.join("project/tools/helper");
+            let target = root.join(changed.replacen("project", "other", 1));
+
+            replace_with_a_link_after_the_lookup(&root.join(changed), &target);
+            let error = PreparedFilesystemPath::new(&helper)
+                .expect_err("a path that became a link must not be prepared")
+                .to_string();
+            assert!(error.contains(helper.to_str().expect("UTF-8")), "{error}");
+            assert!(error.contains("became a link"), "{error}");
+
+            // A later lookup names the path through the link, so the object and the path agree.
+            let prepared = PreparedFilesystemPath::new(&helper).expect("the link is in place");
+            assert_eq!(prepared.resolved_path(), root.join("other/tools/helper"));
+            let metadata = std::fs::metadata(root.join("other/tools/helper")).expect("metadata");
+            assert_eq!(prepared.identity, ObjectIdentity::from_metadata(&metadata));
+        }
+    }
+
+    /// **A loaded grant is refused the same way**, whatever object the link leads to.
+    #[test]
+    fn a_serialized_grant_refuses_a_link_that_appears_while_it_loads() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().canonicalize().expect("canonical");
+        let directory = root.join("tools");
+        std::fs::create_dir(&directory).expect("create the tools directory");
+        let (_grant, text) = serialized_exec_directory(&directory);
+
+        // The link leads back to the recorded object, so only the link itself is new.
+        replace_with_a_link_after_the_lookup(&directory, &root.join("tools.original"));
+        let error = serde_json::from_str::<PathGrant>(&text)
+            .expect_err("the grant must not load through a link its path did not hold");
+        assert!(error.to_string().contains("became a link"), "{error}");
+    }
+
+    /// The root and a directory with search permission alone are still prepared.
+    #[test]
+    fn a_path_through_a_search_only_directory_is_prepared() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = PreparedFilesystemPath::new("/").expect("the root");
+        assert_eq!(root.resolved_path(), Path::new("/"));
+        assert!(root.is_directory());
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let directory = temp
+            .path()
+            .canonicalize()
+            .expect("canonical")
+            .join("search");
+        std::fs::create_dir(&directory).expect("create the directory");
+        let file = directory.join("file");
+        std::fs::write(&file, "x").expect("write the file");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o100))
+            .expect("search only");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+            .expect("no permission");
+        let prepared = PreparedFilesystemPath::new(&file).expect("the file");
+        assert!(!prepared.is_directory());
+        assert_eq!(prepared.resolved_path(), file);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restore the directory");
+    }
 
     fn serialized_exec_directory(path: &Path) -> (PathGrant, String) {
         let grant =
