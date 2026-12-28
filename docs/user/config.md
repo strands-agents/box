@@ -122,10 +122,10 @@ its `run` is alive: on macOS, the kernel kills a shell or Python call of that bo
 loses a name during its security assessment.
 
 <a id="protect-other-boxes"></a>
-### Keep other boxes' configuration and state outside write access
+### Keep other boxes' configuration and state outside read and write access
 
 Keep each box's configuration, policy, and generated state in locations controlled by the operator.
-Do not grant a workload write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
+Do not grant a workload read or write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
 Keep each policy file outside every other box's filesystem grants.
 Review the filesystem lists for the agent, tools, and local MCP servers before starting a workload.
 
@@ -155,6 +155,7 @@ Protect each other box's `box_dir` and the directories that hold its configurati
 Cover each directory and its descendants for [`fs:read`, `fs:write`, `fs:delete`, and `fs:move`](policy/actions.md#filesystem).
 Also forbid `fs:move` on enclosing directories that could relocate these protected paths.
 
+Within the [hosted filesystem roots](#hosted-filesystem-roots), a `permit` on `fs:read` with no path condition covers reads of another box's `box_dir`, configuration, and policy by Strands Shell and Monty, and a `permit` on `fs:write` with no path condition covers changes to files there.
 A `forbid` overrides matching permits. Adding a narrower permit leaves any broader permit active.
 A native `filesystem.deny` entry does not restrict these requests through the box's trusted process.
 
