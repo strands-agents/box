@@ -9,6 +9,8 @@ const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 
 mod audit;
 mod boundary;
+// Only the TLS interception code edits a request.
+#[cfg_attr(not(feature = "tls-intercept"), allow(dead_code))]
 mod capability;
 #[cfg(feature = "tls-intercept")]
 mod client;
@@ -23,9 +25,7 @@ mod seams;
 mod transport;
 
 pub use audit::{Decision as AuditDecision, EgressDecision, RequestId};
-pub use boundary::{
-    HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
-};
+pub use boundary::{HeaderMap, InterceptedRequest, Mutation, MutationTarget, Target};
 pub use capability::{CapabilitySet, CredentialCapability, is_bindable_host, normalize_host};
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, HttpPathContext, McpFrame,

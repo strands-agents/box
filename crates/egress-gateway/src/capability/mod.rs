@@ -3,8 +3,8 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, and on the streamed path before `for_status` drops a form |
-//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign |
+//! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `ExchangeResponse::controls` reads that list before `for_status` drops a form |
+//! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange |
 
 mod credential;
 mod host;
@@ -19,9 +19,7 @@ pub use host::{is_bindable_host, normalize_host};
 
 use zeroize::Zeroizing;
 
-use crate::boundary::{
-    HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
-};
+use crate::boundary::{HeaderMap, InterceptedRequest, Mutation, MutationTarget, Target};
 use crate::error::{ProxyError, Result};
 // `BackendDial` lives in the `tls-intercept`-gated `intercept::mitm` module, and the backend
 // signature pass that uses it runs only there, so keep this socket-free module buildable with
@@ -33,14 +31,6 @@ use crate::intercept::mitm::BackendDial;
 /// does not apply), or the non-secret reason it cannot perform its edit safely, so nothing may
 /// egress.
 type Outcome = std::result::Result<Vec<Mutation>, String>;
-
-/// Whether the caller can retain the response scrubbers from the attachments it applies.
-#[derive(Clone, Copy)]
-enum RequestMode {
-    Unpaired,
-    #[cfg(feature = "tls-intercept")]
-    Paired,
-}
 
 /// The response checks from the capabilities matched by this exchange's request.
 pub(crate) enum ExchangeResponse {
@@ -75,7 +65,6 @@ impl ExchangeResponse {
 
     /// Add the response checks of a request edit made after the request leg, such as the backend
     /// signature of a re-route.
-    #[cfg(feature = "tls-intercept")]
     pub(crate) fn extend(&mut self, redactors: Vec<ResponseRedactor>) {
         for redactor in redactors {
             self.capture(Some(redactor));
@@ -83,7 +72,6 @@ impl ExchangeResponse {
     }
 
     /// Apply the header checks to a response with `status`, and return its body checks.
-    #[cfg(feature = "tls-intercept")]
     pub(crate) fn controls(
         self,
         status: u16,
@@ -94,23 +82,37 @@ impl ExchangeResponse {
         };
         // Names are checked first, against every form: a name is short, so the forms kept for an
         // error response only are searched for on every status.
-        if names_hold_a_credential(&redactors, headers) {
+        if headers
+            .iter()
+            .any(|(name, _)| ResponseRedactor::finds_in_header_name(&redactors, name))
+        {
             return Err(ResponseRefusal::HeaderName);
         }
-        // A response refused for both reasons reports the header name, here and in
-        // `CapabilitySet::apply_to_response`.
+        // A response refused for both reasons reports the header name.
         if whole && let Some(what) = credential::partial_response(status, headers) {
-            return Err(ResponseRefusal::Partial(
-                credential::partial_response_refusal(what),
-            ));
+            return Err(ResponseRefusal::Partial(format!(
+                "the response to a request on a credential route is partial ({what}); it is \
+                 refused rather than delivered in part"
+            )));
         }
         // Some forms are scanned only in an error response, where an upstream echoes the request.
         let redactors: Vec<ResponseRedactor> = redactors
             .into_iter()
             .filter_map(|redactor| redactor.for_status(status))
             .collect();
-        let requires_empty_body = credential::content_encoding(headers).is_some();
-        let edits = header_edits(&redactors, headers);
+        let requires_empty_body = credential::is_encoded(headers);
+        // One edit per header value, masked for every scrubber at once, so overlapping secrets of
+        // several credentials leave no fragment.
+        let edits = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = ResponseRedactor::redact_header_all(&redactors, value)?;
+                Some(Mutation::SetHeader {
+                    name: name.to_string(),
+                    value: Zeroizing::new(value),
+                })
+            })
+            .collect();
         let mut scratch = Target::new("", 0);
         for mutation in fold(vec![Ok(edits)]).map_err(ResponseRefusal::Edit)? {
             mutation.apply(headers, &mut scratch);
@@ -123,7 +125,6 @@ impl ExchangeResponse {
 }
 
 /// Why [`ExchangeResponse::controls`] refuses a response whose request has already been sent.
-#[cfg(feature = "tls-intercept")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ResponseRefusal {
     /// A header name holds a credential the response is scanned for.
@@ -135,7 +136,6 @@ pub(crate) enum ResponseRefusal {
     Edit(String),
 }
 
-#[cfg(feature = "tls-intercept")]
 impl ResponseRefusal {
     /// The body of the `403` the workload gets, which names the rule and never the header or the
     /// credential.
@@ -148,37 +148,8 @@ impl ResponseRefusal {
 }
 
 /// The body of the `403` for a response whose header name holds a credential.
-#[cfg(feature = "tls-intercept")]
 const HEADER_NAME_REFUSAL: &str =
     "response blocked by egress control: a header name holds a credential";
-
-/// Why a response whose header name holds a credential is refused, without the name or the
-/// credential.
-const HEADER_NAME_REASON: &str = "a response header name holds a credential the response is \
-     scanned for, which cannot be replaced in place; the response is refused";
-
-/// Whether any header name holds a credential in `redactors`, which is the list this response's
-/// header values and body are scanned with, taken before [`ResponseRedactor::for_status`] drops a
-/// form.
-fn names_hold_a_credential(redactors: &[ResponseRedactor], headers: &HeaderMap) -> bool {
-    headers
-        .iter()
-        .any(|(name, _)| ResponseRedactor::finds_in_header_name(redactors, name))
-}
-
-/// One edit per header value that any of `redactors` finds a secret in, each masked against the
-/// original value so overlapping secrets of several credentials leave no fragment.
-fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Mutation> {
-    headers
-        .iter()
-        .filter_map(|(name, value)| {
-            ResponseRedactor::redact_header_all(redactors, value).map(|value| Mutation::SetHeader {
-                name: name.to_string(),
-                value: Zeroizing::new(value),
-            })
-        })
-        .collect()
-}
 
 /// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
 fn written_host(pattern: &credentials::DestinationPattern) -> String {
@@ -188,7 +159,6 @@ fn written_host(pattern: &credentials::DestinationPattern) -> String {
 }
 
 /// The body checks retained after response-header edits have passed the capability fold.
-#[cfg(feature = "tls-intercept")]
 #[derive(Debug, Default)]
 pub(crate) struct ResponseControls {
     pub(crate) redactors: Vec<credentials::ResponseRedactor>,
@@ -215,7 +185,6 @@ impl CapabilitySet {
     }
 
     /// Check path scope before any credential lookup, signing or edits for this exchange.
-    #[cfg(feature = "tls-intercept")]
     pub(crate) fn prepare_http_request(
         &self,
         request: &mut InterceptedRequest,
@@ -260,7 +229,6 @@ impl CapabilitySet {
     }
 
     /// Whether some credential matches `destination` and each match names `host` exactly.
-    #[cfg(feature = "tls-intercept")]
     pub(crate) fn every_match_names_host(
         &self,
         destination: &credentials::Destination<'_>,
@@ -282,33 +250,12 @@ impl CapabilitySet {
             .collect()
     }
 
-    /// Apply the edits of every credential that matches `req` in place, or return why the request
-    /// must not go out. Cedar already authorized the request at the effect seam, so a request no
-    /// credential matches goes out unedited.
-    ///
-    /// Rotating credentials require the gateway's paired request and response legs and are refused
-    /// by this method before the request edits are applied.
-    pub fn apply_to_request(
-        &self,
-        req: &mut InterceptedRequest,
-    ) -> std::result::Result<(), String> {
-        self.apply_request_edits(req, RequestMode::Unpaired)
-            .map(|_| ())
-    }
-
-    /// Apply the request edits and retain the response checks from the matched capabilities.
-    #[cfg(feature = "tls-intercept")]
-    pub(crate) fn apply_exchange_request(
-        &self,
-        req: &mut InterceptedRequest,
-    ) -> std::result::Result<ExchangeResponse, String> {
-        self.apply_request_edits(req, RequestMode::Paired)
-    }
-
-    fn apply_request_edits<'s>(
+    /// Apply the edits of every credential that matches `req` in place and return the checks of its
+    /// response, or return why the request must not go out. Cedar already authorized the request at
+    /// the effect seam, so a request no credential matches goes out unedited.
+    pub(crate) fn apply_exchange_request<'s>(
         &'s self,
         req: &mut InterceptedRequest,
-        mode: RequestMode,
     ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
@@ -317,7 +264,7 @@ impl CapabilitySet {
         let mut whole: Option<&'s DestinationPattern> = None;
         let mut range_fields_removed = false;
         let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
-            let edits = credential.on_request(req, mode)?;
+            let edits = credential.on_request(req)?;
             response.capture(edits.redactor);
             if edits.whole_response && whole.is_none() {
                 whole = Some(credential.pattern());
@@ -454,7 +401,7 @@ impl CapabilitySet {
         let outcomes: Vec<Outcome> = matching
             .iter()
             .map(|credential| {
-                let edits = credential.on_backend_request(credentials::Outbound {
+                let edits = credential.edits_for(credentials::Outbound {
                     destination: credentials::Destination {
                         host: &backend.host,
                         port: backend.port,
@@ -471,41 +418,6 @@ impl CapabilitySet {
             })
             .collect();
         Ok((fold(outcomes)?, redactors))
-    }
-
-    /// Scrub `res`, the response to a request for `target`, in place, or return why it must not
-    /// reach the workload.
-    pub fn apply_to_response(
-        &self,
-        res: &mut InterceptedResponse,
-        target: &Target,
-    ) -> std::result::Result<(), String> {
-        let matching = self.matching(&target.compared().as_destination());
-        let redactors: Vec<ResponseRedactor> = matching
-            .iter()
-            .filter_map(|credential| credential.response_redactor(target))
-            .collect();
-        // The names are checked against the list the values are masked with.
-        let names: Outcome = if names_hold_a_credential(&redactors, &res.headers) {
-            Err(HEADER_NAME_REASON.to_string())
-        } else {
-            Ok(Vec::new())
-        };
-        let edits = header_edits(&redactors, &res.headers);
-        let outcomes = std::iter::once(names)
-            .chain(
-                matching
-                    .into_iter()
-                    .map(|credential| credential.on_response(res, target).map(|()| Vec::new())),
-            )
-            .chain(std::iter::once(Ok(edits)))
-            .collect::<Vec<_>>();
-        // Response edits only touch headers, so a throwaway target absorbs path and query edits.
-        let mut scratch = Target::new("", 0);
-        for mutation in fold(outcomes)? {
-            mutation.apply(&mut res.headers, &mut scratch);
-        }
-        Ok(())
     }
 
     /// Config-load fail-closed gate: a hard [`Config`](ProxyError::Config) error, never a silent
@@ -719,6 +631,18 @@ mod tests {
         assert!(fold(vec![Ok(vec![rewrite("/a")]), Ok(vec![rewrite("/b")])]).is_err());
     }
 
+    /// `body` after each scrubber of `controls`, in order.
+    fn scrubbed(controls: ResponseControls, body: &[u8]) -> Vec<u8> {
+        controls
+            .redactors
+            .into_iter()
+            .fold(body.to_vec(), |body, mut redactor| {
+                let mut scrubbed = redactor.push(&body);
+                scrubbed.extend(redactor.finish());
+                scrubbed
+            })
+    }
+
     // --- the set over real credentials --------------------------------------------------
 
     fn request(host: &str, headers: HeaderMap) -> InterceptedRequest {
@@ -735,7 +659,11 @@ mod tests {
     #[test]
     fn an_empty_set_leaves_the_request_alone() {
         let mut req = request("api.example.com", HeaderMap::new());
-        assert!(CapabilitySet::default().apply_to_request(&mut req).is_ok());
+        assert!(
+            CapabilitySet::default()
+                .apply_exchange_request(&mut req)
+                .is_ok()
+        );
         assert!(req.headers.is_empty());
     }
 
@@ -763,7 +691,6 @@ mod tests {
         (capabilities, phantoms)
     }
 
-    #[cfg(feature = "tls-intercept")]
     #[test]
     fn http_path_scope_precedes_credential_edits_and_ignores_the_query() {
         let (credentials, phantoms) = shared_vault(&["labels.example"], "sample-label");
@@ -798,7 +725,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tls-intercept")]
     #[test]
     fn http_path_scope_respects_credential_host_port_and_pattern() {
         for route in [
@@ -839,7 +765,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tls-intercept")]
     #[test]
     fn http_path_scope_honors_the_binding_inside_a_host_wide_capability() {
         let restricted = DestinationPattern::parse("labels.example/cards").unwrap();
@@ -876,31 +801,41 @@ mod tests {
         headers.append("Authorization", format!("Bearer {}", phantoms[0]));
         let mut req = request("api.github.com", headers);
 
-        set.apply_to_request(&mut req).unwrap();
+        set.apply_exchange_request(&mut req).unwrap();
 
         assert_eq!(req.headers.get("authorization"), Some("Bearer real"));
     }
 
-    /// A response is scrubbed only by the credential its request's target matches. Over a shared
-    /// vault, another credential would emit a second scrub that collides and refuses the response.
-    /// The scrub lands on both the headers and the body, and an escaped spelling of the path matches.
+    /// A response is scrubbed by the credential its request matched, also when the request spelled
+    /// the path escaped. The scrub lands on the headers and on an `identity` body, and leaves other
+    /// text alone.
     #[test]
-    fn only_the_matching_credential_scrubs_a_response() {
-        let (credentials, _) =
+    fn the_matching_credential_scrubs_a_response() {
+        let (credentials, phantoms) =
             shared_vault(&["api.github.com/@octo/", "api.stripe.com"], "real-secret");
         let set = CapabilitySet::new(credentials);
+        let mut outbound = HeaderMap::new();
+        outbound.append("Authorization", format!("Bearer {}", phantoms[0]));
+        let mut req = request("api.github.com", outbound);
+        req.target.path = "/%40octo/notes".to_string();
         let mut headers = HeaderMap::new();
         headers.append("X-Echo", "real-secret");
-        let mut res = InterceptedResponse::http(200, headers, b"real-secret".to_vec());
+        headers.append("X-Other", "plain");
+        headers.append("Content-Encoding", "identity");
 
-        let target = Target {
-            path: "/%40octo/notes".to_string(),
-            ..Target::new("api.github.com", 443)
-        };
-        set.apply_to_response(&mut res, &target).unwrap();
+        let controls = set
+            .apply_exchange_request(&mut req)
+            .unwrap()
+            .controls(200, &mut headers)
+            .unwrap();
 
-        assert_eq!(res.headers.get("x-echo"), Some("[REDACTED]"));
-        assert_eq!(res.body, b"[REDACTED]");
+        assert_eq!(headers.get("x-echo"), Some("[REDACTED]"));
+        assert_eq!(headers.get("x-other"), Some("plain"));
+        assert!(!controls.requires_empty_body);
+        assert_eq!(
+            scrubbed(controls, b"real-secret, plain"),
+            b"[REDACTED], plain"
+        );
     }
 
     /// Two controls in one set that both attach to a request refuse it as a collision, so neither
@@ -926,16 +861,10 @@ mod tests {
         ]);
         set.validate().unwrap();
         let mut req = request("api.example.com", HeaderMap::new());
-        let refusal = set.apply_to_request(&mut req).unwrap_err();
+        let refusal = set.apply_exchange_request(&mut req).err().unwrap();
         assert!(refusal.starts_with("mutation collision:"), "{refusal}");
         assert!(req.headers.is_empty(), "a refused request carries no edit");
         assert!(req.advisory_note.is_none());
-        #[cfg(feature = "tls-intercept")]
-        {
-            let refusal = set.apply_exchange_request(&mut req).err().unwrap();
-            assert!(refusal.starts_with("mutation collision:"), "{refusal}");
-            assert!(req.advisory_note.is_none());
-        }
     }
 
     /// Two credentials of one route are two vaults on one pattern, which loads; one vault registered
@@ -997,7 +926,7 @@ mod tests {
         headers.append("DD-APPLICATION-KEY", app_phantom.as_str());
         let mut req = request("api.datadoghq.com", headers);
 
-        set.apply_to_request(&mut req).unwrap();
+        set.apply_exchange_request(&mut req).unwrap();
 
         assert_eq!(req.headers.get("dd-api-key"), Some("api-real"));
         assert_eq!(req.headers.get("dd-application-key"), Some("app-real"));
@@ -1033,7 +962,7 @@ mod tests {
             let mut req = request("api.datadoghq.com", headers);
             let case = format!("{check:?} with {present:?}");
 
-            match (set.apply_to_request(&mut req), expected) {
+            match (set.apply_exchange_request(&mut req).map(|_| ()), expected) {
                 (Err(refusal), Err(reason)) => {
                     assert!(refusal.contains(reason), "{case}: {refusal}");
                 }
@@ -1064,7 +993,7 @@ mod tests {
             headers.append("accept-encoding", "gzip");
             let mut req = request("api.datadoghq.com", headers);
 
-            set.apply_to_request(&mut req).unwrap();
+            set.apply_exchange_request(&mut req).unwrap();
 
             assert_eq!(req.headers.get("dd-api-key"), Some("api-real"));
             assert_eq!(
@@ -1085,7 +1014,7 @@ mod tests {
         headers.append("accept-encoding", "gzip");
         let mut req = request("api.datadoghq.com", headers);
 
-        set.apply_to_request(&mut req).unwrap();
+        set.apply_exchange_request(&mut req).unwrap();
 
         assert_eq!(req.headers.get("dd-application-key"), None);
         assert_eq!(req.headers.get("accept-encoding"), Some("identity"));
@@ -1101,7 +1030,7 @@ mod tests {
         headers.append("If-Range", "\"v1\"");
         let mut req = request("api.datadoghq.com", headers);
 
-        set.apply_to_request(&mut req).unwrap();
+        set.apply_exchange_request(&mut req).unwrap();
 
         let left: Vec<(&str, &str)> = req.headers.iter().collect();
         assert_eq!(left, [("accept-encoding", "identity")]);
@@ -1121,7 +1050,7 @@ mod tests {
                 headers.append("range", range);
             }
             let mut req = request("api.example.com", headers);
-            set.apply_to_request(&mut req).unwrap();
+            set.apply_exchange_request(&mut req).unwrap();
             PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut()))
         };
 
@@ -1150,7 +1079,7 @@ mod tests {
             headers.append("x-ms-range", "bytes=0-9");
             let mut req = request("api.example.com", headers);
             req.method = method.to_string();
-            set.apply_to_request(&mut req).unwrap();
+            set.apply_exchange_request(&mut req).unwrap();
             let printed =
                 PRINTED_NOTICES.with(|printed| std::mem::take(&mut *printed.borrow_mut()));
             (req.headers.get("x-ms-range").map(str::to_string), printed)
@@ -1203,7 +1132,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tls-intercept")]
     mod streaming {
         use super::*;
         use crate::capability::credential::tests::advisory_header_capability;
@@ -1291,7 +1219,7 @@ mod tests {
         }
 
         /// A partial response whose header name also holds the route's credential is refused
-        /// for the header name on both response paths.
+        /// for the header name.
         #[test]
         fn a_partial_response_with_a_credential_in_a_header_name_reports_the_header_name() {
             let (capability, phantom) = header_capability("api.example.com", "fake-value-0001");
@@ -1304,18 +1232,9 @@ mod tests {
             let mut reply = HeaderMap::new();
             reply.append("Content-Range", "bytes 0-9/40");
             reply.append("x-fake-value-0001", "1");
-            let mut res = InterceptedResponse::http(206, reply.clone(), b"part".to_vec());
             assert_eq!(
                 response.controls(206, &mut reply).unwrap_err(),
                 ResponseRefusal::HeaderName
-            );
-            assert_eq!(
-                set.apply_to_response(&mut res, &Target::new("api.example.com", 443)),
-                Err(
-                    "credential denied: a response header name holds a credential the response \
-                     is scanned for, which cannot be replaced in place; the response is refused"
-                        .to_string()
-                )
             );
         }
 
@@ -1374,7 +1293,7 @@ mod tests {
             let req = request(&target.host, HeaderMap::new());
             let mut response = ExchangeResponse::Unmatched;
             for credential in set.matching(&target.as_destination()) {
-                let edits = credential.on_request(&req, RequestMode::Paired).unwrap();
+                let edits = credential.on_request(&req).unwrap();
                 response.capture(edits.redactor);
             }
             response
@@ -1382,44 +1301,32 @@ mod tests {
 
         #[test]
         fn redactors_preserve_the_whole_body_capability_order() {
-            for reverse in [false, true] {
-                let mut credentials = vec![
-                    advisory_header_capability("*.example.com", "red").0,
-                    advisory_header_capability("api.example.com", "[REDACTED]-blue").0,
-                ];
-                if reverse {
-                    credentials.reverse();
-                }
-                let set = CapabilitySet::new(credentials);
+            let (first, second) = (
+                ("*.example.com", "red"),
+                ("api.example.com", "[REDACTED]-blue"),
+            );
+            // Each secret is replaced over the output of the one before.
+            for (routes, expected) in [
+                ([first, second], "[REDACTED]"),
+                ([second, first], "[REDACTED]-blue"),
+            ] {
+                let set = CapabilitySet::new(
+                    routes
+                        .map(|(host, secret)| advisory_header_capability(host, secret).0)
+                        .into(),
+                );
                 set.validate().unwrap();
-                let target = Target::new("api.example.com", 443);
-                let mut baseline =
-                    InterceptedResponse::http(200, HeaderMap::new(), b"red-blue".to_vec());
-                set.apply_to_response(&mut baseline, &target).unwrap();
 
-                let controls = overlapping_response(&set, &target)
+                let controls = overlapping_response(&set, &Target::new("api.example.com", 443))
                     .controls(200, &mut HeaderMap::new())
                     .unwrap();
-                let mut body = b"red-blue".to_vec();
-                for mut redactor in controls.redactors {
-                    let mut scrubbed = redactor.push(&body);
-                    scrubbed.extend(redactor.finish());
-                    body = scrubbed;
-                }
-                assert_eq!(body, baseline.body);
-                assert_eq!(
-                    body.as_slice(),
-                    if reverse {
-                        b"[REDACTED]-blue".as_slice()
-                    } else {
-                        b"[REDACTED]".as_slice()
-                    }
-                );
+
+                assert_eq!(scrubbed(controls, b"red-blue"), expected.as_bytes());
             }
         }
 
         /// Two credentials whose secrets overlap in one echoed header mask it against its
-        /// original value, in either order, on both the streaming and the whole-response path.
+        /// original value, in either order.
         #[test]
         fn overlapping_secrets_in_one_header_are_masked_as_one_stretch() {
             for reverse in [false, true] {
@@ -1435,21 +1342,18 @@ mod tests {
                 let mut headers = HeaderMap::new();
                 headers.append("X-Echo", "echo abc123xyz end");
                 headers.append("X-Other", "red-blue");
-                let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
-                set.apply_to_response(&mut baseline, &target).unwrap();
                 overlapping_response(&set, &target)
                     .controls(200, &mut headers)
                     .unwrap();
                 assert_eq!(headers.get("x-echo"), Some("echo [REDACTED] end"));
                 assert_eq!(headers.get("x-other"), Some("red-blue"));
-                assert_eq!(headers, baseline.headers);
             }
         }
 
         /// Two values of one header that each hold a secret would need two edits of one name, so
-        /// both paths refuse the response and leave the headers as they were.
+        /// the response is refused and the headers stay as they were.
         #[test]
-        fn a_repeated_header_holding_a_secret_twice_is_refused_on_both_paths() {
+        fn a_repeated_header_holding_a_secret_twice_is_refused() {
             let set = CapabilitySet::new(vec![
                 advisory_header_capability("api.example.com", "abc123").0,
             ]);
@@ -1458,23 +1362,23 @@ mod tests {
             headers.append("X-Echo", "first abc123");
             headers.append("X-Echo", "second abc123");
             let original = headers.clone();
-            let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
-            let expected = set.apply_to_response(&mut baseline, &target).unwrap_err();
-            let actual = overlapping_response(&set, &target)
+            let refusal = overlapping_response(&set, &target)
                 .controls(200, &mut headers)
                 .unwrap_err();
-            assert!(expected.starts_with("mutation collision:"), "{expected}");
-            assert_eq!(actual.body(), b"response blocked by egress control");
-            assert_eq!(actual, ResponseRefusal::Edit(expected));
+            assert_eq!(refusal.body(), b"response blocked by egress control");
+            assert!(
+                matches!(&refusal, ResponseRefusal::Edit(reason)
+                    if reason.starts_with("mutation collision:")),
+                "{refusal:?}"
+            );
             assert_eq!(headers, original);
-            assert_eq!(baseline.headers, original);
         }
 
         /// A header name that holds a credential, in any letter case and whether or not the name
-        /// holds other text around it, refuses the response on both paths, each with its own whole
-        /// reason, and leaves the headers as they were.
+        /// holds other text around it, refuses the response with the whole reason, and leaves the
+        /// headers as they were.
         #[test]
-        fn a_credential_in_a_header_name_is_refused_on_both_paths() {
+        fn a_credential_in_a_header_name_is_refused() {
             let set = CapabilitySet::new(vec![
                 advisory_header_capability("api.example.com", "Abc123").0,
             ]);
@@ -1484,17 +1388,6 @@ mod tests {
                 headers.append("content-type", "text/plain");
                 headers.append(name, "1");
                 let original = headers.clone();
-                let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
-                assert_eq!(
-                    set.apply_to_response(&mut baseline, &target),
-                    Err(
-                        "credential denied: a response header name holds a credential the \
-                         response is scanned for, which cannot be replaced in place; the \
-                         response is refused"
-                            .to_string()
-                    ),
-                    "{name}"
-                );
                 let refusal = overlapping_response(&set, &target)
                     .controls(200, &mut headers)
                     .unwrap_err();
@@ -1504,7 +1397,6 @@ mod tests {
                     b"response blocked by egress control: a header name holds a credential"
                 );
                 assert_eq!(headers, original, "{name}");
-                assert_eq!(baseline.headers, original, "{name}");
             }
         }
 
@@ -1520,9 +1412,6 @@ mod tests {
             headers.append("x-abc12", "Abc123");
             let mut expected = HeaderMap::new();
             expected.append("x-abc12", "[REDACTED]");
-            let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            assert_eq!(set.apply_to_response(&mut baseline, &target), Ok(()));
-            assert_eq!(baseline.headers, expected);
             overlapping_response(&set, &target)
                 .controls(200, &mut headers)
                 .unwrap();
@@ -1617,31 +1506,22 @@ mod tests {
             Some(value.as_str().trim_start_matches("Bearer ").to_owned())
         }
 
-        /// Whether a reply with a header named `name` is refused by the whole-response path and
-        /// by a streamed response whose request was sent now.
-        fn name_is_refused(set: &CapabilitySet, target: &Target, name: &str) -> [bool; 2] {
+        /// Whether a reply with a header named `name` to a request sent now is refused.
+        fn name_is_refused(set: &CapabilitySet, target: &Target, name: &str) -> bool {
             let mut headers = HeaderMap::new();
             headers.append("content-type", "text/plain");
             headers.append(name, "1");
-            let mut whole = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            let whole = set.apply_to_response(&mut whole, target)
-                == Err(
-                    "credential denied: a response header name holds a credential the response \
-                     is scanned for, which cannot be replaced in place; the response is refused"
-                        .to_string(),
-                );
-            let streamed = matches!(
+            matches!(
                 overlapping_response(set, target).controls(200, &mut headers),
                 Err(ResponseRefusal::HeaderName)
-            );
-            [whole, streamed]
+            )
         }
 
-        /// A reply whose header name holds a token that a credsd token route keeps is refused on
-        /// both paths: the held token, a token read after the request was sent, and an earlier
-        /// token within its 30 seconds.
+        /// A reply whose header name holds a token that a credsd token route keeps is
+        /// refused: the held token, a token read after the request was sent, and an earlier token
+        /// within its 30 seconds.
         #[test]
-        fn a_kept_credsd_token_in_a_header_name_is_refused_on_both_paths() {
+        fn a_kept_credsd_token_in_a_header_name_is_refused() {
             let (first, second) = (
                 "fake-first-token-0123456789",
                 "fake-second-token-0123456789",
@@ -1649,8 +1529,8 @@ mod tests {
             let (set, store, placeholder) = token_route_set(first, second);
             let target = Target::new("api.example.com", 443);
             let (first_name, second_name) = (format!("x-{first}"), format!("X-{second}-Echo"));
-            assert_eq!(name_is_refused(&set, &target, &first_name), [true; 2]);
-            assert_eq!(name_is_refused(&set, &target, &second_name), [false; 2]);
+            assert!(name_is_refused(&set, &target, &first_name));
+            assert!(!name_is_refused(&set, &target, &second_name));
             // This request is sent while the first token is the only one Box holds.
             let sent_before = overlapping_response(&set, &target);
 
@@ -1663,12 +1543,11 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            assert_eq!(name_is_refused(&set, &target, &second_name), [true; 2]);
+            assert!(name_is_refused(&set, &target, &second_name));
             // The first token is an earlier one now, kept for 30 seconds past its expiry.
-            assert_eq!(name_is_refused(&set, &target, &first_name), [true; 2]);
-            assert_eq!(
-                name_is_refused(&set, &target, "x-fake-first-token-012345678"),
-                [false; 2],
+            assert!(name_is_refused(&set, &target, &first_name));
+            assert!(
+                !name_is_refused(&set, &target, "x-fake-first-token-012345678"),
                 "part of a token"
             );
             // The headers of the earlier request arrive after the read.
@@ -1759,8 +1638,6 @@ mod tests {
             headers.append("x-fake-api-key-012345678", "1");
             headers.append("x-request-id", "abc");
             headers.append("content-type", "application/json");
-            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            assert_eq!(set.apply_to_response(&mut res, &target), Ok(()));
             let mut live = headers.clone();
             overlapping_response(&set, &target)
                 .controls(200, &mut live)
@@ -1768,15 +1645,6 @@ mod tests {
             assert_eq!(live, headers);
             // The base64 value of the pair (24 bytes, so no `=` padding) in a name is still refused.
             headers.append("x-zmfrzs1hcgkta2v5ltaxmjm0nty3odpy", "1");
-            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            assert_eq!(
-                set.apply_to_response(&mut res, &target),
-                Err(
-                    "credential denied: a response header name holds a credential the response \
-                     is scanned for, which cannot be replaced in place; the response is refused"
-                        .to_string()
-                )
-            );
             assert_eq!(
                 overlapping_response(&set, &target)
                     .controls(200, &mut headers)
@@ -1827,7 +1695,7 @@ mod tests {
             );
         }
 
-        /// On both response paths, a `basic_auth` route storing `pair` delivers a reply whose
+        /// A `basic_auth` route storing `pair` delivers a reply whose
         /// header name holds `fake-api-key-01234567` and refuses one whose header name holds
         /// `fake-api-key-012345678`.
         fn assert_a_name_with_the_whole_key_is_refused(pair: &str) {
@@ -1838,7 +1706,7 @@ mod tests {
             );
         }
 
-        /// On both response paths, `set` delivers a reply with the header name `delivered` and
+        /// `set` delivers a reply with the header name `delivered` and
         /// refuses one that also has the header name `refused`.
         fn assert_a_name_is_refused(
             set: &CapabilitySet,
@@ -1849,23 +1717,12 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.append(delivered, "1");
             headers.append("x-request-id", "abc");
-            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            assert_eq!(set.apply_to_response(&mut res, &target), Ok(()));
             let mut live = headers.clone();
             overlapping_response(set, &target)
                 .controls(200, &mut live)
                 .unwrap();
             assert_eq!(live, headers);
             headers.append(refused, "1");
-            let mut res = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            assert_eq!(
-                set.apply_to_response(&mut res, &target),
-                Err(
-                    "credential denied: a response header name holds a credential the response \
-                     is scanned for, which cannot be replaced in place; the response is refused"
-                        .to_string()
-                )
-            );
             assert_eq!(
                 overlapping_response(set, &target)
                     .controls(200, &mut headers)
@@ -1898,8 +1755,6 @@ mod tests {
             let mut outbound = HeaderMap::new();
             outbound.append("Authorization", format!("Bearer {}", phantoms[0]));
             let mut req = request(&target.host, outbound);
-            let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
-            set.apply_to_response(&mut baseline, &target).unwrap();
             let controls = set
                 .apply_exchange_request(&mut req)
                 .unwrap()
@@ -1907,7 +1762,8 @@ mod tests {
                 .unwrap();
             assert_eq!(controls.redactors.len(), 1);
             assert!(controls.requires_empty_body);
-            assert_eq!(headers, baseline.headers);
+            assert_eq!(headers.get("x-echo"), Some("[REDACTED]"));
+            assert_eq!(headers.get("content-encoding"), Some("gzip"));
         }
 
         #[test]
@@ -1922,8 +1778,11 @@ mod tests {
             let target = Target::new("api.example.com", 443);
             for (encodings, must_be_empty) in [
                 (&["gzip"][..], true),
+                (&["GZIP"], true),
+                (&["deflate"], true),
                 (&["identity, br"], true),
                 (&["identity", "gzip"], true),
+                (&["gzip", "identity"], true),
                 (&["", "br"], true),
                 (&["IDENTITY"], false),
                 (&["identity", ""], false),
@@ -1932,18 +1791,13 @@ mod tests {
                 for encoding in encodings {
                     headers.append("Content-Encoding", *encoding);
                 }
-                let mut baseline = InterceptedResponse::http(200, headers.clone(), vec![1]);
-                assert_eq!(
-                    set.apply_to_response(&mut baseline, &target).is_err(),
-                    must_be_empty
-                );
                 let controls = set
                     .apply_exchange_request(&mut request(&target.host, HeaderMap::new()))
                     .unwrap()
                     .controls(200, &mut headers)
                     .unwrap();
                 assert!(controls.redactors.is_empty());
-                assert_eq!(controls.requires_empty_body, must_be_empty);
+                assert_eq!(controls.requires_empty_body, must_be_empty, "{encodings:?}");
             }
         }
 

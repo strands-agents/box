@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
-use credentials::{DestinationPattern, Inbound, Outbound, ResponseRedactor, Vault};
+use credentials::{DestinationPattern, Outbound, ResponseRedactor, Vault};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::RequestMode;
-use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
+use crate::boundary::{InterceptedRequest, Mutation};
 
 /// The `accept-encoding` every credentialed request carries.
 const IDENTITY_ENCODING: &str = "identity";
@@ -78,14 +77,6 @@ pub(super) fn partial_response(
         .then_some("status 206 with no Content-Range field")
 }
 
-/// Why a partial response to a request on a credential route is not delivered.
-pub(super) fn partial_response_refusal(what: &str) -> String {
-    format!(
-        "the response to a request on a credential route is partial ({what}); it is refused \
-         rather than delivered in part"
-    )
-}
-
 /// The credential-injection capability.
 pub struct CredentialCapability {
     pattern: DestinationPattern,
@@ -110,7 +101,6 @@ impl CredentialCapability {
         Self { pattern, store }
     }
 
-    #[cfg(feature = "tls-intercept")]
     pub(super) fn restricts_path_on(&self, destination: &credentials::Destination<'_>) -> bool {
         self.pattern.restricts_path_on(destination)
             || (self.pattern.matches(destination) && self.store.restricts_path_on(destination))
@@ -133,12 +123,8 @@ impl CredentialCapability {
         self.pattern == other.pattern && Arc::ptr_eq(&self.store, &other.store)
     }
 
-    /// The request edits, retaining a redactor for any rotating credential attached.
-    pub(super) fn on_request(
-        &self,
-        req: &InterceptedRequest,
-        mode: RequestMode,
-    ) -> Result<RequestEdits, String> {
+    /// The request edits, with the scrubber for the response.
+    pub(super) fn on_request(&self, req: &InterceptedRequest) -> Result<RequestEdits, String> {
         // Not applicable to this request → no edits. A mutation capability simply does not act
         // off-route.
         let compared = req.target.compared();
@@ -159,39 +145,17 @@ impl CredentialCapability {
             body: &req.body,
         };
         // `headers` wipes its value copies on drop (`SigningHeaders`); it outlives this `Outbound`.
-        self.edits_for(outbound, mode)
-    }
-
-    /// The SigV4 edits for a re-routed request whose `Host` the gateway has already rewritten to the
-    /// backend. `outbound` presents the BACKEND host and the forwarded path, so the backend vault's
-    /// signed route (keyed on the backend host) matches and signs over exactly the bytes the backend
-    /// receives. A backend carrying no signing auth matches nothing and returns no edits. The edits
-    /// carry the scrubber for the backend's response, which can echo the signing credentials. Used
-    /// only by the `tls-intercept` backend signature pass.
-    #[cfg(feature = "tls-intercept")]
-    pub(super) fn on_backend_request(
-        &self,
-        outbound: Outbound<'_>,
-    ) -> Result<RequestEdits, String> {
-        self.edits_for(outbound, RequestMode::Paired)
+        self.edits_for(outbound)
     }
 
     /// Convert the vault attachment into staged request edits.
-    fn edits_for(&self, outbound: Outbound<'_>, mode: RequestMode) -> Result<RequestEdits, String> {
+    pub(super) fn edits_for(&self, outbound: Outbound<'_>) -> Result<RequestEdits, String> {
         // A request that only a signer edits keeps its range fields, so a ranged read on a signed
         // route still works. The signature is made over the headers as they arrive here, so the
         // fields are not removed after it. See `whole_response_edits` for the rule.
         let signs = self.store.signs(&outbound.destination);
         let range_fields_removed = !signs && reads(outbound.method);
-        let attachment = match mode {
-            RequestMode::Unpaired => self
-                .store
-                .attach_for(outbound)
-                .map(|attachment| attachment.map(|attachment| (attachment, None))),
-            #[cfg(feature = "tls-intercept")]
-            RequestMode::Paired => self.store.attach_with_redactor(outbound),
-        };
-        match attachment {
+        match self.store.attach_with_redactor(outbound) {
             // The vault governs no credential for this destination.
             Ok(None) => Ok(RequestEdits::default()),
             Ok(Some((attachment, redactor))) => {
@@ -250,62 +214,6 @@ impl CredentialCapability {
             Err(err) => Err(err.to_string()),
         }
     }
-
-    /// The scrubber for the fixed secret this credential attaches for `target`, when it matches.
-    pub(super) fn response_redactor(&self, target: &Target) -> Option<ResponseRedactor> {
-        let compared = target.compared();
-        let destination = compared.as_destination();
-        if !self.pattern.matches(&destination) {
-            return None;
-        }
-        self.store.response_redactor(destination)
-    }
-
-    /// The body scrub of `res`, the response to a request for `target`, rewritten in place, or why
-    /// it must not reach the workload. The set masks headers across all its credentials at once.
-    pub(super) fn on_response(
-        &self,
-        res: &mut InterceptedResponse,
-        target: &Target,
-    ) -> std::result::Result<(), String> {
-        // Off-route → no scrub, so another destination's credential under a shared store cannot
-        // rewrite the governing one's response.
-        let compared = target.compared();
-        if !self.pattern.matches(&compared.as_destination()) {
-            return Ok(());
-        }
-        if !res.body.is_empty()
-            && let Some(encoding) = content_encoding(&res.headers)
-        {
-            return Err(format!(
-                "the response to a credentialed request arrived with Content-Encoding {encoding}, \
-                 which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
-            ));
-        }
-        // A partial response on this route is refused, unless the request was signed. A signed
-        // route's response is scanned below in the parts the server sends.
-        if !self.store.signs(&target.as_destination())
-            && let Some(what) = partial_response(res.status, &res.headers)
-        {
-            return Err(partial_response_refusal(what));
-        }
-        // The request's destination resolves the same binding whose secret to scan for. Headers are
-        // the set's to mask, so none are copied here.
-        let inbound = Inbound {
-            destination: compared.as_destination(),
-            headers: &[],
-            body: &res.body,
-        };
-
-        if let Some(scrubbed) = self
-            .store
-            .redact_leaks(inbound)
-            .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
-        {
-            res.body = scrubbed;
-        }
-        Ok(())
-    }
 }
 
 /// Whether `mutation` is the `accept-encoding: identity` edit every attachment carries.
@@ -359,19 +267,14 @@ impl Drop for SigningHeaders {
     }
 }
 
-/// The first `Content-Encoding` value, over every repeated header, naming a non-`identity` coding.
-pub(super) fn content_encoding(headers: &crate::boundary::HeaderMap) -> Option<&str> {
+/// Whether any `Content-Encoding` value, over every repeated header, names a non-`identity` coding.
+pub(super) fn is_encoded(headers: &crate::boundary::HeaderMap) -> bool {
     headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, value)| value)
-        .find(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
-        })
+        .flat_map(|(_, value)| value.split(','))
         .map(str::trim)
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
 }
 
 #[cfg(test)]
@@ -381,7 +284,7 @@ pub(super) mod tests {
     use credentials::{Backend, InjectMode, Locator, PhantomCheck, RouteSpec, VaultConfig};
 
     use super::*;
-    use crate::boundary::HeaderMap;
+    use crate::boundary::{HeaderMap, Target};
     use crate::capability::CapabilitySet;
 
     /// Place `secret` in a uniquely-named environment variable and return its `env://` locator.
@@ -486,7 +389,7 @@ pub(super) mod tests {
         headers.append("Authorization", format!("Bearer {phantom}"));
         let req = request("api.github.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired);
+        let outcome = capability.on_request(&req);
 
         let edits = outcome.expect("the happy path produces edits").mutations;
         assert!(
@@ -523,7 +426,7 @@ pub(super) mod tests {
         headers.append("Authorization", "Bearer strands_box_not-the-right-phantom");
         let req = request("api.github.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired);
+        let outcome = capability.on_request(&req);
 
         assert!(
             outcome.is_err(),
@@ -538,7 +441,7 @@ pub(super) mod tests {
         let (capability, _) = header_capability("api.github.com", "real-secret");
         let req = request("api.github.com", HeaderMap::new());
 
-        assert!(capability.on_request(&req, RequestMode::Unpaired).is_err());
+        assert!(capability.on_request(&req).is_err());
     }
 
     /// An advisory route injects the real secret when the request presents no placeholder.
@@ -547,7 +450,7 @@ pub(super) mod tests {
         let (capability, _) = advisory_header_capability("api.github.com", "real-secret");
         let req = request("api.github.com", HeaderMap::new());
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired);
+        let outcome = capability.on_request(&req);
         assert_swapped_to_real_secret(&outcome);
     }
 
@@ -559,7 +462,7 @@ pub(super) mod tests {
         headers.append("Authorization", "Bearer strands_box_not-the-right-phantom");
         let req = request("api.github.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired);
+        let outcome = capability.on_request(&req);
         assert_swapped_to_real_secret(&outcome);
     }
 
@@ -571,7 +474,7 @@ pub(super) mod tests {
         headers.append("Authorization", format!("Bearer {phantom}"));
         let req = request("api.github.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired);
+        let outcome = capability.on_request(&req);
         assert_swapped_to_real_secret(&outcome);
         assert!(
             outcome.unwrap().advisory.is_none(),
@@ -585,7 +488,7 @@ pub(super) mod tests {
         let (capability, _) = advisory_header_capability("api.github.com", "real-secret");
         let mut req = request("api.github.com", HeaderMap::new());
         CapabilitySet::new(vec![capability])
-            .apply_to_request(&mut req)
+            .apply_exchange_request(&mut req)
             .unwrap();
         let note = req
             .advisory_note
@@ -611,7 +514,7 @@ pub(super) mod tests {
 
         // Advisory injection (absent placeholder) records the note.
         CapabilitySet::new(vec![advisory_cap])
-            .apply_to_request(&mut req)
+            .apply_exchange_request(&mut req)
             .unwrap();
         assert!(req.advisory_note.is_some(), "advisory records the note");
 
@@ -619,7 +522,7 @@ pub(super) mod tests {
         req.headers
             .set("Authorization", format!("Bearer {phantom}"));
         CapabilitySet::new(vec![strict_cap])
-            .apply_to_request(&mut req)
+            .apply_exchange_request(&mut req)
             .unwrap();
         assert!(
             req.advisory_note.is_some(),
@@ -633,7 +536,7 @@ pub(super) mod tests {
         let (capability, _) = header_capability("api.github.com", "real-secret");
         let mut req = request("api.github.com", HeaderMap::new());
 
-        let outcome = CapabilitySet::new(vec![capability]).apply_to_request(&mut req);
+        let outcome = CapabilitySet::new(vec![capability]).apply_exchange_request(&mut req);
         assert!(outcome.is_err(), "strict fails closed");
         assert!(req.advisory_note.is_none(), "a refusal is not an allow");
     }
@@ -646,26 +549,8 @@ pub(super) mod tests {
         headers.append("Authorization", format!("Bearer {phantom}"));
         let req = request("api.stripe.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired).unwrap();
+        let outcome = capability.on_request(&req).unwrap();
         assert!(outcome.mutations.is_empty());
-    }
-
-    /// A secret echoed back by the upstream is redacted out of the response body.
-    #[test]
-    fn a_leaked_secret_is_redacted_from_the_response_body() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
-        let mut res = InterceptedResponse::http(
-            200,
-            HeaderMap::new(),
-            b"{\"echo\":\"real-secret\"}".to_vec(),
-        );
-
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
-
-        assert!(!outcome.is_err());
-        let body = String::from_utf8(res.body.clone()).unwrap();
-        assert!(!body.contains("real-secret"), "the secret leaked: {body}");
-        assert!(body.contains("[REDACTED]"), "got {body}");
     }
 
     /// A credentialed request asks the origin for an unencoded response, whatever the workload sent.
@@ -677,7 +562,7 @@ pub(super) mod tests {
         headers.append("Accept-Encoding", "gzip, br");
         let req = request("api.github.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired);
+        let outcome = capability.on_request(&req);
 
         assert!(
             outcome.as_ref().unwrap().mutations.iter().any(|m| matches!(
@@ -694,7 +579,7 @@ pub(super) mod tests {
         capability: &CredentialCapability,
         req: &InterceptedRequest,
     ) -> Vec<(String, String)> {
-        let edits = capability.on_request(req, RequestMode::Unpaired).unwrap();
+        let edits = capability.on_request(req).unwrap();
         let mut edited = req.clone();
         for mutation in edits.mutations {
             mutation.apply(&mut edited.headers, &mut edited.target);
@@ -789,7 +674,7 @@ pub(super) mod tests {
                     .collect::<Vec<_>>(),
                 "{method}"
             );
-            let edits = capability.on_request(&req, RequestMode::Unpaired).unwrap();
+            let edits = capability.on_request(&req).unwrap();
             assert!(edits.whole_response, "{method}");
             assert_eq!(edits.range_fields_removed, !kept, "{method}");
         }
@@ -970,53 +855,6 @@ pub(super) mod tests {
         }
     }
 
-    /// The unpaired response path refuses each kind of partial response on a credential route,
-    /// and leaves one off the route alone.
-    #[test]
-    fn a_partial_response_on_a_credential_route_is_refused() {
-        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
-        let on_route = Target::new("api.github.com", 443);
-        for (status, pairs, what) in [
-            (206, vec![], "status 206 with no Content-Range field"),
-            (
-                200,
-                vec![("Content-Range", "bytes 0-9/40")],
-                "a Content-Range field in bytes",
-            ),
-            (
-                200,
-                vec![("Content-Type", "multipart/byteranges; boundary=part")],
-                "a multipart/byteranges body",
-            ),
-        ] {
-            let mut res = InterceptedResponse::http(status, headers_of(&pairs), b"part".to_vec());
-            assert_eq!(
-                capability.on_response(&mut res, &on_route).unwrap_err(),
-                format!(
-                    "the response to a request on a credential route is partial \
-                     ({what}); it is refused rather than delivered in part"
-                )
-            );
-            let mut res = InterceptedResponse::http(status, headers_of(&pairs), b"part".to_vec());
-            capability
-                .on_response(&mut res, &Target::new("example.com", 443))
-                .unwrap();
-            assert_eq!(res.body, b"part");
-        }
-        // A whole response is delivered, and so is one whose range counts rows.
-        for (status, pairs) in [
-            (200, vec![]),
-            (200, vec![("Content-Range", "0-14/*")]),
-            (206, vec![("Content-Range", "0-24/3573458")]),
-            (206, vec![("Content-Range", "posts 0-24/319")]),
-        ] {
-            let mut whole =
-                InterceptedResponse::http(status, headers_of(&pairs), b"whole".to_vec());
-            capability.on_response(&mut whole, &on_route).unwrap();
-            assert_eq!(whole.body, b"whole", "{status} {pairs:?}");
-        }
-    }
-
     /// An off-route request is not rewritten, so its encoding is left to the workload.
     #[test]
     fn an_off_route_request_keeps_its_accept_encoding() {
@@ -1025,119 +863,8 @@ pub(super) mod tests {
         headers.append("Accept-Encoding", "gzip");
         let req = request("example.com", headers);
 
-        let outcome = capability.on_request(&req, RequestMode::Unpaired).unwrap();
+        let outcome = capability.on_request(&req).unwrap();
 
         assert!(outcome.mutations.is_empty());
-    }
-
-    /// A compressed body on a credentialed route is refused, because the scrub cannot read it.
-    #[test]
-    fn an_encoded_response_body_is_refused() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
-        for codings in [
-            &["gzip"][..],
-            &["GZIP"],
-            &["br"],
-            &["deflate"],
-            &["identity, gzip"],
-            &["identity", "gzip"],
-            &["", "gzip"],
-            &["gzip", "identity"],
-        ] {
-            let mut headers = HeaderMap::new();
-            for coding in codings {
-                headers.append("Content-Encoding", *coding);
-            }
-            let mut res = InterceptedResponse::http(200, headers, vec![0x1f, 0x8b, 0x08, 0x00]);
-
-            let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
-
-            assert!(
-                outcome.is_err(),
-                "Content-Encoding {codings:?} must be refused"
-            );
-        }
-    }
-
-    /// Repeated `identity` or empty codings name nothing the scrub cannot read.
-    #[test]
-    fn repeated_identity_codings_are_delivered() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
-        let mut headers = HeaderMap::new();
-        headers.append("Content-Encoding", "identity");
-        headers.append("Content-Encoding", "");
-        let mut res =
-            InterceptedResponse::http(200, headers, b"{\"echo\":\"real-secret\"}".to_vec());
-
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
-
-        assert!(outcome.is_ok());
-        let body = String::from_utf8(res.body.clone()).unwrap();
-        assert!(
-            !body.contains("real-secret"),
-            "the body is scrubbed: {body}"
-        );
-    }
-
-    /// An `identity` coding, or an empty body, carries nothing the scrub cannot read.
-    #[test]
-    fn an_identity_or_empty_encoded_response_is_delivered() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
-        let mut headers = HeaderMap::new();
-        headers.append("Content-Encoding", "identity");
-        let mut plain =
-            InterceptedResponse::http(200, headers, b"{\"echo\":\"real-secret\"}".to_vec());
-        let outcome = capability.on_response(&mut plain, &Target::new("api.github.com", 443));
-        assert!(!outcome.is_err());
-        let body = String::from_utf8(plain.body.clone()).unwrap();
-        assert!(
-            !body.contains("real-secret"),
-            "the identity body is still scrubbed: {body}"
-        );
-
-        let mut headers = HeaderMap::new();
-        headers.append("Content-Encoding", "gzip");
-        let mut empty = InterceptedResponse::http(304, headers, Vec::new());
-        assert!(
-            !capability
-                .on_response(&mut empty, &Target::new("api.github.com", 443))
-                .is_err()
-        );
-    }
-
-    /// A matching credential hands the set a scrubber for its secret; an off-route one hands none.
-    #[test]
-    fn a_matching_credential_gives_a_header_scrubber() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
-
-        let redactor = capability
-            .response_redactor(&Target::new("api.github.com", 443))
-            .expect("the route has a fixed secret");
-
-        assert_eq!(
-            redactor.redact_header("echo real-secret").as_deref(),
-            Some("echo [REDACTED]")
-        );
-        // The vault holds a secret for the target, but the capability's own pattern does not match.
-        let narrower = CredentialCapability::new(
-            DestinationPattern::parse("api.stripe.com").unwrap(),
-            Arc::clone(&capability.store),
-        );
-        assert!(
-            narrower
-                .response_redactor(&Target::new("api.github.com", 443))
-                .is_none()
-        );
-    }
-
-    /// A clean response is left alone.
-    #[test]
-    fn a_clean_response_gets_no_edits() {
-        let (capability, _) = header_capability("api.github.com", "real-secret");
-        let mut res = InterceptedResponse::http(200, HeaderMap::new(), b"{\"ok\":true}".to_vec());
-
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
-        assert_eq!(outcome, Ok(()));
-        assert_eq!(res.body, b"{\"ok\":true}");
     }
 }

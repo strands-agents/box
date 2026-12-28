@@ -1075,19 +1075,14 @@ mod tests {
             ),
             (
                 SuperviseError::AlsoShutdown {
-                    outcome: Box::new(
-                        DaemonError::CallerToken {
-                            source: std::io::Error::other("no entropy"),
-                        }
-                        .into(),
-                    ),
+                    outcome: Box::new(McpDiscoveryError::NoOutcome.into()),
                     shutdown: Box::new(
                         Internal::HistoryFlush(policy::PolicyError::Evaluation("full".into()))
                             .into(),
                     ),
                 }
                 .into(),
-                Code::B0110.into(),
+                Code::B0109.into(),
             ),
             (
                 Internal::HistoryFlush(policy::PolicyError::Evaluation("full".into())).into(),

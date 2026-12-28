@@ -115,8 +115,9 @@ fn adapter_starts_and_surfaces_handle_wiring() {
     assert!(bound_port > 0, "bound an ephemeral localhost port");
     let env: std::collections::HashMap<_, _> = handle.env_vars().into_iter().collect();
     let proxy = format!("http://127.0.0.1:{bound_port}");
-    assert_eq!(env.get("HTTPS_PROXY"), Some(&proxy));
-    assert_eq!(env.get("HTTP_PROXY"), Some(&proxy));
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        assert_eq!(env.get(name), Some(&proxy), "{name}");
+    }
     // Shutdown is idempotent and also runs on drop.
     handle.shutdown();
 }

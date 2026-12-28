@@ -263,7 +263,6 @@ fn recompute_sigv4(
     hex(&sign(&k_signing, string_to_sign.as_bytes()))
 }
 
-/// The proxy's TCP port. Every scenario in this file drives the default TCP transport, so
 fn proxy_port(handle: &egress_gateway::MitmHandle) -> u16 {
     handle.port()
 }
@@ -2293,46 +2292,6 @@ fn a_reply_whose_range_counts_rows_is_delivered_on_a_credential_route() {
     }
 }
 
-/// The response check a library caller runs without the gateway refuses a partial reply on a
-/// credential route, and passes one on a signed route.
-#[test]
-fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route() {
-    use egress_gateway::{HeaderMap, InterceptedResponse, Target};
-
-    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
-    let partial = || InterceptedResponse::http(206, HeaderMap::new(), b"part".to_vec());
-
-    let host = "api.echo.test";
-    let (store, _phantom) = opaque_store(host, 443, WHOLE_VALUE);
-    let set = CapabilitySet::new(vec![CredentialCapability::new(pat(host, 443), store)]);
-    let mut reply = partial();
-    assert_eq!(
-        set.apply_to_response(&mut reply, &Target::new(host, 443))
-            .unwrap_err(),
-        "credential denied: the response to a request on a credential route is partial \
-         (status 206 with no Content-Range field); it is refused rather than delivered in part"
-    );
-
-    let signed_host = "s3.us-west-2.amazonaws.com";
-    let aws_auth = Locator::parse_uri("aws://").unwrap();
-    let signer = Arc::new(
-        Vault::open(
-            VaultConfig::new(Backend::local(), "t")
-                .route(RouteSpec::signed_aws(pat(signed_host, 443), aws_auth)),
-        )
-        .unwrap()
-        .into_vault(),
-    );
-    let set = CapabilitySet::new(vec![CredentialCapability::new(
-        pat(signed_host, 443),
-        signer,
-    )]);
-    let mut reply = partial();
-    set.apply_to_response(&mut reply, &Target::new(signed_host, 443))
-        .unwrap();
-    assert_eq!(reply.body, b"part");
-}
-
 /// A gateway that re-routes `original` to the upstream at `backend_host`, with `controls`.
 fn start_rerouted(
     original: &str,
@@ -3006,7 +2965,6 @@ mod rotating_credsd {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, SystemTime};
 
-    use egress_gateway::{HeaderMap, InterceptedRequest, Target};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
@@ -3111,43 +3069,6 @@ mod rotating_credsd {
             utc.second(),
             utc.nanosecond()
         )
-    }
-
-    #[test]
-    fn unpaired_request_edits_refuse_a_rotating_credential() {
-        let host = "api.unpaired.test";
-        let pattern = pat(host, 443);
-        let (store, phantom, daemon) =
-            token_store(pattern.clone(), vec![(INITIAL, LONG_EXPIRY.into())]);
-        let advisory_host = "*.unpaired.test";
-        let set = CapabilitySet::new(vec![
-            CredentialCapability::new(
-                pat(advisory_host, 443),
-                advisory_store(advisory_host, 443, "test-fixed-advisory-token"),
-            ),
-            CredentialCapability::new(pattern, store),
-        ]);
-        let mut headers = HeaderMap::new();
-        headers.append("Authorization", format!("Bearer {phantom}"));
-        headers.append("Accept-Encoding", "gzip");
-        let target = Target::new(host, 443);
-        let original_note = "existing advisory note";
-        let mut request = InterceptedRequest {
-            method: "GET".into(),
-            target: target.clone(),
-            headers: headers.clone(),
-            body: b"unchanged".to_vec(),
-            advisory_note: Some(original_note.into()),
-        };
-
-        let reason = set.apply_to_request(&mut request).unwrap_err();
-
-        assert!(reason.contains("paired response redactor"), "{reason}");
-        assert_eq!(request.headers, headers);
-        assert_eq!(request.target, target);
-        assert_eq!(request.body, b"unchanged");
-        assert_eq!(request.advisory_note.as_deref(), Some(original_note));
-        daemon.join().unwrap();
     }
 
     #[test]
