@@ -3317,8 +3317,11 @@ fn box_core_refuses_an_enrichment_plugins_values_and_the_refusal_names_the_plugi
         Err(error @ Error::PolicyCheck { .. }) => {
             let error = error.to_string();
             assert!(
-                error.contains("has a label \"Malware\" a rule cannot read as enrichment.dns."),
-                "Box Core names the entry of a label it refuses: {error}"
+                error.contains("`[enrichment.dns]` (the plugin blocklist) ")
+                    && error
+                        .contains("has a label \"Malware\" a rule cannot read as enrichment.dns."),
+                "Box Core names the entry of a label it refuses, and the plugin that declares it: \
+                 {error}"
             );
         }
         other => panic!("a label that Box Core refuses, not {other:?}"),

@@ -312,9 +312,21 @@ pub(crate) fn names(
             .map(|subject| (name.clone(), subject.of_policy(), entry.labels.clone()))
     }))
     .map_err(|error| ConfigError::Enrichment {
-        name: error.name().to_string(),
+        name: refused_entry(entries, error.name()).to_string(),
         reason: error.to_string(),
     })
+}
+
+/// The entry that `refused` names or, for a refused label, the first entry in validation order that
+/// declares it, so the refusal names a table the configuration has.
+fn refused_entry<'a>(entries: &'a BTreeMap<String, EnrichmentEntry>, refused: &'a str) -> &'a str {
+    if entries.contains_key(refused) {
+        return refused;
+    }
+    entries
+        .iter()
+        .find(|(_, entry)| entry.labels.iter().any(|label| label == refused))
+        .map_or(refused, |(name, _)| name.as_str())
 }
 
 /// Whether `label` is a lowercase identifier: a letter, then letters, digits, or `_`.
@@ -666,6 +678,24 @@ pub(crate) mod tests {
                 matches!(error, ConfigError::Enrichment { .. }) && error.to_string().contains(says),
                 "{extra}: {error}"
             );
+        }
+    }
+
+    /// A refused label names the table that declares it, never a table named after the label.
+    #[test]
+    fn a_refused_label_names_its_table() {
+        for label in ["if", "answered", "Malware"] {
+            let error = parsed(&format!(
+                "[enrichment.alpha]\nprotocol = \"box.enrichment.v1\"\ncommand = [\"/bin/cat\"]\n\
+                 subject = \"host\"\nlabels = [\"dga\"]\n{}",
+                TABLE.replace("[\"malware\"]", &format!("[\"{label}\"]"))
+            ))
+            .expect_err("the label is refused");
+            match &error {
+                ConfigError::Enrichment { name, .. } => assert_eq!(name, "threat", "{error}"),
+                other => panic!("{label}: an enrichment refusal, not {other}"),
+            }
+            assert!(error.to_string().contains("[enrichment.threat]"), "{error}");
         }
     }
 
