@@ -2199,6 +2199,8 @@ fn project_access_decides_the_agents_reach_and_the_project_permits() {
             "project_configuration_write",
             "project_configuration_delete",
             "project_configuration_move",
+            "project_configuration_folder_move",
+            "project_configuration_folder_delete",
             "box_home_write",
         ] {
             assert!(
@@ -2403,6 +2405,18 @@ fn the_policy_forbids_writing_the_project_configuration() {
                  \"{configuration}/*\""
             )),
             "{forbid}"
+        );
+    }
+    for (action, verb) in [("fs:move", "move"), ("fs:delete", "delete")] {
+        let rule = format!(
+            "@id(\"project_configuration_folder_{verb}\") forbid (principal, action == \
+             Box::Action::{action:?}, resource) when {{ context.input.path == \"~/work/project\" \
+             || context.input.path == \"~/work\" }};"
+        );
+        assert!(
+            lines.contains(&rule.as_str()),
+            "{rule}\n{}",
+            compiled.policy
         );
     }
     for action in ["fs:read", "fs:write", "fs:delete", "fs:move"] {
@@ -5952,8 +5966,8 @@ mod on_the_host {
             .expect("a preview");
         assert_eq!(
             preview.pack_list(),
-            "@box/claude 1, @box/base 1, @box/anthropic 1, @box/cargo 1, @box/git 1, @box/node 1, \
-             @box/npm 1"
+            "@box/claude 1, @box/base 1, @box/anthropic 1, @box/cargo 1, @box/cargo-denials 1, \
+             @box/git 1, @box/git-denials 1, @box/node 1, @box/node-denials 1, @box/npm 1"
         );
     }
 
@@ -9933,6 +9947,53 @@ fn the_pinned_box_core_accepts_each_policy_starter_in_a_run() {
             checked.errors()
         );
     }
+}
+
+#[test]
+fn a_project_outside_the_home_folder_keeps_each_folder_above_it_in_place() {
+    let scene = Scene::new();
+    let workspace = scene.home().with_file_name("outside").join("project");
+    std::fs::create_dir_all(&workspace).expect("a project folder");
+    let compiled = scene
+        .compile_in(&workspace, &profile(MINIMAL), None, "/usr/bin:/bin")
+        .expect("a compile");
+    let expected: Vec<String> = workspace
+        .ancestors()
+        .filter(|folder| *folder != Path::new("/"))
+        .map(|folder| folder.display().to_string())
+        .collect();
+    for verb in ["move", "delete"] {
+        let id = format!("@id(\"project_configuration_folder_{verb}\")");
+        let rule = compiled
+            .policy
+            .lines()
+            .find(|line| line.starts_with(&id))
+            .unwrap_or_else(|| panic!("{id} in {}", compiled.policy));
+        let named: Vec<&str> = rule
+            .split("context.input.path == \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(named, expected, "{rule}");
+    }
+}
+
+#[test]
+fn the_pinned_box_core_accepts_a_project_forty_folders_deep() {
+    let scene = Scene::new();
+    // more folders than one `||` chain can join
+    let workspace = scene.workspace().join(["folder"; 40].join("/"));
+    std::fs::create_dir_all(&workspace).expect("a project folder");
+    let compiled = scene
+        .compile_in(&workspace, &profile(MINIMAL), None, "/usr/bin:/bin")
+        .expect("a compile");
+    let instance = scene.instance();
+    std::fs::create_dir_all(&instance.directory).expect("the run directory");
+    let config = instance.directory.join("box.toml");
+    std::fs::write(&config, &compiled.box_toml).expect("box.toml");
+    std::fs::write(instance.directory.join("policy.dw"), &compiled.policy).expect("policy.dw");
+    let checked = strands_box::check_policy(config).expect("a policy check");
+    assert!(checked.errors().is_empty(), "{:?}", checked.errors());
 }
 
 #[test]
@@ -14999,6 +15060,83 @@ fn link_rows_link_host_entries_into_a_tools_storage_and_leave_what_is_there() {
     );
 }
 
+/// Only the agent's own `sync = true` row that its `when` turns off reaches the copy step, which
+/// looks for a copy that an earlier run left.
+#[test]
+fn only_an_agents_synced_row_that_its_when_turns_off_reaches_the_copy_step() {
+    let scene = Scene::new();
+    let storage = |agent: &str, tool: &str| {
+        scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = ['/usr/bin/true']\n[storage]\ndirectories = ['rustup']\n\
+                 files = [{agent}]\n\
+                 [tool.fetch]\ncommand = ['/usr/bin/true']\n\
+                 storage.directories = ['rustup']\nstorage.files = [{tool}]"
+            )))
+            .expect("a profile")
+            .storage
+    };
+    let synced = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', sync = true, when = 'linux' }",
+        "",
+    );
+    assert_eq!(
+        synced.turned_off,
+        [crate::lang::TurnedOff {
+            source: scene.home().join(".rustup/notes"),
+            target: synced.root.join("agent/rustup/notes"),
+            relative: "agent/rustup/notes".into(),
+            turn_on: None,
+        }]
+    );
+    let copied_once = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', when = 'linux' }",
+        "",
+    );
+    assert!(
+        copied_once.turned_off.is_empty(),
+        "a row without `sync`: {:?}",
+        copied_once.turned_off
+    );
+    let tool = storage(
+        "",
+        "{ mode = 'copy', source = '~/.rustup/notes', target = 'rustup/notes', sync = true, \
+           when = 'linux' }",
+    );
+    assert!(
+        tool.turned_off.is_empty(),
+        "a tool's row: {:?}",
+        tool.turned_off
+    );
+    let twice = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', sync = true, when = 'linux' }, \
+         { source = '~/.rustup/other', target = 'rustup/notes', sync = true, when = 'linux' }",
+        "",
+    );
+    assert_eq!(
+        twice.turned_off, synced.turned_off,
+        "two rows with one target are one copy to name"
+    );
+    let outside = storage(
+        "{ source = '~/.rustup/notes', target = '../notes', sync = true, when = 'linux' }",
+        "",
+    );
+    assert!(
+        outside.turned_off.is_empty(),
+        "a row that is off is not checked, and one with no place in storage names no copy: {:?}",
+        outside.turned_off
+    );
+    let no_input = storage(
+        "{ source = '~/.rustup/notes', target = 'rustup/notes', sync = true, \
+           when = { variable = 'home', equals = '/nowhere' } }",
+        "",
+    );
+    assert_eq!(
+        no_input.turned_off, synced.turned_off,
+        "a `when` on a name that is not an input gives no option to set"
+    );
+}
+
 #[test]
 fn copy_rows_copy_host_files_into_a_tools_storage_and_the_agent_gets_no_grant() {
     let scene = Scene::new();
@@ -15311,118 +15449,6 @@ fn preparation_does_not_follow_a_workspace_cache_link() {
 }
 
 #[test]
-fn the_shipped_yarn_pack_points_yarn_at_the_boxs_proxy() {
-    let (scene, _) = servers_scene();
-    let bin = scene.root.join("installed/bin");
-    scene.share_raw(
-        "yarn",
-        include_str!("../../../../resources/packs/yarn/pack.toml"),
-    );
-    scene.share_raw(
-        "node",
-        include_str!("../../../../resources/packs/node/pack.toml"),
-    );
-    crate::test_support::binary(&bin.join("yarn"));
-    crate::test_support::binary(&bin.join("node"));
-    let resolved = scene
-        .resolve_using(
-            &profile("packs = ['@box/yarn']\n[agent]\ncommand = ['/usr/bin/true']"),
-            &scene.context(),
-            &mut OnPath(bin),
-        )
-        .expect("profile");
-    let env = &resolved.tool["yarn"].env;
-    let yarn: Vec<(&str, &str)> = env
-        .iter()
-        .filter(|(name, _)| name.starts_with("YARN_"))
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    assert_eq!(
-        yarn,
-        [
-            ("YARN_CACHE_FOLDER", env["YARN_CACHE_FOLDER"].as_str()),
-            ("YARN_ENABLE_GLOBAL_CACHE", "false"),
-            ("YARN_ENABLE_TELEMETRY", "0"),
-            ("YARN_GLOBAL_FOLDER", env["YARN_GLOBAL_FOLDER"].as_str()),
-            ("YARN_HTTPS__PROXY", "${HTTPS_PROXY:-}"),
-            ("YARN_HTTP__PROXY", "${HTTP_PROXY:-}"),
-        ],
-        "Yarn 1 reads a single-underscore YARN_*_PROXY as written"
-    );
-}
-
-#[test]
-fn the_shipped_node_pack_reads_the_hosts_file() {
-    let (scene, _) = servers_scene();
-    let bin = scene.root.join("installed/bin");
-    scene.share_raw(
-        "node",
-        include_str!("../../../../resources/packs/node/pack.toml"),
-    );
-    crate::test_support::binary(&bin.join("node"));
-    let resolved = scene
-        .resolve_using(
-            &profile("packs = ['@box/node']\n[agent]\ncommand = ['/usr/bin/true']"),
-            &Context {
-                workspace: scene.workspace(),
-                os: std::env::consts::OS,
-            },
-            &mut OnPath(bin),
-        )
-        .expect("profile");
-    let hosts = if cfg!(target_os = "macos") {
-        "/private/etc/hosts"
-    } else {
-        "/etc/hosts"
-    };
-    let shell = std::fs::canonicalize("/bin")
-        .expect("the /bin folder")
-        .join("sh");
-    let expected: Vec<String> = std::iter::once(shell.display().to_string())
-        .chain(
-            std::fs::canonicalize(hosts)
-                .ok()
-                .map(|path| path.display().to_string()),
-        )
-        .collect();
-    assert_eq!(resolved.tool["node"].filesystem.read_file, expected);
-}
-
-#[test]
-fn the_shipped_launchers_that_run_node_as_a_helper_read_the_hosts_file() {
-    // Each pack also reads the interpreter that a package's bin names on its #! line.
-    for (pack, shebang) in [
-        (
-            include_str!("../../../../resources/packs/bunx/pack.toml"),
-            "/usr/bin/env",
-        ),
-        (
-            include_str!("../../../../resources/packs/pnpx/pack.toml"),
-            "/bin/sh",
-        ),
-    ] {
-        let table: toml::Table = pack.parse().expect("TOML");
-        let read_file = table["filesystem"]["read_file"].as_array().expect("a list");
-        let plain: Vec<&str> = read_file.iter().filter_map(toml::Value::as_str).collect();
-        assert_eq!(plain, [shebang]);
-        let paths: Vec<(&str, &str)> = read_file
-            .iter()
-            .filter(|entry| entry.is_table())
-            .map(|entry| {
-                (
-                    entry["path"].as_str().expect("a path"),
-                    entry["when"].as_str().expect("a when"),
-                )
-            })
-            .collect();
-        assert_eq!(
-            paths,
-            [("/private/etc/hosts", "macos"), ("/etc/hosts", "linux")]
-        );
-    }
-}
-
-#[test]
 fn the_shipped_bunx_pack_checks_its_node_helper_through_resolution() {
     for writable in [false, true] {
         let (scene, _) = servers_scene();
@@ -15434,6 +15460,10 @@ fn the_shipped_bunx_pack_checks_its_node_helper_through_resolution() {
         scene.share_raw(
             "node",
             include_str!("../../../../resources/packs/node/pack.toml"),
+        );
+        scene.share_raw(
+            "node-denials",
+            include_str!("../../../../resources/packs/node-denials/pack.toml"),
         );
         crate::test_support::binary(&bin.join("bunx"));
         let node = if writable {

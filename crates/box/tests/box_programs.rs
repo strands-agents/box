@@ -454,6 +454,47 @@ fn a_host_binary_that_reads_no_stdin_is_not_held_by_it() {
     );
 }
 
+/// **A host binary that writes more than 64 MiB to stdout fails its command, and the box keeps
+/// serving.**
+#[test]
+fn a_host_binary_past_the_output_limit_fails_and_the_next_command_runs() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (box_, links) =
+        stdin_probe_box("prog-output-limit", &[], "[limits.shell]\nmax_output = 0\n");
+    let script = links.path().join("write.sh");
+    std::fs::write(
+        &script,
+        "printf -v chunk '%01048576d' 0\nfor ((i = 0; i < 64; i++)); do printf %s \"$chunk\"; done\nprintf x\n",
+    )
+    .expect("write the output script");
+    let probe = format!("{}/probe", links.path().display());
+
+    let output = box_.bash(&format!(
+        r#"zsh -c '{{ {probe} {}; printf "[status=%s]" "$?" >&2; }} | wc -c'; zsh -c '{probe} -c "printf next"'; printf "|status=%s" "$?""#,
+        script.display()
+    ));
+    assert_workload_launched(&output, "the output probe");
+    let (text, errors) = (stdout(&output), stderr(&output));
+    let failure = errors.lines().last().unwrap_or_default();
+    assert!(
+        failure.ends_with("[status=153]"),
+        "a program past the limit must fail its command: stdout={text:?}, stderr={failure:?}"
+    );
+    assert!(
+        errors.contains(
+            "strands-shell: probe: stdout exceeded the 64 MiB limit, so Box ended the program\n"
+        ),
+        "the message must name the program, the stream, and the limit: {errors}"
+    );
+    assert_eq!(
+        text.trim_start(),
+        "0\nnext|status=0",
+        "none of the output returns, and the next command runs"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // The CALL level — Unix semantics within one submission
 // ═══════════════════════════════════════════════════════════════════════════════
