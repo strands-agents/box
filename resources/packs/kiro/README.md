@@ -226,7 +226,10 @@ These don't work in the box yet:
 - The MCP servers of a power you bring in.
 - A Kiro profile outside the `us-east-1` region. The packs open only Kiro's `us-east-1` hosts.
 - A sign-in portal or auth service set in the box's `cli.json`. Each run sets both back.
-- A request address set in the box's `cli.json`. Each run empties it.
+- A request address set in the box's `cli.json`. Each run empties it. If `api.krs.service`,
+  `api.cps.service` or `api.codewhisperer.service` holds anything but an object, the run stops and
+  names it. Delete `agent/home/.kiro/settings/cli.json` in the profile's storage, and the next run
+  makes a new one, without the other settings changed in the box.
 - Hooks. Kiro CLI starts each hook through `/bin/sh` and ignores `SHELL`, and a box doesn't run
   `/bin/sh`, so no hook runs: not one in an agent you bring in, and not one in the project.
 
