@@ -5,6 +5,9 @@ use std::sync::mpsc::Receiver;
 use cedar_policy::{PolicySet, Schema, ValidationMode, Validator};
 use serde_json::{Value, json};
 
+#[path = "support/namespace_launcher.rs"]
+mod namespace_launcher;
+
 const CANONICAL_SCHEMA: &str = include_str!("../../policy/schema/actions.cedarschema");
 const EVENT_SCHEMA: &[u8] = include_bytes!("../../policy/schema/events.dwschema");
 
@@ -190,6 +193,30 @@ fn install_failing_server(bin: &Path, program: &str) {
         &path,
         "#!/bin/sh\nset -eu\nIFS= read -r initialize\nexit 12\n",
     );
+}
+
+/// The lists that a server needs to run a script of `bin` and to write in `directory`, which Linux grants
+/// only together with a read.
+fn script_grants(server: &str, bin: &Path, directory: &Path) -> String {
+    // `/bin/sh` and `/bin/bash` are one file on some Linux systems
+    let shells: std::collections::BTreeSet<_> = ["/bin/sh", "/bin/bash"]
+        .map(|path| Path::new(path).canonicalize().expect("a host shell"))
+        .into();
+    let shells = Vec::from_iter(shells);
+    format!(
+        "[mcp.{server}.filesystem]\nread = [{bin:?}, {directory:?}]\nread_file = {shells:?}\nwrite = [{directory:?}]\n"
+    )
+}
+
+/// Let each of `servers` in `config` run a script of `bin` and write in `directory`.
+fn grant_scripts(config: &Path, servers: &[&str], bin: &Path, directory: &Path) {
+    let mut tables = std::fs::read_to_string(config).expect("read the configuration");
+    let resolved = |path: &Path| path.canonicalize().expect("the folder resolves");
+    for server in servers {
+        tables.push('\n');
+        tables.push_str(&script_grants(server, &resolved(bin), &resolved(directory)));
+    }
+    std::fs::write(config, tables).expect("write the configuration");
 }
 
 fn trace(workspace: &Path, program: &str) -> Vec<Value> {
@@ -432,6 +459,9 @@ fn generate_schema_refuses_a_positional_output_directory() {
 
 #[test]
 fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let root = tempfile::tempdir().expect("an external configuration tree");
     let working = root.path().join("caller/deep");
@@ -453,6 +483,7 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
     )
     .expect("write the selected config");
     install_server(&bin, "chosen-mcp", "selected_tool", "value");
+    grant_scripts(&config, &["selected"], &bin, &working);
 
     let output = Command::new(box_binary())
         .args([
@@ -494,10 +525,16 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
 
 #[test]
 fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let root = tempfile::tempdir().expect("a configuration tree");
     let bin = root.path().join("bin");
-    std::fs::create_dir(&bin).expect("create the server directory");
+    let working = root.path().join("work");
+    for directory in [&bin, &working] {
+        std::fs::create_dir(directory).expect("create a fixture directory");
+    }
     let config = root.path().join("box.toml");
     std::fs::write(
         &config,
@@ -518,31 +555,37 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
         }
     });
     install_server_response(&bin, "repro-mcp", &tools);
+    grant_scripts(&config, &["repro"], &bin, &working);
 
     let output = Command::new(box_binary())
         .args([
             "policy",
             "generate-schema",
             "--config",
-            "box.toml",
+            "../box.toml",
             "--output-dir",
             "schemas",
         ])
         .env("HOME", home.path())
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .current_dir(root.path())
+        .current_dir(&working)
         .output()
         .expect("run the schema command");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+    // after the grants of the server
+    let (grants, left_out) = stderr
+        .split_once("strands-box: warning")
+        .expect("a warning");
+    assert!(grants.contains("[mcp.repro] runs "), "{stderr}");
     assert_eq!(
-        stderr.trim(),
-        "strands-box: warning[B0403]: MCP server \"repro\" tool \"create_account\" is left out, \
-         and its calls are refused: unexpected token `-`"
+        left_out.trim(),
+        "[B0403]: MCP server \"repro\" tool \"create_account\" is left out, and its calls are \
+         refused: unexpected token `-`"
     );
-    let actions = std::fs::read_to_string(root.path().join("schemas/actions.cedarschema"))
-        .expect("read actions");
+    let actions =
+        std::fs::read_to_string(working.join("schemas/actions.cedarschema")).expect("read actions");
     assert!(
         actions.contains(r#"action "get_zone" appliesTo"#),
         "{actions}"
@@ -552,6 +595,9 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
 
 #[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("workspace");
     let selected = home.path().join("selected tools");
@@ -571,6 +617,7 @@ fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
         ),
     )
     .expect("write the selected executable");
+    grant_scripts(&config, &["selected"], &selected, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -730,6 +777,9 @@ fn generate_schema_refuses_a_file_as_the_output_directory() {
 
 #[test]
 fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let nested = workspace.join("src/deep");
@@ -765,6 +815,12 @@ fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(
+        &config.join("box.toml"),
+        &["issues-mcp", "aws-mcp"],
+        &bin,
+        &nested,
+    );
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2138,7 +2194,12 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
 
     let home = tempfile::tempdir().expect("an operator home");
     let home_path = home.path().canonicalize().expect("the home resolves");
-    let directory = home_path.join("schemas");
+    let working = home_path.join("work");
+    let bin = home_path.join("bin");
+    for directory in [&working, &bin] {
+        std::fs::create_dir(directory).expect("create a fixture directory");
+    }
+    let directory = working.join("schemas");
     let program = home_path.join("vault-stand-in");
     std::fs::write(
         &program,
@@ -2148,8 +2209,8 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
         .expect("make the stand-in program executable");
     // A stdio server that leaves a marker when it starts.
-    let server = home_path.join("stdio-server");
-    let started = home_path.join("stdio-server-started");
+    let server = bin.join("stdio-server");
+    let started = working.join("stdio-server-started");
     std::fs::write(
         &server,
         format!("#!/bin/sh\ntouch '{}'\n", started.display()),
@@ -2157,8 +2218,9 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
     .expect("write the stdio server");
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))
         .expect("make the stdio server executable");
+    let config = home_path.join("box.toml");
     std::fs::write(
-        home_path.join("box.toml"),
+        &config,
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
@@ -2171,13 +2233,14 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
         ),
     )
     .expect("write box.toml");
+    grant_scripts(&config, &["local"], &bin, &working);
 
     let output = Command::new(box_binary())
-        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .args(["policy", "generate-schema", "--config", "../box.toml"])
         .arg("--output-dir")
         .arg(&directory)
         .env("HOME", &home_path)
-        .current_dir(&home_path)
+        .current_dir(&working)
         .output()
         .expect("run the schema command");
     assert!(!output.status.success());
@@ -2237,6 +2300,9 @@ fn a_remote_mcp_failure_keeps_existing_schema_artifacts() {
 
 #[test]
 fn top_level_type_names_are_readable_and_scoped_per_server() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2262,6 +2328,12 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(
+        &config.join("box.toml"),
+        &["issues-mcp", "aws-mcp"],
+        &bin,
+        &workspace,
+    );
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2296,6 +2368,9 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
 
 #[test]
 fn duplicate_tool_names_are_refused_before_schema_install() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     for across_pages in [false, true] {
         let home = tempfile::tempdir().expect("an operator home");
         let workspace = home.path().join("work/service");
@@ -2315,13 +2390,15 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
         box_dir = "/nonexistent/schema-generation"
             [mcp.duplicate]
             type = "stdio"
-            command = ["/usr/bin/env", "/bin/sh", {}]
+            command = ["/usr/bin/env", {:?}, {}]
             "#,
+                Path::new("/bin/bash").canonicalize().expect("a host shell"),
                 serde_json::to_string(&bin.join("fake-duplicate-mcp"))
                     .expect("quote the fake server path"),
             ),
         )
         .expect("write box.toml");
+        grant_scripts(&config.join("box.toml"), &["duplicate"], &bin, &workspace);
 
         let output = Command::new(box_binary())
             .args(["policy", "generate-schema", "--config"])
@@ -2408,6 +2485,9 @@ fn colliding_server_namespaces_are_refused_before_schema_install() {
 
 #[test]
 fn input_local_type_shadows_the_same_named_server_type() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2428,6 +2508,7 @@ fn input_local_type_shadows_the_same_named_server_type() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["shadow"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2483,6 +2564,9 @@ fn input_local_type_shadows_the_same_named_server_type() {
 
 #[test]
 fn paginated_tools_and_a_server_ping_complete_one_schema() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2524,6 +2608,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["paged"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2566,9 +2651,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
+fn a_server_below_a_path_that_is_not_utf8_does_not_start() {
     use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::ffi::OsStringExt as _;
 
     let root = tempfile::tempdir().expect("a fixture root");
     let home = root.path().join(OsString::from_vec(b"home-\xff".to_vec()));
@@ -2624,23 +2709,21 @@ fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
         .current_dir(&workspace)
         .output()
         .expect("run the schema command");
-    assert!(
-        output.status.success(),
-        "schema generation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(workspace.join("fake-path-mcp.trace").exists());
-    assert!(!lossy_workspace.join("fake-path-mcp.trace").exists());
-    assert_eq!(
-        std::fs::read(workspace.join("fake-path-mcp.home")).expect("the server's HOME trace"),
-        home.as_os_str().as_bytes()
-    );
-    assert!(directory.join("actions.cedarschema").is_file());
-    assert!(directory.join("events.dwschema").is_file());
+    // no sandbox can name such a path, so no server starts, here or under the lossy spelling
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the server starts");
+    assert!(stderr.contains("invalid UTF-8"), "{stderr}");
+    for workspace in [&workspace, &lossy_workspace] {
+        assert!(!workspace.join("fake-path-mcp.trace").exists());
+    }
+    assert!(!directory.exists());
 }
 
 #[test]
 fn an_incompatible_initialize_result_is_refused_before_tools_list() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2670,6 +2753,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["future"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2693,6 +2777,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
 
 #[test]
 fn a_server_without_the_tools_capability_is_refused_before_tools_list() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2722,6 +2809,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05",
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(&config.join("box.toml"), &["no-tools"], &bin, &workspace);
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2791,6 +2879,9 @@ fn no_declared_servers_write_both_canonical_artifacts_and_keep_legacy_files() {
 
 #[test]
 fn one_server_failure_leaves_every_existing_schema_unchanged() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
     let home = tempfile::tempdir().expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
@@ -2817,6 +2908,12 @@ fn one_server_failure_leaves_every_existing_schema_unchanged() {
         "#,
     )
     .expect("write box.toml");
+    grant_scripts(
+        &config.join("box.toml"),
+        &["a-good", "z-broken"],
+        &bin,
+        &workspace,
+    );
 
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -2835,4 +2932,274 @@ fn one_server_failure_leaves_every_existing_schema_unchanged() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_existing_artifacts(&existing);
+}
+
+/// A stdio server with native network access and its box, each part in a folder of its own.
+///
+/// The server may write `work` alone.
+#[cfg(unix)]
+struct SandboxScene {
+    root: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl SandboxScene {
+    /// A server named `local` that runs `script`, with the keys that `top` gives at the top of the
+    /// configuration.
+    fn new(script: &str, top: impl FnOnce(&Self) -> String) -> Self {
+        let root = tempfile::tempdir().expect("a folder for the scene");
+        let scene = Self { root };
+        for folder in ["home", "bin", "work", "boxes"] {
+            std::fs::create_dir(scene.path(folder)).expect("create a folder of the scene");
+        }
+        install_script(&scene.path("bin/local-mcp"), script);
+        let grants = script_grants("local", &scene.path("bin"), &scene.path("work"));
+        let config = format!(
+            "name = \"schema\"\nbox_dir = {:?}\n{}\n[mcp.local]\ntype = \"stdio\"\n\
+             command = [\"local-mcp\"]\n{grants}[mcp.local.network]\ncontain_egress = false\n",
+            scene.path("boxes/box"),
+            top(&scene),
+        );
+        std::fs::write(scene.path("box.toml"), config).expect("write box.toml");
+        scene
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        let root = self.root.path().canonicalize();
+        root.expect("the scene resolves").join(name)
+    }
+
+    /// Generate the schema from `work`, with `TMPDIR` in the scene.
+    fn generate(&self) -> std::process::Output {
+        let output = self.command().output();
+        output.expect("run the schema command")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(box_binary());
+        command
+            .args(["policy", "generate-schema", "--config"])
+            .arg(self.path("box.toml"))
+            .arg("--output-dir")
+            .arg(self.path("schemas"))
+            .env("HOME", self.path("home"))
+            .env("TMPDIR", self.path("work"))
+            .env("AWS_CONFIG_FILE", self.path("aws-config"))
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("bin").display()),
+            )
+            .current_dir(self.path("work"));
+        command
+    }
+
+    /// Put the box in the folder `box_dir`.
+    fn place_the_box(&self, box_dir: &Path) {
+        let config = std::fs::read_to_string(self.path("box.toml")).expect("the configuration");
+        let placed = config.replace(
+            &format!("{:?}", self.path("boxes/box")),
+            &format!("{box_dir:?}"),
+        );
+        assert_ne!(placed, config);
+        std::fs::write(self.path("box.toml"), placed).expect("write the configuration");
+    }
+
+    fn names_in(&self, folder: &str) -> Vec<String> {
+        let entries = std::fs::read_dir(self.path(folder)).expect("list a folder of the scene");
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// **A stdio server lists its tools in its own sandbox**: it can't read or write a file outside its
+/// lists, and it reaches no network, also with `contain_egress = false`.
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_lists_its_tools_inside_its_own_sandbox() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    listener.set_nonblocking(true).expect("a polled listener");
+    let port = listener.local_addr().expect("its address").port();
+    let replies = server_script("local", &tools_response("read_page", "page"));
+    let script = format!(
+        "#!/bin/bash\n\
+         cat ../home/private > reached 2> /dev/null\n\
+         echo changed > ../home/changed\n\
+         (exec 3<> /dev/tcp/127.0.0.1/{port}) 2> /dev/null && echo connected >> reached\n\
+         {replies}"
+    );
+    // a tool that is not installed, which a run leaves out
+    let scene = SandboxScene::new(&script, |_| {
+        "[tool.missing]\ncommand = [\"missing-tool\"]\n".to_string()
+    });
+    std::fs::write(scene.path("home/private"), "private\n").expect("a file outside the lists");
+
+    let output = scene.generate();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let actions = std::fs::read_to_string(scene.path("schemas/actions.cedarschema"));
+    assert!(
+        actions
+            .expect("the actions")
+            .contains(r#"action "read_page""#)
+    );
+    let reached = std::fs::read_to_string(scene.path("work/reached"));
+    assert_eq!(reached.expect("the server ran"), "");
+    assert_eq!(scene.names_in("home"), ["private"]);
+    let refused = listener.accept().expect_err("no connection arrives");
+    assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// A server that can't start in its sandbox stops the command, which names the lists to change and
+/// leaves no file and no folder.
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_that_needs_more_than_its_lists_stops_the_command() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let scene = SandboxScene::new(
+        "#!/bin/sh\ncat ../home/library > /dev/null 2>&1 || exit 1\ntouch loaded\n",
+        |_| String::new(),
+    );
+    std::fs::write(scene.path("home/library"), "library\n").expect("a file outside the lists");
+
+    let output = scene.generate();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // after the grants of the server
+    let error = stderr.find("strands-box: error").unwrap_or_default();
+    assert_eq!(
+        &stderr[error..],
+        "strands-box: error[B0109]: cannot list the tools of MCP server \"local\": MCP server closed \
+         stdout before it sent a complete response. `policy generate-schema` starts a stdio server \
+         in its own sandbox, with the filesystem lists of its `[mcp.<name>]` table and no network. \
+         Add each file that the server needs to those lists, and install a server that its `command` \
+         downloads. If it can't start without the network, generate the schema from a box.toml \
+         without this server, and write its `mcp:call` rules by hand\n"
+    );
+    assert_eq!(scene.names_in("work"), [""; 0]);
+    assert_eq!(scene.names_in("boxes"), [""; 0]);
+    assert!(!scene.path("schemas").exists());
+}
+
+/// The policy that the schema helps to write can be absent or unfinished, and a server still can't
+/// write its file.
+#[cfg(unix)]
+#[test]
+fn an_unfinished_policy_stops_no_schema_and_stays_outside_every_write_grant() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let script = server_script("local", &tools_response("read_page", "page"));
+    for (policy, file, listed) in [
+        ("home/policy.dw", None, true),
+        ("home/policy.dw", Some("home/policy.dw"), true),
+        ("home/policy.dw", Some("work/linked.dw"), false),
+        ("work/policy.dw", None, false),
+        ("work/policy.dw", Some("work/policy.dw"), false),
+    ] {
+        let scene = SandboxScene::new(&script, |scene| {
+            format!("policy = {:?}\n", scene.path(policy))
+        });
+        if let Some(file) = file {
+            std::fs::write(scene.path(file), "permit(").expect("an unfinished policy");
+            if file != policy {
+                std::os::unix::fs::symlink(scene.path(file), scene.path(policy)).expect("a link");
+            }
+        }
+
+        let output = scene.generate();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), listed, "{policy}: {stderr}");
+        assert_eq!(
+            stderr.contains("`write` reaches this box's policy file"),
+            !listed,
+            "{policy}: {stderr}"
+        );
+        assert_eq!(scene.path("work/local.trace").exists(), listed, "{policy}");
+    }
+}
+
+/// A server whose list reaches the state of the declared box, which a run refuses, doesn't start, and
+/// the message doesn't ask for more grants.
+#[cfg(unix)]
+#[test]
+fn a_list_that_reaches_the_declared_box_starts_no_server() {
+    let script = server_script("local", &tools_response("read_page", "page"));
+    for (box_dir, table) in [("work", "[mcp.local]"), ("work/absent", "\"local\"")] {
+        let scene = SandboxScene::new(&script, |_| String::new());
+        scene.place_the_box(&scene.path(box_dir));
+
+        let output = scene.generate();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(table)
+                && stderr.contains("the grant would expose private Box state")
+                && !stderr.contains("Add each file"),
+            "{stderr}"
+        );
+        assert!(!scene.path("work/local.trace").exists());
+    }
+}
+
+/// A box folder that leaves no room for a longer name beside it stops no schema.
+#[cfg(unix)]
+#[test]
+fn a_long_box_directory_stops_no_schema() {
+    if !namespace_launcher::namespace_launcher_is_usable() {
+        return;
+    }
+    let script = server_script("local", &tools_response("read_page", "page"));
+    let scene = SandboxScene::new(&script, |_| String::new());
+    // the socket of a box here has the longest path that a run accepts
+    let boxes = scene.path("boxes");
+    let room = 103 - boxes.join("b/run/box.sock").as_os_str().len();
+    let long = boxes.join("p".repeat(room - 1));
+    std::fs::create_dir(&long).expect("a long folder");
+    scene.place_the_box(&long.join("b"));
+
+    // outside the server's lists
+    let output = scene.command().env("TMPDIR", &boxes).output();
+
+    let output = output.expect("run the schema command");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(scene.names_in("boxes").len(), 1, "no folder stays");
+}
+
+/// A server whose list reaches the file of an AWS helper, which a run refuses, doesn't start.
+#[cfg(unix)]
+#[test]
+fn a_list_that_a_run_refuses_starts_no_server() {
+    let script = server_script("local", &tools_response("read_page", "page"));
+    let scene = SandboxScene::new(&script, |scene| {
+        let program = scene.path("work/aws-helper");
+        std::fs::write(&program, "").expect("a helper");
+        let profile = format!("[default]\ncredential_process = {}\n", program.display());
+        std::fs::write(scene.path("aws-config"), profile).expect("the AWS configuration");
+        "[egress.sts]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\nsecret.ref = \"aws://\"\n"
+            .to_string()
+    });
+
+    let output = scene.generate();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("`[mcp.local]` filesystem entry") && stderr.contains("credential_process"),
+        "{stderr}"
+    );
+    assert!(!scene.path("work/local.trace").exists());
 }

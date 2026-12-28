@@ -18,13 +18,14 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, remove_if_present};
+use crate::files::{create_real_directory, io_error, read_regular, remove_if_present};
 use crate::host::{
     Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
 };
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
+use crate::npx;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
@@ -168,7 +169,7 @@ pub(crate) fn refuse_owned_name(box_home: &Path, name: &str) -> Result<(), Error
 
 /// Whether the profile file `owner` still declares `name`.
 fn still_owns(owner: &Path, name: &str) -> bool {
-    std::fs::read_to_string(owner).is_ok_and(|text| {
+    read_regular(owner).is_ok_and(|text| {
         Profile::parse(&text, owner, crate::VERSION)
             .map(|profile| profile.declared_name() == Some(name))
             .unwrap_or(true)
@@ -1384,7 +1385,7 @@ pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Erro
     {
         create_real_directory(directory, home)?;
     }
-    Ok(())
+    npx::write_script_shell(&storage.launcher_caches, home)
 }
 
 /// Bring each link row of a tool's `[[storage.files]]` up to date with its source: make a missing
@@ -1551,6 +1552,11 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
                 let keys = edit.set.iter().map(|setting| setting.key.clone()).collect();
                 parts.push(("sets".to_string(), file.relative.clone(), keys));
             }
+            links.extend(
+                update
+                    .newly_skipped(storage)
+                    .map(|(path, why)| (tilde(home, path), format!("not copied: {why}"))),
+            );
             copies.push((
                 tilde(home, &file.source),
                 file.relative.clone(),
@@ -1568,8 +1574,7 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
             )?;
             links.extend(
                 update
-                    .skipped
-                    .iter()
+                    .newly_skipped(storage)
                     .map(|(path, why)| (tilde(home, path), format!("not copied: {why}"))),
             );
             copies.push((
@@ -1593,10 +1598,20 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
                 }
                 "already in storage".to_string()
             }
-            State::Absent if file.edit.as_ref().is_some_and(|edit| !edit.set.is_empty()) => {
-                "absent on this host, so it will hold only what it sets".to_string()
+            State::Absent => {
+                let left_out = storage.skipped.iter().any(|(path, _)| *path == file.source);
+                let host = if left_out {
+                    "left out of the copy"
+                } else {
+                    "absent on this host"
+                };
+                match &file.edit {
+                    Some(edit) if !edit.set.is_empty() => {
+                        format!("{host}, so it will hold only what it sets")
+                    }
+                    _ => host.to_string(),
+                }
             }
-            State::Absent => "absent on this host".to_string(),
             State::WillCopy(plan) => {
                 if let Some(kept) = &plan.kept {
                     for (what, paths) in [

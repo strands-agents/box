@@ -90,6 +90,9 @@ The `box:` lines before these are notes about something the run leaves out, such
 `box: skipped tool pnpm (@box/pnpm): pnpm is not on PATH`. [`box profile show`](#box-profile-show)
 prints the same notes, with `!`, before you run.
 
+The agent reads and writes a redirected file through a pipe, and needs no grant for it. See
+[redirected input and output](../user/config.md#redirected-input-and-output).
+
 ### The activity banner
 
 While the agent runs, a one-line banner below it shows the profile, your project, and what the
@@ -600,4 +603,5 @@ variables, listed in [Installer variables](install.md#installer-variables).
 | `2` | The command line is wrong, such as an unknown flag. |
 | `130` | You pressed Ctrl+C at a prompt. |
 
-`box run` exits with the agent's status.
+`box run` exits with the agent's status, or with `1` when the agent succeeded and Box couldn't copy its
+[redirected input or output](../user/config.md#redirected-input-and-output).

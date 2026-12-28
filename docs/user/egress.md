@@ -544,9 +544,11 @@ default credential provider chain, in order: the `AWS_*` environment variables, 
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance
 metadata: the host's **ambient** identity. `aws://PROFILE` resolves **only** the named profile: its
 static keys, `credential_process`, assume-role, or web identity. It never reads the ambient `AWS_*`
-keys or instance metadata. Like the AWS CLI's `--profile`, a missing profile is refused rather than
-signing as the ambient identity. Naming a profile pins *which* identity signs; it does not
-avoid `credential_process` (see the writable-`~/.aws` note below).
+keys, the container endpoint or instance metadata, unless the profile, or a source profile of its
+role, names the environment, the container endpoint or instance metadata as its
+`credential_source`. Like the AWS CLI's `--profile`, a missing profile is refused rather than
+signing as the ambient identity. Naming a profile pins *which* identity signs; it does not avoid
+`credential_process` (see the writable-`~/.aws` note below).
 
 This build does **not** resolve **AWS SSO** or `aws login` profiles (the SDK's `sso` provider is
 compiled out to keep the dependency surface small). Such a profile, named or default, is refused,
@@ -570,20 +572,105 @@ Naming a profile with `aws://PROFILE` pins *which* identity signs and does not w
 has no setting that refuses a bare `aws://` outright. It always signs with a warning. So a
 deployment that must pin the identity writes `aws://PROFILE` rather than a bare `aws://`.
 
+### Hold an `aws://` route to one AWS source
+
+Box has the two `aws://` forms above and no other. No reference names one source of the default
+chain alone, such as the instance role without the environment keys. A bare `aws://` signs with the
+first source in the chain that answers, and the warning doesn't say which source that was. So a
+change outside `box.toml` can change who signs: an `AWS_ACCESS_KEY_ID` in the shell of `box run`, a
+new `[default]` profile, or a move to a machine that has a role.
+
+To hold a route to one source, write a profile that states only that source, and name it with
+`aws://PROFILE`:
+
+| To sign only with | The profile holds |
+|---|---|
+| Static keys | `aws_access_key_id` and `aws_secret_access_key` |
+| A helper program | `credential_process` |
+| The EC2 instance role | `credential_source = Ec2InstanceMetadata` |
+| The ECS task role or EKS Pod Identity (the container endpoint) | `credential_source = EcsContainer` |
+| A web identity token, such as EKS IAM Roles for Service Accounts | `role_arn` and `web_identity_token_file` |
+| The `AWS_*` keys in the shell of `box run` | `credential_source = Environment` |
+
+```ini
+# ~/.aws/config
+[profile instance-only]
+credential_source = Ec2InstanceMetadata
+```
+
+```toml
+[egress.model]
+destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
+secret.ref   = "aws://instance-only"
+```
+
+When that source gives no credentials, the request fails. For a
+[telemetry target](telemetry.md), `box run` stops, because Box checks that credential before the
+workload starts. Box doesn't try another source for a named profile.
+
+Box accepts a profile that holds `credential_source` alone. The AWS CLI reads `credential_source`
+only beside a `role_arn`. For a profile that holds it alone, the CLI goes on to its own sources, so
+`aws sts get-caller-identity --profile PROFILE` can fail, or can name another identity, such as the
+instance role on EC2 for a profile that says `Environment`. It doesn't show which identity Box
+signs with. Box doesn't print that identity either. Where AWS CloudTrail records the call, its
+entry names the identity that signed.
+
+The profile is a file on your machine, so this holds only while the workload can't change the AWS
+configuration files. The note below states that limit.
+
+The shell of `box run` also decides what a held route reads. Among its variables:
+
+- `HOME`, `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` decide where the configuration files
+  are.
+- `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE` and
+  `AWS_EC2_METADATA_DISABLED` move or turn off the instance source.
+- The `AWS_CONTAINER_CREDENTIALS_*` and `AWS_CONTAINER_AUTHORIZATION_TOKEN*` variables move the
+  container source and set what Box sends to it.
+- `AWS_REGION` decides where a profile with a role or a web identity token asks for its
+  credentials.
+
+Box reads these variables from its own environment, and the workload can't set them there.
+
 Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sandbox:
 
 - The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
   with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
-  `./bin/helper` or `--config ./helper.toml` is not found.
-- The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
-  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
-  full path.
-- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
-  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
-  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
-  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
-  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
-  folder on that `PATH` either, whatever policy permits.
+  `./bin/helper` or `--config=../helper.toml` stops `box run`.
+- The helper, and each program that it starts by name, comes from the folders in the `PATH` of
+  `box run`, or from `/usr/bin` and `/bin` when none is left. Box decides when it starts which folders the
+  helper gets. It leaves out each folder, also one of these two, that:
+  - is not a full path,
+  - doesn't exist, or
+  - a process of the box can write: a write grant of any table lies in the folder, holds it, or holds a
+    link on the way to it. `deny_write` and `deny` don't change that.
+- So when the project's `.venv` is active and the agent can write the project, the box starts, and the
+  helper comes from the next folder that has it. When only a folder that a process can write has it,
+  `box run` stops, and the message names that folder.
+- The Shell and Monty can't change a folder that the helper gets, or make one that doesn't exist,
+  whatever policy permits. They can change a folder that a write grant reaches, when policy permits it,
+  because no helper of this configuration looks there. After you make a missing folder yourself, start
+  the box again.
+- No process of the box can write a file that the `credential_process` line names: the helper, and a
+  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for the interpreter in the
+  `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
+  write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
+  keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
+  either, whatever policy permits.
+- Box follows `source_profile` from the profile that `aws://` names to the helper that runs.
+- The line can only be a program with its arguments, such as `"/Users/me/my tools/helper" --user dev`.
+  `box run` stops when the line holds shell syntax, also inside quotes: `|`, `;`, `&`, `<`, `>`, `$`, a
+  backquote, `(`, `*`, `?`, `[`, `{` or `!`. It also stops when the line sets a variable before the
+  program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
+  of the script in the profile.
+- A write grant that can change a path of the line stops the box. When the path is a folder, a grant on
+  it or in it does the same, unless your whole home is in that folder. Box doesn't look for other hard
+  links of the files in such a folder.
+- Box doesn't check a file that only the helper itself knows, such as
+  a module that it loads or a program that it starts through a link. A startup file of a shell, such as
+  for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
+- Box reads which helper a profile names when the box starts, and runs no other helper until the box
+  starts again. After you add a helper to the profile or change its `credential_process` line, start the
+  box again. Until then, a request keeps the last credentials that are still valid, or fails.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
@@ -597,11 +684,10 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 > credentials. That program runs as a child of the box's trusted process, **outside** the sandbox. So if a
 > filesystem list grants the workload (the agent, a tool, the interpreter, or the Shell) write
 > access to `~/.aws` or any parent of it, the workload can write
-> `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
-> next `aws://` request. This covers a named profile as much as the bare form, since both resolve
+> `credential_process = /path/to/its-own-program` and have the next start of a box run it outside
+> containment. This covers a named profile as much as the bare form, since both resolve
 > `credential_process`. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. Box does not check the helper's own file against your write grants, so
-> keep that file, and each file that it links to, where no process of the box can write.
+> can write there is trusted**.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see
@@ -810,7 +896,9 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
-| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. The folder must exist when the box starts, and no process of the box can have a write grant there. |
+| `the credential_process of profile "<profile>" names "<name>", which only <folder> holds` | A process of the box can write that folder, so Box leaves it out of the `PATH` of the helper. Install the helper in another folder of `PATH`, or remove the write grant that the message names. |
+| `Box can't tell which files the credential_process of profile "<profile>" runs` | Only a shell can read the line. Put it in a script, and write the full path of the script in the AWS profile. See what a line can't hold in [credential sources](#credential-sources). |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |

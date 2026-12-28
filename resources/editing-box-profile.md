@@ -873,9 +873,10 @@ Box generates policy for the project (as `[project] access` allows), declared st
 servers. It also forbids writes to protected Box configuration and `~/.local/bin`, and additional permits cannot
 override those forbids. The copied `policy.dw` holds the rules Box does not generate: the shell's
 `shell_commands` permit and the `/dev/null` permit. Keep them unless the operator asks otherwise;
-without `shell_commands` the shell runs no command. Box generates no cloud metadata block. A
-`@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
-metadata `forbid` is the operator's to add. Box refuses write grants to trusted
+without `shell_commands` the shell runs no command. Box generates no cloud metadata block. Each
+shipped policy forbids link-local addresses, which covers the common metadata address, in a rule
+whose `@id` ends in `_link_local`; keep it. A Scoped or Locked copy made by an earlier `box` lacks
+that rule, so check, and offer to add it. Any other metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
 
@@ -1005,8 +1006,9 @@ Active rows cannot have equal or nested targets. A profile row does not replace 
 row. Disable the pack's copy through its controlling input before adding your own for that
 target. For example, `claude.import-settings = false` disables the shipped Claude settings copy.
 
-Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A folder's links
-are followed only when their targets pass the same checks; unreadable entries are omitted and
+Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A source reached
+through a link there counts as absent when `optional = true`, and is an error otherwise, unless storage
+already holds a copy and the row has no `sync` or `fill`. A folder's links are followed only when their targets and each step on the way pass the same checks; unreadable entries are omitted and
 reported. Box does not inspect files for credentials. Copy selected safe keys from mixed
 settings files rather than copying credential files or entire credential-bearing folders.
 
@@ -1016,7 +1018,7 @@ settings files rather than copying credential files or entire credential-bearing
 | `mode = "link"` | Only in a tool's own storage. No copy: one read-only link to the host path, which each run brings up to date. |
 | `mode = "link-children"` | Only in a tool's own storage. No copy: a real folder with one read-only link for each entry inside the host folder. Each run adds links for new entries and removes links whose entry is gone. |
 | `mode = "copy"` | The default in an agent row. A tool row must write it. A tool row's copy is in the tool's own storage, and the agent cannot reach it. A link mode on an agent row is refused. |
-| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Beside `keep`, the same holds for each kept value, except that a value removed on the host is removed from the copy; the rest of the file stays. Avoid this for agent-maintained memory. When the row's `when` turns false, the copy remains; without `keep`, while a file that the record of copies names is still there, each run reports `not copied` with the path to delete. |
+| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Beside `keep`, the same holds for each kept value, except that a value removed on the host is removed from the copy; the rest of the file stays. A host file that is missing or left out removes no kept value. Avoid this for agent-maintained memory. When the row's `when` turns false, the copy remains; without `keep`, while a file that the record of copies names is still there, each run reports `not copied` with the path to delete. |
 | `fill = true` | Add each `keep` value only if absent; preserve existing values. A target that is a symlink, hard link, or non-file is left unchanged with a reason. |
 | `[[storage.files.set]]` | Rewrite each named value before every run, preserving the rest. Concurrent runs share the file, so the last run's values win. A row with a `when` that does not hold writes nothing and leaves the stored value. |
 | `[[storage.hooks]]` | Replace the hooks of the copy before every run with the hooks of `source` that each run one shell script, or remove them when the row's `when` is false. `kind = "json"` is the file format. `key` is the key path to each hook, with `"*"` for each key or item, and the row owns the value at its first key. `keep-above` names the keys an object above a hook keeps. `only = { key, equals }` selects the hooks that run a command. `command` and `args` name where a hook holds them. `keep` and `drop` name the other fields a hook can hold, and a `drop` entry of `{ key, equals }` accepts only that one value. `[[storage.hooks.set]]` rows give each imported hook its fields, with `${{ script }}` once for the script's real path. `disable-key` names the host's off switch, which the copy gets too. Each script gets one generated `fs:read` permit and no file grant. Agent edits to the hooks do not survive a run. |
@@ -1175,7 +1177,9 @@ An exact command takes precedence when a call also matches a wildcard command.
 
 ### Refresh saved MCP configuration
 
-The host configuration is read on every run to decide permissions. Editing the saved agent
+The host configuration is read on every run to decide permissions. A host file reached through a link
+in the project or in a location writable by the workload is not read, and the run reports why.
+Editing the saved agent
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 

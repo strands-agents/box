@@ -251,6 +251,169 @@ fn codex_skips_unsafe_host_homes_and_keeps_its_private_copies() {
 }
 
 #[test]
+fn a_codex_home_that_passes_through_the_project_brings_in_nothing_and_the_run_starts() {
+    let host = FakeHost::new();
+    host.profile()
+        .with("codex")
+        .with("bedrock-mantle")
+        .option("codex.import-mcp", "true")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let shared = host.home().join("shared/codex");
+    strands_box_cli_profile::fixtures::write(&shared.join("AGENTS.md"), "shared instructions");
+    strands_box_cli_profile::fixtures::write(
+        &shared.join("config.toml"),
+        "[mcp_servers.docs]\nurl = \"https://docs.example.com/mcp\"\n",
+    );
+    let step = host.project().join("codex");
+    strands_box_cli_profile::fixtures::link(shared.to_str().unwrap(), &step);
+    let through = host.home().join("codex-link");
+    strands_box_cli_profile::fixtures::link(step.to_str().unwrap(), &through);
+    let home = storage_root(&host.home().join(".strands/box"), "codex").join("agent/home");
+    let copy = home.join("AGENTS.md");
+    for (root, comes_in) in [(&through, false), (&shared, true)] {
+        let environment = [("CODEX_HOME", root.to_str().unwrap())];
+        let preview = host
+            .launcher()
+            .environment(&environment)
+            .preview("codex", &host.project())
+            .expect("a preview");
+        let shown = preview
+            .copies
+            .iter()
+            .find(|(source, ..)| source.ends_with("/AGENTS.md"))
+            .map(|(_, _, what)| what.as_str());
+        let expected = if comes_in {
+            "will copy"
+        } else {
+            "left out of the copy"
+        };
+        assert_eq!(shown, Some(expected), "{root:?}");
+        let launch = host
+            .launcher()
+            .environment(&environment)
+            .prepare("codex", &host.project(), None)
+            .expect("a launch");
+        assert_eq!(copy.exists(), comes_in, "{root:?}");
+        let refused = |file: &str, advice: &str| {
+            let file = format!("~/codex-link/{file}");
+            let reason = format!("{file} passes through the workspace, ~/project; box {advice}");
+            (
+                file,
+                format!("{reason}, link straight to a place outside it"),
+            )
+        };
+        let copies = "copies nothing through there; to bring it in";
+        let reads = "reads no MCP configuration through there; to have it read";
+        let (not_copied, unread, declared) = match comes_in {
+            true => (Vec::new(), Vec::new(), vec!["docs"]),
+            false => (
+                vec![refused("config.toml", copies), refused("AGENTS.md", copies)],
+                vec![refused("config.toml", reads)],
+                Vec::new(),
+            ),
+        };
+        assert_eq!(launch.not_copied(), not_copied, "{root:?}");
+        assert_eq!(launch.mcp_unread(), unread, "{root:?}");
+        let servers: Vec<&str> = launch
+            .mcp_servers()
+            .iter()
+            .map(|(name, ..)| name.as_str())
+            .collect();
+        assert_eq!(servers, declared, "{root:?}");
+        let settings = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+        assert_eq!(
+            settings.contains("docs.example.com"),
+            comes_in,
+            "{settings}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_run_keeps_the_preferences_of_a_config_that_it_now_leaves_out_and_says_why() {
+    let host = FakeHost::new();
+    host.profile()
+        .with("codex")
+        .with("bedrock-mantle")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let shared = host.home().join("shared.toml");
+    let step = host.project().join("config.toml");
+    let source = host.home().join(".codex/config.toml");
+    std::fs::create_dir_all(source.parent().expect("a folder")).expect("a folder");
+    strands_box_cli_profile::fixtures::link(shared.to_str().unwrap(), &step);
+    let point_at = |to: &std::path::Path| {
+        let _ = std::fs::remove_file(&source);
+        strands_box_cli_profile::fixtures::link(to.to_str().unwrap(), &source);
+    };
+    let target =
+        storage_root(&host.home().join(".strands/box"), "codex").join("agent/home/config.toml");
+    std::fs::write(&shared, "model = \"host-model\"\n").expect("preferences");
+    point_at(&shared);
+    host.launcher()
+        .prepare("codex", &host.project(), None)
+        .expect("a first launch");
+    let copy = std::fs::read_to_string(&target).expect("settings");
+    assert!(copy.contains("model = \"host-model\""), "{copy}");
+
+    point_at(&step);
+    let reason = "~/.codex/config.toml passes through the workspace, ~/project; box copies nothing \
+                  through there; to bring it in, link straight to a place outside it";
+    let earlier = "model in agent/home/config.toml, which box no longer copies from";
+    let advice = "delete it in storage to take it out of the box";
+    for leads_to_nothing in [false, true] {
+        if leads_to_nothing {
+            std::fs::remove_file(&shared).expect("the link leads to nothing");
+        } else {
+            std::fs::write(&shared, "personality = \"none\"\n").expect("a host edit");
+        }
+        let preview = host
+            .launcher()
+            .preview("codex", &host.project())
+            .expect("a preview");
+        let launch = host
+            .launcher()
+            .prepare("codex", &host.project(), None)
+            .expect("a launch");
+        let config = "~/.codex/config.toml".to_string();
+        assert!(
+            preview.copies.contains(&(
+                config.clone(),
+                "agent/home/config.toml".to_string(),
+                format!("keeps {earlier} the host; {advice}"),
+            )),
+            "{leads_to_nothing}: {:?}",
+            preview.copies
+        );
+        assert_eq!(
+            preview.links,
+            [(config.clone(), format!("not copied: {reason}"))],
+            "{leads_to_nothing}"
+        );
+        assert_eq!(
+            launch.not_copied(),
+            [(config, reason.to_string())],
+            "{leads_to_nothing}"
+        );
+        assert_eq!(
+            launch.synced(),
+            [format!("kept {earlier} ~/.codex/config.toml; {advice}")],
+            "{leads_to_nothing}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("settings"),
+            copy,
+            "{leads_to_nothing}"
+        );
+    }
+}
+
+#[test]
 fn a_codex_run_syncs_its_imported_skills_and_keeps_its_copies_when_imports_are_off() {
     let host = FakeHost::new();
     host.profile()
