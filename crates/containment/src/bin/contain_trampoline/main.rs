@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! strands-box-contain-trampoline --config <containment-config.json> [--config-fd <fd>] \
-//!   --config-sha256 <digest> --target-env-json <json> [--argv0 <spelling>] \
+//!   --config-sha256 <digest> (--target-env-fd <fd> | --target-env-json <json>) [--argv0 <spelling>] \
 //!   [--setup-status-fd <fd>] [--relay-control-fd <fd>] [--launch-gate-fd <fd>] -- <interp> [args...]
 //! ```
 
@@ -18,6 +18,8 @@ const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::ContainTramp
 // `cfg` gate and is unit-tested on every target.
 mod args;
 use args::Args;
+#[cfg(any(unix, test))]
+use args::TargetEnvironmentSource;
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_failure_tests;
@@ -33,12 +35,14 @@ static EXECUTABLE_IDENTITY_MARKER: [u8; 72] =
 /// Usage text, shared by `--help` and parse errors.
 const USAGE: &str = "usage: strands-box-contain-trampoline --config <containment-config.json> \
      [--config-fd <fd>] \
-     --config-sha256 <64-lowercase-hex> --target-env-json <json-object> \
+     --config-sha256 <64-lowercase-hex> (--target-env-fd <fd> | --target-env-json <json-object>) \
      [--argv0 <spelling>] [--setup-status-fd <fd>] [--relay-control-fd <fd>] [--launch-gate-fd <fd>] \
      -- <command> [args...]\n\
      \n\
      Verifies and applies <containment-config.json>, then installs only the target\n\
-     environment from <json-object> and exec-replaces itself with <command>.\n\
+     environment and exec-replaces itself with <command>. The environment is one\n\
+     JSON object: read to its end from the inherited <fd>, or given as <json-object>,\n\
+     which the process list shows.\n\
      Production apply supports macOS Seatbelt and, on Linux, the namespace\n\
      launcher; other platforms are refused fail-closed.\n\
      Everything after `--` is the command, verbatim.";
@@ -83,6 +87,18 @@ fn run(args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Read the environment first and close its descriptor: no later step, forked process, or
+    // workload then holds it. The text stays inert until containment has succeeded.
+    let target_environment = match read_target_environment(&args.target_environment) {
+        Ok(json) => json,
+        Err(error) => {
+            return setup_status.fail(
+                SetupStage::TargetEnvironment,
+                2,
+                format_args!("cannot read target environment: {error}"),
+            );
+        }
+    };
     // Both the status pipe and the relay control socket must survive: the first reports a setup
     // failure, and the second is how the workload's egress listener gets back to the box.
     let preserved: Vec<libc::c_int> = [
@@ -116,7 +132,24 @@ fn run(args: &Args) -> ExitCode {
     }
     // Phase 2: hand off — `exec` replaces this (now-contained) image with the
     // command, which is therefore born contained. On success this never returns.
-    exec_command(args, &setup_status)
+    exec_command(args, &target_environment, &setup_status)
+}
+
+/// The serialized target environment: the argument itself, or an inherited descriptor read to
+/// its end and then closed.
+#[cfg(unix)]
+fn read_target_environment(source: &TargetEnvironmentSource) -> std::io::Result<String> {
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+    let descriptor = match source {
+        TargetEnvironmentSource::Argument(json) => return Ok(json.clone()),
+        TargetEnvironmentSource::Descriptor(descriptor) => *descriptor,
+    };
+    // SAFETY: the supervisor transferred ownership of this inherited descriptor.
+    let mut carrier = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    let mut json = String::new();
+    carrier.read_to_string(&mut json)?;
+    Ok(json)
 }
 
 /// The parent must acknowledge setup before any workload code can execute.
@@ -332,12 +365,12 @@ enum ConfigFileError {
 
 /// `exec`-replace this (now-contained) process with the command.
 #[cfg(unix)]
-fn exec_command(args: &Args, setup_status: &SetupStatus) -> ExitCode {
+fn exec_command(args: &Args, target_environment: &str, setup_status: &SetupStatus) -> ExitCode {
     use std::os::unix::process::CommandExt as _;
 
-    // This metadata remains an inert argv string until after containment has
+    // This metadata remains inert text until after containment has
     // succeeded. The target receives only this explicit environment.
-    let target_env = match decode_target_environment(&args.target_env_json) {
+    let target_env = match decode_target_environment(target_environment) {
         Ok(target_env) => target_env,
         Err(error) => {
             return setup_status.fail(
@@ -607,14 +640,16 @@ mod tests {
     use std::collections::BTreeMap;
     use std::os::fd::IntoRawFd as _;
 
-    use super::{Args, decode_target_environment, disclose_warnings, read_config};
+    use super::{
+        Args, TargetEnvironmentSource, decode_target_environment, disclose_warnings, read_config,
+    };
 
     fn request_at(path: &std::path::Path) -> Args {
         Args {
             config: path.to_owned(),
             config_fd: None,
             config_sha256: [0; 32],
-            target_env_json: "{}".into(),
+            target_environment: TargetEnvironmentSource::Argument("{}".into()),
             setup_status_fd: None,
             relay_control_fd: None,
             launch_gate_fd: None,
@@ -678,6 +713,109 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"");
     }
 
+    /// **The descriptor form delivers the exact text and leaves no descriptor behind**, also when
+    /// the text is larger than a socket buffer.
+    #[cfg(unix)]
+    #[test]
+    fn the_target_environment_descriptor_is_read_to_its_end_and_closed() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        let json =
+            serde_json::json!({"SMALL": "value", "LARGE": "x".repeat(1024 * 1024)}).to_string();
+        let (mut box_end, launcher_end) = UnixStream::pair().unwrap();
+        // Set while both ends are open: macOS refuses a socket option once the other end closed.
+        box_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let descriptor = launcher_end.into_raw_fd();
+        let sent = json.clone();
+        let writer = std::thread::spawn(move || {
+            box_end.write_all(sent.as_bytes()).unwrap();
+            box_end.shutdown(std::net::Shutdown::Write).unwrap();
+            // The stream ended by the shutdown; this end stays open past the read.
+            box_end
+        });
+
+        let read = super::read_target_environment(&TargetEnvironmentSource::Descriptor(descriptor))
+            .expect("the descriptor reads");
+
+        assert_eq!(read, json);
+        // The other end shows the close. The descriptor's number shows nothing: a test on
+        // another thread can open a descriptor with the same number at once. The read waits,
+        // because a child that another test forked can hold a copy of the launcher's end until
+        // it starts its program.
+        let mut box_end = writer.join().unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            box_end
+                .read(&mut byte)
+                .expect("the launcher keeps its end of the environment channel open"),
+            0,
+            "the launcher's end sent a byte"
+        );
+    }
+
+    /// **A carrier that cannot be read stops the launch before every other step**, with the
+    /// target-environment stage and the before-apply exit code.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_target_environment_descriptor_stops_the_launch_before_apply() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixStream;
+
+        const CHILD: &str = "BOX_UNIT_TRAMPOLINE_UNREADABLE_ENVIRONMENT";
+        // The body runs in a fresh process. A launcher that reads the environment after its
+        // close pass closes every descriptor of the process that calls `run`.
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let directory = std::path::PathBuf::from(directory);
+            let write_only = std::fs::File::create(directory.join("write-only")).unwrap();
+            let (mut not_text, launcher_end) = UnixStream::pair().unwrap();
+            not_text.write_all(b"{\"NAME\":\"\xff\"}").unwrap();
+            drop(not_text);
+            let carriers = [write_only.into_raw_fd(), launcher_end.into_raw_fd()];
+            for (case, descriptor) in (1..).zip(carriers) {
+                // The config is absent too: the environment is read first, so its stage is reported.
+                let mut args = request_at(&directory.join("absent-config"));
+                args.target_environment = TargetEnvironmentSource::Descriptor(descriptor);
+                let (mut reader, writer) = UnixStream::pair().unwrap();
+                reader
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                args.setup_status_fd = Some(writer.as_raw_fd());
+
+                let refused = super::run(&args) == std::process::ExitCode::from(2);
+
+                let mut stage = [0];
+                let reported = reader.read_exact(&mut stage).is_ok()
+                    && stage == [super::SetupStage::TargetEnvironment as u8];
+                if !(refused && reported) {
+                    std::process::exit(90 + case);
+                }
+            }
+            std::process::exit(0);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::an_unreadable_target_environment_descriptor_stops_the_launch_before_apply",
+                "--nocapture",
+            ])
+            .env(CHILD, directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // One line for each carrier shows that the child ran both cases.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("cannot read target environment").count(),
+            2,
+            "{stderr}"
+        );
+    }
+
     #[test]
     fn target_setup_failures_report_environment_or_exec_stage() {
         use std::io::Read as _;
@@ -694,7 +832,6 @@ mod tests {
             ("{}", Some("chosen-name"), 5),
         ] {
             let mut args = request_at(&missing);
-            args.target_env_json = environment.into();
             args.argv0 = argv0.map(str::to_owned);
             let (mut reader, writer) = UnixStream::pair().unwrap();
             reader
@@ -702,7 +839,7 @@ mod tests {
                 .unwrap();
             let status = super::SetupStatus::arm(Some(writer.as_raw_fd())).unwrap();
             assert_eq!(
-                super::exec_command(&args, &status),
+                super::exec_command(&args, environment, &status),
                 std::process::ExitCode::from(4)
             );
             let mut observed = [0];
@@ -826,7 +963,7 @@ mod tests {
             config: path.clone(),
             config_fd: None,
             config_sha256: [0; 32],
-            target_env_json: "{}".to_string(),
+            target_environment: TargetEnvironmentSource::Argument("{}".to_string()),
             setup_status_fd: None,
             relay_control_fd: None,
             command: vec!["true".to_string()],
@@ -852,7 +989,7 @@ mod tests {
             config: path.clone(),
             config_fd: Some(descriptor),
             config_sha256: [0; 32],
-            target_env_json: "{}".to_string(),
+            target_environment: TargetEnvironmentSource::Argument("{}".to_string()),
             setup_status_fd: None,
             relay_control_fd: None,
             command: vec!["true".to_string()],
@@ -879,6 +1016,31 @@ mod tests {
             decode_target_environment(json).expect("valid target environment"),
             expected
         );
+    }
+
+    /// **A cut stream never decodes to a smaller environment**: each strict prefix of a serialized
+    /// environment is refused.
+    #[test]
+    fn every_strict_prefix_of_a_serialized_environment_is_refused() {
+        let environment = BTreeMap::from([
+            ("BRACE".to_owned(), "}".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+            ("QUOTED".to_owned(), r#""},"X":"y"}"#.to_owned()),
+            ("UNICODE".to_owned(), "Grüße".to_owned()),
+        ]);
+        let json = serde_json::to_string(&environment).expect("the environment serializes");
+        assert_eq!(
+            decode_target_environment(&json).expect("the whole text decodes"),
+            environment
+        );
+
+        for end in (0..json.len()).filter(|end| json.is_char_boundary(*end)) {
+            assert!(
+                decode_target_environment(&json[..end]).is_err(),
+                "the first {end} bytes decode: {:?}",
+                &json[..end]
+            );
+        }
     }
 
     #[test]

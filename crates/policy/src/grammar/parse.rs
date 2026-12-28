@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns};
+use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns, When};
 use super::shell_grammar::{
     ActionGrammar, FieldKind, FieldSource, FieldValue, OptionTable, Parsed, ShellGrammar,
 };
@@ -30,16 +30,24 @@ impl ShellGrammar {
         }
         let mut seen = Occurrences::default();
         let mut globals_given = false;
-        while is_option_word(argv.get(index)?) {
-            index = read_option(&self.globals, argv, index, &mut seen)?;
-            globals_given = true;
+        while argv.get(index).is_some_and(|word| is_option_word(word)) {
+            let mut read = seen.clone();
+            match read_option(&self.globals, argv, index, &mut read) {
+                Some(next) => {
+                    index = next;
+                    seen = read;
+                    globals_given = true;
+                }
+                None if self.bare => break,
+                None => return None,
+            }
         }
-        let (action, index, mut seen) = self.match_words(argv, index, seen)?;
+        let (action, start, mut seen) = self.match_words(argv, index, seen)?;
         if (globals_given && !action.globals) || (toolchain.is_some() && action.toolchain.is_none())
         {
             return None;
         }
-        let operands = action.read_after_words(argv, index, &mut seen)?;
+        let operands = action.read_after_words(argv, start, start == index, &mut seen)?;
         Some(action.outcome(&seen, &operands, toolchain))
     }
 
@@ -75,6 +83,7 @@ impl ActionGrammar {
         &self,
         argv: &[String],
         mut index: usize,
+        bare: bool,
         seen: &mut Occurrences,
     ) -> Option<Vec<Vec<String>>> {
         let rest = self.operands.first().is_some_and(|operand| operand.rest);
@@ -103,6 +112,14 @@ impl ActionGrammar {
                 before.push(word.clone());
                 index += 1;
             }
+        }
+        if bare
+            && before
+                .first()
+                .or(after.first())
+                .is_some_and(|word| !like_a_path(word))
+        {
+            return None;
         }
         fill(self, before, after, separated)
     }
@@ -149,8 +166,9 @@ impl ActionGrammar {
             }
             if let Some(values) = &values
                 && (field.kind != FieldKind::Bool || set)
+                && apply(changes, values, &mut adds, &mut removes).is_none()
             {
-                apply(changes, values, &mut adds, &mut removes);
+                return Parsed::Unmodeled;
             }
         }
         Parsed::Action {
@@ -182,6 +200,11 @@ fn spelled(
         index += 1;
     }
     Some(index)
+}
+
+/// Whether `word` reads as a path: it starts with `.` or holds a `/`.
+fn like_a_path(word: &str) -> bool {
+    word.starts_with('.') || word.contains('/')
 }
 
 fn is_option_word(word: &str) -> bool {
@@ -372,18 +395,19 @@ fn fill(
     Some(filled)
 }
 
+/// Apply `changes` for `values`, or `None` when a value makes the line `unmodeled`.
 fn apply(
     changes: &EffectChanges,
     values: &[String],
     adds: &mut BTreeSet<EffectName>,
     removes: &mut BTreeSet<EffectName>,
-) {
-    let values: Vec<Cow<'_, str>> = values
+) -> Option<()> {
+    let folded: Vec<Cow<'_, str>> = values
         .iter()
         .map(|value| changes.case.fold(value))
         .collect();
     let matches = |patterns: &Patterns| {
-        values
+        folded
             .iter()
             .any(|value| patterns.matches(value, changes.case))
     };
@@ -392,11 +416,24 @@ fn apply(
         removes.extend(changes.removes.iter().cloned());
     }
     for when in &changes.when {
-        if matches(&when.patterns) {
-            adds.extend(when.adds.iter().cloned());
-            removes.extend(when.removes.iter().cloned());
+        match when {
+            When::Unmodeled { patterns, case } => {
+                if values
+                    .iter()
+                    .any(|value| patterns.matches(&case.fold(value), *case))
+                {
+                    return None;
+                }
+            }
+            When::Effects(when) => {
+                if matches(&when.patterns) {
+                    adds.extend(when.adds.iter().cloned());
+                    removes.extend(when.removes.iter().cloned());
+                }
+            }
         }
     }
+    Some(())
 }
 
 impl LetterCase {

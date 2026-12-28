@@ -57,7 +57,7 @@ impl McpTarget<'_> {
             .open(home)
             .ok()?;
         for parent in parents {
-            directory = match open_at(&directory, parent, OFlag::O_DIRECTORY) {
+            directory = match open_at(&directory, *parent, OFlag::O_DIRECTORY) {
                 Ok(directory) => directory,
                 Err(Errno::ENOENT) => return Some(false),
                 Err(_) => return None,
@@ -75,7 +75,7 @@ impl McpTarget<'_> {
             Err(Errno::ENOENT) => return Some(false),
             _ => return None,
         }
-        let mut file = open_at(&directory, name, OFlag::O_NONBLOCK).ok()?;
+        let mut file = open_at(&directory, *name, OFlag::O_NONBLOCK).ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() || metadata.nlink() != 1 {
             return None;

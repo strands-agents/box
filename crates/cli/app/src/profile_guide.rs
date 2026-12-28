@@ -11,7 +11,7 @@ pub(crate) fn help(
     profiles: &Path,
     names: &[String],
 ) -> Result<String, Error> {
-    if box_home.as_os_str().is_empty() || box_home.is_relative() {
+    if box_home.is_relative() {
         return Err(Error::NoHome);
     }
     let guide = crate::resources::guide(resources)?;

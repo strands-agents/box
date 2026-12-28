@@ -20,6 +20,7 @@ use crate::record::config::secret_source::{
 };
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{canonical, operator_home_directory};
+use crate::run::aws_helpers::AwsHelpers;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::judge_lists;
 use crate::run::telemetry::{ControlOperation, ControlRecord};
@@ -98,32 +99,28 @@ impl SecretSources {
     /// each path that no sandbox of this run denies.
     pub(crate) fn check(
         record: &Record,
-        protected_sources: &[AuthoritySource],
-        disclosure: impl std::io::Write,
-    ) -> Result<Self, BoxError> {
-        let enabled = record.experimental_features.secret_sources;
-        let declared = DeclaredSources::check(&record.secret_source, enabled)?;
-        Self::checked_for_record(record, declared, protected_sources, disclosure)
-    }
-
-    /// [`check`](Self::check) of `record`, whose checked declarations are `declared`.
-    fn checked_for_record(
-        record: &Record,
-        declared: DeclaredSources,
+        aws_helpers: &AwsHelpers,
         protected_sources: &[AuthoritySource],
         disclosure: impl std::io::Write,
     ) -> Result<Self, BoxError> {
         let entries = &record.secret_source;
+        let declared = DeclaredSources::check(entries)?;
         let tables = record.process_tables();
-        Self::checked(entries, declared, &tables, protected_sources, disclosure)
-            .map(|sources| sources.reading(record))
+        Self::checked(
+            entries,
+            declared,
+            aws_helpers,
+            &tables,
+            protected_sources,
+            disclosure,
+        )
+        .map(|sources| sources.reading(record))
     }
 
     /// [`check`](Self::check) for a caller that reads `references` alone and holds no record:
     /// when no reference names a scheme of `entries`, no program runs, so no table is checked.
     pub(crate) fn check_for_references<'a>(
         entries: &BTreeMap<String, SecretSourceEntry>,
-        enabled: bool,
         tables: &ProcessTables,
         references: impl IntoIterator<Item = &'a str>,
         disclosure: impl std::io::Write,
@@ -133,8 +130,10 @@ impl SecretSources {
         });
         let none = BTreeMap::new();
         let entries = if read { entries } else { &none };
-        let declared = DeclaredSources::check(entries, enabled)?;
-        Self::checked(entries, declared, tables, &[], disclosure).map(SchemaSecrets)
+        let declared = DeclaredSources::check(entries)?;
+        // schema discovery refuses an `aws://` secret
+        let no_helper = AwsHelpers::default();
+        Self::checked(entries, declared, &no_helper, tables, &[], disclosure).map(SchemaSecrets)
     }
 
     /// The one order of the check, which each constructor follows: the protected paths, the
@@ -142,6 +141,7 @@ impl SecretSources {
     fn checked(
         entries: &BTreeMap<String, SecretSourceEntry>,
         declared: DeclaredSources,
+        aws_helpers: &AwsHelpers,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
         disclosure: impl std::io::Write,
@@ -166,6 +166,7 @@ impl SecretSources {
         }
         let mut sources = Self::open(entries, declared)?;
         sources.skipped = skipped;
+        sources.commands.add_aws_helpers(aws_helpers)?;
         sources.refuse_exposure(tables, protected_sources)?;
         sources
             .disclose(disclosure)
@@ -231,14 +232,15 @@ impl SecretSources {
 
     /// Refuse each process table in `tables` that lets a workload go around a source, so that
     /// no source program starts in that configuration: a grant that reaches a path that a
-    /// source protects, and a write grant that can change the program of a source.
+    /// source protects, and a write grant that can change the program of a source or a file of an AWS
+    /// `credential_process` helper.
     fn refuse_exposure(
         &self,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
     ) -> Result<(), BoxError> {
-        // A configuration that declares no source has nothing to judge a table against.
-        if !self.commands.has_sources() {
+        // Nothing to judge a table against: no source program, and no AWS helper.
+        if !self.commands.run_outside() {
             return Ok(());
         }
         for table in &tables.tables {
@@ -299,12 +301,14 @@ impl SecretSources {
             entries
                 .iter()
                 .flat_map(move |(name, entry)| {
-                    let own = entry.secret.iter().map(|secret| ("secret.ref", secret));
+                    let own = entry
+                        .credentials()
+                        .map(|(key, secret)| (format!("{key}.ref"), secret));
                     let backends = entry
                         .backends
                         .iter()
                         .filter_map(|backend| backend.auth.as_ref())
-                        .map(|auth| ("backends.auth.ref", auth));
+                        .map(|auth| ("backends.auth.ref".to_string(), auth));
                     own.chain(backends).filter_map(move |(key, secret)| {
                         Some(SecretUse {
                             entry: format!("[{table}.{name}] {key}"),

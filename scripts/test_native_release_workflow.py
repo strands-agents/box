@@ -137,16 +137,24 @@ if sys.argv[1] == "scripts/install-native-macos-package.py":
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(calls), 1)
         self.assertIn("--native-filesystem-policy", calls[0])
+        self.assertNotIn("--installer-output", calls[0])
         self.assertEqual(calls[0][calls[0].index("--build-metadata") + 1],
                          "unsigned-features/native-filesystem-policy.json")
         self.assertEqual(calls[0][calls[0].index("--source-sha") + 1], "a" * 40)
 
     def test_baseline_signing_does_not_request_native_authorization(self):
-        result, calls = self.execute("Sign and notarize the executables", native=False)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("--native-filesystem-policy", calls[0])
-        self.assertNotIn("--build-metadata", calls[0])
+        for version in ("0.6.1", "2.1.3-preview.4"):
+            with self.subTest(version=version):
+                tag = f"v{version}"
+                self.context.update({"inputs.version": version, "inputs.tag": tag})
+                result, calls = self.execute("Sign and notarize the executables", native=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                args = calls[-1]
+                self.assertNotIn("--native-filesystem-policy", args)
+                self.assertNotIn("--build-metadata", args)
+                self.assertEqual(args[args.index("--version") + 1], version)
+                self.assertEqual(args[args.index("--installer-output") + 1],
+                                 f"signed/box-cli-{tag}-aarch64-apple-darwin.pkg")
 
     def test_native_verification_receives_signed_archive_receipt_and_source(self):
         (self.root / "signed").mkdir()

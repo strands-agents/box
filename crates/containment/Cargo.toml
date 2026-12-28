@@ -36,14 +36,9 @@ seccompiler = "0.5"
 [dev-dependencies]
 tempfile = "3"
 # The Linux gateway fail-closed test exercises egress integration.
-strands-box-credentials = { path = "../credentials" }
 strands-box-egress-gateway = { path = "../egress-gateway" }
 
-# The Linux integration tests fork and issue raw syscalls around the shipped
-# apply() path. The crate's own [target...linux] libc dependency is not visible
-# to tests/, so it is declared again here for the same target.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-libc = "0.2"
 # The inbound-connector tests drive the real relay against `serve_inbound`.
 strands-box-ingress = { path = "../ingress" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

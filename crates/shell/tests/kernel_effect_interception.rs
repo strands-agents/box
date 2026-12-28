@@ -140,6 +140,14 @@ struct RecordingPermit {
 
 #[async_trait]
 impl EffectPermit for RecordingPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        self.outcomes
+            .lock()
+            .unwrap()
+            .push((self.effect.clone(), EffectResult::DescriptorIssued));
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
         if let EffectOutcome::Kernel(result) = outcome {
             self.outcomes.lock().unwrap().push((self.effect, result));
@@ -486,9 +494,9 @@ fn denying_a_direct_api_read_fails_it_closed() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
-/// An open reports a descriptor, never a completed transfer.
+/// A read open reports a descriptor; a write reports its descriptor at open and `completed` at close.
 #[test]
-fn an_open_reports_a_descriptor_not_a_transfer() {
+fn a_write_reports_its_descriptor_at_open_and_completed_on_close() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let interceptor = Arc::new(Recorder {
         attempted: Mutex::new(Vec::new()),
@@ -518,13 +526,26 @@ fn an_open_reports_a_descriptor_not_a_transfer() {
         !opens.is_empty(),
         "opens must report an outcome: {recorded:?}"
     );
-    for (effect, result) in opens {
+    for (effect, result) in opens
+        .iter()
+        .filter(|(effect, _)| effect.starts_with("read "))
+    {
         assert_eq!(
             *result,
             EffectResult::DescriptorIssued,
-            "{effect} must report DescriptorIssued, not a transfer"
+            "{effect}: {recorded:?}"
         );
     }
+    let writes: Vec<_> = recorded
+        .iter()
+        .filter(|(effect, _)| effect.starts_with("write("))
+        .map(|(_, result)| *result)
+        .collect();
+    assert_eq!(
+        writes,
+        [EffectResult::DescriptorIssued, EffectResult::Completed],
+        "a write records its descriptor at open and its outcome once at close: {recorded:?}"
+    );
 
     // A one-shot operation, by contrast, completes within its call.
     let one_shot = recorded
@@ -1040,6 +1061,10 @@ fn a_protected_source_cannot_be_swapped_after_identity_approval() {
 
     #[async_trait]
     impl EffectPermit for NoopPermit {
+        fn record_opened(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
         async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
             Ok(())
         }
@@ -1467,6 +1492,10 @@ struct GhostPermit {
 
 #[async_trait]
 impl EffectPermit for GhostPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
         if let EffectOutcome::ShellCommand { reported_status } = outcome {
             let line = format!("#{} status {reported_status}", self.number);
@@ -1514,7 +1543,7 @@ fn ghosts(scripts: &[&str]) -> (Vec<strands_shell::Output>, Vec<String>) {
         let mut outputs = Vec::new();
         for script in scripts {
             outputs.push(shell.run(script).await);
-            kernel.settle();
+            kernel.settle().await;
         }
         outputs
     });
@@ -1675,4 +1704,76 @@ fn touch_presents_a_time_change_and_a_denial_keeps_the_times() {
         "the time is unchanged: {}",
         listed.stdout
     );
+}
+
+/// A host folder canonicalizes through its mount, so a successful `rm -r` records no failed effect.
+#[test]
+fn a_host_folder_canonicalizes_through_its_mount() {
+    let host = tempfile::tempdir().expect("host bind");
+    std::fs::create_dir(host.path().join("dir")).expect("host folder");
+    std::fs::write(host.path().join("dir/file"), "x").expect("host file");
+    let (recorder, _) = Recorder::allowing_everything();
+    let outcomes = Arc::clone(&recorder.outcomes);
+    let mut shell = support::builder()
+        .bind_direct(host.path().to_str().expect("UTF-8 host bind"), "/workspace")
+        .effect_interceptor(recorder)
+        .build()
+        .expect("shell builds");
+    shell.proc.cwd = std::path::PathBuf::from("/workspace");
+
+    let removed = run(shell.run("rm -r dir"));
+    assert_eq!((removed.status, removed.stderr.as_str()), (0, ""));
+    assert!(!host.path().join("dir").exists());
+    let failed: Vec<_> = outcomes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, result)| matches!(result, EffectResult::Failed(_)))
+        .cloned()
+        .collect();
+    assert_eq!(failed, []);
+}
+
+/// A host script named by its path is a spawn of that script, never its `#!` interpreter run in the
+/// Shell, so the script runs in its own sandbox. The folder is bound at its own path, as Box binds.
+#[test]
+fn a_host_script_named_by_its_path_is_a_spawn_of_the_script() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let host = tempfile::tempdir().expect("host bind");
+    let host_root = host.path().canonicalize().expect("canonical host bind");
+    let script = host_root.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho IN-SHELL\n").expect("host script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let spawned = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&spawned);
+    let spawner: box_shell::HostSpawner = Arc::new(move |spawn: box_shell::HostSpawn| {
+        seen.lock().unwrap().push((spawn.program, spawn.args));
+        Box::pin(async {
+            Ok(box_shell::HostSpawnOutcome {
+                status: 0,
+                stdout: b"SPAWNED\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        })
+    });
+    let (recorder, _) = Recorder::allowing_everything();
+    let mut shell = support::builder()
+        .bind_direct(
+            host_root.to_str().expect("UTF-8 host bind"),
+            host_root.to_str().expect("UTF-8 host bind"),
+        )
+        .effect_interceptor(recorder)
+        .host_spawner(spawner)
+        .build()
+        .expect("shell builds");
+    shell.proc.cwd = host_root.clone();
+
+    let out = run(shell.run("./run.sh a"));
+    assert_eq!(
+        (out.status, out.stdout.as_str()),
+        (0, "SPAWNED\n"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(*spawned.lock().unwrap(), [(script, vec!["a".to_string()])]);
 }

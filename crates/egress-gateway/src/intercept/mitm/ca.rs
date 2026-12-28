@@ -173,6 +173,10 @@ fn write_public_ca(dir: &Path, pem: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Write the public CA cert PEM into the opened `file` at mode `0o400`.
+///
+/// Not synced to disk: the CA lives for one gateway, and the caller clears the directory and
+/// mints a new CA at its next start, so a crash leaves nothing a later start reads.
 fn write_public_ca_opened(dir: &Path, file: &std::fs::File, pem: &str) -> Result<PathBuf> {
     let mut file = file.try_clone().map_err(|error| {
         ProxyError::Io(format!(
@@ -181,7 +185,6 @@ fn write_public_ca_opened(dir: &Path, file: &std::fs::File, pem: &str) -> Result
         ))
     })?;
     file.write_all(pem.as_bytes())
-        .and_then(|()| file.sync_all())
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(0o400)))
         .map_err(|error| {
             ProxyError::Io(format!(
@@ -382,5 +385,28 @@ mod tests {
         );
         assert_eq!(ca.ca_path(), Some(directory.join("cert.pem").as_path()));
         let _ = std::fs::remove_dir_all(parent);
+    }
+
+    /// A pipe accepts the write and the mode change but refuses `fsync` with `EINVAL` on Linux, so
+    /// the write succeeds only if it asks for no disk sync.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_opened_ca_file_is_written_without_a_disk_sync() {
+        let (mut reader, writer) = std::io::pipe().expect("a pipe");
+        let writer = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        assert!(
+            writer.sync_all().is_err(),
+            "the pipe must refuse a sync, or this test proves nothing"
+        );
+        let directory =
+            std::env::temp_dir().join(format!("box-ca-unsynced-{}", std::process::id()));
+
+        let ca = EphemeralCa::generate(Some(&directory), Some(&writer))
+            .expect("the CA certificate is written without a sync");
+        drop(writer);
+
+        let mut written = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut written).expect("the pipe reads");
+        assert_eq!(written, ca.ca_cert_pem());
     }
 }

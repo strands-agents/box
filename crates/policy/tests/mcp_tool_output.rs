@@ -16,7 +16,8 @@ const DESK_TOOLS: &str = r#"{"result": {"tools": [
      "outputSchema": {"type": "object",
         "properties": {"verified": {"type": "boolean"}, "method": {"type": "string"},
                        "score": {"type": "number"},
-                       "ref": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+                       "ref": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                       "checked_at": {"type": "string", "format": "date-time"}},
         "required": ["verified"]}},
     {"name": "reset_password", "inputSchema": {"type": "object",
         "properties": {"user_name": {"type": "string"}}, "required": ["user_name"]}}
@@ -288,6 +289,30 @@ unless temporal {
     drop(authority);
     let recorded = outputs(&history);
     assert!(recorded[0].contains("typeChoice"), "{}", recorded[0]);
+}
+
+#[test]
+fn a_datetime_output_is_recorded_as_the_cedar_datetime_an_input_would_be() {
+    let directory = tempfile::tempdir().expect("history directory");
+    let history = directory.path().join("dogwood.redb");
+    let authority = desk("", &history);
+    assert!(
+        call(
+            &authority,
+            "verify_identity",
+            json!({"user_name": "u"}),
+            &result(json!({"verified": true, "checked_at": "2025-06-01T00:00:00+00:00"}))
+        )
+        .is_allow()
+    );
+    drop(authority);
+    let recorded = outputs(&history);
+    assert!(
+        recorded[0].contains(r#""fn": String("datetime")"#)
+            && recorded[0].contains(r#""arg": String("2025-06-01T00:00:00.000Z")"#),
+        "{}",
+        recorded[0]
+    );
 }
 
 #[test]

@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::model::{Operation, Scope};
 
-/// One set's cells, one list per cell, so a set can state no exec grant and no write root.
+/// One set's cells, each list naming one cell, so a set can state no exec grant and no write root.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Set {
@@ -25,6 +25,9 @@ struct Set {
     description: String,
     #[serde(default)]
     read_root: Vec<String>,
+    /// Read trees granted only where the path itself is a directory, never where it is a link.
+    #[serde(default)]
+    read_root_unless_link: Vec<String>,
     #[serde(default)]
     read_dir: Vec<String>,
     #[serde(default)]
@@ -42,6 +45,7 @@ impl Set {
     fn cells(&self) -> Vec<(PathBuf, Operation, Scope)> {
         [
             (&self.read_root, Operation::Read, Scope::Root),
+            (&self.read_root_unless_link, Operation::Read, Scope::Root),
             (&self.read_dir, Operation::Read, Scope::Dir),
             (&self.read_file, Operation::Read, Scope::File),
             (&self.write_file, Operation::Write, Scope::File),
@@ -55,6 +59,25 @@ impl Set {
                 .map(move |path| (PathBuf::from(path), operation, scope))
         })
         .collect()
+    }
+
+    /// The cells this host actually has, one per identity, without a tree this set withholds.
+    fn present_cells(&self) -> Vec<(PathBuf, Operation, Scope)> {
+        one_per_identity(
+            self.cells()
+                .into_iter()
+                .filter(|(path, _, scope)| kind_matches(path, *scope) && !self.withholds(path))
+                .collect(),
+        )
+    }
+
+    /// Whether the path is a link this set grants only as a directory of its own, because a grant
+    /// through a link also reaches the link's target.
+    fn withholds(&self, path: &Path) -> bool {
+        self.read_root_unless_link
+            .iter()
+            .any(|stated| Path::new(stated) == path)
+            && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
     }
 }
 
@@ -87,12 +110,12 @@ fn os_paths() -> &'static OsPaths {
 
 /// What any process on this operating system needs to load and run.
 pub fn os_runtime_cells() -> Vec<(PathBuf, Operation, Scope)> {
-    present(os_paths().agent.cells())
+    os_paths().agent.present_cells()
 }
 
 /// What leaf containment additionally needs.
 pub(crate) fn os_leaf_cells() -> Vec<(PathBuf, Operation, Scope)> {
-    present(os_paths().leaf.cells())
+    os_paths().leaf.present_cells()
 }
 
 /// Both sets, which is what every process reaches.
@@ -100,16 +123,6 @@ pub fn os_minimum_cells() -> Vec<(PathBuf, Operation, Scope)> {
     let mut cells = os_runtime_cells();
     cells.extend(os_leaf_cells());
     one_per_identity(cells)
-}
-
-/// The cells this host actually has, one per identity.
-fn present(cells: Vec<(PathBuf, Operation, Scope)>) -> Vec<(PathBuf, Operation, Scope)> {
-    one_per_identity(
-        cells
-            .into_iter()
-            .filter(|(path, _, scope)| kind_matches(path, *scope))
-            .collect(),
-    )
 }
 
 /// Whether the path is there, and is the kind its scope names.
@@ -362,11 +375,21 @@ mod tests {
                 ("/lib64", Operation::Read, Scope::Root),
                 ("/usr/lib", Operation::Read, Scope::Root),
                 ("/usr/lib64", Operation::Read, Scope::Root),
-                ("/etc/ssl", Operation::Read, Scope::Root),
+                // Ubuntu's `openssl.cnf` includes the first directory and openSUSE Leap's the other
+                // two. OpenSSL skips an include it cannot find without a message, so a tool would
+                // run without the host's settings.
+                ("/etc/ssl/openssl.conf.d", Operation::Read, Scope::Root),
+                ("/etc/ssl/engines3.d", Operation::Read, Scope::Root),
+                ("/etc/ssl/engdef3.d", Operation::Read, Scope::Root),
+                // From `read_root_unless_link`: where a distribution makes this a link, a grant
+                // would also reach whichever directory the link names.
+                ("/etc/ssl/certs", Operation::Read, Scope::Root),
                 ("/dev/urandom", Operation::Read, Scope::File),
                 ("/dev/random", Operation::Read, Scope::File),
                 ("/dev/zero", Operation::Read, Scope::File),
                 ("/etc/ld.so.cache", Operation::Read, Scope::File),
+                ("/etc/ssl/cert.pem", Operation::Read, Scope::File),
+                ("/etc/ssl/openssl.cnf", Operation::Read, Scope::File),
             ],
         );
 
@@ -408,7 +431,7 @@ mod tests {
     }
 
     /// **No set can state an exec grant, a denial, or a write root: the schema has no list for one.**
-    /// Each list names one cell, so the vocabulary a set may reach is the six lists and nothing else.
+    /// Each list names one cell, so the vocabulary a set may reach is the seven lists and nothing else.
     #[test]
     fn a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree() {
         for absent in [
@@ -438,6 +461,57 @@ mod tests {
             parsed.agent.cells(),
             vec![(PathBuf::from("/dev/null"), Operation::Read, Scope::File)]
         );
+    }
+
+    /// **A tree stated in `read_root_unless_link` is granted where it is a directory and withheld
+    /// where it is a link**, while `read_root` still follows a link, as `/lib` needs on a merged host.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_stated_unless_link_is_withheld_where_it_is_a_link() {
+        let host = tempfile::tempdir().expect("a temporary directory");
+        let root = host.path().canonicalize().expect("it resolves");
+        let target = root.join("target");
+        std::fs::create_dir(&target).expect("the target directory");
+        let real = root.join("real");
+        std::fs::create_dir(&real).expect("a real directory");
+        let (followed, withheld) = (root.join("followed"), root.join("withheld"));
+        std::os::unix::fs::symlink(&target, &followed).expect("a link");
+        std::os::unix::fs::symlink(&real, &withheld).expect("a link");
+
+        let set: Set = serde_json::from_value(serde_json::json!({
+            "description": "a",
+            "read_root": [followed],
+            "read_root_unless_link": [withheld, real],
+        }))
+        .expect("the set parses");
+
+        assert_eq!(
+            set.present_cells(),
+            vec![
+                (followed, Operation::Read, Scope::Root),
+                (real, Operation::Read, Scope::Root),
+            ]
+        );
+    }
+
+    /// **On Linux the certificate directory is the one tree stated unless a link, and the leaf set
+    /// holds it only where this host has it as a directory of its own.**
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_certificate_directory_is_in_the_leaf_set_only_where_it_is_not_a_link() {
+        let certs = Path::new("/etc/ssl/certs");
+        assert_eq!(os_paths().leaf.read_root_unless_link, ["/etc/ssl/certs"]);
+        assert!(os_paths().agent.read_root_unless_link.is_empty());
+
+        let is_own_directory =
+            std::fs::symlink_metadata(certs).is_ok_and(|metadata| metadata.is_dir());
+        for cells in [os_leaf_cells(), os_minimum_cells()] {
+            assert_eq!(
+                cells.iter().any(|(path, _, _)| path == certs),
+                is_own_directory,
+                "{cells:?}"
+            );
+        }
     }
 
     /// Only the null device is written, which is the one claim the schema cannot carry by itself.

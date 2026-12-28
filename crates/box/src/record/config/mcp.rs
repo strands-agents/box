@@ -68,6 +68,9 @@ pub(crate) enum McpEntry {
         /// The credential to attach, if the entry names one.
         #[serde(default)]
         secret: Option<EgressSecret>,
+        /// Each credential of a server that attaches several, keyed by its id.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        credential: BTreeMap<String, EgressSecret>,
         /// The backends this server re-routes to. At most one at launch; an empty list means the box
         /// dials the server's own host. Reuses the egress backend shape, validation, and gateway path.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -85,6 +88,8 @@ pub(crate) struct HttpMcp {
     pub(crate) destinations: Vec<String>,
     /// The credential to attach, if the entry names one.
     pub(crate) secret: Option<EgressSecret>,
+    /// Each credential of a server that attaches several, keyed by its id.
+    pub(crate) credential: BTreeMap<String, EgressSecret>,
     /// The backends this server re-routes to, carried to the egress fan-out unchanged.
     pub(crate) backends: Vec<EgressBackend>,
 }
@@ -199,11 +204,13 @@ pub(crate) fn partition(
             McpEntry::Http {
                 destinations,
                 secret,
+                credential,
                 backends,
             } => http.push(HttpMcp {
                 name: name.clone(),
                 destinations: destinations.clone(),
                 secret: secret.clone(),
+                credential: credential.clone(),
                 backends: backends.clone(),
             }),
         }
@@ -1051,6 +1058,7 @@ mod tests {
                 destinations,
                 secret,
                 backends,
+                ..
             } => {
                 assert_eq!(destinations, ["api.githubcopilot.com"]);
                 assert!(secret.is_some(), "the named credential is carried");

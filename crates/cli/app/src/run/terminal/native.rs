@@ -103,11 +103,12 @@ impl Perform for FirstOutput {
             const INPUT_MODES: &[u16] = &[
                 1, 9, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048,
             ];
-            self.forward = intermediates == b"?"
+            let private = intermediates == b"?";
+            self.forward = private
                 && params
                     .iter()
                     .all(|mode| matches!(mode, [value] if INPUT_MODES.contains(value)));
-            let screen_mode = intermediates == b"?"
+            let screen_mode = private
                 && params
                     .iter()
                     .all(|mode| matches!(mode, [6 | 7 | 25 | 47 | 1047 | 1048 | 1049 | 2026]));

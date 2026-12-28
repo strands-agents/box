@@ -112,6 +112,14 @@ fn fetch(url: &str, variable: &str) {
         .unwrap_or(&proxy)
         .trim_end_matches('/')
         .to_string();
+    // The box's gateway refuses a caller without the credentials of the proxy URL.
+    let (proxy_authorization, proxy) = match proxy.rsplit_once('@') {
+        Some((credentials, address)) => (
+            format!("Proxy-Authorization: Basic {}\r\n", base64(credentials.as_bytes())),
+            address.to_string(),
+        ),
+        None => (String::new(), proxy),
+    };
     let authority = url
         .strip_prefix("http://")
         .and_then(|rest| rest.split('/').next())
@@ -123,8 +131,8 @@ fn fetch(url: &str, variable: &str) {
     };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let request = format!(
-        "GET {url} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {credential}\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n"
+        "GET {url} HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}\
+         Authorization: Bearer {credential}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     if let Err(error) = stream.write_all(request.as_bytes()) {
         return refused("FETCH", &subject, &error);
@@ -144,6 +152,24 @@ fn fetch(url: &str, variable: &str) {
         "FETCH_STATUS {subject} status={status} :: {}",
         one_line(body.trim())
     );
+}
+
+/// The base64 form of `bytes`, with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let bits = chunk.iter().fold(0u32, |bits, &byte| (bits << 8) | u32::from(byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            text.push(if index <= chunk.len() {
+                char::from(ALPHABET[(bits >> (18 - 6 * index) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    text
 }
 
 fn search_path() {

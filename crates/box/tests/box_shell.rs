@@ -62,6 +62,40 @@ fn box_under(policy_text: &str, name: &str) -> Configured {
 }
 
 #[test]
+fn shell_preserves_relative_link_targets_in_the_workspace() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_under(
+        r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+           permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+           when { context.input.path like "{workspace}*" };"#,
+        "relative-link-targets",
+    );
+    let workspace = box_.workspace();
+    std::fs::create_dir(workspace.join("v2")).unwrap();
+    std::fs::write(workspace.join("v2/notes"), "sample").unwrap();
+    std::os::unix::fs::symlink("v2", workspace.join("latest")).unwrap();
+
+    let output =
+        box_.bash(r#"zsh -lc 'ln -s future/build/notes planned && ln -s latest/notes current'"#);
+    assert!(output.status.success(), "{output:?}");
+    for (link, target) in [
+        ("planned", "future/build/notes"),
+        ("current", "latest/notes"),
+    ] {
+        assert_eq!(
+            std::fs::read_link(workspace.join(link)).unwrap(),
+            std::path::Path::new(target),
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("current")).unwrap(),
+        "sample"
+    );
+}
+
+#[test]
 fn configured_shell_input_limits_apply_independently_of_output() {
     if !fixture::namespace_launcher_is_usable() {
         return;
@@ -1910,6 +1944,31 @@ fn an_alias_run_from_a_subfolder_runs_in_that_subfolder() {
     );
 }
 
+/// **An alias run from a subfolder exports `OLDPWD`, as `cd` does,** so a program the call runs
+/// sees the folder the call left as well as the one it started in.
+#[test]
+fn an_alias_run_from_a_subfolder_exports_its_folder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_with_a_sub_folder(PERMISSIVE_POLICY, "alias-exports-folder");
+    let workspace = box_.workspace().display().to_string();
+    let sub = box_.workspace().join("sub").display().to_string();
+
+    let output = box_.bash("cd sub || exit 9\nzsh -c env");
+
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.contains(&format!("PWD={sub}").as_str()),
+        "the call must export the folder it starts in: {output:?}"
+    );
+    assert!(
+        lines.contains(&format!("OLDPWD={workspace}").as_str()),
+        "the call must export the folder it left: {output:?}"
+    );
+}
+
 /// **A folder the policy refuses fails the call, and the command runs nowhere.** The folder meets
 /// the same `fs:read` `change_dir` decision a typed `cd` gets.
 #[test]
@@ -2324,6 +2383,68 @@ else:
     );
 }
 
+/// Python refuses a link in the box home with the same text whether or not its target exists.
+#[test]
+fn a_link_is_refused_alike_for_an_existing_and_a_missing_target() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = format!(
+        "{PERMISSIVE_POLICY}
+forbid(principal, action == Box::Action::\"fs:read\", resource)
+when {{ context.input.path like \"*/private/*\" }};
+"
+    );
+    let box_ = box_under(&policy, "link-targets");
+    let home = box_.box_home();
+    std::fs::create_dir_all(home.join("private/present")).expect("a target folder");
+    std::fs::write(home.join("private/present/a"), "text").expect("a target file");
+    for name in ["present", "missing"] {
+        std::os::unix::fs::symlink(
+            format!("private/{name}"),
+            home.join(format!("{name}-folder")),
+        )
+        .expect("a link to a folder");
+        std::os::unix::fs::symlink(
+            format!("private/{name}/a"),
+            home.join(format!("{name}-file")),
+        )
+        .expect("a link to a file");
+    }
+
+    let cases = [
+        (
+            "python3 -c \"open(\\\"HOME/NAME-file\\\").read()\"",
+            "NAME-file: resolves to a different path",
+        ),
+        (
+            "python3 -c \"import os; os.listdir(\\\"HOME/NAME-folder\\\")\"",
+            "NAME-folder: resolves to a different path",
+        ),
+        (
+            "python3 -c \"from pathlib import Path; Path(\\\"HOME/NAME-file\\\").exists()\"",
+            "NAME-file: resolves to a different path",
+        ),
+    ];
+    let [present, missing] = ["present", "missing"].map(|name| {
+        let script: String = cases
+            .iter()
+            .map(|(script, _)| format!("sh -c '{script}' 2>&1; echo \"status $?\"; echo ----; "))
+            .collect::<String>()
+            .replace("HOME", &home.display().to_string())
+            .replace("NAME", name);
+        let output = box_.bash(&format!("cd \"$BOX_HOME\"; {script}"));
+        stdout(&output).replace(name, "NAME")
+    });
+    assert_eq!(present, missing);
+    let answers: Vec<&str> = missing.split("----\n").collect();
+    assert_eq!(answers.len(), cases.len() + 1, "{missing}");
+    for ((script, refusal), answer) in cases.iter().zip(answers) {
+        assert!(answer.contains(refusal), "{script}: {answer}");
+        assert!(!answer.contains("status 0"), "{script}: {answer}");
+    }
+}
+
 /// A **dangling** symlink cannot be written through, out of the box home.
 ///
 /// **The regression guard for a verified sandbox escape.** `canonicalize` fails with
@@ -2484,21 +2605,21 @@ fn the_project_is_readable_at_its_real_path_through_an_interpreter() {
 
 /// A policy permitting every program the Shell implements, and exactly one host binary.
 ///
-/// `hostname` rather than `git`: this suite must not depend on a developer tool being installed.
-/// `hostname` ships with macOS and every supported Linux, and the Shell does not implement it —
+/// `getconf` rather than `git`: this suite must not depend on a developer tool being installed.
+/// `getconf` ships with macOS and every supported Linux, and the Shell does not implement it —
 /// so it is a real host binary on every host this runs on.
 const ONE_BINARY_POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "hostname" };
+when { context.input.program == "getconf" };
 permit(principal, action == Box::Action::"fs:read", resource);
 "#;
 
-/// `hostname` as a declared tool with no filesystem of its own: it prints and reaches nothing.
+/// `getconf` as a declared tool with no filesystem of its own: it prints and reaches nothing.
 ///
 /// Declared under every policy below, so the pairs differ in one *rule* and nothing else: a tool
 /// the configuration names still runs only where `shell:spawn` permits it.
-const HOSTNAME_TOOL: &str = "[tool.hostname]\ncommand = [\"hostname\"]\n";
+const GETCONF_TOOL: &str = "[tool.getconf]\ncommand = [\"getconf\"]\n";
 
 /// `dd` as a declared tool holding the project read-write; `write` no longer implies `read`.
 const DD_TOOL: &str = "[tool.dd]\ncommand = [\"dd\"]\n[tool.dd.filesystem]\n\
@@ -2713,9 +2834,9 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
 
     assert!(
         !stdout(&output).trim().is_empty(),
@@ -2723,6 +2844,30 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
          {output:?}"
     );
     assert!(output.status.success(), "{output:?}");
+}
+
+/// A `[tool]` under a name the Shell implements is named at startup as unused for the bare name.
+#[test]
+fn startup_names_a_tool_the_shells_own_command_replaces() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (_box, started) = Request::with_config(
+        "shell-command-tool",
+        ONE_BINARY_POLICY,
+        "[tool.stat]\ncommand = [\"stat\"]\n",
+    )
+    .attempt();
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(
+        stderr(&started).contains(
+            "strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the \
+             Shell implements it; name the program by its path to run the tool\n"
+        ),
+        "startup says the Shell's `stat` answers the bare name: {}",
+        stderr(&started)
+    );
 }
 
 #[test]
@@ -2840,9 +2985,9 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname && printf SPAWN_RAN""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX && printf SPAWN_RAN""#);
 
     assert!(
         !stdout(&output).contains("SPAWN_RAN"),
@@ -2852,6 +2997,49 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
         stderr(&output).contains("denied"),
         "the refusal must say it was denied: {output:?}"
     );
+}
+
+/// A denied host program is named by the word the command used, and the decision log names its file.
+#[test]
+fn a_denied_host_program_is_named_as_the_command_spells_it() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_config("spawn-word", NO_BINARY_POLICY, "");
+    let workspace = request.operator_home().join("workspace");
+    let installed = request.operator_home().join("versions/1.2.3");
+    let bin = request.operator_home().join("bin");
+    for directory in [&workspace, &installed, &bin] {
+        std::fs::create_dir_all(directory).expect("a fixture directory");
+    }
+    install_probe_program(&installed, "word-probe");
+    let link = bin.join("word-probe");
+    std::os::unix::fs::symlink(installed.join("word-probe"), &link).expect("the installed link");
+    std::os::unix::fs::symlink(installed.join("word-probe"), workspace.join("probe"))
+        .expect("a link in the workspace");
+    let box_ = request
+        .env("PATH", &format!("{}:/usr/bin:/bin", bin.display()))
+        .expect();
+
+    for word in [
+        "word-probe",
+        "./probe",
+        "./absent-probe",
+        link.to_str().expect("UTF-8"),
+    ] {
+        let output = box_.bash(&format!(r#"zsh -c "{word}""#));
+
+        assert!(
+            stderr(&output).contains(&format!(
+                "policy denied this operation on '{word}' [default-deny]"
+            )),
+            "{output:?}"
+        );
+        assert!(!stderr(&output).contains("versions/1.2.3"), "{output:?}");
+    }
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .expect("the records");
+    assert!(records.contains("versions/1.2.3/word-probe"), "{records}");
 }
 
 /// A `shell:exec` permit is not a `shell:spawn` permit, even unconditional.
@@ -2866,7 +3054,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
     // The control: a program the Shell *does* implement is permitted by the same rule.
     let permitted = box_.bash(r#"zsh -lc "printf RUN_PERMITTED""#);
@@ -2877,7 +3065,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     );
 
     // The property: the same permit does not reach a host binary.
-    let refused = box_.bash(r#"zsh -lc "hostname""#);
+    let refused = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
     assert!(
         !refused.status.success(),
         "an unconditional shell:exec permit must not grant a host binary: {refused:?}"
@@ -2894,7 +3082,7 @@ fn a_program_that_exists_nowhere_is_not_found_rather_than_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
     let output = box_.bash(r#"zsh -lc "definitely-not-a-real-program-xyz""#);
 

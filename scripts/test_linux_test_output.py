@@ -51,6 +51,16 @@ class LinuxTestOutputTests(unittest.TestCase):
         self.assertTrue(accepted)
         self.assertIn("token fixture remains untested", report)
 
+    def test_each_missing_main_build_is_reported_as_untested(self):
+        for reason, reported in [
+            (REPORTER.OLD_FORMAT_ROUND_TRIP, "old-format box running under the main build"),
+            (REPORTER.NEW_FORMAT_REFUSAL, "main build refusing a new-format box"),
+        ]:
+            with self.subTest(reason=reason):
+                accepted, report = REPORTER.check_output("skipping: " + reason + "\n" + PASSED)
+                self.assertTrue(accepted)
+                self.assertIn(reported, report)
+
     def test_known_alias_limit_reports_partial_coverage(self):
         accepted, report = REPORTER.check_output(
             "skipping: " + REPORTER.ALIAS_READ + "\n" + PASSED

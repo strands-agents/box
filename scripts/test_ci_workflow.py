@@ -44,14 +44,16 @@ class CliTestWorkflowTests(unittest.TestCase):
     def test_it_keeps_the_job_names(self):
         for name, title in [
             ("build-test-lint", "Build, test, lint"),
+            ("engine-linux-arm64", "Engine suite, Linux ARM64"),
             ("macos", "macOS checks"),
         ]:
             with self.subTest(job=name):
                 self.assertIn(f"    name: {title}\n", job(CLI_TEST, name))
 
     def test_each_suite_selects_its_jobs(self):
-        # Both suites run the Linux job, so a Core change runs the CLI's tests of Core's API.
-        self.assertNotIn("\n    if: ", job(CLI_TEST, "build-test-lint"))
+        # Both suites run the Linux jobs, so a Core change runs the CLI's tests of Core's API.
+        for name in ("build-test-lint", "engine-linux-arm64"):
+            self.assertNotIn("\n    if: ", job(CLI_TEST, name))
         self.assertIn("    if: inputs.macos\n", job(CLI_TEST, "macos"))
 
     def test_an_unknown_suite_is_refused(self):
@@ -63,14 +65,20 @@ class CliTestWorkflowTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, success, result.stdout)
 
-    def test_every_checkout_tests_the_requested_commit_and_only_main_pushes_save_the_cache(self):
+    def test_source_checkouts_test_the_requested_commit_and_only_main_pushes_save_the_cache(self):
         # The release passes the commit it releases as `ref`. A checkout of an input ref in a job
         # that saves the Rust cache is cache poisoning, so, as in rust-test-lint.yml, only a push
         # to main saves it, and that run checks out github.sha.
         text = CLI_TEST.read_text()
-        checkouts = text.count("uses: actions/checkout@")
-        self.assertEqual(checkouts, 3)
-        self.assertEqual(text.count("          ref: ${{ inputs.ref || github.sha }}\n"), checkouts)
+        for name in ("build-test-lint", "engine-linux-arm64", "macos", "package"):
+            source = job(CLI_TEST, name)
+            self.assertEqual(source.count("uses: actions/checkout@"), 1)
+            self.assertIn("          ref: ${{ inputs.ref || github.sha }}\n", source)
+            self.assertNotIn("scripts/test_macos_release_cli.py", source)
+        verifier = job(CLI_TEST, "verify-package")
+        self.assertEqual(verifier.count("uses: actions/checkout@"), 1)
+        self.assertIn("          ref: ${{ github.sha }}\n", verifier)
+        self.assertNotIn("ref: ${{ inputs.ref", verifier)
         caches = text.count("uses: Swatinem/rust-cache@")
         self.assertEqual(caches, 3)
         self.assertEqual(text.count(
@@ -78,6 +86,22 @@ class CliTestWorkflowTests(unittest.TestCase):
             caches)
         # CI tests the commit that triggered it.
         self.assertNotIn("      ref:", job(CLI_TEST.with_name("ci.yml"), "cli"))
+
+    def test_installer_changes_run_both_native_tests_from_the_workflow_revision(self):
+        for section in ("cli", "release"):
+            # Each filter ends at the next key at the same indentation.
+            block = re.search(rf"(?m)^            {section}:\n((?:              .*\n)+)", CI.read_text())
+            self.assertIn("              - 'scripts/test_macos_release_cli.py'\n", block.group(1))
+        verifier = job(CLI_TEST, "verify-package")
+        name = "Test managed installer upgrades"
+        self.assertLess(verifier.index("ref: ${{ github.sha }}"), verifier.index(f"      - name: {name}"))
+        step = verifier.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
+        self.assertNotIn("        if:", step)
+        self.assertIn('        env:\n          BOX_TEST_INSTALLER_UPGRADE: "1"\n', step)
+        command = step_run(CLI_TEST, "verify-package", name).replace("\\\n", " ").split()
+        self.assertEqual(command, ["python3", "scripts/test_macos_release_cli.py",
+                                   "MacOSReleaseTests.test_installer_preserves_version_location_and_payload",
+                                   "MacOSReleaseTests.test_installer_upgrade_selects_only_the_new_payload"])
 
 
 def step_run(path, job_name, step_name):
@@ -238,6 +262,32 @@ class CiWorkflowTests(unittest.TestCase):
                       "verdict]\n", gate)
         self.assertIn("          allowed-skips: rust, cli, site-manifest, containment, verdict\n", gate)
         self.assertIn("        if: ${{ github.event.pull_request.draft == true }}\n", gate)
+
+    def test_a_merge_group_runs_every_job(self):
+        triggers = CI.read_text().split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("  merge_group:\n    types: [checks_requested]\n", triggers)
+        # Only a pull request reads the path filters; every other event reports each class as
+        # changed, so a merge group runs the CLI's `all` suite, the macOS jobs, and the package.
+        outputs = job(CI, "detect-changes").split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
+        names = re.findall(r"(?m)^      ([a-z_]+):", outputs)
+        self.assertEqual(names, ["core", "cli", "site_manifest", "containment", "verdict", "release"])
+        for name, value in zip(names, re.split(r"(?m)^      [a-z_]+:", outputs)[1:]):
+            with self.subTest(output=name):
+                self.assertTrue(" ".join(value.split()).removeprefix(">- ").startswith(
+                    "${{ github.event_name != 'pull_request' || "), value)
+
+    def test_the_pull_request_title_check_passes_in_a_merge_queue(self):
+        text = (WORKFLOWS / "pr-title.yml").read_text()
+        self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", text)
+        check = text.split("      - name: Check PR title follows conventional commits\n", 1)[1]
+        self.assertTrue(check.startswith("        if: github.event_name != 'merge_group'\n"))
+        self.assertIn("      - name: Pass in a merge queue\n"
+                      "        if: github.event_name == 'merge_group'\n", text)
+
+    def test_the_bot_review_gate_stays_out_of_a_merge_queue(self):
+        # Its pull_request_target run already enforces the reviews, and a merge_group run of this
+        # file fails at startup, so the queue must not wait on it.
+        self.assertNotIn("merge_group", (WORKFLOWS / "bot-pr-review-gate.yml").read_text())
 
     def test_a_change_to_cli_test_runs_the_cli_checks(self):
         cli = CI.read_text().split("            cli:\n", 1)[1].split("            shared:\n", 1)[0]

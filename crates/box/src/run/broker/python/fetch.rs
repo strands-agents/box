@@ -431,6 +431,37 @@ dI3BXhTI3m9FbDOav3znV09ITinjJLABCQ87LQH+RbyY
             .map(|(_, v)| v.to_owned())
     }
 
+    /// A `fetch(url)` presents the credentials of its gateway URL, which the gateway requires.
+    #[tokio::test]
+    async fn fetch_presents_the_gateway_credentials() {
+        let (proxy_url, rx) = proxy_returning(200, "OK", "OK");
+        let (_dir, routing) =
+            routing_with_proxy(proxy_url.replacen("http://", "http://box:tok@", 1));
+
+        let _ = fetch_through_gateway(
+            &routing,
+            &[MontyObject::string(
+                "http://origin.example/data".to_string(),
+            )],
+            &[],
+        )
+        .await;
+
+        let request_head = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the proxy saw a request");
+        let presented = request_head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("proxy-authorization")
+                .then(|| value.trim().to_string())
+        });
+        assert_eq!(
+            presented.as_deref(),
+            Some("Basic Ym94OnRvaw=="),
+            "the Basic form of `box:tok`: {request_head}"
+        );
+    }
+
     /// A `fetch(url)` routes through the gateway (absolute-form request) and its response maps to
     /// a guest dict `{status, body}`.
     #[tokio::test]

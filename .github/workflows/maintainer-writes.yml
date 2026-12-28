@@ -1,0 +1,41 @@
+name: Apply Box maintainer requests
+
+on:
+  workflow_call:
+    secrets:
+      role:
+        required: true
+      broker:
+        required: true
+
+permissions: {}
+
+jobs:
+  apply:
+    if: >-
+      github.repository == 'strands-agents/box' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      vars.BOX_WRITE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: box-maintainer-writes
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: ${{ secrets.role }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - name: Apply authorized issue labels and pull request comments
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BOX_WRITE_BROKER: ${{ secrets.broker }}
+        run: python3 scripts/apply_maintainer_request.py

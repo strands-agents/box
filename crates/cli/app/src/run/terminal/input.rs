@@ -134,29 +134,28 @@ impl Input {
             return;
         }
         let report = keyboard_report(bytes);
+        let pressed = report.is_none_or(|(_, _, event)| event == 1);
+        let shortcut = |legacy: &[u8], key: u32, mask: u32| {
+            bytes == legacy
+                || report.is_some_and(|(code, modifiers, _)| code == key && modifiers == mask)
+        };
         // Ctrl+] minimizes or expands the banner.
-        let minimize = bytes == b"\x1d"
-            || report.is_some_and(|(code, modifiers, _)| code == 93 && modifiers == 5);
-        if minimize && self.enabled {
-            if report.is_none_or(|(_, _, event)| event == 1) {
+        if shortcut(b"\x1d", 93, 5) && self.enabled {
+            if pressed {
                 self.minimized = !self.minimized;
             }
             return;
         }
         // Ctrl+\ requests a policy toggle while a banner frame shows the policy state. With a
         // banner that is not drawn yet the key does nothing; without a banner it reaches the agent.
-        let policy_toggle = bytes == b"\x1c"
-            || report.is_some_and(|(code, modifiers, _)| code == 92 && modifiers == 5);
-        if policy_toggle && self.banner_running {
-            if self.enabled && self.banner_shown && report.is_none_or(|(_, _, event)| event == 1) {
+        if shortcut(b"\x1c", 92, 5) && self.banner_running {
+            if self.enabled && self.banner_shown && pressed {
                 self.toggle_policy = !self.toggle_policy;
             }
             return;
         }
-        let reload = bytes == b"\x1b\x12"
-            || report.is_some_and(|(code, modifiers, _)| code == 114 && modifiers == 7);
-        if reload && self.reload_available {
-            if report.is_none_or(|(_, _, event)| event == 1) {
+        if shortcut(b"\x1b\x12", 114, 7) && self.reload_available {
+            if pressed {
                 self.reload_policy = true;
             }
             return;
@@ -168,9 +167,10 @@ impl Input {
         if click.column == 0 || click.row == 0 {
             return;
         }
+        let column = click.column - 1;
         self.pointer = u16::try_from(click.row)
             .ok()
-            .map(|row| ((click.column - 1) as usize, row));
+            .map(|row| (column as usize, row));
         if self.selecting {
             if click.left_release() {
                 self.selecting = false;
@@ -193,7 +193,7 @@ impl Input {
                 && let Some((row, heading)) = &self.controls
                 && click.row == u32::from(*row)
             {
-                let column = (click.column - 1) as usize;
+                let column = column as usize;
                 if heading.activity.contains(&column) {
                     self.navigation += 1;
                 } else if heading.minimize.contains(&column) {
@@ -209,8 +209,7 @@ impl Input {
                 && !self.minimized
                 && let Some((_, path)) = self.files.iter().find(|(area, _)| {
                     click.row == u32::from(area.y)
-                        && (u32::from(area.x)..u32::from(area.right()))
-                            .contains(&(click.column - 1))
+                        && (u32::from(area.x)..u32::from(area.right())).contains(&column)
                 })
             {
                 self.actions.push(Action::CopyPath(path.clone()));

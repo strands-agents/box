@@ -18,6 +18,27 @@ pub(crate) struct ParsedRequest {
     pub(crate) headers: HeaderMap,
     /// The request body (materialized, bounded by the read limit).
     pub(super) body: Vec<u8>,
+    /// A `Content-Length` body over the read limit, left unread for the gateway to stream; `body`
+    /// is then empty.
+    pub(super) streamed: Option<StreamedBody>,
+}
+
+/// A request body the gateway forwards without holding it: its declared length and its unread
+/// frames.
+pub(crate) struct StreamedBody {
+    /// The `Content-Length` the workload declared, which hyper enforces as it reads.
+    pub(crate) len: usize,
+    /// The unread body.
+    pub(crate) body: http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error>,
+}
+
+impl std::fmt::Debug for StreamedBody {
+    /// The length, never the payload.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamedBody")
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 /// The checked status and headers of an upstream response.
@@ -135,7 +156,18 @@ fn explicit_body_framing(headers: &HeaderMap) -> Result<Option<BodyFraming>> {
     })
 }
 
-/// Parse the header names nominated by all `Connection` fields.
+/// The fields a `Connection` option never removes, because they describe the content, its length,
+/// or the range of it a reply holds.
+// RFC 9110 section 7.6.1 forbids a sender to nominate a field meant for every recipient, so keeping
+// one costs a conforming peer nothing.
+const NEVER_NOMINATED: [&str; 4] = [
+    "content-encoding",
+    "content-length",
+    "content-range",
+    "content-type",
+];
+
+/// Parse the header names nominated by all `Connection` fields, less [`NEVER_NOMINATED`].
 fn connection_nominated_headers(headers: &HeaderMap) -> Result<Vec<String>> {
     let mut nominated = Vec::new();
     for (_, value) in headers
@@ -149,7 +181,12 @@ fn connection_nominated_headers(headers: &HeaderMap) -> Result<Vec<String>> {
                     "malformed Connection header".to_string(),
                 ));
             }
-            nominated.push(option.to_string());
+            if !NEVER_NOMINATED
+                .iter()
+                .any(|kept| kept.eq_ignore_ascii_case(option))
+            {
+                nominated.push(option.to_string());
+            }
         }
     }
     Ok(nominated)
@@ -235,10 +272,12 @@ fn validate_transfer_coding_version(
     Ok(())
 }
 
-/// Read one request from its raw `head`, which the box judges, and hyper's decoded `body`.
+/// Read one request from its raw `head`, which the box judges, and hyper's decoded `body`. A
+/// `Content-Length` body over `max_body` is left unread in [`ParsedRequest::streamed`]; a chunked
+/// body over it is refused, because its length is unknown until it ends.
 pub(crate) async fn read_request<B>(head: &[u8], body: B, max_body: usize) -> Result<ParsedRequest>
 where
-    B: hyper::body::Body<Data = hyper::body::Bytes>,
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Send + Sync + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut header_storage = [httparse::EMPTY_HEADER; 64];
@@ -261,8 +300,29 @@ where
     let mut headers = header_map_from(req.headers);
     let framing = explicit_body_framing(&headers)?;
     validate_transfer_coding_version(req.version, framing)?;
+    if let Some(BodyFraming::ContentLength(len)) = framing
+        && len > max_body
+    {
+        strip_hop_by_hop_headers(&mut headers)?;
+        headers.set("Content-Length", len.to_string());
+        let body = body
+            .map_err(|error| std::io::Error::other(error.into()))
+            .boxed();
+        return Ok(ParsedRequest {
+            method,
+            target,
+            headers,
+            body: Vec::new(),
+            streamed: Some(StreamedBody { len, body }),
+        });
+    }
     // RFC 7230 §3.3.3 rule 6: no framing means no body.
-    let body = collect(body, max_body).await?;
+    let body = collect(body, max_body).await.map_err(|error| match error {
+        ProxyError::ResponseLimit(_) => {
+            ProxyError::Intercept(format!("request body length exceeds limit {max_body}"))
+        }
+        error => error,
+    })?;
     strip_hop_by_hop_headers(&mut headers)?;
     if framing.is_some() {
         headers.set("Content-Length", body.len().to_string());
@@ -272,6 +332,7 @@ where
         target,
         headers,
         body,
+        streamed: None,
     })
 }
 
@@ -460,6 +521,64 @@ mod tests {
             ["X-B", "host", "X-A", "Content-Length"]
         );
         assert_eq!(parsed.body, b"ok");
+    }
+
+    #[test]
+    fn a_request_keeps_its_content_encoding_when_connection_names_it() {
+        let head = b"POST /x HTTP/1.1\r\nHost: h\r\nConnection: close, Content-Encoding, X-Hop\r\nContent-Encoding: gzip\r\nX-Hop: 1\r\nContent-Length: 2\r\n\r\n";
+        let parsed = block_on(read_request(
+            head,
+            Full::new(Bytes::from_static(b"ok")),
+            1024,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.headers.iter().collect::<Vec<_>>(),
+            [
+                ("Host", "h"),
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", "2")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_streamed_request_keeps_its_content_encoding_when_connection_names_it() {
+        let head = b"POST /x HTTP/1.1\r\nHost: h\r\nConnection: close, Content-Encoding, X-Hop\r\nContent-Encoding: gzip\r\nX-Hop: 1\r\nContent-Length: 2\r\n\r\n";
+        let parsed = block_on(read_request(head, Full::new(Bytes::from_static(b"ok")), 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.streamed.as_ref().map(|body| body.len), Some(2));
+        assert_eq!(
+            parsed.headers.iter().collect::<Vec<_>>(),
+            [
+                ("Host", "h"),
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", "2")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_keeps_its_content_type_and_content_range_when_connection_names_them() {
+        let head = b"PUT /x HTTP/1.1\r\nHost: h\r\nConnection: close, Content-Type, content-range, X-Hop\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-1/2\r\nX-Hop: 1\r\nContent-Length: 2\r\n\r\n";
+        let parsed = block_on(read_request(
+            head,
+            Full::new(Bytes::from_static(b"ok")),
+            1024,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.headers.iter().collect::<Vec<_>>(),
+            [
+                ("Host", "h"),
+                ("Content-Type", "text/plain"),
+                ("Content-Range", "bytes 0-1/2"),
+                ("Content-Length", "2")
+            ]
+        );
     }
 
     #[test]
@@ -735,5 +854,84 @@ mod tests {
         assert!(!wire.contains("keep-alive, x-remove"));
         assert!(wire.contains("x-end-to-end: keep\r\n"));
         assert!(wire.contains("content-length: 4\r\n"));
+    }
+
+    /// The upstream reply head `read_response_head` hands to the response checks.
+    fn checked_reply_head(headers: &[(&str, &str)]) -> HeaderMap {
+        let mut reply = hyper::Response::builder().status(200);
+        for (name, value) in headers {
+            reply = reply.header(*name, *value);
+        }
+        let reply = reply.body(Full::new(Bytes::new())).unwrap();
+        read_response_head(reply, None).unwrap().0.headers
+    }
+
+    #[test]
+    fn a_reply_keeps_its_content_range_and_content_type_when_connection_names_them() {
+        for connection in [
+            &[("Connection", "close, Content-Range, Content-Type")][..],
+            &[
+                ("Connection", "Content-Range"),
+                ("Connection", "Content-Type"),
+            ],
+            &[("Connection", "CONTENT-RANGE, content-type, X-Hop")],
+        ] {
+            let mut headers = connection.to_vec();
+            headers.extend([
+                ("Content-Range", "bytes 0-9/40"),
+                ("Content-Type", "multipart/byteranges; boundary=part"),
+                ("Content-Length", "0"),
+                ("X-Hop", "1"),
+            ]);
+            let head = checked_reply_head(&headers);
+            assert_eq!(
+                head.get("content-range"),
+                Some("bytes 0-9/40"),
+                "{connection:?}"
+            );
+            assert_eq!(
+                head.get("content-type"),
+                Some("multipart/byteranges; boundary=part"),
+                "{connection:?}"
+            );
+            assert!(head.get("connection").is_none(), "{connection:?}");
+            if connection.iter().any(|(_, value)| value.contains("X-Hop")) {
+                assert!(head.get("x-hop").is_none(), "{connection:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_keeps_its_content_encoding_when_connection_names_it() {
+        for connection in [
+            &[("Connection", "close, Content-Encoding")][..],
+            &[("Connection", "Content-Encoding")],
+            &[("Connection", "close"), ("Connection", "CONTENT-ENCODING")],
+            &[("Connection", "content-encoding, X-Hop")],
+            &[(
+                "Connection",
+                "Content-Length, Transfer-Encoding, Content-Encoding",
+            )],
+        ] {
+            let mut headers = connection.to_vec();
+            headers.extend([
+                ("Content-Encoding", "identity"),
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", "0"),
+                ("X-Hop", "1"),
+            ]);
+            let head = checked_reply_head(&headers);
+            let codings: Vec<&str> = head
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(codings, ["identity", "gzip"], "{connection:?}");
+            assert_eq!(head.get("content-length"), Some("0"), "{connection:?}");
+            assert!(head.get("connection").is_none(), "{connection:?}");
+            if connection.iter().any(|(_, value)| value.contains("X-Hop")) {
+                assert!(head.get("x-hop").is_none(), "{connection:?}");
+            }
+        }
     }
 }

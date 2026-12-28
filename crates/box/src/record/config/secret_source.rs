@@ -231,24 +231,12 @@ impl DeclaredSources {
         Self::default()
     }
 
-    /// Check each `[secret-source.<scheme>]` table of a configuration whose
-    /// `[experimental-features] secret-sources` is `enabled`.
+    /// Check each `[secret-source.<scheme>]` table of a configuration.
     pub(crate) fn check(
         entries: &BTreeMap<String, SecretSourceEntry>,
-        enabled: bool,
     ) -> Result<Self, ConfigError> {
         let mut declarations = BTreeMap::new();
         for (scheme, entry) in entries {
-            let refuse = |reason: &str| ConfigError::SecretSource {
-                scheme: scheme.clone(),
-                reason: reason.to_string(),
-            };
-            if !enabled {
-                return Err(refuse(
-                    "a secret source is experimental: set `secret-sources = true` in \
-                     `[experimental-features]` to load it",
-                ));
-            }
             declarations.insert(scheme.clone(), entry.declaration(scheme)?);
         }
         Ok(Self { declarations })
@@ -280,10 +268,10 @@ impl DeclaredSources {
             .map(|(scheme, _)| scheme.as_str())
     }
 
-    /// The checked declarations of `entries`, with the feature on.
+    /// The checked declarations of `entries`, which a test knows to be valid.
     #[cfg(test)]
     pub(crate) fn for_tests(entries: &BTreeMap<String, SecretSourceEntry>) -> Self {
-        Self::check(entries, true).expect("the test declarations are valid")
+        Self::check(entries).expect("the test declarations are valid")
     }
 }
 
@@ -346,15 +334,10 @@ pub(crate) mod tests {
         DeclaredSources::for_tests(&entries(DECLARED))
     }
 
-    /// A configuration with the feature on that declares no source.
-    pub(crate) fn switched_on() -> DeclaredSources {
-        DeclaredSources::for_tests(&BTreeMap::new())
-    }
-
     /// One `[secret-source.op]` table with `body` in place of the valid keys.
     fn refusal(body: &str) -> String {
         let entries = entries(&format!("[secret-source.op]\n{body}"));
-        DeclaredSources::check(&entries, true)
+        DeclaredSources::check(&entries)
             .expect_err("the declaration is refused")
             .to_string()
     }
@@ -370,7 +353,6 @@ pub(crate) mod tests {
             [true, true, false, false]
         );
         assert!(!DeclaredSources::none().declares("op"));
-        DeclaredSources::check(&BTreeMap::new(), false).expect("no table needs no switch");
     }
 
     #[test]
@@ -427,19 +409,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_declaration_without_the_feature_is_refused() {
-        let error =
-            DeclaredSources::check(&entries(DECLARED), false).expect_err("the feature is off");
-        assert_eq!(
-            error.to_string(),
-            "invalid `[secret-source.aws-secretsmanager]` table: a secret source is experimental: \
-             set `secret-sources = true` in `[experimental-features]` to load it"
-        );
-        DeclaredSources::check(&BTreeMap::new(), false)
-            .expect("a configuration with no declaration needs no feature");
-    }
-
-    #[test]
     fn a_reserved_or_malformed_scheme_is_refused() {
         for (scheme, reason) in [
             (
@@ -467,7 +436,7 @@ pub(crate) mod tests {
             // No `protocol`, so the scheme check is the first one.
             let entries = entries(&format!("[secret-source.{scheme}]\n{COMMAND}"));
             assert_eq!(
-                DeclaredSources::check(&entries, true)
+                DeclaredSources::check(&entries)
                     .expect_err("the scheme is refused")
                     .to_string(),
                 format!("invalid `[secret-source.{scheme}]` table: credential error: {reason}")
@@ -550,7 +519,7 @@ pub(crate) mod tests {
         let entries = entries(&format!(
             "[secret-source.op]\n{PROTOCOL}{COMMAND}reads = [\"~\", \"~/.config/op\", \"/etc/op\"]\n"
         ));
-        DeclaredSources::check(&entries, true).expect("each spelling names one host path");
+        DeclaredSources::check(&entries).expect("each spelling names one host path");
     }
 
     #[test]
@@ -588,7 +557,7 @@ pub(crate) mod tests {
         let entries = entries(&format!(
             "[secret-source.op]\n{PROTOCOL}{COMMAND}reads = [\"~/.config/op..d\", \"/etc/..op\"]\n"
         ));
-        DeclaredSources::check(&entries, true).expect("no `..` component, no refusal");
+        DeclaredSources::check(&entries).expect("no `..` component, no refusal");
     }
 
     #[test]

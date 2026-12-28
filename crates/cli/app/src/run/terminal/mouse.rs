@@ -5,7 +5,7 @@ pub(super) struct Mouse {
 }
 
 impl Mouse {
-    pub(super) fn accepts(self, click: &Click) -> bool {
+    fn accepts(self, click: &Click) -> bool {
         let motion = click.button & 32 != 0;
         match self.tracking {
             1000 => !motion,

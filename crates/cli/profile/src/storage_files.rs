@@ -982,7 +982,12 @@ pub fn edit_in_storage(
 }
 
 /// Write `text` to a new file beside `name` in `directory`, then rename it over `name`.
-fn write_beside(directory: &OwnedFd, name: &str, mode: u32, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_beside(
+    directory: &OwnedFd,
+    name: &str,
+    mode: u32,
+    text: &str,
+) -> std::io::Result<()> {
     let staged = format!(".{name}.box-{}", std::process::id());
     let written = open_at(
         directory,

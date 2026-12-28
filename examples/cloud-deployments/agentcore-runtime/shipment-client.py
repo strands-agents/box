@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Run a deterministic customer-support trajectory through the Box proxy."""
 import argparse
+import base64
 import http.client
 import json
 import os
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+
+
+def proxy_authorization(proxy):
+    """Return the header that presents the credentials of the Box proxy URL."""
+    if proxy.username is None:
+        return {}
+    credentials = unquote(proxy.username) + ":" + unquote(proxy.password or "")
+    return {"Proxy-Authorization": "Basic " + base64.b64encode(credentials.encode()).decode()}
 
 
 def main():
@@ -18,7 +27,7 @@ def main():
 
     def request(label, method, path, key=None):
         connection = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=15)
-        headers = {"Host": service.netloc, "Connection": "close"}
+        headers = {"Host": service.netloc, "Connection": "close", **proxy_authorization(proxy)}
         body = None
         if method == "POST":
             headers["Content-Type"] = "application/json"

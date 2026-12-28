@@ -62,7 +62,14 @@ Neither form signs with an AWS SSO or `aws login` profile. To sign in that way, 
 Both `aws://` forms run any `credential_process` in your AWS configuration outside the box. The box
 can't write `~/.aws`, but if you move that configuration with `AWS_CONFIG_FILE` or
 `AWS_SHARED_CREDENTIALS_FILE`, keep the new place out of your project and every other folder the box
-can write.
+can write. Give the full path of the `credential_process` program, because it starts in `/`, where a
+relative path doesn't find it. It has 5 seconds, so sign in before you start the box. After you change
+`credential_process`, start the box again.
+
+When the profile has a `credential_process`, a box doesn't start if it can write a file that this line
+names, because Box runs that program outside the box. When the line holds a name and no path, Box looks
+for the program only in the folders on your `PATH` that the box can't write. So the `.venv/bin` of a
+project with an active virtual environment is passed over.
 
 ## The credentials daemon
 
@@ -133,12 +140,10 @@ request fails with a 403.
 
 The box connects to the socket that credsd's own install sets up. If your daemon listens somewhere
 else, set `CREDSD_SOCKET` to its full path in the shell where you run `box run`.
-[The credsd socket](../user/egress.md#the-credsd-socket) lists the default on each system.
 
-On macOS, the box uses a socket in `~/Library/Application Support/credsd` whenever one is there, so
-keep that folder out of every folder the box can write. A profile that lets the agent write all of
-`~` or `~/Library` would let it put its own socket there, and a later run would ask that socket for
-its credentials.
+Keep the folder that holds credsd's per-user socket out of every folder the box can write.
+[The credsd socket](../user/egress.md#the-credsd-socket) lists the default socket on each system and
+says why.
 
 ## A password manager or secret store
 

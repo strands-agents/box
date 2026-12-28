@@ -4,38 +4,6 @@ use crate::support::*;
 const SUBSCRIPTION_HOST: [&str; 1] = ["api.anthropic.com"];
 
 #[test]
-fn a_claude_subscription_puts_its_setup_token_on_every_request_to_anthropics_host_alone() {
-    let host = FakeHost::new();
-    let generated = host
-        .trial()
-        .with("claude")
-        .with("claude-subscription")
-        .option("claude.host", "anthropic")
-        .generate()
-        .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let route = &file["egress"]["anthropic-subscription"];
-    assert_eq!(
-        strings(&route["destinations"]),
-        SUBSCRIPTION_HOST,
-        "the token goes to Anthropic's host and nowhere else"
-    );
-    assert_eq!(
-        route["secret"]["inject"].as_str(),
-        Some("always"),
-        "WebFetch's check and telemetry send no stand-in, and phantom would refuse them"
-    );
-    assert_eq!(
-        route["secret"]["ref"].as_str(),
-        Some("env://CLAUDE_CODE_OAUTH_TOKEN")
-    );
-    assert_eq!(
-        route["secret"]["phantom_prefix"].as_str(),
-        Some("sk-ant-oat01-")
-    );
-}
-
-#[test]
 fn a_claude_subscription_profile_passes_box_cores_check_and_one_that_also_lists_the_api_pack_does_not()
  {
     let host = FakeHost::new();
@@ -73,5 +41,37 @@ fn a_claude_subscription_profile_passes_box_cores_check_and_one_that_also_lists_
     assert!(
         format!("{error:?}").contains("`anthropic-subscription` overlaps `anthropic`"),
         "{error:?}"
+    );
+}
+
+#[test]
+fn a_claude_subscription_puts_its_setup_token_on_every_request_to_anthropics_host_alone() {
+    let host = FakeHost::new();
+    let generated = host
+        .trial()
+        .with("claude")
+        .with("claude-subscription")
+        .option("claude.host", "anthropic")
+        .generate()
+        .expect("a configuration");
+    let file = box_toml(&generated);
+    let route = &file["egress"]["anthropic-subscription"];
+    assert_eq!(
+        strings(&route["destinations"]),
+        SUBSCRIPTION_HOST,
+        "the token goes to Anthropic's host and nowhere else"
+    );
+    assert_eq!(
+        route["secret"]["inject"].as_str(),
+        Some("always"),
+        "WebFetch's check and telemetry send no stand-in, and phantom would refuse them"
+    );
+    assert_eq!(
+        route["secret"]["ref"].as_str(),
+        Some("env://CLAUDE_CODE_OAUTH_TOKEN")
+    );
+    assert_eq!(
+        route["secret"]["phantom_prefix"].as_str(),
+        Some("sk-ant-oat01-")
     );
 }

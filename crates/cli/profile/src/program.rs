@@ -1,6 +1,7 @@
 //! A program on the host that a tool, an agent, or an MCP server runs: the checks that refuse a
 //! program a box could have planted, and the interpreter that its `#!` line names.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::host::{canonical, is_executable_file};
@@ -127,11 +128,12 @@ fn names_node(word: &str) -> bool {
 
 /// The words of the `#!` line of `path`, without the `#!`, or none when it has no such line.
 pub(crate) fn shebang(path: &Path) -> Vec<String> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::files::open_regular(path) else {
         return Vec::new();
     };
     let mut first = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(file, 256), &mut first);
+    // macOS runs a line of up to 512 bytes, and Linux one of 256
+    let _ = file.take(512).read_to_end(&mut first);
     let line = first
         .split(|byte| *byte == b'\n')
         .next()
@@ -180,7 +182,11 @@ pub(crate) fn interpreter(path: &Path) -> Result<Option<Interpreter>, Vec<String
         .file_name()
         .is_some_and(|name| name == "env")
     {
-        let mut rest = words[1..].iter();
+        // `-Snode` is `-S node`
+        let mut rest = words[1..].iter().map(|word| match word.strip_prefix("-S") {
+            Some(glued) if !glued.is_empty() => glued,
+            _ => word,
+        });
         while let Some(word) = rest.next() {
             match flag(word) {
                 Flag::Path => break,
@@ -188,14 +194,52 @@ pub(crate) fn interpreter(path: &Path) -> Result<Option<Interpreter>, Vec<String
                     rest.next();
                 }
                 Flag::Alone if !word.starts_with('-') && !word.contains('=') => {
-                    return Ok(Some(Interpreter::Named(PathBuf::from(first), word.clone())));
+                    return Ok(Some(Interpreter::Named(PathBuf::from(first), word.into())));
                 }
                 Flag::Alone => {}
             }
         }
-        return Err(words.clone());
+        return Err(words);
     }
     Ok(Some(Interpreter::Path(PathBuf::from(first))))
+}
+
+/// Each path that the `#!` line of `script` holds, and the line of each program there, as written: its
+/// first word, the path that `env` runs, and each full path in any word.
+pub(crate) fn line_paths(script: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut scripts = vec![script.to_path_buf()];
+    while let Some(script) = scripts.pop() {
+        let words = shebang(&script);
+        let quotes = ['\'', '"'];
+        let after_env = match interpreter(&script) {
+            Ok(Some(Interpreter::Named(_, program))) if program.contains('/') => {
+                Some(program.trim_matches(quotes).to_string())
+            }
+            _ => None,
+        };
+        // `-S/bin/rt`, `RT=/bin/rt`, `PATH=/one:/two`, and `'/bin/rt'`
+        let full = words
+            .iter()
+            .flat_map(|word| word.split([':', quotes[0], quotes[1]]))
+            .filter_map(|part| part.find('/').map(|at| part[at..].to_string()));
+        for path in words
+            .first()
+            .cloned()
+            .into_iter()
+            .chain(after_env)
+            .chain(full)
+        {
+            let path = PathBuf::from(path);
+            if !found.contains(&path) {
+                if is_executable_file(&path) {
+                    scripts.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+    }
+    found
 }
 
 /// What an `env` word does to the words after it.
@@ -396,6 +440,13 @@ mod tests {
                 Ok(Some(Interpreter::Named(
                     "/usr/bin/env".into(),
                     "node".into(),
+                ))),
+            ),
+            (
+                "#!/usr/bin/env -S/opt/P/rt node\n",
+                Ok(Some(Interpreter::Named(
+                    "/usr/bin/env".into(),
+                    "/opt/P/rt".into(),
                 ))),
             ),
             (

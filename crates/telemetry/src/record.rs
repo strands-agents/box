@@ -1001,6 +1001,8 @@ pub struct ControlRecord {
     unix_nanos: u128,
     /// How the installed policy's verdicts apply, on a `policy_installed` record.
     enforcement: Option<&'static str>,
+    /// The digest of each installed policy source, on a `policy_installed` record.
+    digest: Option<String>,
 }
 
 impl ControlRecord {
@@ -1035,6 +1037,13 @@ impl ControlRecord {
         self
     }
 
+    /// State the digest of each policy source the subject names, which is bounded here.
+    #[must_use]
+    pub fn digested(mut self, digest: &str) -> Self {
+        self.digest = Some(bounded(digest));
+        self
+    }
+
     /// The signal this record arrives on. Every control-plane record shares one.
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
@@ -1061,6 +1070,9 @@ impl ControlRecord {
         }
         if let Some(enforcement) = self.enforcement {
             pairs.push(("strands.box.control.enforcement", enforcement.to_string()));
+        }
+        if let Some(digest) = &self.digest {
+            pairs.push(("strands.box.control.digest", digest.clone()));
         }
         pairs
     }
@@ -1089,6 +1101,7 @@ impl ControlRecord {
             refusal,
             detail,
             enforcement: None,
+            digest: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1170,6 +1183,39 @@ mod tests {
             record
                 .attributes()
                 .contains(&("strands.box.control.enforcement", "log_only".to_string()))
+        );
+    }
+
+    /// The `policy_installed` record states the digest it was given, bounded, and a record given
+    /// none carries no digest key.
+    #[test]
+    fn a_policy_installed_record_states_its_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let record = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .digested(&digest);
+        assert!(
+            record
+                .attributes()
+                .contains(&("strands.box.control.digest", digest.clone()))
+        );
+        let many = vec![digest.as_str(); 64].join(", ");
+        let cut = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .digested(&many)
+            .attributes()
+            .into_iter()
+            .find(|(key, _)| *key == "strands.box.control.digest")
+            .map(|(_, value)| value)
+            .expect("the digest is written");
+        assert!(
+            cut.len() <= MAXIMUM_ATTRIBUTE_BYTES && cut.ends_with(TRUNCATED),
+            "a long digest list is bounded and says so: {} bytes",
+            cut.len()
+        );
+        assert!(
+            ControlRecord::completed(ControlOperation::PolicyInstalled, "<no authored policy>")
+                .attributes()
+                .iter()
+                .all(|(key, _)| *key != "strands.box.control.digest")
         );
     }
 

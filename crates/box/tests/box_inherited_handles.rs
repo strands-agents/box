@@ -1,5 +1,5 @@
-//! Production-path proof for I4, no inherited handles, on macOS and Linux, and for the open-file
-//! limit the workload starts with.
+//! Production-path proofs on macOS and Linux: no inherited handles (I4), the workload's open-file
+//! limit, and launcher arguments that hold no environment value.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -150,6 +150,107 @@ fn the_agent_starts_with_the_open_file_limit_the_box_started_with() {
         STARTED_WITH.to_string(),
         "the agent starts with the limit `strands-box run` started with, not the raised one"
     );
+}
+
+/// **No process of a running box holds an environment value in its arguments**, and the agent
+/// still receives the value.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_process_of_a_running_box_holds_an_environment_value_in_its_arguments() {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+
+    const MARKER: &str = "launch-environment-marker-7f3a91c2";
+
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this host cannot build a namespace mount view");
+        return;
+    }
+    let box_ = Request::with_nothing("launch-arguments")
+        .agent_env("CARRIED", MARKER)
+        .expect();
+    let mut child = box_
+        .command_for("/bin/bash")
+        .args(["-c", r#"printf '%s\n' "$CARRIED"; read -r _"#])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn strands-box run");
+    // Linux keeps two launcher processes for the life of each workload, and every local user can
+    // read their arguments. The agent holds the box open on `read`, so both are alive here.
+    let mut printed = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("the box's stdout"))
+        .read_line(&mut printed)
+        .expect("the agent's first line");
+
+    let census: Vec<(u32, String)> = descendants(child.id())
+        .into_iter()
+        .filter_map(|pid| {
+            let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            Some((pid, String::from_utf8_lossy(&arguments).replace('\0', " ")))
+        })
+        .collect();
+
+    // A box that did not start has closed the pipe: the status assertion below prints its reason.
+    let _ = child
+        .stdin
+        .take()
+        .expect("the box's stdin")
+        .write_all(b"\n");
+    let output = child.wait_with_output().expect("wait for strands-box run");
+    assert!(
+        output.status.success(),
+        "the box did not run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        printed.trim_end(),
+        MARKER,
+        "the agent did not receive the value"
+    );
+    let launchers = census
+        .iter()
+        .filter(|(_, arguments)| arguments.contains("--config-sha256"))
+        .count();
+    assert!(
+        launchers >= 2,
+        "the census did not see the launcher and its reaper: {census:?}"
+    );
+    let holders: Vec<_> = census
+        .iter()
+        .filter(|(_, arguments)| arguments.contains(MARKER))
+        .collect();
+    assert!(
+        holders.is_empty(),
+        "an environment value is in the arguments of a process of the box: {holders:?}"
+    );
+}
+
+/// Every process below `root`, from the kernel's list of each task's children.
+#[cfg(target_os = "linux")]
+fn descendants(root: u32) -> Vec<u32> {
+    let mut pending = vec![root];
+    let mut found = Vec::new();
+    while let Some(parent) = pending.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children =
+                std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            for pid in children
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+            {
+                if !found.contains(&pid) {
+                    found.push(pid);
+                    pending.push(pid);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A redirected standard stream is statable through a real box whether or not its directory is named

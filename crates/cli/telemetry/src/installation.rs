@@ -5,7 +5,6 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use nix::fcntl::{OFlag, openat, renameat};
-use nix::libc;
 use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -27,7 +26,7 @@ impl InstallationId {
         if let (Some(id), _) = read(&directory)? {
             return Ok(id);
         }
-        lock(&directory)?;
+        directory.lock()?;
         let (existing, text) = read(&directory)?;
         if let Some(id) = existing {
             return Ok(id);
@@ -66,7 +65,7 @@ pub(crate) fn saved_choice(box_dir: &Path) -> io::Result<Option<bool>> {
 /// Save the `telemetry` choice and keep every other key, including the installation ID.
 pub fn save_telemetry_choice(box_dir: &Path, enabled: bool) -> io::Result<()> {
     let directory = open_directory(box_dir)?;
-    lock(&directory)?;
+    directory.lock()?;
     let text = read_text(&directory)?.unwrap_or_default();
     let (bom, text) = split_bom(&text);
     let mut document: toml_edit::DocumentMut = text.parse().map_err(|_| invalid())?;
@@ -109,27 +108,11 @@ fn directory(box_dir: &Path, create: bool) -> io::Result<File> {
             Err(error) => return Err(error.into()),
         }
     }
-    let fd = openat(
-        Some(parent.as_raw_fd()),
+    Ok(open_at(
+        &parent,
         name,
-        OFlag::O_RDONLY
-            | OFlag::O_DIRECTORY
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )?;
-    // SAFETY: openat returned a new descriptor that nothing else owns.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-/// Hold the directory's exclusive lock until `directory` closes.
-fn lock(directory: &File) -> io::Result<()> {
-    // SAFETY: directory owns an open descriptor; closing it releases the lock.
-    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+        OFlag::O_DIRECTORY | OFlag::O_NONBLOCK,
+    )?)
 }
 
 /// Replace the metadata file atomically with `contents`.

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::time::Duration;
 
 use ratatui::backend::Backend;
@@ -85,12 +86,7 @@ impl Panel {
             .render(Rect::new(0, row, width, 1), &mut self.buffer);
         if !heading.message.is_empty() {
             self.buffer.set_style(
-                Rect::new(
-                    heading.message.start as u16,
-                    row,
-                    heading.message.len() as u16,
-                    1,
-                ),
+                span_area(&heading.message, row),
                 Style::default()
                     .fg(if policy_reloaded { Color::Black } else { TEXT })
                     .bg(if policy_reloaded {
@@ -111,12 +107,7 @@ impl Panel {
         }
         if !heading.policy_notice && !heading.reload.is_empty() {
             self.buffer.set_style(
-                Rect::new(
-                    heading.reload.start as u16,
-                    row,
-                    heading.reload.len() as u16,
-                    1,
-                ),
+                span_area(&heading.reload, row),
                 Style::default().fg(POLICY_RELOADED_BADGE),
             );
         }
@@ -139,14 +130,11 @@ impl Panel {
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            let (label, color) =
-                if banner.copied.as_ref().is_some_and(|(copied, at)| {
-                    copied == path && at.elapsed() < Duration::from_secs(2)
-                }) {
-                    ("Copied path", ACCENT)
-                } else {
-                    (label, TEXT)
-                };
+            let (label, color) = if recently_copied(banner, path) {
+                ("Copied path", ACCENT)
+            } else {
+                (label, TEXT)
+            };
             lines.push(Line::styled(
                 label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -183,9 +171,7 @@ impl Panel {
         } else {
             history.denials.clone()
         };
-        let copied = banner.copied.as_ref().is_some_and(|(copied, at)| {
-            *copied == command && at.elapsed() < Duration::from_secs(2)
-        });
+        let copied = recently_copied(banner, &command);
         let label = if copied { "Copied" } else { "Full list" };
         let room = usize::from(self.buffer.area.width).saturating_sub(4);
         let width = display_width(&command);
@@ -233,10 +219,8 @@ impl Panel {
                 &heading.activity,
             ] {
                 if range.contains(&column) {
-                    self.buffer.set_style(
-                        Rect::new(range.start as u16, row, range.len() as u16, 1),
-                        Style::default().fg(HOVER),
-                    );
+                    self.buffer
+                        .set_style(span_area(range, row), Style::default().fg(HOVER));
                 }
             }
         }
@@ -296,6 +280,19 @@ impl Banner {
         );
         panel
     }
+}
+
+/// Whether `target` is what the banner copied within the last two seconds.
+fn recently_copied(banner: &Banner, target: &str) -> bool {
+    banner
+        .copied
+        .as_ref()
+        .is_some_and(|(copied, at)| copied == target && at.elapsed() < Duration::from_secs(2))
+}
+
+/// The one-row area that `range` covers in `row`.
+fn span_area(range: &Range<usize>, row: u16) -> Rect {
+    Rect::new(range.start as u16, row, range.len() as u16, 1)
 }
 
 fn sections(buffer: &mut Buffer) -> [Rect; 2] {

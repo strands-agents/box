@@ -10,7 +10,6 @@
   "pr": {"repo": "strands-agents/box", "number": 785, "title": "fix(box): ...",
          "base": "<merge base, 40 hex>", "head": "<head commit, 40 hex>", "author": "akujane"},
   "summary": "A box.toml with two MCP servers whose names fold together now fails to load.",
-  "unchanged": ["policy crate API", "stored records and history"],
   "boundaries": [{
     "kind": "user",
     "title": "Loading box.toml",
@@ -45,7 +44,6 @@
 | `version` | integer | `1` |
 | `pr` | object | See below |
 | `summary` | string | What the change does at its boundaries, in one or two sentences |
-| `unchanged` | list of strings | Optional, at most 12. Frozen surfaces the change leaves alone |
 | `boundaries` | list | 1 to 10. Titles are unique |
 | `files` | list | Every file in the diff, once |
 | `checklist` | list | 1 to 6, most consequential first |

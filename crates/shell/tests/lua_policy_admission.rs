@@ -129,6 +129,10 @@ struct NoopPermit;
 
 #[async_trait]
 impl EffectPermit for NoopPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
         Ok(())
     }

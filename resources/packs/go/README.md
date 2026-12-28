@@ -15,6 +15,20 @@ a later build compiles. Every project of the profile shares it.
 `proxy.golang.org` and `sum.golang.org`, for module downloads. Every program in the box can reach
 these hosts, not only go.
 
+## Files the agent can't reach
+
+The pack brings `@box/go-denials` with it, which refuses the agent two files that can hold a login
+([go's reference](https://go.dev/ref/mod#private-module-proxy-auth)):
+
+- `~/.netrc`, which go reads for each host's login.
+- The file that `go env -w` writes: `go/env` in `XDG_CONFIG_HOME` or in `~/.config` on Linux, and
+  in `~/Library/Application Support` on macOS. A `GOPROXY` URL there can carry a user name and
+  password.
+
+It also brings git's entries ([`@box/git`](../git/README.md#files-the-agent-cant-reach)). The
+entries are on the agent and not on a tool, and a run stops on an agent grant over a folder that
+holds one of them, as the `@box/git` page says.
+
 ## Private modules
 
 go in the box never reads your own `GOPRIVATE`, from your shell or from `go env -w`. Without it,

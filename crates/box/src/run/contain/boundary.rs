@@ -17,7 +17,9 @@ use containment::{ContainmentConfig, Network, Operation, Scope};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
-use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
+use crate::record::config::filesystem::{
+    self, DirectGrant, DirectReach, FilesystemContext, OtherWrite, SearchPath,
+};
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
@@ -115,6 +117,22 @@ impl ApprovedReach {
                 Ok((table.name.clone(), reach))
             })
             .collect::<Result<BTreeMap<_, _>, BoxError>>()?;
+        // Every table is one workload, so each is judged against what the others may write.
+        let writes: Vec<OtherWrite> = tables
+            .iter()
+            .flat_map(|(table, reach)| writes_of(table, reach))
+            .collect();
+        let tables = tables
+            .into_iter()
+            .map(|(table, mut reach)| {
+                reach.other_writes = writes
+                    .iter()
+                    .filter(|write| write.table != table)
+                    .cloned()
+                    .collect();
+                (table, reach)
+            })
+            .collect();
         Ok(Self {
             tables,
             hosted_mount_roots,
@@ -142,6 +160,63 @@ impl ApprovedReach {
     pub(crate) fn table(&self, table: &str) -> Option<&DirectReach> {
         self.tables.get(table)
     }
+
+    /// Every approved direct grant, beside the table that states it.
+    pub(crate) fn grants(&self) -> impl Iterator<Item = (&str, &DirectGrant)> {
+        self.tables.iter().flat_map(|(table, reach)| {
+            reach
+                .grants
+                .iter()
+                .map(move |grant| (table.as_str(), grant))
+        })
+    }
+}
+
+/// Each write grant that `table` states, as another table's dependencies are judged against it.
+fn writes_of<'a>(table: &'a str, reach: &'a DirectReach) -> impl Iterator<Item = OtherWrite> + 'a {
+    // `deny_write` and `deny` keep a directory from the table, whatever `write` tree holds it
+    let kept = filesystem::kept_trees(&reach.refusals, &reach.write_protections);
+    reach
+        .grants
+        .iter()
+        .filter(|grant| grant.operation == Operation::Write)
+        .map(move |grant| OtherWrite {
+            table: table.to_string(),
+            path: grant.resolved.clone(),
+            scope: grant.scope,
+            kept: kept
+                .iter()
+                .filter(|tree| grant.scope == Scope::Root && tree.starts_with(&grant.resolved))
+                .map(|tree| tree.to_path_buf())
+                .collect(),
+        })
+}
+
+/// What every process table of `stored` but `table` may write. A table that does not judge whole
+/// has each write entry judged alone and keeps nothing, so its fault cannot refuse this table.
+fn other_writes(
+    table: &str,
+    stored: &Record,
+    protected_sources: &[AuthoritySource],
+) -> Result<Vec<OtherWrite>, BoxError> {
+    let tables = stored.process_tables();
+    let mut writes = Vec::new();
+    for other in tables.tables.iter().filter(|other| other.name != table) {
+        if let Ok(reach) = judge_lists(&other.spec, &other.name, &tables, protected_sources) {
+            writes.extend(writes_of(&other.name, &reach));
+            continue;
+        }
+        let grants = with_context(&other.name, &tables, protected_sources, |context| {
+            filesystem::write_grants(&other.spec.filesystem, context)
+        })?;
+        writes.extend(grants.into_iter().map(|grant| OtherWrite {
+            table: other.name.clone(),
+            path: grant.resolved,
+            scope: grant.scope,
+            kept: Vec::new(),
+        }));
+    }
+    Ok(writes)
 }
 
 /// Judge one spec's eight lists against this run's operator home, authority, and program search path.
@@ -161,6 +236,18 @@ pub(crate) fn judge_lists(
     tables: &ProcessTables,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
+    with_context(table, tables, protected_sources, |context| {
+        filesystem::direct_grants(&spec.filesystem, context)
+    })
+}
+
+/// Run `judge` against what the lists of `table` are judged against in this run.
+fn with_context<T>(
+    table: &str,
+    tables: &ProcessTables,
+    protected_sources: &[AuthoritySource],
+    judge: impl FnOnce(&FilesystemContext<'_>) -> Result<T, ConfigError>,
+) -> Result<T, BoxError> {
     let operator_home = crate::record::layout::operator_home_directory()?;
     // Canonical, because a `~/` entry resolves against it and carries the identity the kernel
     // checks.
@@ -187,17 +274,20 @@ pub(crate) fn judge_lists(
         policy: policy.as_deref(),
         authority_directories,
         upstream_trust: upstream_trust().to_vec(),
-        // Only when the box declares a server at all: the search path matters because
-        // `broker/mcp` execs the declared name against the operator's own `PATH`, outside
-        // containment, and every declared name is bare.
-        program_search_directories: if tables.declares_stdio_mcp {
-            program_search_directories(&std::env::var_os("PATH").unwrap_or_default())
-        } else {
-            Vec::new()
-        },
+        search_path: search_path(tables),
         source_paths: &tables.source_paths,
     };
-    Ok(filesystem::direct_grants(&spec.filesystem, &context)?)
+    Ok(judge(&context)?)
+}
+
+/// The operator's `PATH`, when the configuration of `tables` finds the program of a stdio MCP server
+/// there.
+pub(crate) fn search_path(tables: &ProcessTables) -> SearchPath {
+    if !tables.declares_stdio_mcp {
+        return SearchPath::default();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    places_of(std::env::split_paths(&path).filter(|entry| entry.is_absolute()))
 }
 
 /// The host trust the egress gateway reads this run, judged once for every table and interpreter.
@@ -267,6 +357,8 @@ pub(crate) enum EgressMode {
     /// credential injection, and per-request `net:*` policy for this process; filesystem containment
     /// still applies.
     Native,
+    /// No network at all, for a server that starts outside a run, where no gateway listens.
+    Closed,
 }
 
 impl EgressMode {
@@ -357,40 +449,15 @@ pub(crate) struct Boundary {
     ingress: Vec<(std::net::SocketAddr, u16)>,
 }
 
-/// Every absolute directory the operator's own `PATH` names.
-///
-/// `broker/mcp` execs a bare-name MCP program with that `PATH`, outside containment, so these are
-/// the directories a writable entry may not reach.
-fn program_search_directories(search_path: &OsStr) -> Vec<PathBuf> {
-    let mut directories: Vec<PathBuf> = Vec::new();
-    for entry in std::env::split_paths(search_path).filter(|directory| directory.is_absolute()) {
-        for spelling in search_directory_spellings(&entry) {
-            if !directories.contains(&spelling) {
-                directories.push(spelling);
-            }
-        }
+/// The places that decide which program a bare name finds in the full paths `folders`.
+pub(crate) fn places_of(folders: impl IntoIterator<Item = PathBuf>) -> SearchPath {
+    let mut places = SearchPath::default();
+    for entry in folders {
+        let (end, way) = crate::record::layout::end_and_way(&entry);
+        places.directories.push(end);
+        places.names.extend(way);
     }
-    directories
-}
-
-/// Every spelling of one search directory that a writable entry could enclose.
-fn search_directory_spellings(path: &Path) -> Vec<PathBuf> {
-    let mut spellings =
-        vec![crate::record::layout::resolved_to_its_deepest_existing_ancestor(path)];
-    // A dangling link fails to resolve AT the link, so the walk above answers the link's own path and
-    // never reads the target, which is where the workload would plant the program.
-    if let Ok(target) = std::fs::read_link(path) {
-        let joined = if target.is_absolute() {
-            target
-        } else {
-            path.parent().unwrap_or(Path::new("/")).join(target)
-        };
-        let resolved = crate::record::layout::resolved_to_its_deepest_existing_ancestor(&joined);
-        if !spellings.contains(&resolved) {
-            spellings.push(resolved);
-        }
-    }
-    spellings
+    places
 }
 
 impl Boundary {
@@ -501,7 +568,7 @@ impl Boundary {
         // egress joins the host network and needs no gateway relay, so its list is empty — otherwise
         // the relay would block waiting for a listening descriptor the trampoline never sends.
         let served_ports = match launch.egress {
-            EgressMode::Native => Vec::new(),
+            EgressMode::Native | EgressMode::Closed => Vec::new(),
             EgressMode::Gateway => vec![attachment.proxy_port, attachment.telemetry_port],
         };
         // Native egress bypasses the gateway (AllowAll); the default routes through it (Localhost on
@@ -514,6 +581,7 @@ impl Boundary {
             // public internet, the VPC, and the host's own services. Every other containment axis
             // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
             EgressMode::Native => Network::AllowAll,
+            EgressMode::Closed => Network::Blocked,
             EgressMode::Gateway => Network::Localhost {
                 connect: served_ports.clone(),
                 listen: ingress
@@ -539,10 +607,23 @@ impl Boundary {
                 approved
             }
             None => {
-                judged = judge_filesystem(spec, table, stored, site.protected_sources)?;
+                judged = DirectReach {
+                    other_writes: other_writes(table, stored, site.protected_sources)?,
+                    ..judge_filesystem(spec, table, stored, site.protected_sources)?
+                };
                 &judged
             }
         };
+        // Every table is one workload: a dependency chain another table can write gains no read
+        // on its own word. A stated write grants this process nothing.
+        for write in &reach.other_writes {
+            containment = containment.state_workload_write(
+                &write.path,
+                write.scope,
+                &write.table,
+                &write.kept,
+            )?;
+        }
         let installation = match &reach.installation {
             Some(installation) => std::sync::Arc::clone(installation),
             None => std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?),
@@ -835,7 +916,7 @@ impl Boundary {
                 EgressMode::Gateway => environment::Route::Gateway {
                     trust_bundle: trust_bundle.as_deref(),
                 },
-                EgressMode::Native => environment::Route::Native,
+                EgressMode::Native | EgressMode::Closed => environment::Route::NoGateway,
             },
         })?;
         let target_environment = serde_json::to_string(&composed)
@@ -1712,9 +1793,9 @@ pub(crate) mod environment {
         /// Through the gateway: every proxy name, and every trust name at the gateway's CA when the
         /// gateway has one.
         Gateway { trust_bundle: Option<&'a Path> },
-        /// Direct: no proxy name and no CA name, so the spec's own `env` and the client's
-        /// defaults decide.
-        Native,
+        /// Direct, or no network: no proxy name and no CA name, so the spec's own `env` and the
+        /// client's defaults decide.
+        NoGateway,
     }
 
     /// Compose the environment the process receives: phantoms beneath the spec's variables beneath
@@ -1736,7 +1817,10 @@ pub(crate) mod environment {
 
         // Core's own names, last.
         if let Route::Gateway { .. } = inputs.route {
-            let proxy = format!("http://127.0.0.1:{}", inputs.attachment.proxy_port);
+            let proxy = inputs
+                .attachment
+                .caller
+                .proxy_url(inputs.attachment.proxy_port);
             environment.insert(NODE_PROXY_OPT_IN.to_string(), "1".to_string());
             for name in PROXY_NAMES {
                 environment.insert(name.to_string(), proxy.clone());
@@ -1765,7 +1849,7 @@ pub(crate) mod environment {
                     environment.insert(name.to_string(), value.clone());
                 }
             }
-            Route::Gateway { trust_bundle: None } | Route::Native => {}
+            Route::Gateway { trust_bundle: None } | Route::NoGateway => {}
         }
         Ok(environment)
     }
@@ -1920,6 +2004,7 @@ mod tests {
     use crate::record::config::RECORD_VERSION;
     use crate::record::config::mcp::McpServer;
     use crate::record::config::process::{ContainedMcp, Filesystem};
+    use crate::run::caller::CallerToken;
     use crate::run::credential::ProvisionedVariable;
 
     /// **Each named trust path is judged where it sits and where it resolves.** A link is judged at
@@ -2254,6 +2339,7 @@ mod tests {
             };
             let attachment = Attachment {
                 proxy_port: 41080,
+                caller: CallerToken::fixed("fixture-token"),
                 telemetry_port: 44318,
                 trust_bundle: None,
                 phantoms: vec![
@@ -3124,7 +3210,7 @@ mod tests {
             EgressMode::Gateway,
         );
         let environment = environment_of(&leaf);
-        let proxy = format!("http://127.0.0.1:{}", fixture.attachment.proxy_port);
+        let proxy = "http://box:fixture-token@127.0.0.1:41080".to_string();
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert_eq!(environment.get(name), Some(&proxy), "{name}");
         }
@@ -4198,7 +4284,10 @@ mod tests {
             fixture.path("project").display().to_string()
         );
         assert_eq!(environment["USER"], environment::WORKLOAD_USER);
-        assert_eq!(environment["HTTPS_PROXY"], "http://127.0.0.1:41080");
+        assert_eq!(
+            environment["HTTPS_PROXY"],
+            "http://box:fixture-token@127.0.0.1:41080"
+        );
         let allowed: Vec<&str> = ["HOME", "FOO", "TMPDIR"]
             .into_iter()
             .chain(
@@ -5459,7 +5548,7 @@ write = ["/Users/example/box-demo/aws-tmp"]
         #[cfg(target_os = "macos")]
         let leaf_only = ["/usr/lib", "/etc/ssl", "/usr/share/terminfo"];
         #[cfg(not(target_os = "macos"))]
-        let leaf_only = ["/usr/lib", "/etc/ssl", "/lib"];
+        let leaf_only = ["/usr/lib", "/etc/ssl/openssl.cnf", "/lib"];
         for leaf_only in leaf_only {
             if !Path::new(leaf_only).exists() {
                 println!("skipping: this host has no {leaf_only}");
@@ -5625,14 +5714,442 @@ write = ["/Users/example/box-demo/aws-tmp"]
         }
     }
 
-    /// The agent's boundary ignores tool and MCP grants, and adds one alias per added MCP program.
+    /// **Each place that decides what a bare name finds counts, not only the folder that `PATH`
+    /// names**: each link on the way there, a folder that a `..` leaves, and a target that is missing.
     #[test]
-    fn the_agent_boundary_is_identical_with_and_without_tool_and_mcp_grants() {
+    fn each_place_on_the_way_to_a_search_directory_is_listed() {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir().expect("a folder");
+        let root = folder.path().canonicalize().expect("a real path");
+        std::fs::create_dir_all(root.join("tools/bin")).expect("a folder of PATH");
+        std::fs::create_dir_all(root.join("project/src")).expect("a project");
+        symlink(root.join("tools/bin"), root.join("project/current")).expect("a link out");
+        symlink(root.join("project/current"), root.join("entry")).expect("a link in");
+        symlink(root.join("project/later"), root.join("dangling")).expect("a dangling link");
+        symlink(root.join("loop"), root.join("loop")).expect("a link to itself");
+        for (entry, names, directory) in [
+            ("entry", &["entry", "project/current"][..], "tools/bin"),
+            ("loop", &["loop"], "loop"),
+            ("dangling", &["dangling"], "project/later"),
+            (
+                "project/src/../../tools/bin",
+                &["project/src", "project"],
+                "tools/bin",
+            ),
+        ] {
+            let expected: Vec<_> = names.iter().map(|name| root.join(name)).collect();
+            let mut places = places_of([root.join(entry)]);
+            // a link loop repeats its link
+            places.names.dedup();
+            assert_eq!(places.names, expected, "{entry}");
+            assert_eq!(places.directories, [root.join(directory)], "{entry}");
+        }
+    }
+
+    /// The lists of an agent that writes `write` except `deny_write`.
+    fn writing(fixture: &Fixture, [write, deny_write]: [&[&str]; 2]) -> Filesystem {
+        let paths = |names: &[&str]| names.iter().map(|name| fixture.path(name)).collect();
+        Filesystem {
+            read: paths(write),
+            write: paths(write),
+            deny_write: paths(deny_write),
+            ..Filesystem::default()
+        }
+    }
+
+    /// What the start says about one stdio server that runs `command` with `path`, beside an agent
+    /// with the filesystem `lists`.
+    fn judge_a_server(
+        fixture: &Fixture,
+        command: &str,
+        path: &str,
+        lists: Filesystem,
+    ) -> Result<ApprovedReach, String> {
+        let mut server = fixture.spec();
+        server.command = vec![command.to_string()];
+        server.env = BTreeMap::from([("PATH".to_string(), path.to_string())]);
+        server.filesystem = Filesystem::default();
+        let mut agent = fixture.spec();
+        agent.filesystem = lists;
+        let record = Record {
+            agent: Some(agent),
+            contained_mcp: BTreeMap::from([("srv".to_string(), ContainedMcp { spec: server })]),
+            ..fixture.record.clone()
+        };
+        crate::test_support::with_operator_home(fixture.operator.path(), || {
+            ApprovedReach::judge(&record, &[])
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// **No write grant covers a stdio server's program, or a place where one can appear**, unless
+    /// `deny_write` or `deny` keeps that folder. A server whose program is missing still stops no start.
+    #[test]
+    fn a_stdio_servers_program_stays_outside_every_write_grant() {
+        let mut fixture = Fixture::new();
+        let bin = fixture.path("project/.venv/bin");
+        std::fs::create_dir_all(&bin).expect("the program's folder");
+        std::fs::copy(fixture.path("tools/run"), bin.join("direct")).expect("a program");
+        let search = format!("{}:/usr/bin:/bin", bin.display());
+
+        for (command, path) in [
+            (bin.join("direct"), "/usr/bin:/bin"),
+            (bin.join("absent"), "/usr/bin:/bin"),
+            ("direct".into(), &search),
+            ("absent".into(), &search),
+            // found in a later folder, so only the search order lets the first one answer
+            ("sh".into(), &search),
+        ] {
+            let command = command.display().to_string();
+            // the refusal names the whole folder of the program, and that folder lifts it
+            for (write, folder) in [
+                ("project", "project/.venv"),
+                ("project/.venv", "project/.venv/bin"),
+            ] {
+                let refused =
+                    judge_a_server(&fixture, &command, path, writing(&fixture, [&[write], &[]]))
+                        .expect_err(&format!("{command} under {write}"));
+                let advice = format!(
+                    ", or list {} in that process's `deny_write`",
+                    fixture.path(folder).display()
+                );
+                assert!(
+                    refused.contains("[agent]")
+                        && refused.contains("[mcp.srv]")
+                        && refused.contains(&advice),
+                    "{refused}"
+                );
+                let kept = writing(&fixture, [&[write], &[folder]]);
+                judge_a_server(&fixture, &command, path, kept)
+                    .unwrap_or_else(|refused| panic!("{command} with {folder}: {refused}"));
+            }
+            for reach in [
+                [&["project"][..], &["project/.venv/bin"][..]],
+                [&["project/src"][..], &[][..]],
+            ] {
+                judge_a_server(&fixture, &command, path, writing(&fixture, reach))
+                    .unwrap_or_else(|refused| panic!("{command} with {reach:?}: {refused}"));
+            }
+            let denied = Filesystem {
+                deny: vec![fixture.path("project/.venv")],
+                ..writing(&fixture, [&["project"], &[]])
+            };
+            judge_a_server(&fixture, &command, path, denied)
+                .unwrap_or_else(|refused| panic!("{command} below `deny`: {refused}"));
+        }
+        // the search ends at the first program that can run
+        let later = format!("/bin:{}", bin.display());
+        judge_a_server(
+            &fixture,
+            "sh",
+            &later,
+            writing(&fixture, [&["project"], &[]]),
+        )
+        .expect("the writable folder comes after `sh`");
+        // a full path is not searched for
+        let program = fixture.path("tools/run").display().to_string();
+        judge_a_server(
+            &fixture,
+            &program,
+            &search,
+            writing(&fixture, [&["project"], &[]]),
+        )
+        .expect("the program is outside the project");
+        // what the refusal says about a link in the search path that leads out of the grant
+        std::os::unix::fs::symlink(&program, bin.join("linked")).expect("a link to the program");
+        let refused = judge_a_server(
+            &fixture,
+            "linked",
+            &search,
+            writing(&fixture, [&["project"], &[]]),
+        )
+        .expect_err("the link is in the project");
+        assert!(
+            refused.contains("the full path of a program outside them"),
+            "{refused}"
+        );
+
+        // a file grant reaches the program by a second name, although `deny_write` keeps the first
+        let copy = fixture.path("vendor/copy");
+        std::fs::hard_link(bin.join("direct"), &copy).expect("a second name");
+        let lists = Filesystem {
+            read_file: vec![copy.clone()],
+            write_file: vec![copy],
+            ..writing(&fixture, [&["project"], &["project/.venv"]])
+        };
+        let command = bin.join("direct").display().to_string();
+        let refused = judge_a_server(&fixture, &command, &search, lists)
+            .expect_err("the second name is writable");
+        assert!(
+            refused.contains("[mcp.srv]") && !refused.contains("`deny_write`"),
+            "{refused}"
+        );
+
+        // the grant of a tool counts as the agent's does
+        let mut tool = fixture.spec();
+        tool.command = vec![program];
+        tool.filesystem = writing(&fixture, [&["project"], &[]]);
+        fixture.record.tool = BTreeMap::from([("notes".to_string(), tool)]);
+        let refused = judge_a_server(&fixture, &command, &search, Filesystem::default())
+            .expect_err("a tool can write the program");
+        assert!(
+            refused.contains("[tool.notes]") && refused.contains("[mcp.srv]"),
+            "{refused}"
+        );
+    }
+
+    /// Only a missing program that has the name of a tool grammar starts under a write grant, because
+    /// the grammar refuses each later file there.
+    #[test]
+    fn a_tool_grammar_replaces_the_check_of_a_missing_server_program_alone() {
+        let mut fixture = Fixture::new();
+        let mut tool = fixture.spec();
+        tool.command = vec![fixture.path("tools/run").display().to_string()];
+        tool.filesystem = Filesystem::default();
+        tool.grammar = Some(toml::from_str("program = \"late\"").expect("a grammar's program"));
+        fixture.record.tool = BTreeMap::from([("late".to_string(), tool)]);
+        std::fs::create_dir(fixture.path("project/there")).expect("a folder");
+        std::fs::copy(
+            fixture.path("tools/run"),
+            fixture.path("project/there/late"),
+        )
+        .expect("a program");
+        for (command, starts) in [
+            ("project/late", true),
+            ("project/other", false),
+            ("project/there/late", false),
+        ] {
+            let command = fixture.path(command).display().to_string();
+            let lists = writing(&fixture, [&["project"], &[]]);
+            let judged = judge_a_server(&fixture, &command, "/usr/bin:/bin", lists);
+            assert_eq!(judged.is_ok(), starts, "{command}: {:?}", judged.err());
+        }
+    }
+
+    /// **Each place on the way to a stdio server's program is judged, not only its two ends**: each
+    /// link of a chain, and each file that a search tries first, whether one can run there or not.
+    #[test]
+    fn each_place_on_the_way_to_a_stdio_servers_program_stays_outside_every_write_grant() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let at = |name: &str| fixture.path(name).display().to_string();
+        let link = |name: &str, target: &str| {
+            symlink(fixture.path(target), fixture.path(name)).expect("a link")
+        };
+        std::fs::create_dir_all(fixture.path("project/.venv/bin")).expect("a kept folder");
+        std::fs::write(fixture.path("vendor/plain"), "").expect("a file that cannot run");
+        link("project/current", "tools/run");
+        link("tools/entry", "project/current");
+        link("project/.venv/bin/entry", "project/current");
+        link("tools/sh", "project/dist/sh");
+        link("project/plain", "vendor/plain");
+        link("project/lib", "vendor");
+        link("tools/loop", "project/loop");
+        link("project/loop", "tools/loop");
+        let tools = format!("{}:/usr/bin:/bin", at("tools"));
+        let reach = [&["project"][..], &["project/.venv"][..]];
+
+        for (command, place) in [
+            (at("tools/entry"), "project/current"),
+            (at("project/.venv/bin/entry"), "project/current"),
+            ("sh".into(), "project/dist/sh"),
+            (at("project/plain"), "project/plain"),
+            (at("project/lib/absent"), "project/lib"),
+            (at("tools/loop"), "project/loop"),
+            (at("project/src/../../tools/run"), "project/src"),
+        ] {
+            let refused = judge_a_server(&fixture, &command, &tools, writing(&fixture, reach))
+                .expect_err(&command);
+            assert!(refused.contains(&at(place)), "{command}: {refused}");
+        }
+
+        // a link that no process can change can lead into the write grant
+        link("tools/project", "project");
+        let kept = at("tools/project/.venv/bin/absent");
+        judge_a_server(&fixture, &kept, &tools, writing(&fixture, reach))
+            .expect("only a kept folder holds the program");
+    }
+
+    /// Each table's boundary states what every other table writes, at startup and at a later
+    /// judgement, and never its own writes.
+    #[test]
+    fn a_boundary_states_what_each_other_table_writes() {
+        let mut fixture = Fixture::new();
+        // Each table writes the `scratch` tree and the file `notes/api.md`, and reads `vendor`.
+        let tool = fixture.spec();
+        let mut agent = fixture.spec();
+        agent.filesystem.read.push(fixture.path("tools"));
+        agent.filesystem.write.push(fixture.path("tools"));
+        // The agent keeps one directory of its `tools` tree from itself.
+        std::fs::create_dir_all(fixture.path("tools/kept")).expect("the kept folder");
+        agent.filesystem.deny_write.push(fixture.path("tools/kept"));
+        std::fs::create_dir_all(fixture.path("served")).expect("the server's folder");
+        let mut server = fixture.spec();
+        server.filesystem.read.push(fixture.path("served"));
+        server.filesystem.write.push(fixture.path("served"));
+        fixture.record.agent = Some(agent.clone());
+        fixture.record.tool.insert("t".to_string(), tool.clone());
+        fixture
+            .record
+            .contained_mcp
+            .insert("alpha".to_string(), ContainedMcp { spec: server });
+
+        let at = |relative: &str| {
+            fixture
+                .path(relative)
+                .canonicalize()
+                .expect("the fixture path")
+                .display()
+                .to_string()
+        };
+        let mut expected = std::collections::BTreeSet::new();
+        let none = String::new();
+        for (holder, tree, kept) in [
+            ("[agent]", "tools", at("tools/kept")),
+            ("[mcp.alpha]", "served", none.clone()),
+        ] {
+            expected.insert((holder.to_string(), at(tree), "root".to_string(), kept));
+            expected.insert((
+                holder.to_string(),
+                at("scratch"),
+                "root".to_string(),
+                none.clone(),
+            ));
+            expected.insert((
+                holder.to_string(),
+                at("notes/api.md"),
+                "file".to_string(),
+                none.clone(),
+            ));
+        }
+        let stated = |boundary: Boundary| {
+            let config: serde_json::Value =
+                serde_json::from_str(&boundary.containment_config_text()).expect("the config");
+            config
+                .get("workload_writes")
+                .and_then(serde_json::Value::as_array)
+                .map(|writes| {
+                    let text = |write: &serde_json::Value, key: &str| {
+                        write[key].as_str().expect("a string").to_string()
+                    };
+                    writes
+                        .iter()
+                        .map(|write| {
+                            (
+                                text(write, "holder"),
+                                text(write, "path"),
+                                text(write, "scope"),
+                                write["kept"]
+                                    .as_array()
+                                    .map(|kept| {
+                                        kept.iter()
+                                            .map(|tree| tree.as_str().expect("a path"))
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+        };
+
+        let approved = crate::test_support::with_operator_home(fixture.operator.path(), || {
+            ApprovedReach::judge(&fixture.record, &[])
+        })
+        .expect("every table is judged");
+        let fallback = fixture.path("project");
+        let translate = |spec: &ProcessSpec, table: &str, reach, approved| {
+            crate::test_support::with_operator_home(fixture.operator.path(), || {
+                Boundary::translate(
+                    spec,
+                    Launch {
+                        table,
+                        trailing: &[],
+                        fallback_workspace: &fallback,
+                        shebang_interpreters: ShebangInterpreters::Granted,
+                        runtime_reach: reach,
+                        argument_zero: None,
+                        egress: EgressMode::Gateway,
+                        approved,
+                    },
+                    &Site {
+                        attachment: &fixture.attachment,
+                        layout: &fixture.root,
+                        stored: &fixture.record,
+                        protected_sources: &[],
+                    },
+                )
+            })
+            .unwrap_or_else(|error| panic!("{table} translates: {error}"))
+        };
+        for judged in [approved.table("[tool.t]"), None] {
+            assert_eq!(
+                stated(translate(&tool, "[tool.t]", RuntimeReach::Leaf, judged)),
+                Some(expected.clone()),
+                "a tool's own writes are not another table's"
+            );
+        }
+        let mut expected = std::collections::BTreeSet::new();
+        for (holder, tree) in [("[tool.t]", None), ("[mcp.alpha]", Some("served"))] {
+            if let Some(tree) = tree {
+                expected.insert((
+                    holder.to_string(),
+                    at(tree),
+                    "root".to_string(),
+                    none.clone(),
+                ));
+            }
+            expected.insert((
+                holder.to_string(),
+                at("scratch"),
+                "root".to_string(),
+                none.clone(),
+            ));
+            expected.insert((
+                holder.to_string(),
+                at("notes/api.md"),
+                "file".to_string(),
+                none.clone(),
+            ));
+        }
+        for judged in [approved.table("[agent]"), None] {
+            assert_eq!(
+                stated(translate(&agent, "[agent]", RuntimeReach::Agent, judged)),
+                Some(expected.clone()),
+                "the agent's boundary states the tool's and the server's writes, not its own"
+            );
+        }
+    }
+
+    /// The agent's boundary gains nothing from tool and MCP grants: it states their writes, which
+    /// grant nothing, and adds one alias per added MCP program.
+    #[test]
+    fn the_agent_boundary_gains_nothing_from_tool_and_mcp_grants() {
         let mut fixture = Fixture::new();
         let spec = fixture.spec();
-        let before = fixture
-            .translate_with_reach(&spec, "[agent]", RuntimeReach::Agent)
-            .containment_config_text();
+        // The boundary's text without the other tables' stated writes, and those writes' holders.
+        let split = |boundary: Boundary| {
+            let mut config: serde_json::Value =
+                serde_json::from_str(&boundary.containment_config_text()).expect("the config");
+            let holders = config
+                .as_object_mut()
+                .expect("an object")
+                .remove("workload_writes")
+                .map(|writes| {
+                    writes
+                        .as_array()
+                        .expect("an array")
+                        .iter()
+                        .map(|write| write["holder"].as_str().expect("a holder").to_string())
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            (config, holders)
+        };
+        let (before, alone) =
+            split(fixture.translate_with_reach(&spec, "[agent]", RuntimeReach::Agent));
+        assert!(alone.is_empty(), "no other table writes: {alone:?}");
 
         let mut tool = fixture.spec();
         tool.filesystem.read.push(fixture.path("project"));
@@ -5649,12 +6166,16 @@ write = ["/Users/example/box-demo/aws-tmp"]
                 },
             },
         );
-        let granted = fixture
-            .translate_with_reach(&spec, "[agent]", RuntimeReach::Agent)
-            .containment_config_text();
+        let (granted, holders) =
+            split(fixture.translate_with_reach(&spec, "[agent]", RuntimeReach::Agent));
         assert_eq!(
             granted, before,
-            "a tool or MCP grant does not change the agent's boundary"
+            "a tool or MCP grant gives the agent's boundary nothing"
+        );
+        assert_eq!(
+            holders,
+            ["[mcp.alpha]", "[tool.sh]"].map(str::to_string).into(),
+            "the agent's boundary states which tables write"
         );
 
         let server = McpServer {

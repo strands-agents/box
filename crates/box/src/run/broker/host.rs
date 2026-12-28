@@ -175,6 +175,8 @@ impl BrokerHost {
         let host_programs = commands
             .bare_names(record, &crate::run::contain::executable::host_search_path())
             .programs();
+        let helper_path =
+            crate::run::contain::boundary::places_of(commands.aws_helpers().folders().to_vec());
         // The agent's workspace is the interpreters' working directory, and its `HOME` is what every
         // participant reads, so one directory has one name on both sides of the socket.
         let reach = Arc::new(
@@ -189,7 +191,11 @@ impl BrokerHost {
             .map_err(|source| ShellError::Serve { source })?
             .with_commands(commands)
             .with_installation(installation)
-            .with_upstream_trust(crate::run::contain::boundary::upstream_trust()),
+            .with_upstream_trust(crate::run::contain::boundary::upstream_trust())
+            .with_search_path(&crate::run::contain::boundary::search_path(
+                &record.process_tables(),
+            ))
+            .with_search_path(&helper_path),
         );
         // The declared MCP servers, from the same record.
         let declared_mcp = Arc::new(record.mcp.clone());
@@ -1744,10 +1750,11 @@ fn describe_peer(peer: Option<i32>) -> String {
         .unwrap_or_default()
 }
 
-/// Report one client's outcome.
+/// Report one client's outcome, except a stopped MCP server, which its exchange reported.
 fn report_client_result(result: Result<io::Result<()>, JoinError>) {
     match result {
         Ok(Ok(())) => {}
+        Ok(Err(error)) if crate::run::broker::mcp::is_server_stop(&error) => {}
         Ok(Err(error)) => ::diagnostics::diag!(B1101, "broker rejected client: {error}"),
         Err(error) => ::diagnostics::diag!(B1102, "broker client task failed: {error}"),
     }
@@ -2264,7 +2271,7 @@ done"#;
         assert!(
             error
                 .to_string()
-                .contains("policy denied this operation on '/")
+                .contains("policy denied this operation on 'sh' ")
                 && error.to_string().contains("[default-deny]"),
             "{error}"
         );
@@ -2282,6 +2289,88 @@ done"#;
             .block_on(start_mcp_server(&spec, &server, server.arguments()))
             .expect("the grammar action permit starts the server");
         drop(running);
+    }
+
+    /// A refused program is named by the word the agent used, or by the file name in a server's
+    /// `command`, and the record's resource holds its resolved path.
+    #[test]
+    fn a_refused_program_is_named_as_called_and_recorded_by_its_resolved_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let markers = tempfile::tempdir().expect("marker directory");
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = markers.path().canonicalize().expect("canonical");
+        let installed = folder.join("versions");
+        std::fs::create_dir(&installed).expect("an install directory");
+        let install = |name: &str| {
+            let staged = installed.join("staged");
+            std::fs::write(&staged, "#!/bin/sh\n").expect("a program");
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+            std::fs::rename(&staged, installed.join(name)).expect("the install");
+        };
+        for name in ["sh", "probe"] {
+            install(name);
+            std::os::unix::fs::symlink(installed.join(name), folder.join(name)).expect("a link");
+        }
+        let bound = folder.join("sh").display().to_string();
+        let unpermitted = folder.join("probe").display().to_string();
+        let spec = mcp_spec_with_bound_sh(
+            Arc::default(),
+            markers.path(),
+            history.path(),
+            vec![installed.join("sh").display().to_string()],
+            r#"permit (principal, action == Box::Action::"shell:spawn", resource)
+               unless { context.input.program_path like "*/probe" };"#,
+        );
+        // Keep the bound inode allocated, so the new file cannot reuse it.
+        let _bound = std::fs::File::open(&bound).expect("the bound file opens");
+        install("sh");
+        let server = spec.mcp[0].clone();
+        let server_name = server.program().to_string();
+        let (runtime, local) = runtime();
+
+        let refusals = runtime.block_on(local.run_until(async {
+            let mut shell = spec.build().expect("the Shell builds");
+            let started = start_mcp_server(&spec, &server, server.arguments()).await;
+            [
+                (
+                    &unpermitted,
+                    "[default-deny]",
+                    shell.shell.run(&unpermitted).await.stderr,
+                ),
+                (
+                    &bound,
+                    "[tool-grammar]",
+                    shell.shell.run(&bound).await.stderr,
+                ),
+                (
+                    &server_name,
+                    "[tool-grammar]",
+                    started.err().expect("the start is refused").to_string(),
+                ),
+            ]
+        }));
+
+        for (word, tail, text) in refusals {
+            assert!(
+                text.contains(&format!("policy denied this operation on '{word}' {tail}")),
+                "{text}"
+            );
+            assert!(!text.contains("/versions/"), "{text}");
+        }
+        let resources: Vec<String> = spec
+            .recorder
+            .recorded()
+            .iter()
+            .filter(|record| record.parts().0 == r#"Box::Action::"shell:spawn""#)
+            .map(|record| record.parts().1.to_string())
+            .collect();
+        let resolved = |name: &str| installed.join(name).display().to_string();
+        // The server starts first.
+        assert_eq!(
+            resources,
+            [resolved("sh"), resolved("probe"), resolved("sh")]
+        );
     }
 
     /// An MCP start under the server's own name on a bound file is decided as `shell:spawn`.
@@ -6914,6 +7003,7 @@ done"#;
             }
             spec.host_programs = Arc::new(programs.clone());
             spec.monty = false;
+            let recorder = Arc::clone(&spec.recorder);
             let (_dir, socket) = serving_socket(Arc::new(spec));
 
             for (name, program) in &programs {
@@ -6925,7 +7015,10 @@ done"#;
                 );
                 assert_eq!(status, 126, "{name} must meet the spawn decision: {output}");
                 assert!(
-                    output.contains(&program.display().to_string()),
+                    recorder
+                        .recorded()
+                        .last()
+                        .is_some_and(|record| record.parts().1 == program.display().to_string()),
                     "{name} must be judged as its declared file: {output}"
                 );
             }

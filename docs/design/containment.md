@@ -161,7 +161,7 @@ the same four plus `network`. One translator turns each of them into a set of sa
   entry is exact. `write` doesn't imply `read`.
 
 On Linux, the trusted process prepares filesystem grants for each new sandbox launch.
-It keeps open references to the objects it approved and sends their recorded identities to the launcher.
+It resolves permitted links first, then opens the resolved path without following links in any component. It keeps open references to the objects it approved and sends their recorded identities to the launcher.
 The launcher reopens each grant's path and refuses a different object before applying the sandbox.
 
 This check covers the handoff for one launch. It compares object identity, not file contents.
@@ -225,7 +225,10 @@ floors](decisions.md#the-deny-only-floors-run-beneath-every-backend). The floors
 - Box refuses a grant that encloses a credential store such as `~/.aws`, `~/.ssh`, a keychain, or a
   browser profile, and the box does not start. An operator can grant read or write access by naming
   the store itself or a path inside it. Box reports that grant at startup. See [one forbidden-path
-  list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule).
+  list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule). The stores are the
+  fixed list named below. Box does not know every sensitive file that a program keeps, so a grant
+  on a folder that holds one is accepted, and the operator is responsible for it
+  ([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)).
 - Box refuses grants over the whole filesystem, every home, or system trees such as `/System` and
   `/etc`. It also refuses grants that reach the password database, `sudo` configuration, or machine
   keychains.
@@ -545,6 +548,24 @@ dependencies, even when a later library is not writable. Existing content-read g
 trusted system-library allowances must cover reads on that branch. Write, Exec, metadata, and
 directory-listing permissions do not substitute for content Read on macOS.
 
+The workload's write reach is every process table's `write` and `write_file` entries, not one
+table's own. The agent, its tools, and its local MCP servers are one workload, and any of them can
+have changed a library or a link on the way to one before another starts, in this run or an
+earlier one. `strands-box` states each other table's write grants to containment, which grant the
+receiving process nothing and restrict a branch they reach. For the agent, startup fails. For a
+tool or a server, the box starts and the tool or server is refused when it starts. The refusal
+lists the other tables' write grants that hold a named file, each beside its table, or all of them
+when none does, as when a link or a second name leads there. A multiply linked file is restricted by another
+table's write directory only on the same filesystem, since a hard link cannot cross one. A tool's or a server's grants therefore give the agent's
+sandbox no access, and can only add this restriction to it.
+
+A directory that another table keeps from itself with `deny_write`, or with `deny` on a real
+directory, is stated beside that table's write grant and is not counted as written, so a program
+the operator placed there keeps its automatic reads. Two limits remain. A `deny` or `deny_write`
+entry on a single file is not subtracted, so a library no process can change can still need a
+Read entry. The Strands Shell and Monty write where policy permits, which no table's list states. The Linux execution check below also judges a
+process's own write grants only.
+
 Linux also checks execution authority for each writable dependency, including the program's native
 loader. It refuses automatic executable access unless an explicit Exec grant covers the dependency
 or the workload has broad execution permission. This check applies inside system-library directories
@@ -560,6 +581,24 @@ its permissions. These exceptions affect execution admission only; the conservat
 checks above remain unchanged. Read access cannot authorize execution of writable bytes. An
 immutable dependency of a writable program retains its existing read checks without an additional
 Exec requirement.
+
+Discovery grants a dependency only as a shared library. Linux requires a 64-bit little-endian ELF
+header of type `ET_DYN` whose `DT_FLAGS_1` does not carry `DF_1_PIE`, since a position-independent
+executable has that type too and the loader refuses to load one, and macOS requires a 64-bit Mach-O header of type `MH_DYLIB`, in a universal
+file or alone. Box refuses startup for any other file that a library list, a search path, or a Linux
+program's interpreter entry resolves to, including a file that a Read grant reaches. The search
+follows the platform loader in what it passes over: a Linux search skips an ELF of another word
+size, and a macOS run-path search skips a file that is not a dynamic library. To do so, the search
+reads the header of each candidate before the floor and denial checks run; it learns only whether
+the candidate is such a file, which decides the candidate it names. The executable itself is
+exempt, so a script or a static binary still starts. The refusal reads the header of the file it
+has opened for the grant, after the read checks above pass. It does not validate the remaining
+contents, and it accepts a library for another processor architecture.
+
+A dependency reached through a symbolic link is judged as the file the link resolves to, so a
+library directory filled with links into per-package directories keeps its automatic reads. Who can
+change such a link is covered by the write reach above. On a restricted branch, the missing-read
+report above takes precedence over the shared-library refusal.
 
 A read-only dependency mount does not freeze the file's contents through another writable mount. The
 retained descriptor fixes the file identity, while the execution check prevents implicit admission
@@ -710,9 +749,16 @@ This protection covers the program in element 0 of
 their own access checks. The file handle does not freeze bytes against changes by other processes
 in the surrounding OS.
 
-The interactive agent retains its standard input, output, and error
-descriptors. Explicitly supplying a file or directory through those descriptors can carry access
-outside the sandbox view.
+The agent holds no descriptor of a file that its launcher redirected a standard stream to. A
+descriptor brings the mount and the access it was opened with, which no grant of the agent's
+describes. So when a standard stream is a regular file, the box's trusted process keeps the file,
+gives the agent a pipe, and copies between the two
+(`the_agent_holds_pipes_that_change_nothing_about_the_files`). The copy moves the bytes unchanged,
+by whole lines where it can, and makes no policy decision. Box refuses to start when a standard
+stream is a directory, because a directory's descriptor reaches the paths below and above it. The
+agent keeps the launcher's own descriptor for a terminal, a pipe, a socket, or a device such as
+`/dev/null`, so supplying one of those still carries that object into the sandbox. See [redirected
+input and output](../user/config.md#redirected-input-and-output) for what a program notices.
 
 After Box authorizes a tool launch, the tool makes its own system calls, which its sandbox
 restricts. Opening a file produces no `fs:*` decision, and its children raise no decisions of
@@ -767,6 +813,16 @@ whether it starts, and each tool call then passes through the broker for a polic
 its sandbox, the server's own file operations raise no policy decision. Its
 `[mcp.<name>.filesystem]` table takes six lists, as a tool's does, and refuses `metadata` and
 `exec`.
+
+Box refuses to start when a write grant covers the server's program, or the place where a missing
+program would appear, because a process that can write there chooses what the server runs. A symbolic
+link on the way counts where the link is. A `deny_write` or `deny` directory of the table that has
+the grant lifts the refusal for what lies below it. When a
+[tool grammar](decisions.md#a-tool-grammar-binds-on-the-program-file-and-the-called-name) has the name
+of a missing program, Box starts, because the grammar checks each later file there against its own
+program. A process that can write there can still swap the file between that check and the start. Box
+doesn't search for hard links of the program, and without such a grammar it doesn't pin the program's
+identity as it does for a tool.
 
 The startup report omits a local MCP server's grants. Check its `[mcp.<name>.filesystem]` table
 before allowing it to start.
@@ -823,6 +879,74 @@ a harness does need part of that wider reach to start, moving it to the agent ne
 entry: what the harness needs, what else the grant allows, and which tests pin the rest of the
 boundary.
 
+<a id="process-and-memory-limits"></a>
+## Process and memory limits on Linux
+
+`[limits]` `processes`, `memory`, and `cpu` cap how much the box's workload uses, where every other part of
+containment limits what it reaches. Box creates one cgroup v2 for the box before anything contained
+starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
+trampoline's launch joins in the child, before `exec`, so the program's first instruction already
+runs inside the cap. Linux checks `pids.max` when a process is created, not when one moves in, so
+the child then reads `pids.current`, which counts it, and fails the spawn with `EAGAIN` when that is
+above `pids.max`. Of launches that race for the last free slot, at most one sees a count within
+the cap, and all of them can be refused. A refused child stays a member until it exits, so the cgroup can hold one process over its cap
+for each launch being refused; the workload's own starts meet the kernel's check. Creating the child
+directly in the cgroup, with `clone3` and `CLONE_INTO_CGROUP`, would close that window, at the cost
+of a launcher Box writes itself instead of the standard library's. Descendants land in the same cgroup, and the workload can't move itself out
+through the kernel or a service manager: in a box with a cap, Box refuses a `write` grant on
+`/sys/fs/cgroup`, and any grant on the user's runtime directory `/run/user/<uid>`, where the user's
+service manager and the sockets it starts programs behind live, which would start a process outside
+the box's cgroup. For a box run as root it also refuses the system manager's sockets. A read-only
+grant is enough to connect to a socket, so these refusals cover every grant except a deny and the
+directory's own entry. A sandbox can't mount a cgroup file system. A grant on another daemon's socket,
+such as Docker's, is outside this check: that daemon starts what it is asked to outside the cap.
+
+| Kernel setting | Set from | What it does |
+|---|---|---|
+| `pids.max` | `processes` | At the cap, the next process or thread start fails, and Box refuses a launch. Nothing is killed. |
+| `memory.max` | `memory` | At the cap, the kernel ends the workload. |
+| `memory.swap.max = 0` | Box | The workload can't pass the cap through swap. |
+| `memory.oom.group = 1` | Box | The kernel ends the whole workload together, not one process it picks. |
+| `memory.high` | `memory_soft` of `memory`; `max` when unset or `"100%"` | Above it, the kernel slows the workload to reclaim memory before the cap. |
+| `cpu.max` | `cpu` | The workload's processes together get that much CPU time per 100 ms period; at the cap they pause. |
+
+The trusted process stays outside the cgroup, so a workload at its cap can't stop the process that
+decides policy and reports what happened. After the workload ends, Box reads the cgroup's events and
+says which cap it reached, then removes the cgroup. The trusted process holds Strands Shell and
+Monty, so these caps don't bound them. See [Strands Shell and Monty](#strands-shell-and-monty).
+
+Box creates the cgroup as `strands-box-<pid>` directly under the `user@<uid>.service` cgroup that
+systemd delegates to the user, and it requires its own process to sit below that cgroup. Writing a
+process into a cgroup needs write access to the common ancestor of where it is and where it goes,
+so a session outside the delegated subtree can't use it itself. An SSH login starts the box in a
+login session there, so before anything contained starts, the trusted process asks the user's systemd, once,
+over the user bus at `/run/user/<uid>/bus`, to move it into a delegated transient scope, and it
+writes no cap until it reads that placement back from `/proc/self/cgroup`. It derives the bus path
+from its own user id, never from an inherited variable. The workload never reaches that bus: with a
+cap set, the box refuses a grant on `/run/user/<uid>` (B0102), and the composed environment names no
+bus. Box moves only out of a login session: started anywhere else outside the delegated subtree,
+such as from a system service, whose network, device, and I/O controls a moved box would leave, it
+refuses and names `systemd-run --user --scope`. When a cap is set and none of this holds, including a host with no user manager to ask, the box
+refuses to start, because a cap the operator wrote and the host silently dropped would protect
+nothing. A container usually mounts the cgroup file system read-only and refuses too; its platform
+caps it instead.
+
+Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
+the box's own process and that service, and, for a box the user's systemd moved, the cgroups it
+started in. The scope systemd started for it holds only the trusted process, so its limits, which
+are systemd's defaults for a new unit, don't count. A limit set there, such as a launcher scope's `MemoryMax=` or
+`TasksMax=`, would stop counting the workload. So for each of `memory.max`, `memory.high`,
+`memory.swap.max`, `pids.max`, and `cpu.max` that one of those cgroups sets, the box either keeps
+the limit or refuses to start, and the startup note names it. When the box's own cap is at or below
+the launcher's, the workload is bounded by its own cap, and no longer shares one budget with the
+launcher's other processes. When the box sets no cap for that resource, the leaf carries the
+tightest launcher value over as is. When the box's cap is larger, or the leaf can't carry the value
+over because `user@<uid>.service` doesn't delegate the controller, the box refuses with B0124.
+systemd gives every scope a default `TasksMax`, so carrying the process limit over is the common
+case for a box that caps only memory or CPU. Limits on `user@<uid>.service` and above still bound the leaf.
+
+macOS can't cap a whole process tree, so it refuses all three keys.
+
 ## What's outside operating system enforcement
 
 ### Strands Shell and Monty
@@ -858,7 +982,7 @@ is outside Box's reach, so decide whether to trust it with what that call expose
 ## Residual risk
 
 A box limits process access but cannot remove every risk. Allowed writes change real files. Box sets
-no resource limits. Tools and local MCP servers have additional access that produces no policy
+no resource limits unless `[limits]` sets `processes`, `memory`, or `cpu`, and then only on Linux. Tools and local MCP servers have additional access that produces no policy
 decisions. [Limits of Box's protection](limitations.md) lists each risk and the decision that
 accepts it.
 

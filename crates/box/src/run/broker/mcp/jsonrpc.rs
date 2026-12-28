@@ -3,9 +3,17 @@
 use std::io;
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc::Sender;
 
 use super::discovery::DiscoveryReleaseGuard;
 use super::server::MCP_BROKER_IO_TIMEOUT;
+use crate::run::broker::host::OutboundFrame;
+use crate::run::broker::protocol::{
+    Body, Frame, MAX_CHUNK_BYTES, PROTOCOL_VERSION, ProgramId, Stream, encode_payload,
+};
+
+/// The largest magnitude at which every JSON reader holds an integer exactly (RFC 8259, section 6).
+const MAXIMUM_EXACT_INTEGER: u64 = (1 << 53) - 1;
 
 pub(super) fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -40,12 +48,26 @@ pub(super) fn id_key(id: &Value) -> io::Result<String> {
     if !id.is_string() && !id.is_number() {
         return Err(invalid_data("an MCP request id must be a string or number"));
     }
+    if !is_request_id(id) {
+        return Err(invalid_data(
+            "an MCP request id that is a number must be an integer of at most 2^53 - 1 in magnitude",
+        ));
+    }
     serde_json::to_string(id).map_err(|error| invalid_data(error.to_string()))
 }
 
+/// Whether every JSON reader reads `id` as the same request id: a string, or an integer it holds exactly.
+pub(super) fn is_request_id(id: &Value) -> bool {
+    // a reader that holds numbers as doubles reads `3.0` as `3`, `-0` as `0`, and 2^53 + 1 as 2^53
+    id.is_string()
+        || id
+            .as_i64()
+            .is_some_and(|number| number.unsigned_abs() <= MAXIMUM_EXACT_INTEGER)
+}
+
 pub(super) async fn emit_request_error(
-    frames: &tokio::sync::mpsc::Sender<super::super::host::OutboundFrame>,
-    program: crate::run::broker::protocol::ProgramId,
+    frames: &Sender<OutboundFrame>,
+    program: ProgramId,
     id: Option<&Value>,
     code: i32,
     message: &str,
@@ -63,25 +85,23 @@ pub(super) async fn emit_request_error(
 }
 
 pub(super) async fn emit_text(
-    frames: &tokio::sync::mpsc::Sender<super::super::host::OutboundFrame>,
-    program: crate::run::broker::protocol::ProgramId,
+    frames: &Sender<OutboundFrame>,
+    program: ProgramId,
     bytes: &[u8],
     mut release: Option<DiscoveryReleaseGuard>,
 ) -> io::Result<()> {
-    let mut chunks = bytes
-        .chunks(crate::run::broker::protocol::MAX_CHUNK_BYTES)
-        .peekable();
+    let mut chunks = bytes.chunks(MAX_CHUNK_BYTES).peekable();
     while let Some(chunk) = chunks.next() {
         let final_release = chunks.peek().is_none().then(|| release.take()).flatten();
         tokio::time::timeout(
             MCP_BROKER_IO_TIMEOUT,
-            frames.send(super::super::host::OutboundFrame {
-                frame: crate::run::broker::protocol::Frame {
-                    version: crate::run::broker::protocol::PROTOCOL_VERSION,
+            frames.send(OutboundFrame {
+                frame: Frame {
+                    version: PROTOCOL_VERSION,
                     program,
-                    body: crate::run::broker::protocol::Body::Output {
-                        stream: crate::run::broker::protocol::Stream::Stdout,
-                        data: crate::run::broker::protocol::encode_payload(chunk),
+                    body: Body::Output {
+                        stream: Stream::Stdout,
+                        data: encode_payload(chunk),
                     },
                 },
                 release: final_release,
@@ -102,4 +122,30 @@ pub(super) async fn emit_text(
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::is_request_id;
+
+    #[test]
+    fn a_request_id_is_a_string_or_an_integer_every_reader_holds_exactly() {
+        let exact = 9_007_199_254_740_991_i64;
+        for (id, accepted) in [
+            (json!("7"), true),
+            (json!(0), true),
+            (json!(exact), true),
+            (json!(-exact), true),
+            (json!(exact + 1), false),
+            (json!(-exact - 1), false),
+            (json!(u64::MAX), false),
+            (json!(7.0), false),
+            (serde_json::from_str::<Value>("-0").expect("JSON"), false),
+            (serde_json::from_str::<Value>("7e0").expect("JSON"), false),
+        ] {
+            assert_eq!(is_request_id(&id), accepted, "{id}");
+        }
+    }
 }

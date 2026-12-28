@@ -40,6 +40,7 @@ use crate::run::broker::BrokerHost;
 use crate::run::broker::complete::{DiscoveryCoordinator, DiscoveryDoor};
 use crate::run::broker::mcp::DiscoveryRegistryHost;
 use crate::run::broker::shell::EgressRouting;
+use crate::run::caller::CallerToken;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     ApprovedReach, Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
@@ -63,19 +64,11 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (policy, collector, enforcement) = running.as_ref().ok_or(DaemonError::NotRunning)?;
+    let identity = telemetry::PolicyIdentity::of(sources);
     let result = policy.reload(sources).map_err(BoxError::from);
-    let subject = telemetry::policy_subject(sources);
     collector.control(match &result {
-        Ok(()) => telemetry::ControlRecord::completed(
-            telemetry::ControlOperation::PolicyInstalled,
-            &subject,
-        )
-        .enforcing(enforcement.as_str()),
-        Err(error) => telemetry::ControlRecord::refused(
-            telemetry::ControlOperation::PolicyRefused,
-            &subject,
-            &error.to_string(),
-        ),
+        Ok(()) => identity.installed(enforcement.as_str()),
+        Err(error) => identity.refused(&error.to_string()),
     });
     result
 }
@@ -85,6 +78,9 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
 pub(crate) struct Attachment {
     /// The proxy's loopback port, which becomes the workload's only route out.
     pub(crate) proxy_port: u16,
+
+    /// This run's caller token, which a gateway-routed process presents to the gateway.
+    pub(crate) caller: CallerToken,
 
     /// This box's telemetry port, which the agent's own instrumentation exports to.
     pub(crate) telemetry_port: u16,
@@ -492,16 +488,20 @@ pub(crate) struct McpLeafLauncher {
     /// `private/mcp` (the non-unix/no-launcher fallback start's cwd): that is private Box state and
     /// a leaf grant on it is refused ("would expose private Box state").
     workspace: PathBuf,
+    /// The egress of every server, when it is not the one that the server's own table selects.
+    egress: Option<EgressMode>,
 }
 
 impl McpLeafLauncher {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         attachment: Attachment,
         layout: BoxRoot,
         record: Record,
         approved: Arc<ApprovedReach>,
         protected_sources: Vec<AuthoritySource>,
         workspace: PathBuf,
+        egress: Option<EgressMode>,
         #[cfg(any(
             all(target_os = "macos", feature = "native-filesystem-policy"),
             all(target_os = "linux", feature = "native-filesystem-policy")
@@ -520,6 +520,7 @@ impl McpLeafLauncher {
             approved,
             protected_sources,
             workspace,
+            egress,
         }
     }
 
@@ -588,7 +589,9 @@ impl McpLeafLauncher {
             stored: &self.record,
             protected_sources: &self.protected_sources,
         };
-        let egress = EgressMode::for_spec(&contained.spec);
+        let egress = self
+            .egress
+            .unwrap_or_else(|| EgressMode::for_spec(&contained.spec));
         let boundary = Boundary::translate(
             &contained.spec,
             Launch {
@@ -954,15 +957,19 @@ impl HostedBox {
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
         );
+        // Drawn before the limit is raised, so a failed draw leaves the process as it was.
+        let caller = CallerToken::draw()?;
         // The gateway holds descriptors in this process for every connection in flight, so every
         // box raises its limit before the gateway accepts. The agent, each tool, and each stdio MCP
         // server start with the limit the box started with. The raise stays after the secret reads,
         // because the secret-source programs and `op` have no restore hook. A `credential_process`
-        // helper that the AWS SDK starts later has none either, and starts with the raised limit.
+        // helper that a resolve starts later has none either, and starts with the raised limit.
         crate::run::descriptor_limit::raise();
         let proxy = MitmInterceptor::start_with(
             MitmConfig {
                 intercept_ca_dir: Some(trust.clone()),
+                // The gateway serves only a caller that presents this run's token.
+                expected_token: Some(caller.proxy_credentials()),
                 // The servers the gateway frames are the servers the policy door tracks.
                 mcp_servers: remote_mcp_servers,
                 // The destinations that re-route to a backend.
@@ -981,6 +988,7 @@ impl HostedBox {
                 egress_policy,
                 Arc::clone(&recorder),
                 Arc::clone(&catalogs),
+                Arc::clone(&coordinator),
             ),
             Box::new(telemetry::EgressDecisionRecorder::over(Arc::clone(
                 &recorder,
@@ -1025,7 +1033,8 @@ impl HostedBox {
         // certificate. With no interception CA there is nothing to trust, so the Shell's network
         // stays off — a fail-closed refusal, never a direct dial around the gateway.
         let egress = trust_bundle.as_ref().map(|bundle| EgressRouting {
-            proxy_target: format!("http://127.0.0.1:{proxy_port}"),
+            // The target carries this run's caller token, which the gateway requires.
+            proxy_target: caller.proxy_url(proxy_port),
             ca_pem: Arc::clone(&bundle.pem),
         });
 
@@ -1041,6 +1050,7 @@ impl HostedBox {
         // from these exact inputs — the same attachment the agent workload uses.
         let attachment = Attachment {
             proxy_port,
+            caller,
             telemetry_port,
             trust_bundle,
             phantoms: workload_environment,
@@ -1078,7 +1088,8 @@ impl HostedBox {
                 Arc::clone(&policy),
                 Arc::clone(&recorder),
                 root.name(),
-                &crate::record::layout::operator_home_directory()?,
+                root.operator_home()
+                    .expect("the box records its operator home"),
                 coordinator_fatal_sender.clone(),
                 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
                 entry_guard,
@@ -1115,6 +1126,7 @@ impl HostedBox {
                 Arc::clone(&approved),
                 protected_sources.to_vec(),
                 workspace.to_path_buf(),
+                None,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")
@@ -1708,9 +1720,7 @@ mod tests {
         let decided = capture.last().expect("the engine decided the spawn");
         assert_eq!(decided.action(), r#"Tool::git::Action::"push""#);
         assert!(
-            refused.starts_with(&format!(
-                "policy denied this operation on '{path}' [default-deny]"
-            )),
+            refused.starts_with("policy denied this operation on 'git' [default-deny]"),
             "{refused}"
         );
     }
@@ -3488,6 +3498,103 @@ while :; do :; done"#
         );
     }
 
+    /// A remote server's accepted lists are on the control plane of the box that asked for them,
+    /// and no record holds the session, the query, or a tool's name.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_box_records_each_accepted_list_of_a_remote_server() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the server binds");
+        let address = upstream.local_addr().expect("the server's address");
+        tokio::spawn(async move {
+            for tools in [
+                r#"{"name":"tool-marker"}"#,
+                r#"{"name":"tool-marker"},{"name":"b"}"#,
+            ] {
+                let (mut stream, _) = upstream.accept().await.expect("a request arrives");
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    stream.read_buf(&mut request).await.expect("the request");
+                }
+                let tools = tools.replace('}', r#","inputSchema":{"type":"object"}}"#);
+                let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{tools}]}}}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.expect("the reply");
+            }
+        });
+
+        let operator = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(operator.path(), "codex");
+        let mut record = record_with_mcp(&root, Vec::new());
+        record.remote_mcp.insert(
+            "docs".to_string(),
+            toml::from_str("destinations = [\"127.0.0.1\"]\nprotocol = \"mcp\"")
+                .expect("the entry parses"),
+        );
+        let (hosted, collector, _) = open_hosted_with_sources(
+            &operator,
+            &root,
+            &record,
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: "permit (principal, action, resource);".to_string(),
+            }],
+        );
+        let gateway = hosted
+            .attachment
+            .caller
+            .proxy_url(hosted.attachment.proxy_port);
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(gateway).expect("the gateway's address"))
+            .build()
+            .expect("the client builds");
+        for _ in 0..2 {
+            let reply = client
+                .post(format!("http://{address}/mcp?key=query-marker"))
+                .header("content-type", "application/json")
+                .header("mcp-session-id", "session-marker")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .send()
+                .await
+                .expect("the gateway answers");
+            assert_eq!(reply.status(), 200);
+            assert!(
+                reply
+                    .text()
+                    .await
+                    .expect("the list")
+                    .contains("tool-marker")
+            );
+        }
+        collector.drained().await;
+
+        let path = operator.path().join("records.jsonl");
+        let installed: Vec<_> = control_records(&path)
+            .into_iter()
+            .filter(|(operation, ..)| operation == "schema_installed")
+            .map(|(_, outcome, subject)| (outcome, subject))
+            .collect();
+        let accepted = ("ok".to_string(), "docs".to_string());
+        assert_eq!(installed, [accepted.clone(), accepted]);
+        let text = std::fs::read_to_string(&path).expect("the records file");
+        for detail in [
+            "http source 1, first list, 1 tools",
+            "http source 1, replaced list, 2 tools",
+        ] {
+            assert!(text.contains(detail), "{detail}: {text}");
+        }
+        for marker in ["session-marker", "query-marker", "tool-marker"] {
+            assert!(!text.contains(marker), "{marker}: {text}");
+        }
+    }
+
     /// Every control-plane record in `path`, as `(operation, outcome, subject)`.
     #[cfg(unix)]
     fn control_records(path: &Path) -> Vec<(String, String, String)> {
@@ -3528,6 +3635,7 @@ while :; do :; done"#
     fn selection_attachment() -> Attachment {
         Attachment {
             proxy_port: 41080,
+            caller: CallerToken::fixed("selection"),
             telemetry_port: 44318,
             trust_bundle: None,
             phantoms: Vec::new(),
@@ -3562,6 +3670,7 @@ while :; do :; done"#
                 approved,
                 Vec::new(),
                 workspace,
+                None,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")

@@ -42,7 +42,7 @@ pub(crate) fn prepare_mount_inspection() -> std::io::Result<()> {
 /// by a path Box does not choose and the refusal is the only thing that bounds it.
 pub(crate) const BROKER_SOCKET_PATH_LIMIT: usize = 103;
 
-/// The workload's `PATH`, executed and never read.
+/// The workload's `PATH`, executed; macOS never reads its aliases, and Linux leaves them readable.
 const BIN_DIRECTORY: &str = "bin";
 
 /// Where the shim binds the socket the workload connects to.
@@ -79,6 +79,42 @@ const PENDING_RECORD_FILE: &str = "box.toml.pending";
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static DIRECTORY_ENUMERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether a private file must reach the disk before it is installed under its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Persistence {
+    /// Synced before the rename, because a later start reads it.
+    Durable,
+    /// Not synced: no later start reads it, and the next start replaces or removes it.
+    ThisRun,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The disk syncs this thread asked for, so a test can pin which writes sync.
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The disk syncs this thread has asked for so far.
+#[cfg(test)]
+pub(crate) fn syncs_on_this_thread() -> usize {
+    SYNCS.with(std::cell::Cell::get)
+}
+
+/// Sync `file`, a file or a directory, to the disk.
+fn sync(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    file.sync_all()
+}
+
+/// Sync `file` when `persistence` asks for it.
+fn sync_for(file: &std::fs::File, persistence: Persistence) -> std::io::Result<()> {
+    match persistence {
+        Persistence::Durable => sync(file),
+        Persistence::ThisRun => Ok(()),
+    }
+}
 
 /// The policy text, copied by `configure` rather than referenced.
 pub(crate) const POLICY_FILE: &str = "policy.dw";
@@ -767,10 +803,30 @@ impl BoxRoot {
     }
 
     /// Open the durable history file through the retained private directory.
+    ///
+    /// Creating it syncs the private directory: the engine syncs the file's contents but not its
+    /// name, and a crash that kept the committed record but lost the name would leave a box that
+    /// no later start accepts.
     pub(crate) fn open_dogwood_database(&self) -> Result<std::fs::File, BoxError> {
-        Ok(self
-            .open_private_state_file(&self.dogwood_database(), true)?
-            .expect("creating a private state file returns one file"))
+        let path = self.dogwood_database();
+        if let Some(existing) = self.open_private_state_file(&path, false)? {
+            return Ok(existing);
+        }
+        let created = self
+            .open_private_state_file(&path, true)?
+            .expect("creating a private state file returns one file");
+        let private = self
+            .private_handle
+            .as_ref()
+            .ok_or_else(|| LayoutError::UnsafeDirectory {
+                path: self.private_directory(),
+                reason: "the private directory is not open".to_string(),
+            })?;
+        sync(private).map_err(|source| LayoutError::Create {
+            path: self.private_directory(),
+            source,
+        })?;
+        Ok(created)
     }
 
     /// This box's live record: the port it is served on, while it is loaded.
@@ -1210,6 +1266,18 @@ impl BoxRoot {
         Ok(())
     }
 
+    /// Write `contents` to `path` at `mode` like [`Self::write_private_file`], without a disk sync,
+    /// for a file that no later start reads.
+    pub(crate) fn write_this_run_file(
+        &self,
+        path: &Path,
+        contents: &str,
+        mode: u32,
+    ) -> Result<(), BoxError> {
+        self.write_private_opened_file_with(path, contents, mode, Persistence::ThisRun)?;
+        Ok(())
+    }
+
     /// Write one private file and retain the installed filesystem identity.
     pub(crate) fn write_private_opened_file(
         &self,
@@ -1217,12 +1285,27 @@ impl BoxRoot {
         contents: &str,
         mode: u32,
     ) -> Result<std::fs::File, BoxError> {
+        self.write_private_opened_file_with(path, contents, mode, Persistence::Durable)
+    }
+
+    fn write_private_opened_file_with(
+        &self,
+        path: &Path,
+        contents: &str,
+        mode: u32,
+        persistence: Persistence,
+    ) -> Result<std::fs::File, BoxError> {
         self.verify_identity()?;
         let opened = match self.identity_anchor(path)? {
-            Some((anchor, relative)) => {
-                write_relative_opened_file(anchor, relative, path, contents.as_bytes(), mode)?
-            }
-            None => write_private_opened_file(path, contents, mode)?,
+            Some((anchor, relative)) => write_relative_opened_file(
+                anchor,
+                relative,
+                path,
+                contents.as_bytes(),
+                mode,
+                persistence,
+            )?,
+            None => write_private_opened_file(path, contents, mode, persistence)?,
         };
         self.verify_identity()?;
         Ok(opened)
@@ -1253,6 +1336,7 @@ impl BoxRoot {
             &pending_path,
             contents.as_bytes(),
             0o600,
+            Persistence::Durable,
         )?);
         let binding = FirstUsePrivate {
             handle: Arc::clone(private),
@@ -1264,7 +1348,7 @@ impl BoxRoot {
             &pending,
             "the pending record identity changed before commit",
         )?;
-        private.sync_all().map_err(|source| LayoutError::Create {
+        sync(private).map_err(|source| LayoutError::Create {
             path: self.private_directory(),
             source,
         })?;
@@ -1277,7 +1361,9 @@ impl BoxRoot {
         )?;
         binding.verify_commit_binding(self, &pending, &commit)?;
         before_install();
-        rename_child_file(private, PENDING_RECORD_FILE, RECORD_FILE, &self.record())?;
+        // Not synced: a crash that loses this rename leaves the pending record and the marker
+        // that names it, and the next open installs it (`committed_record`).
+        rename_child_file_unsynced(private, PENDING_RECORD_FILE, RECORD_FILE, &self.record())?;
         binding.verify_record_binding(self, &pending)?;
         binding.verify_commit_binding(self, &pending, &commit)
     }
@@ -1374,6 +1460,7 @@ fn write_private_opened_file(
     path: &Path,
     contents: &str,
     mode: u32,
+    persistence: Persistence,
 ) -> Result<std::fs::File, BoxError> {
     let directory = path.parent().ok_or_else(|| LayoutError::NotADirectory {
         path: path.to_path_buf(),
@@ -1407,7 +1494,7 @@ fn write_private_opened_file(
         }
     };
     file.write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
+        .and_then(|()| sync_for(&file, persistence))
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
         .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
         .map_err(|source| LayoutError::Create {
@@ -1709,7 +1796,8 @@ fn place_private_image(
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
     )?;
     placed.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    placed.sync_all()?;
+    // The one sync of the image: after its bytes and mode are final, before its name is installed.
+    sync(&placed)?;
     // SAFETY: both names are valid components below the one retained parent.
     if unsafe {
         libc::renameat(
@@ -1795,7 +1883,8 @@ fn copy_image(
             "copied {copied} of {expected} bytes"
         )));
     }
-    destination.flush().and_then(|()| destination.sync_all())
+    // `place_private_image` syncs the copy once its mode is set.
+    destination.flush()
 }
 
 #[cfg(unix)]
@@ -1805,6 +1894,7 @@ fn write_relative_opened_file(
     reported: &Path,
     contents: &[u8],
     mode: u32,
+    persistence: Persistence,
 ) -> Result<std::fs::File, BoxError> {
     let (parent, name) =
         open_relative_parent(anchor, relative).map_err(|source| LayoutError::Create {
@@ -1846,7 +1936,7 @@ fn write_relative_opened_file(
     // SAFETY: openat returned one fresh descriptor.
     let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
     file.write_all(contents)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| sync_for(&file, persistence))
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
         .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
         .map_err(|source| LayoutError::Create {
@@ -1884,6 +1974,7 @@ fn write_relative_opened_file(
     reported: &Path,
     _contents: &[u8],
     _mode: u32,
+    _persistence: Persistence,
 ) -> Result<std::fs::File, BoxError> {
     Err(LayoutError::UnsafeDirectory {
         path: reported.to_path_buf(),
@@ -2216,7 +2307,7 @@ impl FirstUsePrivate {
         writer
             .seek(std::io::SeekFrom::Start(0))
             .and_then(|_| writer.write_all(contents.as_bytes()))
-            .and_then(|()| writer.sync_all())
+            .and_then(|()| sync(writer))
             .map_err(|source| LayoutError::Create {
                 path: root.record(),
                 source,
@@ -2325,6 +2416,7 @@ impl FirstUsePrivate {
             &path,
             text.as_bytes(),
             0o600,
+            Persistence::Durable,
         )?;
         let metadata = commit
             .metadata()
@@ -2341,9 +2433,7 @@ impl FirstUsePrivate {
             }
             .into());
         }
-        self.handle
-            .sync_all()
-            .map_err(|source| LayoutError::Create { path, source })?;
+        sync(&self.handle).map_err(|source| LayoutError::Create { path, source })?;
         Ok(commit)
     }
 
@@ -2891,8 +2981,26 @@ fn open_child_directory(
     )
 }
 
-#[cfg(unix)]
+/// Rename `from` to `to` below `parent`, then sync `parent` so the rename survives a crash.
 fn rename_child_file(
+    parent: &std::fs::File,
+    from: &str,
+    to: &str,
+    reported: &Path,
+) -> Result<(), BoxError> {
+    rename_child_file_unsynced(parent, from, to, reported)?;
+    sync(parent).map_err(|source| {
+        LayoutError::Create {
+            path: reported.to_path_buf(),
+            source,
+        }
+        .into()
+    })
+}
+
+/// Rename `from` to `to` below `parent`, for a caller whose crash recovery redoes the rename.
+#[cfg(unix)]
+fn rename_child_file_unsynced(
     parent: &std::fs::File,
     from: &str,
     to: &str,
@@ -2920,17 +3028,11 @@ fn rename_child_file(
         }
         .into());
     }
-    parent.sync_all().map_err(|source| {
-        LayoutError::Create {
-            path: reported.to_path_buf(),
-            source,
-        }
-        .into()
-    })
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn rename_child_file(
+fn rename_child_file_unsynced(
     _parent: &std::fs::File,
     _from: &str,
     _to: &str,
@@ -3368,8 +3470,29 @@ const MAXIMUM_LINKS: usize = 40;
 /// What the absolute `path` resolves to, and each symbolic link on the way, spelled as the
 /// resolved folder that holds it and its own name; a name that is not there stays as written.
 pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
+    let (mut links, mut left) = (Vec::new(), Vec::new());
+    let resolved = resolve_noting(path, &mut links, &mut left)?;
+    Ok((resolved, links))
+}
+
+/// Where the absolute `path` leads, whether it is there or not, and each entry on the way that makes
+/// it lead elsewhere once replaced: each symbolic link, and each folder that a `..` leaves.
+pub(crate) fn end_and_way(path: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let (mut links, mut left) = (Vec::new(), Vec::new());
+    // A path that does not resolve, such as a link loop, keeps the entries up to there.
+    let end = resolve_noting(path, &mut links, &mut left).unwrap_or_else(|_| path.to_path_buf());
+    links.extend(left);
+    (resolved_to_its_deepest_existing_ancestor(&end), links)
+}
+
+/// Resolve the absolute `path`, adding each symbolic link on the way to `links` and each folder
+/// that a `..` leaves to `left`.
+fn resolve_noting(
+    path: &Path,
+    links: &mut Vec<PathBuf>,
+    left: &mut Vec<PathBuf>,
+) -> std::io::Result<PathBuf> {
     use std::path::Component;
-    let mut links = Vec::new();
     let mut resolved = PathBuf::from("/");
     // The names still to resolve, with the next one last.
     let mut pending: Vec<std::ffi::OsString> = Vec::new();
@@ -3385,6 +3508,7 @@ pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, V
     push(&mut pending, path);
     while let Some(name) = pending.pop() {
         if name == ".." {
+            left.push(resolved.clone());
             resolved.pop();
             continue;
         }
@@ -3418,7 +3542,7 @@ pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, V
         }
         push(&mut pending, &target);
     }
-    Ok((resolved, links))
+    Ok(resolved)
 }
 
 /// Whether `inner` is `outer` or beneath it, by spelling or by on-disk identity.
@@ -3441,6 +3565,17 @@ pub(crate) fn respelled_under(inner: &Path, outer: &Path) -> Option<PathBuf> {
     } else {
         outer.join(rest)
     })
+}
+
+/// `path` in one letter case on macOS, whose disks ignore letter case by default, so a missing path
+/// matches each spelling that can create it. An accented letter written as two characters differs.
+pub(crate) fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        // both ways, because `ſ` and `ﬁ` change only in the second
+        path.to_string_lossy().to_lowercase().to_uppercase().into()
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Whether `inner`, or an existing ancestor of it, has one of `identities`.
@@ -3864,6 +3999,172 @@ mod tests {
             std::fs::read_to_string(&record_path).expect("the replacement remains"),
             replacement,
             "the refusal must not re-initialize the replacement"
+        );
+    }
+
+    /// A box directory after its first use, with the operator home and parent that hold it.
+    #[cfg(unix)]
+    fn first_used_box() -> (tempfile::TempDir, tempfile::TempDir, BoxRoot) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let operator_home = tempfile::tempdir().expect("operator home");
+        let parent = tempfile::tempdir().expect("box parent");
+        let root = parent.path().join("box");
+        std::fs::create_dir(&root).expect("caller-owned box directory");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("private root mode");
+        let mut opened = with_operator_home(operator_home.path(), || {
+            BoxRoot::open_directory(&root).expect("empty box opens")
+        });
+        opened.settle_identity(None).expect("box identity");
+        let record = record_for(&opened);
+        opened
+            .initialize_first_use(&record)
+            .expect("first use completes");
+        (operator_home, parent, opened)
+    }
+
+    #[test]
+    fn every_disk_sync_in_the_layout_goes_through_the_counted_helper() {
+        let direct = concat!(".sync", "_all(");
+        assert_eq!(
+            include_str!("layout.rs").matches(direct).count(),
+            1,
+            "only `sync` may call it, so the sync-count tests see every sync"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creating_the_history_file_makes_its_name_durable() {
+        let (_home, _parent, opened) = first_used_box();
+
+        let before = syncs_on_this_thread();
+        drop(
+            opened
+                .open_dogwood_database()
+                .expect("the history file is created"),
+        );
+        assert_eq!(
+            syncs_on_this_thread() - before,
+            1,
+            "the private directory is synced once the new history file is named in it"
+        );
+        assert!(opened.dogwood_database().is_file());
+
+        let before = syncs_on_this_thread();
+        drop(
+            opened
+                .open_dogwood_database()
+                .expect("the history file reopens"),
+        );
+        assert_eq!(
+            syncs_on_this_thread() - before,
+            0,
+            "an existing name is already durable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_this_run_file_is_installed_without_a_disk_sync() {
+        let (_home, _parent, opened) = first_used_box();
+        let path = opened.live_record();
+
+        let before = syncs_on_this_thread();
+        opened
+            .write_this_run_file(&path, "this run", 0o600)
+            .expect("the file is written");
+        assert_eq!(syncs_on_this_thread() - before, 0, "nothing is synced");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this run");
+        assert_eq!(mode(&path), 0o600);
+
+        let before = syncs_on_this_thread();
+        opened
+            .write_private_file(&path, "durable", 0o600)
+            .expect("the file is replaced");
+        assert_eq!(
+            syncs_on_this_thread() - before,
+            1,
+            "a durable write of the same file syncs it, so the count sees this path"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "durable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_alias_image_is_synced_once_after_its_mode_is_set() {
+        let (_home, parent, opened) = first_used_box();
+        let source_path = parent.path().join("installed-image");
+        std::fs::write(&source_path, vec![7_u8; 200 * 1024]).expect("installed image");
+        let source = std::fs::File::open(&source_path).expect("installed image opens");
+        let image = opened.alias_image();
+
+        let before = syncs_on_this_thread();
+        opened
+            .install_private_image(&source, &image, 0o500)
+            .expect("the image is placed");
+        assert_eq!(syncs_on_this_thread() - before, 1, "one sync per image");
+        assert_eq!(std::fs::read(&image).unwrap(), vec![7_u8; 200 * 1024]);
+        assert_eq!(mode(&image), 0o500);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refreshed_record_leaves_its_install_rename_to_recovery() {
+        let (_home, _parent, opened) = first_used_box();
+        let mut updated = record_for(&opened);
+        updated.name = "refreshed".to_string();
+        let updated_text = updated.to_toml().expect("updated record");
+
+        let before = syncs_on_this_thread();
+        opened
+            .write_committed_record(&updated_text)
+            .expect("the record is replaced");
+        assert_eq!(
+            syncs_on_this_thread() - before,
+            4,
+            "the pending record, its name, the marker, and its name; not the install rename, \
+             which `a_crash_after_refresh_commit_completes_the_record_install_on_open` recovers"
+        );
+        assert_eq!(
+            opened.read_record().expect("the record reads").name,
+            "refreshed"
+        );
+        assert!(
+            !opened
+                .private_directory()
+                .join(PENDING_RECORD_FILE)
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_before_the_refresh_marker_leaves_the_previous_record_in_force() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (home, _parent, opened) = first_used_box();
+        let previous = record_for(&opened);
+        let mut refreshed = previous.clone();
+        refreshed.name = "refreshed".to_string();
+        let private = opened.private_directory();
+        let marker = std::fs::read_to_string(private.join(PRIVATE_COMMIT_FILE)).expect("marker");
+        let pending = private.join(PENDING_RECORD_FILE);
+        std::fs::write(&pending, refreshed.to_toml().expect("refreshed record"))
+            .expect("the staged pending record");
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600))
+            .expect("pending mode");
+        let root = opened.root().to_path_buf();
+        drop(opened);
+
+        let reopened = with_operator_home(home.path(), || BoxRoot::open_directory(&root))
+            .expect("the box opens on its previous record");
+        assert_eq!(reopened.read_record().expect("the record reads"), previous);
+        assert_eq!(
+            std::fs::read_to_string(private.join(PRIVATE_COMMIT_FILE)).expect("marker"),
+            marker,
+            "the marker still names the previous record"
         );
     }
 

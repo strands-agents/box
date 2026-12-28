@@ -330,9 +330,10 @@ when { context.input.path == "/allowed" };
     )
     .expect();
     let output = configured.bash(&format!(r#"
+{gateway_client}
 request() {{
-  exec 3<>/dev/tcp/127.0.0.1/${{HTTPS_PROXY##*:}}
-  printf 'GET http://127.0.0.1:{port}/%s HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\ntraceparent: 00-%s-0123456789abcdef-01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$2" >&3
+  exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+  printf 'GET http://127.0.0.1:{port}/%s HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n%straceparent: 00-%s-0123456789abcdef-01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$proxy_authorization" "$2" >&3
   read -r status <&3
   printf '%s:%s\n' "$1" "$status"
   exec 3<&-
@@ -340,7 +341,7 @@ request() {{
 request allowed 11111111111111111111111111111111 &
 request denied 22222222222222222222222222222222 &
 wait
-"#));
+"#, gateway_client = fixture::BASH_GATEWAY_CLIENT));
     assert!(output.status.success(), "{output:?}");
     let forwarded = upstream.join().unwrap();
     let records = std::fs::read_to_string(default_records(&configured.root())).unwrap();
@@ -992,6 +993,17 @@ fn an_unreachable_target_reports_the_lost_records_once() {
         "a lost record does not fail the run: {output:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let (startup, _) = stderr
+        .split_once("starting workload")
+        .expect("the workload starts");
+    assert!(
+        startup.contains(&format!(
+            "strands-box: note[B0218]: [telemetry.decisions]: http://127.0.0.1:{port} receives the \
+             workload's own spans, log records, and metrics, as the workload exports them; they \
+             can hold prompts and tool input and output\n"
+        )),
+        "the endpoint is disclosed before the workload starts: {stderr}"
+    );
     let lines: Vec<&str> = stderr
         .lines()
         .filter(|line| line.contains("telemetry records were lost"))
@@ -1291,11 +1303,13 @@ permit(principal, action == Box::Action::"net:connect", resource);
     .expect();
     let output = configured.bash(&format!(
         r#"
-exec 3<>/dev/tcp/127.0.0.1/${{HTTPS_PROXY##*:}}
-printf 'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n' >&3
+{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n%s\r\n' "$proxy_authorization" >&3
 read -r status <&3
 printf '%s\n' "$status"
-"#
+"#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT
     ));
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1332,14 +1346,19 @@ printf '%s\n' "$status"
 ///
 /// The two are unconditional, so `include` narrows the box's permits and the agent's spans and
 /// never these. All three payloads go through the same route, and the span is the control: it is
-/// answered and kept nowhere, which is what proves the list still narrows something.
+/// answered and kept nowhere, which is what proves the list still narrows something. An endpoint
+/// narrowed the same way receives the same two, and its startup note names exactly those.
 #[test]
 fn a_narrowed_target_still_receives_the_agents_own_logs_and_metrics() {
     needs_a_box!("a_narrowed_target_still_receives_the_agents_own_logs_and_metrics");
+    let (port, receiver) = stand_in_endpoint();
     let configured = Request::with_config(
         "telemetry-unconditional",
         READ_ONE_FILE,
-        "[telemetry.decisions]\nkind = \"file\"\ndestination = \"~/unconditional.jsonl\"\ninclude = [\"deny\"]\n",
+        &format!(
+            "[telemetry.decisions]\nkind = \"file\"\ndestination = \"~/unconditional.jsonl\"\ninclude = [\"deny\"]\n\
+             [telemetry.endpoint]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:{port}\"\ninclude = [\"deny\"]\n"
+        ),
     )
     .expect();
     std::fs::write(configured.box_home().join("secret.txt"), "private").expect("the other file");
@@ -1398,6 +1417,30 @@ fn a_narrowed_target_still_receives_the_agents_own_logs_and_metrics() {
     assert!(
         !text.contains("agent-work"),
         "a span is not unconditional, so this list still narrows: {text}"
+    );
+
+    // The run is over, so wait only for the endpoint to hand over the batches it answered.
+    let received: String = std::iter::from_fn(|| {
+        let wait = std::time::Duration::from_millis(1500);
+        receiver.recv_timeout(wait).ok()
+    })
+    .map(|(_, body)| String::from_utf8_lossy(&body).into_owned())
+    .collect();
+    assert!(
+        received.contains("agent-log-line") && received.contains("agent.turns"),
+        "the endpoint receives the agent's log record and metric: {received}"
+    );
+    assert!(
+        !received.contains("agent-work"),
+        "the endpoint receives no agent span: {received}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "[telemetry.endpoint]: http://127.0.0.1:{port} receives the workload's own log records \
+             and metrics, as"
+        )),
+        "the note names what the endpoint received: {stderr}"
     );
 }
 
@@ -1805,7 +1848,8 @@ fn stand_in_endpoint() -> (u16, mpsc::Receiver<(String, Vec<u8>)>) {
             }
             let mut body = vec![0u8; length];
             reader.read_exact(&mut body).ok();
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
             let _ = sender.send((head, body));
         }
     });

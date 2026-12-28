@@ -17,8 +17,13 @@ fn main() -> ExitCode {
     if phase.as_deref() == Some("stdio-metadata") {
         return stdio_metadata();
     }
+    if phase.as_deref() == Some("stdio-change") {
+        return stdio_change();
+    }
     if !matches!(phase.as_deref(), Some("initial" | "reexec")) {
-        eprintln!("usage: box-inherited-handles-probe <initial|reexec|stdio-metadata>");
+        eprintln!(
+            "usage: box-inherited-handles-probe <initial|reexec|stdio-metadata|stdio-change>"
+        );
         return ExitCode::from(2);
     }
     let phase = phase.unwrap_or_default();
@@ -70,6 +75,32 @@ fn stdio_metadata() -> ExitCode {
         println!("fstat({descriptor})={result},errno={error}");
     }
     ExitCode::SUCCESS
+}
+
+/// Try to change what each standard stream refers to, and report the ones that are not pipes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stdio_change() -> ExitCode {
+    let mut pipes = true;
+    for descriptor in 0..=2 {
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `metadata` holds enough writable bytes for `fstat`, which fills it on success; the
+        // other calls take only integers.
+        let kind = unsafe {
+            libc::ftruncate(descriptor, 0);
+            libc::fchmod(descriptor, 0o777);
+            if libc::fstat(descriptor, metadata.as_mut_ptr()) == 0 {
+                metadata.assume_init().st_mode & libc::S_IFMT
+            } else {
+                0
+            }
+        };
+        if kind != libc::S_IFIFO {
+            eprintln!("probe: descriptor {descriptor} is not a pipe: {kind:o}");
+            pipes = false;
+        }
+    }
+    println!("changed");
+    ExitCode::from(if pipes { 0 } else { 1 })
 }
 
 /// Every descriptor this process holds, standard streams included.

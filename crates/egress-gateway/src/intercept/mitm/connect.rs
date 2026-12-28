@@ -1,8 +1,10 @@
-//! CONNECT parsing and the best-effort proxy session-token check.
+//! CONNECT parsing and the caller check.
 
 use std::net::IpAddr;
 
 use crate::capability::{is_bindable_host, normalize_host};
+
+use super::SharedState;
 
 /// A parsed CONNECT request: the target `host` and `port`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,16 +128,109 @@ fn parse_port(port: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-/// The best-effort session-token check.
-pub(crate) fn token_ok(expected: Option<&str>, observed: Option<&str>) -> bool {
-    match (expected, observed) {
-        // No expected token configured → always ok.
-        (None, _) => true,
-        // Expected but the client omitted it → allowed (best-effort; kernel pin is the real defense).
-        (Some(_), None) => true,
-        // Expected and supplied → must match.
-        (Some(exp), Some(obs)) => obs == format!("Bearer {exp}") || obs == exp,
+/// The reason a caller whose `Proxy-Authorization` does not hold the expected token is refused.
+const FOREIGN_PROXY_CREDENTIALS: &str = "the caller presented proxy credentials that are not this \
+                                         box's, and the gateway serves only the processes of its \
+                                         own box";
+
+/// A caller that the gateway answers with the `407` challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Uninvited {
+    /// It sent no `Proxy-Authorization`, as a client does before a proxy challenges it.
+    NoCredentials,
+    /// It sent a `Proxy-Authorization` that does not hold the expected token.
+    OtherCredentials,
+}
+
+impl Uninvited {
+    /// The reason the decision record states, or `None` for a caller that leaves no record.
+    ///
+    /// A caller with no credentials is at the first step of proxy authentication, and a client that
+    /// answers the challenge was never refused. Only a caller that presents credentials of its own
+    /// leaves a record.
+    pub(crate) fn recorded_reason(self) -> Option<&'static str> {
+        match self {
+            Self::NoCredentials => None,
+            Self::OtherCredentials => Some(FOREIGN_PROXY_CREDENTIALS),
+        }
     }
+}
+
+/// The proof that a caller passed the caller check, which only [`check_caller`] makes.
+pub(crate) struct Invited(());
+
+/// The proof that a caller that presents `observed` in `Proxy-Authorization` passes the caller
+/// check of `state`'s own configuration, or why the gateway challenges it.
+pub(crate) fn check_caller(
+    state: &SharedState,
+    observed: Option<&str>,
+) -> Result<Invited, Uninvited> {
+    match uninvited(state.config.expected_token.as_deref(), observed) {
+        None => Ok(Invited(())),
+        Some(refusal) => Err(refusal),
+    }
+}
+
+/// Why a caller that presents `observed` does not pass with `expected`, or `None` when it passes.
+fn uninvited(expected: Option<&str>, observed: Option<&str>) -> Option<Uninvited> {
+    let expected = expected?;
+    let Some(observed) = observed else {
+        return Some(Uninvited::NoCredentials);
+    };
+    (!same_bytes(presented_credentials(observed), expected)).then_some(Uninvited::OtherCredentials)
+}
+
+/// Why no caller could present `expected` and pass, or why any caller would, or `None` for a token
+/// the gateway can start with.
+pub(crate) fn expected_token_fault(expected: &str) -> Option<&'static str> {
+    if expected.is_empty() {
+        Some("is empty, and an empty Proxy-Authorization value would match it")
+    } else if expected != expected.trim() {
+        Some(
+            "starts or ends with whitespace, which a Proxy-Authorization value never does, so no \
+             caller could present it",
+        )
+    } else if !expected.bytes().all(is_header_text) {
+        Some(
+            "holds a character that the gateway does not read from a Proxy-Authorization value, so \
+             no caller could present it",
+        )
+    } else if presented_credentials(expected) != expected {
+        Some(
+            "starts with a `Basic` or `Bearer` scheme, and the gateway compares what follows the \
+             scheme, so a caller that presents it is refused; set the credentials alone",
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether `byte` is one that a header value read as text can hold: visible ASCII, a space, or a tab.
+fn is_header_text(byte: u8) -> bool {
+    byte == b'\t' || (b' '..=b'~').contains(&byte)
+}
+
+/// The credentials in a `Proxy-Authorization` value: what follows a `Basic` or `Bearer` scheme, or
+/// the whole value when it names neither.
+fn presented_credentials(observed: &str) -> &str {
+    match observed.split_once(' ') {
+        Some((scheme, credentials))
+            if scheme.eq_ignore_ascii_case("Basic") || scheme.eq_ignore_ascii_case("Bearer") =>
+        {
+            credentials.trim_start()
+        }
+        _ => observed,
+    }
+}
+
+/// Whether `left` equals `right`, compared in a time that depends on their lengths alone.
+fn same_bytes(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0, |difference, (left, right)| difference | (left ^ right))
+            == 0
 }
 
 #[cfg(test)]
@@ -298,17 +393,92 @@ mod tests {
         );
     }
 
+    /// A caller passes when no token is expected, or when it presents the expected token bare or
+    /// after a `Basic` or `Bearer` scheme. Any other caller is challenged, and only one that presents
+    /// credentials has a reason for a record.
     #[test]
-    fn token_check_is_best_effort() {
-        // No expected token → always ok.
-        assert!(token_ok(None, None));
-        assert!(token_ok(None, Some("anything")));
-        // Expected but missing → allowed (best-effort).
-        assert!(token_ok(Some("tok"), None));
-        // Expected and matching (bare or Bearer) → ok.
-        assert!(token_ok(Some("tok"), Some("tok")));
-        assert!(token_ok(Some("tok"), Some("Bearer tok")));
-        // Expected and mismatched → rejected.
-        assert!(!token_ok(Some("tok"), Some("Bearer wrong")));
+    fn an_expected_token_passes_only_a_caller_that_presents_it() {
+        let (absent, foreign) = (
+            Some(Uninvited::NoCredentials),
+            Some(Uninvited::OtherCredentials),
+        );
+        // The expected token, the `Proxy-Authorization` value, and the refusal.
+        let cases = [
+            (None, None, None),
+            (None, Some("anything"), None),
+            (Some("tok"), None, absent),
+            (Some("tok"), Some(""), foreign),
+            (Some("tok"), Some("tok"), None),
+            (Some("tok"), Some("Bearer tok"), None),
+            (Some("tok"), Some("Basic tok"), None),
+            (Some("tok"), Some("basic  tok"), None),
+            (Some("tok"), Some("BEARER tok"), None),
+            (Some("tok"), Some("Basic"), foreign),
+            (Some("tok"), Some("Basic tok "), foreign),
+            (Some("tok"), Some("tik"), foreign),
+            (Some("tok"), Some("Basic tik"), foreign),
+            (Some("tok"), Some("Basic to"), foreign),
+            (Some("tok"), Some("Basic tokk"), foreign),
+            (Some("tok"), Some("Basic tok tok"), foreign),
+            (Some("tok"), Some("Bearer wrong"), foreign),
+            (Some("tok"), Some("Digest tok"), foreign),
+            (Some("to k"), Some("to k"), None),
+        ];
+        let decided: Vec<_> = cases
+            .iter()
+            .map(|&(expected, observed, _)| (expected, observed, uninvited(expected, observed)))
+            .collect();
+        assert_eq!(decided, cases);
+
+        assert_eq!(
+            [absent, foreign].map(|caller| caller.and_then(Uninvited::recorded_reason)),
+            [None, Some(FOREIGN_PROXY_CREDENTIALS)],
+            "a caller with no credentials leaves no record"
+        );
+    }
+
+    /// An expected token is a fault when an empty header would match it, or when no header that the
+    /// gateway reads could match it. Every other token starts.
+    #[test]
+    fn an_expected_token_that_is_empty_or_that_no_caller_could_present_is_a_fault() {
+        let (empty, edges, text, scheme) = (
+            Some("is empty"),
+            Some("starts or ends with whitespace"),
+            Some("does not read from a Proxy-Authorization value"),
+            Some("starts with a `Basic` or `Bearer` scheme"),
+        );
+        // The expected token, and the words its fault holds.
+        let cases = [
+            ("", empty),
+            (" tok", edges),
+            ("tok ", edges),
+            ("tok\t", edges),
+            ("tok\n", edges),
+            ("to\nk", text),
+            ("to\u{7f}k", text),
+            ("t\u{f6}k", text),
+            ("Basic dG9r", scheme),
+            ("bearer tok", scheme),
+            ("tok", None),
+            ("to k", None),
+            ("to\tk", None),
+            ("Basic", None),
+            ("Digest tok", None),
+            ("Ym94OnRvaw==", None),
+        ];
+        for (expected, fault) in cases {
+            let found = expected_token_fault(expected);
+            assert_eq!(
+                found.map(|found| fault.is_some_and(|fault| found.contains(fault))),
+                fault.map(|_| true),
+                "{expected:?}: {found:?}"
+            );
+            // A token with no fault is one that a caller can present and pass with.
+            if fault.is_none() {
+                assert_eq!(uninvited(Some(expected), Some(expected)), None);
+                let with_scheme = format!("Basic {expected}");
+                assert_eq!(uninvited(Some(expected), Some(&with_scheme)), None);
+            }
+        }
     }
 }

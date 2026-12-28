@@ -82,12 +82,12 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[agent]` | table | The one process the box runs. |
 | `[tool.<name>]` | tables | One process each, which the agent selects by invocation. The label takes the same characters as `name`. |
 | `[egress.<name>]` | tables | Which secret attaches to which outbound destination. |
-| `[secret-source.<scheme>]` | tables | Experimental: the host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
+| `[secret-source.<scheme>]` | tables | The host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
-| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, ingress, and secret sources. Each is disabled by default. |
-| `[limits]` | table | Execution limits for Strands Shell. |
+| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, and ingress. Each is disabled by default. |
+| `[limits]` | table | Execution limits for Strands Shell, and on Linux the process, memory, and CPU caps of the box's workload. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
 
@@ -122,10 +122,10 @@ its `run` is alive: on macOS, the kernel kills a shell or Python call of that bo
 loses a name during its security assessment.
 
 <a id="protect-other-boxes"></a>
-### Keep other boxes' configuration and state outside write access
+### Keep other boxes' configuration and state outside read and write access
 
 Keep each box's configuration, policy, and generated state in locations controlled by the operator.
-Do not grant a workload write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
+Do not grant a workload read or write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
 Keep each policy file outside every other box's filesystem grants.
 Review the filesystem lists for the agent, tools, and local MCP servers before starting a workload.
 
@@ -155,6 +155,7 @@ Protect each other box's `box_dir` and the directories that hold its configurati
 Cover each directory and its descendants for [`fs:read`, `fs:write`, `fs:delete`, and `fs:move`](policy/actions.md#filesystem).
 Also forbid `fs:move` on enclosing directories that could relocate these protected paths.
 
+Within the [hosted filesystem roots](#hosted-filesystem-roots), a `permit` on `fs:read` with no path condition covers reads of another box's `box_dir`, configuration, and policy by Strands Shell and Monty, and a `permit` on `fs:write` with no path condition covers changes to files there.
 A `forbid` overrides matching permits. Adding a narrower permit leaves any broader permit active.
 A native `filesystem.deny` entry does not restrict these requests through the box's trusted process.
 
@@ -200,6 +201,10 @@ Linux prints no line.
 | `shell.max_input` | nonnegative integer | `262144` | Bytes of command text submitted to Strands Shell. `0` disables this limit. |
 | `shell.max_output` | nonnegative integer | `1048576` | Bytes in each Shell output buffer, including command substitution. Shell also applies it to each input that a command reads whole, such as a script loaded with `source`, a `python3` or `lua` script, the standard input of `xargs`, the standard input or each file that `jq` reads, each file that `sed -i` edits, and the file of `curl --json @file`. `jq` applies the limit to each file separately, so it can hold more than `max_output` in total. Box applies it to each `curl` response body. `0` disables this limit. |
 | `shell.max_stdin` | positive integer | `1048576` | Bytes of standard input that one command run through the `zsh`, `bash`, or `sh` alias receives from outside the Shell. Past it, the rest is discarded and the command gets no end of input, so a command that reads past it fails at the Shell timeout; a command that acts as its input arrives has acted on the first part by then. `0` is a load error. |
+| `processes` | positive integer, at most 4194304 | none | Linux only. The most processes and threads the box's workload holds at once. See [Process and memory limits](#process-and-memory-limits). |
+| `memory` | positive integer, or string | none | Linux only. The most memory the box's workload uses, in bytes, or as a string such as `"512M"` or `"8G"`. See [Process and memory limits](#process-and-memory-limits). |
+| `memory_soft` | string | none | Linux only. Where Linux starts slowing the workload to reclaim memory, as a percent of `memory` from `"1%"` to `"100%"`. Needs `memory`. See [Process and memory limits](#process-and-memory-limits). |
+| `cpu` | number | none | Linux only. The most CPU time the box's workload uses, in CPUs, from `0.01` to `4096`, such as `2` or `0.5`. See [Process and memory limits](#process-and-memory-limits). |
 
 To allow ten minutes, add `[limits]` with `shell.timeout = 600`. The equivalent nested table is
 `[limits.shell]` with `timeout = 600`. Output leaves the original deadline unchanged.
@@ -230,6 +235,16 @@ connection opens. A command that reads its input still holds at most `shell.max_
 it in one buffer, so raise `shell.max_output` too when a command such as `x=$(cat)` must keep a
 larger input.
 
+Box keeps at most 64 MiB (67108864 bytes) of a tool program's stdout and 64 MiB of its stderr, each
+counted on its own. Programs that run at once, such as the stages of a pipeline, each hold up to
+this much. A tool program is one that the Shell starts under a `[tool.<name>]` table or an `exec`
+entry. Past either limit, Box ends the program, returns none of its output, and fails the command
+with status `153` and a [message that names the limit](shell.md#exit-statuses). The box keeps
+running. No key changes these limits, and they still apply when `shell.max_output` is `0`. To
+produce more output, have the tool write the file itself, with its own output option, instead of
+through a pipe or `>`. The tool's `write` list must cover that file. For a pipe between two tools,
+put the pipeline in a script and run the script as one tool, so the pipe stays inside its sandbox.
+
 Broker messages remain capped at 1 MiB, including encoding. Streamed stdout and stderr share
 an 8 MiB budget for the lifetime of one opened Shell program. These limits still apply when either
 Shell setting is increased or set to `0`.
@@ -240,6 +255,160 @@ including Python called inside the Shell. Python's [own limits](monty.md#limits-
 with `shell.timeout = false`. Synchronous Python execution can delay timeout reporting.
 See [Shell timeouts](shell.md#limitsshelltimeout) for the call scope and
 [stored configuration](native-filesystem-policy.md#stored-configuration-and-rollback) for rollback.
+
+### Process and memory limits
+
+`processes`, `memory`, and `cpu` cap the box's workload: the agent, its tools, and its MCP servers,
+counted together. They stop a workload from taking down the machine it runs on. With none of them,
+the box runs as it would without a cap.
+
+```toml
+[limits]
+processes = 4096
+memory = "8G"
+cpu = 4
+```
+
+- **`processes`** counts processes and threads. At the cap, the workload's next process or thread
+  start fails with `Resource temporarily unavailable` (`EAGAIN`), and nothing is killed. A fork bomb
+  stops there, and the rest of the machine keeps working. Box starts each tool and MCP server
+  process outside the cap and then moves it in, and Linux lets a process move into a full cgroup,
+  so Box checks the count once the process is a member and refuses the start, with the same
+  `EAGAIN`, when the cgroup is over its cap. A start being refused counts as a member until it
+  exits, so for that moment the workload can hold one process over its cap for each tool start Box
+  is refusing, and its own starts can fail sooner. When the run ends, Box prints `warning[B1005]`
+  with the cap, how many starts failed, and how many tool starts it refused.
+- **`memory`** takes a number of bytes, or a string of digits followed by `K`, `M`, `G`, or `T`,
+  each a power of 1024. Swap does not count as room: the workload can't use swap to pass the cap.
+  At the cap, the kernel ends the whole workload together, rather than one process it picks. Box
+  then prints `error[B1004]` with the cap, and the run's exit status is not success. When Linux ends
+  a workload process for memory while the workload is below its cap, because the host or a cgroup
+  above the box ran short, `error[B1004]` says so, and raising the cap does not help. Box blames
+  the cap only when the cgroup's `memory.events` shows the workload reached it.
+- **`memory_soft`** sets a soft limit below `memory`, as a percent of it from `"1%"` to `"100%"`.
+  It needs `memory`, and without it nothing slows the workload before the cap. Above it, Linux
+  slows the workload to reclaim memory before the cap ends it, and Box prints `warning[B1007]` when
+  the run ends. A workload that holds memory it can't give back runs slower there. `"100%"` is the
+  same as leaving it out.
+- **`cpu`** takes a number of CPUs. The workload's processes together get that much CPU time in each
+  100 ms period, and at the cap Linux pauses them until the next period. Nothing is killed. When the
+  run ends, Box prints `warning[B1006]` with how often and how long the workload was paused.
+
+What each cap does when the workload reaches it, and how to tell:
+
+| Cap | At the cap | What Box prints | Kernel counter |
+|---|---|---|---|
+| `processes` | The next process or thread start fails with `EAGAIN`, and Box refuses a tool start. Nothing is killed. | `warning[B1005]` | `pids.events` `max` |
+| `memory_soft`, when set | Linux slows the workload to reclaim memory. | `warning[B1007]` | `memory.events` `high` |
+| `memory` | Linux ends the whole workload together. | `error[B1004]` | `memory.events` `oom` and `oom_kill` |
+| `cpu` | Linux pauses the workload until the next 100 ms period. Nothing is killed. | `warning[B1006]` | `cpu.stat` `nr_throttled` and `throttled_usec` |
+
+Set each cap well above what a normal run uses, so only a runaway reaches it. A coding agent with a
+parallel build and a test runner can hold a few thousand threads, and memory the workload caches
+from files counts toward `memory`. The trusted process, which runs Strands Shell, Monty, the egress
+gateway, and policy, is outside every `[limits]` cap, `cpu` included, so a Monty loop is not
+throttled.
+
+Box puts the workload in its own cgroup, a kernel group of processes capped as one. The host needs
+cgroup v2, and systemd must delegate a cgroup subtree to the user that runs the box. A desktop
+session, a user service, or `systemd-run --user --scope` starts the box in one. An SSH login starts
+it outside, in a login session (`user-<uid>.slice/session-<id>.scope`), so before anything
+contained starts, the box asks the user's systemd, once, to move its trusted process into a scope of its
+own below `user@<uid>.service`, `strands-box-<pid>.scope`, as `systemd-run --user --scope` would.
+Rootless Podman moves itself the same way. It asks over the user bus at
+`/run/user/<uid>/bus`, a path it takes from its own user id, never from `DBUS_SESSION_BUS_ADDRESS`
+or another variable it inherits, and it writes no cap until it reads back from `/proc/self/cgroup`
+that it sits in that scope. The workload never reaches that bus: a box with a cap refuses a grant on
+`/run/user/<uid>`, and the environment it composes names no bus.
+
+A box with a cap that starts anywhere else outside `user@<uid>.service`, such as from a system
+service, a CI runner, or a remote command with no login session, refuses with `error[B0123]`
+instead of moving. A service can set network, device, and I/O controls on its cgroup, such as
+`IPAddressDeny=` or `DeviceAllow=`, and a box that left that cgroup, egress gateway included, would
+no longer be bound by them. Rootless Podman moves out of a service too. Box doesn't, so that adding a
+cap never widens what the box can reach. To run such a box, start it below `user@<uid>.service`,
+which leaves the service's cgroup by choice. A service sets no `XDG_RUNTIME_DIR`, so name it:
+
+```sh
+XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --scope -- strands-box run --config box.toml
+```
+
+The scope is the user's own, so the service's network and device controls don't follow the box
+there. To keep them, cap the service instead (`TasksMax=`, `MemoryMax=`, `CPUQuota=`) and leave the
+`[limits]` resource keys out.
+
+The move, and `systemd-run --user`, need the user's service manager and a D-Bus user bus
+(dbus-broker or dbus-daemon's user session, which most distributions install with systemd) to run.
+An SSH login starts them. From a service or a remote command with no login session, they run only
+while the user lingers:
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+At startup the box prints the caps it applied, as
+`strands-box: note[B0216]: resource limits for the agent, its tools, and its MCP servers together: processes 4096, memory 8G (cgroup <path>); the trusted process is outside them`.
+
+When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
+reason and its fix: no cgroup v2, a launcher outside the delegated subtree that isn't a login
+session, a login session with no user manager to move the box out of it, a delegated subtree without the `pids`,
+`memory`, or `cpu` controller a cap needs, a read-only cgroup file system as in most containers, or active swap without
+swap accounting.
+
+The box's own cgroup sits directly under `user@<uid>.service`, so the workload leaves any cgroup
+between the box and that service, and stops counting against a limit set there, such as a
+`systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. When the user's systemd moved the
+box, it also leaves the login session it started in, and limits set there count the same
+way; the scope it moved into is its own, so its limits don't count. The startup note says when the
+box was moved, and names each such limit and what the box does with it:
+
+- When the box caps the same resource at or below that limit, the workload counts against its own
+  cap, not the launcher's.
+- When the box sets no cap for that resource, its own cgroup carries the launcher's limit over, so
+  the workload still stops there, with that limit as its own budget apart from the launcher's. systemd gives every scope a process limit by default, so a box
+  that caps only memory or CPU keeps that process limit.
+- When the box's own cap is larger, it refuses to start with `error[B0124]`, which names the cgroup
+  and its limit. It refuses too when it would carry a limit over but `user@<uid>.service` doesn't
+  delegate that controller. To keep a cap above the launcher's limit, lift that limit on the scope,
+  for example `systemd-run --user --scope -p TasksMax=infinity -- strands-box run --config box.toml`
+  for `limits.processes` (`MemoryMax=infinity` for `limits.memory`, `CPUQuota=` for `limits.cpu`).
+
+Box checks `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, and `cpu.max` there. A
+launcher's CPU pinning (`AllowedCPUs=`, `cpuset.cpus`) and I/O
+limits (`IOReadBandwidthMax=` and the like, `io.max`) don't follow the workload into the box's
+cgroup.
+
+These checks cover the workload. Two of their refusals can surprise:
+
+- systemd gives a service or scope a default `TasksMax=`, often in the thousands, so a box started
+  from a user service or under `systemd-run --user --scope` with a larger `limits.processes` refuses
+  with `error[B0124]` until the unit or scope sets `TasksMax=infinity`.
+- A launcher's soft memory limit (`MemoryHigh=`, `memory.high`) counts too: a box whose `memory` is
+  above it refuses, even with no `memory_soft` of its own.
+
+When the user's systemd moved the box, the trusted process leaves the login session it started in
+for good, as rootless Podman's process does. The session's limits no longer bound the trusted
+process, and any other control an administrator set on the session scope no longer applies to the
+box; those set on the user's slice, `user-<uid>.slice`, still do, since the box stays below it. A
+moved box can outlive its session, as a command started with `systemd-run --user` can. To keep
+every control the session sets, start the box below `user@<uid>.service`, for example as a user
+service or under `systemd-run --user --scope`, so it isn't moved.
+
+A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
+grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager
+listens, because the workload could move itself out of its cgroup through either. A box run as root
+also refuses a grant on the system manager's sockets, `/run/systemd/private` and
+`/run/dbus/system_bus_socket`. A grant on another program's socket, such as Docker's, lets the
+workload ask that program to start processes outside the cap.
+
+In a container, leave these keys unset and cap the container instead, with its platform's own limits.
+On Kubernetes, `resources.limits.memory` on the pod caps memory, and the kubelet's `podPidsLimit`
+caps processes for every pod on the node, because a pod can't set its own process limit. With Docker
+or Podman, use `--memory` and `--pids-limit`. A container usually mounts the cgroup file system
+read-only, so a box with a cap refuses to start there.
+
+On macOS, any of these keys refuses the box at load, because macOS can't cap a whole process tree. A box
+that sets any of them stores its record at version 45, and an older build refuses it.
 
 ## `[gateway]`
 
@@ -341,8 +510,10 @@ by default.
 `ingress = true` turns on [`[[agent.ingress]]`](#agentingress), which is experimental and off by
 default.
 
-`secret-sources = true` turns on [`[secret-source.<scheme>]`](#secret-sourcescheme), which is
-experimental and off by default.
+`secret-sources = true` has no effect. A [`[secret-source.<scheme>]`](#secret-sourcescheme) table
+loads without it, and a configuration from an earlier build, which required the key for a table,
+still loads. `secret-sources = false` has no effect in a file with no table, and it is refused
+beside a table.
 
 The former `linux-storage-mounts` key is rejected even when its value is `false`.
 Remove that key. On Linux, use the per-process `filesystem.receive_mounts` setting described in
@@ -374,8 +545,10 @@ server start with the open-file limit the box started with.
 The program is a full path or a bare name. A bare name uses `env.PATH` when set.
 Otherwise, Box uses the operator's `PATH`, or `/usr/bin:/bin` if it is absent. In the Shell, the last
 part of a `[tool]`'s program is the name that runs it, before the operator's `PATH`, and `run` prints
-``strands-box: note[B0208]: [tool.git]: a bare `git` in the Shell runs <file>`` for each. See
-[`PATH` in the Shell reference](shell.md#path). A relative path with more than one
+``strands-box: note[B0208]: [tool.git]: a bare `git` in the Shell runs <file>`` for each. A name the
+Shell implements, such as `stat`, stays the Shell's own, and `run` prints
+``strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the Shell implements it; name the program by its path to run the tool``.
+See [`PATH` in the Shell reference](shell.md#path). A relative path with more than one
 component is refused: ``` `command` element 0 "<program>" is a relative path; write an absolute
 path, or a bare name that `env.PATH` resolves```. Scripts on Linux require
 [interpreter grants](#script-commands-on-linux). The example's `command` runs
@@ -390,10 +563,12 @@ the project, and the `list` entry below is what lets the CLI see the names in it
 `env.PATH` contains full directory paths separated by `:`. Box uses these entries as written, so `~` stays literal.
 For example, use `/home/alex/.local/bin:/usr/bin:/bin` instead of `~/.local/bin:/usr/bin:/bin`.
 
-When the box declares an MCP server, it also protects directories on the `PATH` of the shell that starts Box.
-Keep those directories and their parents outside filesystem write grants.
-For example, a search directory `/work/tools/bin` prevents a write grant for `/work/tools`.
+When the box declares a `stdio` MCP server, it also protects directories on the `PATH` of the shell that starts Box.
+Keep those directories, their parents, and each link on the way to them outside filesystem write grants, or list the directory itself, not a link to it, in `deny_write` or `deny`.
+A `write_file` grant for a file in such a directory is refused too, and the Shell and Monty can't change the directory, whatever policy permits.
+For example, a search directory `/work/tools/bin` prevents a write grant for `/work/tools` without `deny_write = ["/work/tools/bin"]`.
 Changing `env.PATH` in `box.toml` does not change this protection.
+An AWS `credential_process` helper needs no such grant change: Box leaves each directory that a process can write [out of the `PATH` of the helper](./egress.md#credential-sources).
 
 `env` is literal. Four kinds of name have their own rule:
 
@@ -587,6 +762,18 @@ Apply the same interpreter grants under `[mcp.<name>.filesystem]` for a local se
 A tool interpreter granted through `read` or `read_file` can still need separate read grants for
 non-system libraries. Interpreter discovery does not automatically grant those libraries.
 
+<a id="libraries-another-table-can-write"></a>
+
+A process also needs read grants for a library that another table can write, such as a tool's
+library folder inside an `[agent.filesystem]` `write` entry. Box reads a program's library list on
+its own only while no table's `write` or `write_file` entry reaches the program, a library, or a
+link on the way to one. Otherwise the process fails with `dependencies lack read access`: the
+agent at startup, and a tool or a local server when it starts. A library that has a second hard
+link counts as reached by any table's `write` directory on the same filesystem. The message names each library and
+lists the other tables' write grants. Add the named files to `read_file` in the affected table, or
+keep its libraries outside every table's write entries or inside a directory that table lists in
+`deny_write`.
+
 Alternatively, put the native interpreter in `command[0]` and grant read access to the script:
 
 ```toml
@@ -612,6 +799,48 @@ Fedora and Amazon Linux, each sandbox has the same link at its top level. With
 `read_file = ["/usr/bin/sh"]`, `/bin/sh` then resolves to the granted file, and the script starts.
 A link reaches only what the sandbox already shows, so it grants nothing. A grant or deny written
 with the link's name, such as `/bin/bash`, applies to the same file, at `/usr/bin/bash`.
+
+### Redirected input and output
+
+You can redirect the agent's standard input, output, and error to files:
+
+```sh
+strands-box run --config box.toml < task.md >> run.log 2>&1
+```
+
+The agent needs no grant for these files, and it can't open them. Box reads and writes them itself
+and gives the agent a pipe for each one, so the agent can read what `task.md` holds and add to
+`run.log`, and can't change `task.md` or read earlier lines of `run.log`. A terminal, a pipe, or
+`/dev/null` goes to the agent as it is.
+
+A program that expects a file on these streams sees a pipe instead:
+
+- It can't seek in the stream, map it into memory, or read its size. A program that needs one of
+  those needs the file's path and a grant for it.
+- Its input ends where the file ended when Box reached it. It doesn't see lines added later.
+- When its output can't be written, such as on a full disk, it gets a broken pipe rather than the
+  disk's error. Box prints `error[B1008]` with that error. It prints the same code when it can't read
+  the input file. If the agent still exits with status 0, the run exits with status 1.
+- On macOS, a Node.js program that calls `process.exit()` right after it writes more than 64 KiB can
+  lose the rest, and still exit with status 0. The same happens with `| cat`. A program that sets
+  `process.exitCode` and lets Node.js finish writes everything.
+
+`2>&1` keeps the order of the two streams. Box writes a line to the file once it is complete, so runs
+that append to one file at the same time don't split each other's lines. It writes out an unfinished
+line after half a second, or at 1 MiB. The rest of that line comes later, and another run's text can
+land in between.
+
+Box reads ahead of the agent, and when the run ends it leaves the input where the agent stopped
+reading. So `while read -r task; do strands-box run ...; done < tasks.txt` runs once for each line.
+A command that reads the same input while the box still runs can miss some of it. When a loop starts
+its boxes in the background with `&`, give each one its own input, such as `< /dev/null`.
+
+Everything the agent wrote before it ended is in the file when `run` exits. On macOS, a process that
+left the agent's process group can outlive the run, and what it writes later isn't copied. If Box
+itself is killed with `SIGKILL`, the last output can be lost.
+
+A directory can't be a standard stream. `run` refuses it with `error[B0125]` before it creates
+`box_dir`.
 
 ## `[[agent.ingress]]`
 
@@ -691,9 +920,18 @@ mounted aliases, and enclosing directories.
 | `write_file` | Write one exact file. Linux requires explicit read access to that file. The entry names an existing file. |
 | `list` | List the directory without content access on macOS. Linux refuses this list. |
 | `metadata` | Inspect file properties below a directory without content access on macOS. Linux omits this grant without an error. **`[agent.filesystem]` only.** |
-| `exec` | Run the path. A file entry names an executable; a directory entry covers the binaries below it. **`[agent.filesystem]` only.** |
+| `exec` | Run the path. A file entry names an executable; a directory entry covers the binaries below it. On Linux, the agent can also read the contents of each file the entry covers, except a path in `deny`; macOS exposes only file properties. **`[agent.filesystem]` only.** |
 | `deny` | Refuse the path, even when another list grants it. Linux requires the target to exist. |
 | `deny_write` | Refuse every write below an existing directory inside a `write` directory. Reads and `exec` grants there still apply. The box stores its record at version 38. The agent, a tool, and a local MCP server take it. |
+
+On Linux, a `deny` entry covers the file or the directory that is at the path when the sandbox starts. Two things follow:
+
+- Box refuses a `deny` entry whose path does not exist. A `deny` entry of a [`[secret-source.<scheme>]`](#what-box-protects) table differs: Box skips an absent path there and names it on stderr.
+- Keep each denied path, and each directory above it, in place while the box runs. A program outside the box can put a new file at the path of a denied file: it renames a new file over the denied file, as an editor does when it saves, or it removes the file, or moves it away, and creates it again. A sandbox that already runs can then read the new file. The same holds when a denied directory, or a directory between the grant and a denied path, is moved away and made again. A file that is changed in place stays denied. To deny a file that a program replaces, put the file in a directory of its own below the grant, and deny that directory. A file that is replaced inside a denied directory stays hidden. Box refuses a grant that is wholly inside a `deny` entry, so do not deny the granted directory itself. When the file must stay where it is, grant the files and the directories beside it, and not the directory that holds it. A sandbox does not see a file that no grant reaches.
+
+To deny a file that does not exist yet, or one that a program replaces, use a policy rule with [native filesystem policy](native-filesystem-policy.md#can-i-deny-a-file-that-does-not-exist-when-the-box-starts).
+
+On macOS and Linux, Box refuses a later start of a program whose table has a `deny` path that was replaced during the run. That program is a tool, a local MCP server, or a program with no tool table that the Shell starts under an `exec` entry of `[agent.filesystem]`. The refusal says `was replaced since the run judged it`, or `cannot be read` when the path was removed. Box compares the device and the inode number of the path with those that it judged when the box started, and refuses each such start while they differ. A filesystem can give the inode number of the original to a later file, and Box then does not refuse the start. On ext4, a file that is removed and created again can get that number at once. So start the box again after a denied path was replaced. A file that is replaced inside a denied directory causes no refusal, because the directory stays the same. Box does not check a sandbox that already runs, so a process in the agent's sandbox reads the new file with no refusal and no line on stderr.
 
 Use `deny_write` for a directory that the agent runs code from, such as a Python virtual
 environment in a writable project. Create and fill the directory before the box starts. The agent
@@ -710,7 +948,8 @@ deny_write = ["/work/project/.venv"]
 The agent cannot create, change, rename, link, or remove anything below the directory. Like the other lists, `deny_write` governs the agent's own processes. A Shell or Python request through Box is decided by policy, so pair the entry with `forbid` rules on `fs:write`, `fs:delete`, and `fs:move` for the directory. A file below it that also has a hard link in a writable directory can still be changed through that link. Install with copies, such as `UV_LINK_MODE=copy`, or keep the installer's cache outside every write grant. The box does not
 warn that a program below a `deny_write` directory is writable. The startup disclosure lists each
 entry as `deny_write  <path>  (read-only)`. A `[tool.<name>] command` below a `deny_write`
-directory is still refused, as every tool command inside a write grant is.
+directory is still refused, as every tool command inside a write grant is. The program of a local
+MCP server is [accepted there](#configured-command-integrity).
 
 A tool or a local MCP server that writes the directory's parent can still change the directory
 unless its own `[tool.<name>.filesystem]` or `[mcp.<name>.filesystem]` also lists it in
@@ -739,6 +978,25 @@ A permission change also fails if its requested mode keeps a set-user-ID or set-
 that the file or directory already has. The request must clear both bits to succeed.
 This includes directories that inherited their group bit: GNU `chmod g+w` and even
 `chmod 755` preserve that bit and fail. A refused request leaves the existing permissions unchanged.
+
+### Box refuses a fixed list of credential stores
+
+Box refuses a list entry that encloses a credential store, and the box does not start. The stores
+are a fixed list, such as `~/.aws` and `~/.ssh`. [The floors](../design/containment.md#the-floors)
+describe the check and link to the whole list. Each entry of the list is one exact path, so the
+same kind of file in another folder is not on it. A read or write entry that names a store itself,
+or a path inside it, is accepted, and Box reports it at startup.
+
+Box does not know where every program keeps its sensitive files, and the list does not grow for
+each tool. A grant on a folder reaches every file in it, including a sensitive file that a program
+keeps there, and Box accepts it. The grants you write are yours to check:
+
+- Look at what a folder holds before you grant it.
+- Grant the subfolders that the program needs, not their parent. The
+  [cargo example](tool-grammars.md#step-5-allow-a-push-only-after-the-tests-pass) grants two
+  folders inside `~/.cargo` for this reason.
+- With the `box` CLI, use the shipped pack for a tool where there is one. For a tool with no pack,
+  [write one](../cli/packs.md#keep-a-tools-own-files-from-the-agent).
 
 ### Incoming mount declarations
 
@@ -802,10 +1060,15 @@ server selections add no hosted roots. Ordinary native grants do not expand this
 Every hosted file operation still needs a policy permit and must pass Box's protected-state,
 configured-command, and file-identity checks. Selecting a directory supplies no policy permission.
 
-Use the canonical path in hosted commands and policy rules. For example, if `/data` is a symbolic
-link to `/mnt/storage`, the native mount selection may name `/data`, but hosted commands must use
-`/mnt/storage`. A policy rule for `/data/*` does not restrict `/mnt/storage/*`. Below the operator
-home, policy uses `~/<relative path>` instead of the absolute canonical path.
+Use the canonical path for a received mount in hosted commands and policy rules. For example,
+if `/data` is a symbolic link to `/mnt/storage`, the native mount selection may name `/data`,
+but hosted commands must use `/mnt/storage`. A policy rule for `/data/*` does not restrict
+`/mnt/storage/*`.
+
+If the agent's configured home is a symbolic link, use the configured name in Shell commands
+and Python scripts. Box checks file rules against the home it resolved at startup. The target
+name can reach the same host files only if a hosted root also covers that name, such as the
+operator's home or the workspace. For files under the operator's home, policy sees `~/<relative path>`.
 
 Assume the agent selects `/mnt/storage`, the mounted filesystem contains `input.txt`, and policy
 permits the commands and reads. Inside the agent, run these commands from its workspace to read
@@ -878,7 +1141,7 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
   that folder. A link listed next to its own file is refused as granted twice.
 - A link inside a credential store, such as `~/.ssh/config`, is refused. Name the file itself.
 - The links in between, such as `/etc/alternatives/cc`, and the folders that hold them are not
-  granted.
+  granted. On macOS, a program can still test that the folder of each link exists.
 - A link to a directory, and a link in `write`, `write_file`, `exec`, `list` or `metadata`, is still
   refused.
 - The disclosure shows the entry as `read_file   /usr/bin/cc -> /usr/bin/gcc`.
@@ -932,8 +1195,11 @@ happen after the box directory is created and before the workload starts.
 | A grant wholly inside a `deny` entry or the directory that holds `box.toml` and `policy.dw` | `<path> is at or inside <path>, which no grant reaches. The grant would render and reach nothing, so it is refused rather than left enforcing nothing` |
 | A writable grant that reaches the policy file without subtracting it | ``` `write` reaches this box's policy file, <path>. A grant may enclose it only when it is subtracted, and nothing subtracts it here``` |
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
-| A writable grant at or above a directory on the operator's `PATH` | `<path> is at or above <path>, which is on the search path this box resolves a bare-name MCP program against` (excerpt). Keep the directory and its parents outside write grants. |
+| A writable grant that reaches a directory on the operator's `PATH`, when the box declares a `stdio` MCP server | ``` `write` lets a process change <path>, which is on the search path, so the process chooses which program this box finds there by name: ...``` (excerpt). Leave the directory out of `PATH`, or keep it outside write grants. Under a `write` grant, `deny_write` keeps it too. List the folder that the message names, such as all of `.venv`. |
+| A writable grant that covers the program of a `stdio` MCP server, the place where a missing one would appear, or a symbolic link on the way to it | ``this write grant can change [mcp.<name>] command <command> or its path, at <path>`` (excerpt). Keep `<path>` outside write grants. Under a `write` grant, `deny_write` of the same table keeps it too, when it lists an existing folder that holds `<path>`. List the folder that the message names, such as all of `.venv` or `node_modules`. A `command` that is the full path of a program outside those grants also works. |
+| A writable grant that covers a file that the `credential_process` of an AWS profile names, the interpreter in its `#!` line, the place where a missing one would appear, or a symbolic link on the way to one | ``this write grant can change <path>, and the `credential_process` helper of AWS profile "<profile>"`` (excerpt). Keep `<path>` outside write grants. `deny_write` and `deny` don't help here, because the helper runs outside every sandbox. See [credential sources](./egress.md#credential-sources). |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
+| With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes`, `limits.memory`, and `limits.cpu` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |
 | A path that a [`[secret-source.<scheme>]`](#what-box-protects) table lists in `reads` or `deny`, a path inside it, or a folder that holds it | ``this grant reaches <path>, which the secret source `<scheme>` keeps from each workload (its `reads` entry "<entry>"). Keep each grant outside the paths that a secret source names in `reads` and `deny` `` |
 
@@ -945,7 +1211,7 @@ before `run`. In the example, the CLI install,
 tutorial's earlier steps made them.
 
 On Linux, `filesystem grant object changed while loading config` means a granted path selected a different object during that launch's preparation.
-Let the filesystem update finish, then retry the launch.
+If Box reports `became a link while the path was looked up`, a file or directory in the resolved path became a symbolic link during preparation. In either case, let the filesystem update finish, then retry the launch.
 
 **A `write` grant alone is not runnable.** The agent's sandbox refuses to map code from a writable
 grant. When the agent's `command` or one of its interpreters lies inside a writable grant, the
@@ -967,6 +1233,18 @@ Ordinary local mounts can retain this exception when their ownership rules agree
 Remapped ownership, nested mounts, unrecognized filesystem types, and inconclusive checks can still require explicit execution permission.
 Tools and local MCP servers retain their broader execution permission for their own filesystem grants.
 Their filesystem tables reject `exec`; only `[agent.filesystem]` accepts that list.
+
+<a id="dependency-must-be-a-library"></a>
+
+Box grants an automatically discovered dependency only when the file is a shared library.
+Linux accepts a 64-bit little-endian ELF shared object, and macOS accepts a 64-bit Mach-O dynamic library.
+A position-independent executable such as `/usr/bin/git` is not a shared library.
+For any other file, the process is refused with `<program> needs <path>, which is not a shared library` on Linux
+or `<program> loads <path>, which is not a shared library` on macOS.
+A `read` or `read_file` entry does not resolve this error.
+On a library chain that a table can write, `dependencies lack read access` is reported first;
+check that each file it names is a library before granting it.
+Correct the program's library list or its search path.
 
 ## `[tool.<name>]` selection
 
@@ -1044,7 +1322,29 @@ Box checks grants in `[agent]`, every `[tool.<name>]` it does not
 [leave out](#a-tool-whose-program-is-not-installed), and every local `[mcp.<name>]` table against
 those programs. The program of each [`[secret-source.<scheme>]`](#secret-sourcescheme) table gets
 the same checks. The write-grant refusal names that table. The hard-link refusals and the
-refusals through Strands Shell and Monty say `configured tool command` for it too.
+refusals through Strands Shell and Monty say `configured tool command` for it too. The hard-link
+checks also cover each file of an
+[AWS `credential_process` helper](./egress.md#credential-sources), with the same text.
+
+The program of each local `[mcp.<name>]` table gets the write-grant, Strands Shell, and Monty checks,
+with these differences:
+
+- The write-grant check covers each symbolic link on the way to the program. For a bare name it
+  covers each place that Box searches, up to the first program that can run.
+- A `write` grant can hold the program and those links when `deny_write` or `deny` of the same table
+  names an existing directory that holds them.
+- A program that is missing doesn't stop the box. The checks cover the place where it would appear,
+  unless a [tool grammar](tool-grammars.md#which-program-files-a-grammar-binds) has its name: the
+  server then starts only the grammar's own program. A process that can write there can still swap
+  the file between that check and the start.
+- Box doesn't search for hard links of the program. It compares the program's file identity at a
+  start only when a tool grammar has its name, so you can update another server while the box runs.
+  Update it inside its folder. On Linux, `deny_write` doesn't keep a folder that is removed and made
+  again during the run, so the agent can write the new one.
+- Box checks the first element of `command` only, not what that program loads: a script that a later
+  element names, the interpreter in a `#!` line, a module, or a package that `npx` finds in the
+  server's `workspace`. Name the directory that holds such a file in `deny_write` of each table that
+  can write it, or set the server's [`workspace`](mcp.md) to a directory outside every write grant.
 
 | Condition | Refusal text | Next action |
 |---|---|---|
@@ -1196,11 +1496,13 @@ requests out. The current reference for this table is
 
 | Key | Type | Meaning |
 |---|---|---|
-| `destinations` | string array | A host, `host:port`, a path prefix or `/*` suffix, or a `*.` wildcard. A pattern that matches every host is refused, and two entries may not overlap. |
+| `destinations` | string array | A host, `host:port`, a path prefix or `/*` suffix, or a `*.` wildcard. A pattern that matches every host is refused, and two entries may not overlap. A wildcard on a secret that signs AWS requests warns, and signs for no API Gateway or EC2 host it doesn't name: see [Destinations](egress.md#destinations). |
 | `protocol` | string | `http`, the default and the only accepted value. |
 | `secret.ref` | string | `env://NAME` for a variable on the operator's side, `aws://PROFILE` to SigV4-sign as a named profile (resolved through the AWS SDK), a bare `aws://` to sign with the AWS SDK default credential provider chain (the host's ambient identity), `credsd://NAME` for a credential that the credsd daemon serves, or a reference in a scheme that a [`[secret-source.<scheme>]`](#secret-sourcescheme) table declares, such as `op://Personal/GitHub/token`. Required. A literal value, or any other scheme, is refused. |
 | `secret.type` | string | For a `credsd://` reference only: `aws`, which signs each request with SigV4, or `token`, which attaches the credential's access token at the placement below, behind a placeholder. Without the key the route signs as `aws`, and the box warns when it starts. Refused with any other scheme. See [Credential sources](egress.md#credential-sources). |
-| `secret.env` | string | The variable that holds the placeholder in the workload. Required with a reference in a declared scheme. Optional with `env://NAME`, where it must equal `NAME`, and with a credsd token. Refused with `aws://` and a credsd AWS route. |
+| `secret.env` | string or string array | The variable that holds the placeholder in the workload, or a list of variables that each hold the same placeholder. Required with a reference in a declared scheme. Optional with `env://NAME`, where one name must equal `NAME` and a list must include it, and with a credsd token. Refused with `aws://` and a credsd AWS route. |
+| `secret.required` | boolean | `true` refuses a request to the destinations that carries no placeholder; `false` sends it on without this credential. A request with another value where the placeholder goes is refused either way. Valid only for a credential with a placeholder, and not beside `inject = "always"`. |
+| `credential.<id>` | table | One credential of a route that attaches several, under an id of letters, digits, `_`, and `-`. Each takes the `secret.*` keys above. An entry uses `secret` or a `credential` table, never both. See [several credentials on one route](egress.md#several-credentials-on-one-route). |
 | `secret.placement` | string | `header` (default), `basic_auth`, or `query_param`. |
 | `secret.header` | string | The header the secret lands in. Defaults to `Authorization`. |
 | `secret.prefix` | string | Text before the secret in the header value. Defaults to `Bearer ` on `Authorization`, and empty elsewhere. |
@@ -1252,6 +1554,13 @@ phantom-only, so `inject` has no effect), and an `auth` on an `http` backend.
 [The egress table](egress.md#backends) describes the backend, and
 [egress design](../design/egress.md) describes how the box dials it.
 
+The credentials of one route attach at different headers or query parameters, at most one of them
+signs, and none attaches at a header that the signature writes. Each variable holds the placeholder
+of one credential, and a route with a backend takes no `credential` table, `secret.env` list, or
+`required`. A `box.toml` that holds a `credential` table, a `secret.env` list, or `required` stores
+its record at a version that an older Box refuses; without them the record is the one an older Box
+reads.
+
 One placeholder variable holds one secret. Two entries that place a placeholder in one variable
 must name the same reference, and an `env://NAME` entry counts under `NAME`. Otherwise the load is
 refused, and the message names both tables: `` `[egress.b]` and `[egress.a]` both hold a
@@ -1263,18 +1572,12 @@ because Box strips that placeholder.
 
 ## `[secret-source.<scheme>]`
 
-> **Status.** Experimental.
-
 Each table declares one host program that reads a secret, and the table's name is the scheme of
 the references that the program serves. Box runs the program itself, outside every sandbox, with
 your rights. A route, a remote MCP server, a backend `auth`, or a telemetry target then names a
-secret in that scheme, and the workload gets a placeholder. Set `secret-sources = true` in
-[`[experimental-features]`](#experimental-features) to load the table.
+secret in that scheme, and the workload gets a placeholder.
 
 ```toml
-[experimental-features]
-secret-sources = true
-
 [secret-source.op]
 protocol        = "box.secret-source.v1"
 command         = ["/opt/homebrew/bin/op", "read", "op://{ref}"]
@@ -1307,8 +1610,9 @@ A reference in a declared scheme can end with `#FIELD`, such as
 
 Each of these is refused when the configuration loads:
 
-- A table while `secret-sources` is off: ``invalid `[secret-source.op]` table: a secret source is
-  experimental: set `secret-sources = true` in `[experimental-features]` to load it``.
+- A table beside `secret-sources = false` in [`[experimental-features]`](#experimental-features):
+  ``invalid `[secret-source.op]` table: `secret-sources = false` in `[experimental-features]` does
+  not stop a secret source: remove this table to stop the source, or remove the key``.
 - A reserved scheme, an absent `protocol`, another `protocol`, an empty `command`, a program that
   is not an absolute path, a `command` with no `{ref}` in its arguments, an `output` other than
   `text` or `json`, and an unknown key.
@@ -1335,7 +1639,9 @@ Each of these is refused when the configuration loads:
   permits to that route's destinations is signed as the identity that reads the vault.
 
 A box that declares a source stores its record at version 39, and so does a box with a
-`secret.env` key. An older build refuses that record.
+`secret.env` key. A build that knows no secret source refuses that record. The record that this
+build stores also holds `secret-sources = true`, whatever `box.toml` holds, so an earlier build
+that required that key can read the record. That build still requires the key in `box.toml`.
 
 ### How a run reads the secrets
 
@@ -1352,9 +1658,16 @@ reads the secrets of telemetry targets first and opens its records. Then it read
 keeps each secret in memory for the run and writes none to disk. It reads no secret again during
 the run, so a secret that changes in the vault takes effect at the next start.
 
-The program gets no stdin. Its environment is your `HOME`, the `PATH` `/usr/bin:/bin`, and each
-variable that `pass-env` and `pass-secret-env` name. It must exit with status 0 within 30 seconds
-and print at most 1 MiB. Box removes one trailing newline from what it prints.
+The program gets no stdin. Its environment is your `HOME`, the `PATH` `/usr/bin:/bin`,
+`PYTHONNOUSERSITE=1`, and each variable that `pass-env` and `pass-secret-env` name. It must exit with
+status 0 within 30 seconds and print at most 1 MiB. Box removes one trailing newline from what it
+prints.
+
+With `PYTHONNOUSERSITE=1`, a program in Python doesn't load the packages that `pip install --user` put
+under your home, because a workload can have a write grant there. If the program needs such a package, it
+stops with `ModuleNotFoundError`. Install the program in a virtual environment outside every write
+grant, and name the script in that environment. A script whose `#!` line starts Python with `-E` ignores
+the variable and still loads those packages.
 
 A program that keeps a file under your temporary folder needs `TMPDIR` in `pass-env`, because it
 gets no other variable. The example passes it for `op`, which keeps the session of
@@ -1363,8 +1676,9 @@ session is active. That folder is not in the `reads` of the example, so a worklo
 your temporary folder can reach it. To close that, add the full path of the folder to `deny`.
 
 `policy generate-schema` reads the secret of a remote MCP server in the same way. It checks the
-program files and prints the lines only when a server names a secret in a declared scheme. It
-does both before it starts a stdio MCP server.
+program files and prints the lines when a server names a secret in a declared scheme. When the file
+declares a stdio MCP server, it checks them too, with no line. It does both before it starts a stdio
+MCP server.
 
 Each of these stops the box before the workload starts:
 
@@ -1384,6 +1698,9 @@ Each of these stops the box before the workload starts:
   one of them: ``this write grant can change
   [secret-source.op] command /opt/homebrew/Caskroom/1password-cli/2.42.0/op or its path. Keep the
   program of each secret source outside every process's write grants``. Narrow the grant.
+- A write grant covers a file that a later element of `command` names, the interpreter in a `#!` line of
+  the program or of such a file, or a symbolic link on the way to one: ``this write grant can change
+  /Users/me/tools/vault.sh, and the `command` of [secret-source.op] uses it outside every sandbox``. Move the file or narrow the grant. `deny_write` and `deny` don't help here.
 - A `reads` or `deny` entry passes through symbolic links that don't end, or through a folder
   that Box can't search: ``invalid
   `[secret-source.op]` table: `deny` entry "~/.op/socket" cannot be inspected: the path passes
@@ -1411,14 +1728,15 @@ table names, in `[agent]`, each `[tool.<name>]` table that the run does not
 [leave out](#a-tool-whose-program-is-not-installed), and each local `[mcp.<name>]` table. It
 checks each one before it starts a program for the first time, in `box run` and in
 `policy generate-schema`, so a box that fails a check never runs the program.
-`policy generate-schema` leaves no tool out, so it checks each `[tool.<name>]` table.
+When a remote MCP server names a secret in a declared scheme, `policy generate-schema` leaves no tool
+out, so it checks each `[tool.<name>]` table.
 
 **The program file.** Box keeps the program file away from the workload as it does for a
 [configured tool program](#configured-command-integrity). The program file is element 0 of
 `command`. A write grant can't cover that path, the file that it resolves to, a symbolic link on
 the way, or a folder that holds one of them. The Shell and Monty can't change them.
 
-**The arguments.** The program file is the one file of `command` that Box protects. Box doesn't protect a file that a later element names, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. A workload that can write that script changes what runs outside the sandbox. So make a script the program: give it a `#!` line and the execute bit, and write `command = ["/Users/me/tools/vault.sh", "{ref}"]`. Box also doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file. Keep each of those outside every write grant yourself, or list it in `reads`.
+**The arguments.** Box keeps each file that a later element of `command` names from the workload too, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. It counts each path in an element, also after an `=` or an option, below `~/` or `$HOME/`, and inside a longer text, such as the script in `sh -c 'exec /Users/me/tools/vault.sh "$1"'`, whether the file exists or not. For a folder, it counts each file inside too. Box starts the program with no shell, so write a full path where the program doesn't read `~/` itself. The interpreter in a `#!` line of the program or of such a file counts, and so does each link on the way. `deny_write` and `deny` don't lift the refusal, because the program runs outside every sandbox. Box doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file, a file that an element holding `{ref}` names, a path inside a longer text that holds a space or another variable, or another hard link of a script. Keep each of those outside every write grant yourself, or list it in `reads`.
 
 **The `reads` and `deny` paths.** No grant can reach one of these paths. Box refuses a
 filesystem entry in any list except `deny` and `deny_write` that names the path, a path inside
@@ -1461,7 +1779,7 @@ These limits remain:
 - Each check covers one box. Keep each program and each `reads` path outside every folder that
   any other box can write.
 - On Linux, no sandbox denies a `reads` or `deny` path that is made after the box starts, until the next start. No grant reaches such a path, so a sandbox can see it only inside a system folder that Box adds to each sandbox itself. One exception: Box makes the sandboxes after it reads the secrets. So each sandbox denies a path that appears during that read, such as a folder that the program of the source makes on its first run, though the line says that no sandbox denies it. A path that goes away during that read gets no line, and no sandbox denies it. Start the vault's app before the box, or name a folder that exists.
-- On Linux, keep each `reads` and `deny` path in place while the box runs. If one goes away, a tool or a stdio MCP server whose program is a script doesn't start until the path is back: ``interpreter /bin/bash cannot resolve denied path /home/me/.config/op``. Box adds a few system folders to each sandbox itself, and the startup lines list them under `runtime minimum, added by Core`. If a protected path inside one of those folders goes away and comes back, a sandbox that already runs can read the new path. The agent can also read a protected file through `/etc/localtime` when that name is a link to the file.
+- On Linux, keep each `reads` and `deny` path in place while the box runs. If one goes away, a tool or a stdio MCP server whose program is a script doesn't start until the path is back: ``interpreter /bin/bash cannot resolve denied path /home/me/.config/op``. Box adds a few system folders to each sandbox itself, and the startup lines list them under `runtime minimum, added by Core`. If a protected path inside one of those folders goes away and comes back, a sandbox that already runs can read the new path. The agent can also read a protected file through `/etc/localtime` when that name is a link to the file. A tool can read one the same way through `/etc/ssl/cert.pem` or `/etc/ssl/openssl.cnf`, and only that one file.
 
 ## `[mcp.<name>]`
 
@@ -1505,7 +1823,9 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `destinations` | string array | For `http`: the hosts the server answers on. |
 | `secret.ref` | string | For `http`: the credential the gateway attaches on the way out. |
 | `secret.type` | string | For `http`, with a `credsd://` reference: `aws` or `token`, as on [`[egress.<name>]`](#egressname). |
-| `secret.env` | string | For `http`: the variable that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |
+| `secret.env` | string or string array | For `http`: the variable, or the list of variables, that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |
+| `secret.required` | boolean | For `http`: as on [`[egress.<name>]`](#egressname). |
+| `credential.<id>` | table | For `http`: one credential of a server that takes several, as on [`[egress.<name>]`](#egressname). |
 | `backends` | table array | For `http`: a backend to re-route the server's requests to, at most one. The same shape and rules as an `[egress.<name>]` backend; a `stdio` table refuses it. See [Backends](mcp.md#backends). |
 
 Without native filesystem mediation, no `fs:*` decision covers a `stdio` server's direct file operations.
@@ -1607,7 +1927,9 @@ See [a tool call](telemetry.md#a-tool-call).
 
 Every target receives the agent's log records and metrics. `include = ["deny"]` delivers the
 refusals, the agent's log records, and the agent's metrics. `accepts` is the exception: an endpoint
-that takes only `traces`, such as a `langfuse` target, is sent no log or metric batch.
+that takes only `traces`, such as a `langfuse` target, is sent no log or metric batch. At startup,
+`strands-box: note[B0218]` names each endpoint that receives the agent's spans, log records, or
+metrics, and which of them it receives.
 
 `logs` also selects the box's unmatched MCP routing diagnostics. A target with an explicit
 `include` list receives these diagnostics only when the list names `logs`.
@@ -1687,7 +2009,7 @@ each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `
 five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port
 equal to any entry's `workload_port`.
-An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, or `limits.shell.max_stdin` is also a parse error.
+An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, `limits.shell.max_stdin`, `limits.processes`, `limits.memory`, `limits.memory_soft`, or `limits.cpu` is also a parse error, and so is `limits.memory_soft` without `limits.memory`, and any of `limits.processes`, `limits.memory`, `limits.memory_soft`, and `limits.cpu` on macOS.
 
 [Incoming mount declarations](#incoming-mount-declarations) also fail before Box creates state:
 invalid or overlapping `receive_mounts` paths, or a nonempty array combined with native filesystem
@@ -1701,7 +2023,8 @@ that needs the surrounding OS happens after `run` has created `box_dir`, and bef
 starts: a `workspace` that does not exist, an `env.HOME` inside or enclosing `box_dir`, a telemetry
 file destination inside the box directory and outside `private/`, a `filesystem` entry whose path
 does not exist or is a symbolic link, a `deny_write` entry that is not a directory inside a `write`
-directory, an `[[agent.ingress]] listen` address that cannot be bound, and on macOS a
+directory, an `[[agent.ingress]] listen` address that cannot be bound, a `[limits]` cap the host
+cannot enforce, and on macOS a
 `workload_port` that another process already listens on. A `[tool.<name>]` whose program is not
 installed is [left out](#a-tool-whose-program-is-not-installed) rather than refused. The
 box directory stays behind. It is empty when the refusal came before the record was written, and it

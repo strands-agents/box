@@ -1,10 +1,11 @@
 """Expose synthetic deployment tools whose HTTP requests pass through Box."""
+import base64
 import http.client
 import json
 import os
 import re
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 HTTP_TIMEOUT_SECONDS = 5
 MAX_RESPONSE_BYTES = 65536
@@ -21,14 +22,23 @@ TOOLS = [
 ]
 
 
-def endpoint(value, hosts):
+def endpoint(value, hosts, credentials=False):
+    """Parse a loopback HTTP endpoint. Only the Box proxy URL may carry credentials."""
     parsed = urlsplit(value)
     if (parsed.scheme != "http" or parsed.hostname not in hosts
-            or parsed.username is not None or parsed.password is not None
+            or (not credentials and (parsed.username is not None or parsed.password is not None))
             or parsed.path not in ("", "/") or parsed.query or parsed.fragment
             or parsed.port is None or not 1 <= parsed.port <= 65535):
         raise ValueError("Expected an HTTP loopback endpoint with an explicit port")
     return parsed
+
+
+def proxy_authorization(proxy):
+    """Return the header that presents the credentials of the Box proxy URL."""
+    if proxy.username is None:
+        return {}
+    credentials = unquote(proxy.username) + ":" + unquote(proxy.password or "")
+    return {"Proxy-Authorization": "Basic " + base64.b64encode(credentials.encode()).decode()}
 
 
 def request(url, method, path):
@@ -41,11 +51,11 @@ def request(url, method, path):
     proxy_url = os.environ.get("HTTP_PROXY")
     if not proxy_url:
         raise ValueError("HTTP_PROXY is required for every deployment request")
-    proxy = endpoint(proxy_url, {"127.0.0.1", "localhost"})
+    proxy = endpoint(proxy_url, {"127.0.0.1", "localhost"}, credentials=True)
     connection = http.client.HTTPConnection(proxy.hostname, proxy.port,
                                             timeout=HTTP_TIMEOUT_SECONDS)
     try:
-        headers = {"Host": service.netloc, "Connection": "close"}
+        headers = {"Host": service.netloc, "Connection": "close", **proxy_authorization(proxy)}
         body = None
         if method == "POST":
             headers["Content-Type"] = "application/json"

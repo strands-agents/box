@@ -38,7 +38,11 @@ fn echoing() -> ScriptRunner {
 
 #[test]
 fn a_host_binary_is_refused_when_no_spawner_is_installed() {
-    let output = run(async { shell_with(SPAWN_AND_EXEC, None).run("hostname").await });
+    let output = run(async {
+        shell_with(SPAWN_AND_EXEC, None)
+            .run("getconf ARG_MAX")
+            .await
+    });
     assert_eq!(output.status, 126, "{}", output.stderr);
     assert!(
         output.stderr.contains("requires a contained spawner"),
@@ -54,7 +58,7 @@ fn a_denied_host_binary_reports_effect_denied_and_never_runs() {
             r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);"#,
             None,
         )
-        .run("hostname")
+        .run("getconf ARG_MAX")
         .await
     });
     assert_eq!(output.status, 126, "{}", output.stderr);

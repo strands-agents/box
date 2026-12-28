@@ -1130,7 +1130,8 @@ fn missing_source(
 pub(crate) struct Route {
     pub(crate) name: String,
     pub(crate) destinations: Vec<String>,
-    pub(crate) secret: Option<String>,
+    /// The reference of `secret` and of each `credential.<id>`, in that order.
+    pub(crate) secrets: Vec<String>,
 }
 
 /// Each route of an `[egress]` table, in name order.
@@ -1151,11 +1152,18 @@ fn routes(egress: &toml::Table) -> Vec<Route> {
                             .collect()
                     })
                     .unwrap_or_default(),
-                secret: route
+                secrets: route
                     .get("secret")
-                    .and_then(|secret| secret.get("ref"))
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
+                    .into_iter()
+                    .chain(
+                        route
+                            .get("credential")
+                            .and_then(toml::Value::as_table)
+                            .into_iter()
+                            .flat_map(toml::Table::values),
+                    )
+                    .filter_map(|secret| secret.get("ref")?.as_str().map(str::to_string))
+                    .collect(),
             })
         })
         .collect()

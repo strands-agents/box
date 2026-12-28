@@ -20,6 +20,8 @@ pub enum PhantomCheck {
     Strict,
     /// Warn but attach the Real_Secret when the observed placeholder is absent or does not match.
     Advisory,
+    /// Attach nothing when the placeholder is absent, and fail closed when it does not match.
+    Optional,
 }
 
 /// Which credential shape a route is.

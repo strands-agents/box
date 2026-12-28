@@ -98,13 +98,16 @@ Once the alias hands a command to the Shell, each command in it runs as follows:
 The Shell implements these, each in place of a program of the same name on the `PATH`:
 
 - Builtins: `cd`, `export`, `set`, `alias`, `trap`, `test`, `printf`, `echo`, `read`, `find`,
-  `xargs`, and others.
-- Text: `cat`, `grep`, `sed`, `head`, `tail`, `sort`, `uniq`, `cut`, `tr`, `wc`, `tee`.
-- Files: `ls`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `ln`, `chmod`, `touch`, `mktemp`, `readlink`.
-- Data and network: `jq`, `base64`, `curl`.
+  `xargs`, `help`, and others.
+- Text: `cat`, `grep`, `egrep`, `sed`, `head`, `tail`, `sort`, `uniq`, `cut`, `tr`, `wc`, `tee`,
+  `diff`, `comm`, `paste`, `fold`, `nl`, `rev`, `tac`, `seq`, `yes`.
+- Files: `ls`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `ln`, `chmod`, `touch`, `mktemp`, `readlink`,
+  `realpath`, `stat`, `du`, `tree`.
+- Data and network: `jq`, `base64`, `md5sum`, `sha256sum`, `curl`.
 - System: `uname`, which prints the host's values, except that `-p` and `-i` print `unknown`;
-  `whoami`, which prints `$USER`; and `id`, which prints `$USER` with the Shell's own IDs. A program
-  path such as `/usr/bin/uname -p` runs the host program instead, as a `shell:spawn`.
+  `hostname`, which prints `$HOSTNAME` or the host's node name; `whoami`, which prints `$USER`; and
+  `id`, which prints `$USER` with the Shell's own IDs. A program path such as `/usr/bin/uname -p`
+  runs the host program instead, as a `shell:spawn`.
 - Interpreters: `sh` and `lash`, which run a script in the Shell; `lua`; and `python` and
   `python3`, which run in Monty, Box's Python interpreter. With
   [`monty = false`](./config.md#monty), `python` and `python3` are external programs instead.
@@ -334,8 +337,19 @@ name. A `[tool]` answers to the last part of its `command` element 0, whatever i
 `[tool.git]` with `command = ["/Applications/Xcode.app/Contents/Developer/usr/bin/git"]` makes `git`
 run that file, even when `/usr/bin/git` comes first on `PATH`. A `[tool]` with a grammar answers only
 when the grammar's `program` is that same name. The Shell's own builtins, commands, and functions
-come first, so a `[tool.cat]` doesn't replace the Shell's `cat`, and Box prints no line for it.
-The same holds for `sh`, which the Shell runs as a script.
+come first, so a `[tool.cat]` doesn't replace the Shell's `cat`. At startup Box prints
+``strands-box: note[B0208]: [tool.cat]: not used for a bare `cat`, because the Shell implements it; name the program by its path to run the tool``.
+Naming the file by its path, such as `/usr/bin/cat`, runs the tool. The same holds for `sh`, which
+the Shell runs as a script.
+
+`hash`, `command -v`, `command -V`, `type`, and `which` find a name that one `[tool]` file answers
+to, as a shell finds a program on `PATH`, so a script that checks for `rg` before it runs `rg` finds
+the tool. The lookup raises no decision about the tool, but `hash`, `type`, and `which` are each a
+`shell:exec` of the builtin, so a policy that denies `hash` makes that check fail. Running the name
+is a `shell:spawn` on its file, and the Shell doesn't look for another file of that name on its own
+`PATH`. `command -v` and `which` print the bare name, and `type` calls it a shell builtin. A shell
+function of the same name still comes first. A name that `[tool]` tables with different files answer
+to, which the `PATH` of `box run` decides, still runs, but the lookup doesn't find it.
 
 A `[tool]` claims its name even when its `command` has fixed leading arguments. With
 `[tool.cargo_fmt] command = ["/usr/bin/cargo", "fmt"]`, a bare `cargo build` runs `/usr/bin/cargo`,
@@ -388,16 +402,25 @@ its effect at the server stays.
 | `126` | Policy refused the directory the alias was run from, it isn't a directory, or it is outside the hosted filesystem roots. Nothing ran. | `strands-box: error[B1202]: cannot start in <directory>: <error>` |
 | `126` | Policy refused the command. | `strands-shell: effect denied: policy denied this operation on '<program>'`, then `[policy: <id>]` or `[default-deny]`. A tool grammar action reads the same way. |
 | `126` | A tool grammar binds the program file, and Box refused the spawn before any rule decided it. | `strands-shell: effect denied: policy denied this operation on '<program>' [tool-grammar]: <reason>. No policy can permit it.` |
-| `126` | Policy permitted a program that a `[tool.<name>]` table names, and its arguments match no table's fixed arguments. | ``strands-shell: <program>: no tool runs <path>: no `[tool.<name>] command` matches this program and its leading arguments`` |
-| `126` | Policy permitted a program that no `[tool.<name>]` table names, and no `exec` entry covers it, for example a program the agent installed during the run. | ``strands-shell: <program>: no tool runs <path>: no `[tool.<name>] command` matches this program and its leading arguments. The `[tool.<name>]` tables are fixed when the box starts, so a program created during the run runs only under an `[agent.filesystem] exec` entry`` |
+| `126` | Policy permitted a program that a `[tool.<name>]` table names, and its arguments match no table's fixed arguments. | ``strands-shell: <program>: no tool runs <program>: no `[tool.<name>] command` matches this program and its leading arguments`` |
+| `126` | Policy permitted a program that no `[tool.<name>]` table names, and no `exec` entry covers it, for example a program the agent installed during the run. | ``strands-shell: <program>: no tool runs <program>: no `[tool.<name>] command` matches this program and its leading arguments. The `[tool.<name>]` tables are fixed when the box starts, so a program created during the run runs only under an `[agent.filesystem] exec` entry`` |
 | `126` | The launch directory differs from the directory policy checked. Run the command again. | `strands-shell: <program>: the tool working directory does not match the policy-approved directory` |
 | `127` | The program is not in the Shell, and not on the `PATH`. A `PATH` set inside the box does not change where the box looks. | `strands-shell: <program>: command not found`. For a bare name, then ``strands-shell: <program>: no tool in this box has this name, and no file of this name is on the PATH that `box run` started with. A PATH set inside the box does not change where the box looks`` |
+| `153` | The program ran, wrote more than 64 MiB to stdout or to stderr, and Box ended it. None of its output returns, but what it did before then stays, so check its effects before you run it again. To produce more, have the tool write the file itself. See [the limit](config.md#limits). | `strands-shell: <program>: <stdout or stderr> exceeded the 64 MiB limit, so Box ended the program` |
 | Any other | The command's own status. A refused file operation fails the command that made it, for example `cat` with `1`. | `policy denied this operation on '<path>'`, then `[policy: <id>]` or `[default-deny]` |
 | Any other | The path changed between the check and the operation, for example a directory was swapped for a symlink. The Shell refuses rather than act on a file policy didn't judge. Run the command again. | `strands-shell: <command>: filesystem identity changed during effect admission` |
 | Any other | The operation reaches a configured tool command or its ancestor. Select another path. | `<path>: is a configured tool command or its ancestor, which this run does not allow to change` |
 | Any other | The directory contains a hard-link alias for a configured command. Select a directory without the alias. | `<path>: contains a hard link to a configured tool command, so this mutation is not allowed` |
 | Any other | Box cannot complete its directory scan. [Check the reported cause and scan constraints](config.md#configured-command-integrity). | `<path>: cannot finish checking for configured tool command hard links: <cause>` |
 | Any other | The operation would change an installed Box program or an enclosing path. [Update the installation between runs](config.md#installation-integrity). | `<path>: cannot change a trusted Box executable or its path` |
+
+Box decides a bare name that it finds nowhere as `shell:exec`. It decides any other program that the
+Shell does not implement as `shell:spawn`, or as the grammar action when a tool grammar binds the
+program. A refusal exits `126`. A program found nowhere exits `127` when policy lets the command go
+ahead. A workload can therefore learn whether a bare name is on the [`PATH`](#path) that `box run`
+started with, from the status or from the message, unless both cases give the same status and
+message. This applies to a name that the Shell does not implement and that no `[tool.<name>]`
+answers to.
 
 ## See also
 

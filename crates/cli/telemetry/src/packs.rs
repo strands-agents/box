@@ -1,14 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
 
 include!(concat!(env!("OUT_DIR"), "/builtin_packs.rs"));
 
 type Fingerprint = ([u8; 32], Option<[u8; 32]>);
-
-pub(crate) static CATALOG: LazyLock<BTreeMap<&'static str, Fingerprint>> =
-    LazyLock::new(|| BUILTIN_PACKS.iter().copied().collect());
 
 /// A loaded pack's bytes and source evidence.
 #[derive(Debug, Clone, Copy)]
@@ -29,7 +25,10 @@ pub(crate) fn classify<'a>(
     let mut builtin = BTreeSet::new();
     let mut custom = false;
     for pack in packs {
-        let Some((id, expected)) = pack.id.and_then(|id| CATALOG.get_key_value(id)) else {
+        let Some((id, expected)) = pack
+            .id
+            .and_then(|id| BUILTIN_PACKS.iter().find(|(builtin, _)| *builtin == id))
+        else {
             custom = true;
             continue;
         };

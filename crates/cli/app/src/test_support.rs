@@ -528,6 +528,20 @@ mod shared {
         crate::resources::source_tree()
     }
 
+    /// Copy the folder `from` to `to`, with every file and folder in it.
+    pub fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("a folder");
+        for entry in std::fs::read_dir(from).expect("a listing") {
+            let entry = entry.expect("an entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("a type").is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).expect("a copy");
+            }
+        }
+    }
+
     /// The folder that holds the profiles under `box_home`.
     pub fn profiles_root(box_home: &Path) -> PathBuf {
         crate::run::profiles_root(box_home)

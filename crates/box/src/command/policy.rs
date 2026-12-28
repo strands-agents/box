@@ -12,7 +12,8 @@ use crate::record::config::egress::EgressSecret;
 use crate::record::config::{
     read_mcp_servers, read_remote_mcp_servers, read_secret_sources, read_tool_grammars,
 };
-use crate::record::layout::operator_home_directory;
+use crate::run::broker::mcp::list_tools;
+use crate::run::schema_box::SchemaBox;
 use crate::run::secret_sources::{SchemaSecrets, SecretSources};
 
 const ACTION_SCHEMA_FILE: &str = "actions.cedarschema";
@@ -32,49 +33,61 @@ pub(crate) async fn generate_schema(
     let remote_servers = read_remote_mcp_servers(&config)?;
     // Check each declared program and read each secret that it holds before a stdio server
     // starts, so a source that fails stops the run first, as it stops `run` before a workload.
-    let (entries, enabled, tables) = read_secret_sources(&config)?;
+    let (entries, tables) = read_secret_sources(&config)?;
     let references = remote_servers
         .iter()
-        .filter_map(|server| server.secret.as_ref())
+        .flat_map(|server| &server.credentials)
         .map(|secret| secret.reference.as_str());
     let secrets = SecretSources::check_for_references(
         &entries,
-        enabled,
         &tables,
         references,
         ::diagnostics::stderr(),
     )?;
+    // before a secret is read, so no program of a source runs for lists that a run refuses
+    let schema_box = (!servers.is_empty())
+        .then(|| SchemaBox::open(&config, &working))
+        .transpose()?;
     for server in &remote_servers {
-        if let Some(secret) = &server.secret
-            && secrets.reads(&secret.reference)
+        for secret in server
+            .credentials
+            .iter()
+            .filter(|secret| secrets.reads(&secret.reference))
         {
             // A placement that discovery cannot use is refused before a program starts for it.
             header_placement(&server.name, secret)?;
             with_secret(&server.name, secret, &secrets, |_| ())?;
         }
     }
-    let home = operator_home_directory()?;
 
     let mut generated = Vec::with_capacity(servers.len());
-    for server in &servers {
-        let response = crate::run::broker::mcp::list_tools(server, &home, &working)
-            .await
-            .map_err(|source| McpSchemaError::Discover {
-                server: server.name.clone(),
-                source,
-            })?;
-        let schema = generate_left_out_warned(&server.name, &response.to_string())?;
-        generated.push((server.name.clone(), schema));
+    if let Some(schema_box) = &schema_box {
+        for server in &servers {
+            let response = list_tools(async || schema_box.start(server).await)
+                .await
+                .map_err(|source| {
+                    let server = server.name.clone();
+                    // a refusal, such as of a list that is too broad, states its own fix
+                    if source.get_ref().is_some_and(|it| it.is::<BoxError>()) {
+                        McpSchemaError::Discover { server, source }
+                    } else {
+                        McpSchemaError::Sandboxed { server, source }
+                    }
+                })?;
+            let schema = generate_left_out_warned(&server.name, &response.to_string())?;
+            generated.push((server.name.clone(), schema));
+        }
     }
 
     // Remote MCP servers (`[egress.<name>]` speaking `mcp`) are discovered over HTTP by a direct
     // client, not spawned. There is no gateway before `run`, so the credential is resolved and
     // attached here rather than injected as a phantom.
     for server in remote_servers {
-        let auth = match &server.secret {
-            Some(secret) => Some(resolve_auth(&server.name, secret, &secrets)?),
-            None => None,
-        };
+        let auth = server
+            .credentials
+            .iter()
+            .map(|secret| resolve_auth(&server.name, secret, &secrets))
+            .collect::<Result<Vec<_>, _>>()?;
         let response = crate::run::broker::mcp_remote::list_tools(&server.url, auth)
             .await
             .map_err(|source| McpSchemaError::Discover {

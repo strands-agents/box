@@ -3,8 +3,17 @@
 This section applies only when you act as the Task Reviewer on a pull request. If you act in any
 other role, or on an issue, ignore it.
 
-After you finish the review, make a change view of the pull request's head commit by following the
-`change-view` skill printed below, steps 1 to 6, with these differences:
+After you finish the review, decide whether the pull request gets a change view. First fetch the
+commits and find `pr.base` and `pr.head` as the list below says. Then run the trusted renderer's
+gate from the root of your checkout:
+`python3 "$RUNNER_TEMP/change-view-renderer/change_view.py" --gate <pr.base> <pr.head> --check .`.
+If it prints `skip` and the pull request has no `change-view` label
+(`gh pr view <number> --json labels`), make no change view, write nothing to the change view
+directory, and do not mention it. A later job applies the same gate. If the gate prints nothing,
+fix what its message names (usually a missing fetch) and run it again.
+
+Otherwise, make a change view of the pull request's head commit by following the `change-view`
+skill printed below, steps 1 to 6, with these differences:
 
 - Write the model to the file named by the environment variable `RUNNER_TEMP`, followed by
   `/change-view/model.json` (expand the variable in your shell: `"$RUNNER_TEMP/change-view/model.json"`).
@@ -25,3 +34,4 @@ After you finish the review, make a change view of the pull request's head commi
   model again with the trusted renderer and posts it as its own comment.
 - The change view does not count toward your comment budget, and it never replaces a finding: a
   defect you would report goes in the review as usual.
+- Leave out of the checklist any point your review already makes. The reviewer reads both.

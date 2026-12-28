@@ -68,12 +68,17 @@ pub(crate) enum McpToolDiscoveryError {
     Cleanup(io::Error),
 }
 
-/// Start one declared MCP server, initialize it, and return its `tools/list` response.
-pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) -> io::Result<Value> {
+/// A server that started, with its output.
+pub(crate) type StartedMcpServer = (RunningMcpServer, tokio::process::ChildStdout);
+
+/// Start one MCP server with `start`, initialize it, and return its `tools/list` response.
+///
+/// Discovery calls `start` a second time when the server needs a fresh process.
+pub(crate) async fn list_tools(
+    start: impl AsyncFn() -> io::Result<StartedMcpServer>,
+) -> io::Result<Value> {
     match list_tools_until_cancelled(
-        admitted,
-        home,
-        cwd,
+        start,
         std::future::pending(),
         MAXIMUM_DISCOVERY_RESPONSE_BYTES,
     )
@@ -91,22 +96,18 @@ pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) ->
 }
 
 async fn list_tools_until_cancelled(
-    admitted: &McpServer,
-    home: &Path,
-    cwd: &Path,
+    start: impl AsyncFn() -> io::Result<StartedMcpServer>,
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
 ) -> Result<Value, McpToolDiscoveryError> {
-    let (running, stdout) = RunningMcpServer::start(admitted, home, cwd)
-        .await
-        .map_err(McpToolDiscoveryError::Discovery)?;
+    let (running, stdout) = start().await.map_err(McpToolDiscoveryError::Discovery)?;
     list_tools_from_running_server_until_cancelled(
         running,
         stdout,
         cancellation,
         maximum_response_bytes,
         MCP_DISCOVERY_RESPONSE_TIMEOUT,
-        Some((admitted, home, cwd)),
+        &start,
     )
     .await
 }
@@ -117,7 +118,7 @@ async fn list_tools_from_running_server_until_cancelled(
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
     response_timeout: Duration,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> Result<Value, McpToolDiscoveryError> {
     let result = {
         let mut stdout = tokio::io::BufReader::new(stdout);
@@ -126,7 +127,7 @@ async fn list_tools_from_running_server_until_cancelled(
             () = cancellation => Err(McpToolDiscoveryError::Cancelled),
             result = tokio::time::timeout(
                 response_timeout,
-                list_tools_before_deadline(&mut running, &mut stdout, maximum_response_bytes, restart),
+                list_tools_before_deadline(&mut running, &mut stdout, maximum_response_bytes, start),
             ) => result.map_err(|_| McpToolDiscoveryError::Discovery(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -148,16 +149,17 @@ async fn list_tools_before_deadline(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     maximum_response_bytes: usize,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> io::Result<Value> {
-    let mut restart = restart;
+    // one fresh process at most
+    let mut restart = Some(start);
     let probe = match probe_modern(running, stdout).await {
         Ok(probe) => probe,
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            let Some(context) = restart.take() else {
+            let Some(start) = restart.take() else {
                 return Err(error);
             };
-            restart_server(running, stdout, context).await?;
+            restart_server(running, stdout, start).await?;
             DiscoveryProtocol::Legacy
         }
         Err(error) => return Err(error),
@@ -170,10 +172,10 @@ async fn list_tools_before_deadline(
             {
                 LegacyHandshake::Complete => false,
                 LegacyHandshake::LateModernDiscovery => {
-                    let context = restart.take().ok_or_else(|| {
+                    let start = restart.take().ok_or_else(|| {
                         invalid_data("late MCP discovery needs a fresh server process")
                     })?;
-                    restart_server(running, stdout, context).await?;
+                    restart_server(running, stdout, start).await?;
                     true
                 }
             }
@@ -290,10 +292,10 @@ enum LegacyHandshake {
 async fn restart_server(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
-    (admitted, home, cwd): (&McpServer, &Path, &Path),
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> io::Result<()> {
     running.stop_and_wait().await?;
-    let (replacement, output) = RunningMcpServer::start(admitted, home, cwd).await?;
+    let (replacement, output) = start().await?;
     *running = replacement;
     *stdout = tokio::io::BufReader::new(output);
     Ok(())
@@ -434,7 +436,11 @@ fn admit_discovery_response_bytes(
 async fn send_json(running: &mut RunningMcpServer, value: &Value) -> io::Result<()> {
     let frame = serde_json::to_string(value)
         .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
-    running.forward(&frame).await
+    let sent = running.forward(&frame).await;
+    sent.map_err(|error| match error.kind() {
+        io::ErrorKind::BrokenPipe => stopped_early(),
+        _ => error,
+    })
 }
 
 async fn read_response(
@@ -575,12 +581,33 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// The line that `frame` puts on a stdio server's input, or a refusal when `frame` holds a
+/// carriage return or a line feed before its end.
+pub(super) fn single_line(frame: &str) -> io::Result<&str> {
+    let line = frame.trim_end();
+    if line.contains(['\r', '\n']) {
+        return Err(invalid_data(
+            "an MCP frame with a carriage return or a line feed before its line end is refused: \
+             a stdio frame is one line",
+        ));
+    }
+    Ok(line)
+}
+
 pub(super) async fn read_server_frame(
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
 ) -> io::Result<Vec<u8>> {
     let mut frame = Vec::new();
     read_server_frame_into(stdout, &mut frame).await?;
     Ok(frame)
+}
+
+/// The error for a server that stopped, whether Box sees that at its stdin or at its stdout.
+fn stopped_early() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "MCP server closed stdout before it sent a complete response",
+    )
 }
 
 async fn read_server_frame_into(
@@ -590,10 +617,7 @@ async fn read_server_frame_into(
     loop {
         let available = stdout.fill_buf().await?;
         if available.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "MCP server closed stdout before it sent a complete response",
-            ));
+            return Err(stopped_early());
         }
         let length = available
             .iter()
@@ -808,13 +832,15 @@ impl RunningMcpServer {
 
     async fn forward_before(&mut self, frame: &str, deadline: Instant) -> io::Result<()> {
         use tokio::io::AsyncWriteExt as _;
+        // Every write to the server passes here, so a frame reaches it as exactly one line.
+        let line = single_line(frame)?;
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "MCP stdin is closed"))?;
         let deadline = deadline.min(Instant::now() + MCP_BROKER_IO_TIMEOUT);
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-            stdin.write_all(frame.trim_end().as_bytes()).await?;
+            stdin.write_all(line.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
             stdin.flush().await
         })
@@ -837,6 +863,59 @@ impl RunningMcpServer {
     #[cfg(test)]
     pub(crate) fn adopt_output(&mut self, output: tokio::task::JoinHandle<()>) {
         self.output = Some(output);
+    }
+
+    /// How the server exited, if it has, leaving it unreaped so it still holds its process group.
+    #[cfg(unix)]
+    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let pid = self.child.id()?;
+        // SAFETY: `siginfo_t` is plain data that `waitid` fills, and `WNOWAIT` leaves the child
+        // waitable, so `stop_and_wait` still reaps it after its last signal to the group.
+        let (filled, info) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let filled = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            (filled, info)
+        };
+        // SAFETY: `waitid` succeeded, so it wrote the child fields of `info`.
+        if filled != 0 || unsafe { info.si_pid() } == 0 {
+            return None;
+        }
+        // SAFETY: as above.
+        let status = unsafe { info.si_status() };
+        match info.si_code {
+            libc::CLD_EXITED => Some(std::process::ExitStatus::from_raw((status & 0xff) << 8)),
+            libc::CLD_KILLED => Some(std::process::ExitStatus::from_raw(status & 0x7f)),
+            libc::CLD_DUMPED => Some(std::process::ExitStatus::from_raw((status & 0x7f) | 0x80)),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        None
+    }
+
+    /// How the server exited, waiting at most `grace` for it to, without reaping it.
+    pub(crate) async fn exit_status_within(
+        &self,
+        grace: Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            if let Some(status) = self.exit_status() {
+                return Some(status);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Stop the server and reap its child.
@@ -1063,10 +1142,9 @@ mod tests {
                 "while IFS= read -r request; do :; done".to_string(),
             ],
         };
-        let (mut running, stdout) =
-            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
-                .await
-                .expect("the silent server starts");
+        let directory = Path::new("/tmp");
+        let start = async || RunningMcpServer::start(&admitted, directory, directory).await;
+        let (mut running, stdout) = start().await.expect("the silent server starts");
         let reaped = running.observe_stop_and_wait_completion();
 
         let error = list_tools_from_running_server_until_cancelled(
@@ -1075,7 +1153,7 @@ mod tests {
             std::future::pending(),
             MAXIMUM_DISCOVERY_RESPONSE_BYTES,
             Duration::from_millis(10),
-            None,
+            &start,
         )
         .await
         .expect_err("silent discovery must time out");
@@ -1155,10 +1233,9 @@ done
             .iter()
             .map(|page| serde_json::to_vec(page).expect("the page serializes").len() + 1)
             .sum::<usize>();
+        let directory = Path::new("/tmp");
         let error = list_tools_until_cancelled(
-            &admitted,
-            Path::new("/tmp"),
-            Path::new("/tmp"),
+            async || RunningMcpServer::start(&admitted, directory, directory).await,
             std::future::pending(),
             page_bytes - 1,
         )
@@ -1211,6 +1288,51 @@ done
         reaped
             .await
             .expect("stop_and_wait reports only after child reap");
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_holds_a_line_end_before_its_end_is_never_written_to_the_server() {
+        let admitted = McpServer {
+            argument_wildcards: false,
+            name: "echo-server".to_string(),
+            command: vec!["cat".to_string()],
+        };
+        let (mut running, stdout) =
+            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
+                .await
+                .expect("cat starts");
+
+        for frame in [
+            "{\"a\":\r1}",
+            "{\"a\":\n1}",
+            "\r{\"a\":1}",
+            "{\"a\":\r1}\r\n",
+        ] {
+            let refusal = running
+                .forward(frame)
+                .await
+                .expect_err("a frame with a line end before its end is refused");
+            assert_eq!(refusal.kind(), io::ErrorKind::InvalidData, "{frame:?}");
+        }
+        running
+            .forward("{\"a\":1}\r\n")
+            .await
+            .expect("a frame that ends in a carriage return and a line feed is written");
+        running.close_stdin().await.expect("close the input");
+
+        let mut echoed = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_string(
+                &mut tokio::io::BufReader::new(stdout),
+                &mut echoed,
+            ),
+        )
+        .await
+        .expect("cat ends within the test deadline")
+        .expect("read what cat echoed");
+        assert_eq!(echoed, "{\"a\":1}\n");
+        running.stop_and_wait().await.expect("reap child");
     }
 
     /// One frame on ONE line.

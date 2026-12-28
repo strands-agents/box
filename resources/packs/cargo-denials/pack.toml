@@ -1,0 +1,29 @@
+# What the agent may not read or change while cargo is one of its tools. @box/cargo extends this
+# pack, so a profile that names @box/cargo gets these entries too.
+[pack]
+name = "@box/cargo-denials"
+version = 1
+kind = "support"
+
+[inputs.rust.cargo_home]
+description = "Where cargo keeps its files: the rustup proxies in bin, and its login file."
+from = "env:CARGO_HOME"
+default = "${{ home }}/.cargo"
+
+[agent.filesystem]
+deny = [
+    # cargo's login file. `cargo login` writes credentials.toml, and cargo before 1.39 wrote
+    # credentials, which a newer cargo still reads and writes when both exist
+    # (https://doc.rust-lang.org/cargo/reference/config.html#credentials).
+    { path = "${{ inputs.rust.cargo_home }}/credentials.toml", optional = true },
+    { path = "${{ inputs.rust.cargo_home }}/credentials", optional = true },
+    # cargo's user settings file, under both names cargo reads. Its `registry.token` and
+    # `registries.<name>.token` keys hold a login when someone sets them here
+    # (https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure).
+    { path = "${{ inputs.rust.cargo_home }}/config.toml", optional = true },
+    { path = "${{ inputs.rust.cargo_home }}/config", optional = true },
+    # cargo also reads ~/.cargo's settings file when it looks in each folder above the project,
+    # wherever CARGO_HOME is.
+    { path = "${{ home }}/.cargo/config.toml", optional = true },
+    { path = "${{ home }}/.cargo/config", optional = true },
+]

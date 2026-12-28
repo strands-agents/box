@@ -100,6 +100,8 @@ A completed run can fail these checks. Normal completion does not establish canc
 Deleting task directories does not prove that task processes stopped.
 Repeat the checks when Box, the service runtime, the image, or the workload changes.
 
+Contributors can [run the AWS deployment integration tests](../../examples/cloud-deployments/integration/README.md) to check policy enforcement and cleanup on three targets.
+
 ## Terms
 
 | Term | Definition | Notes |

@@ -51,7 +51,7 @@ impl Internal {
                 DaemonError::LiveParse { .. } => Code::B0105.into(),
                 // Its one use refuses a directory grant that reaches the gateway's CA key.
                 DaemonError::Refused { .. } => Code::B0102.into(),
-                DaemonError::NoProxyPort => Code::B0110.into(),
+                DaemonError::NoProxyPort | DaemonError::CallerToken { .. } => Code::B0110.into(),
             },
             // Whichever check noticed, the fix is to install the agent or correct its command.
             Self::AgentNotFound(_) => Code::B0114.into(),
@@ -69,6 +69,7 @@ impl Internal {
                 | TrampolineError::Materialize { .. } => Code::B0107.into(),
                 TrampolineError::UnsupportedPlatform { .. }
                 | TrampolineError::StatusPipe { .. }
+                | TrampolineError::EnvironmentChannel { .. }
                 | TrampolineError::StatusRead { .. }
                 | TrampolineError::SetupIncomplete => Code::B0108.into(),
                 TrampolineError::SetupFailed { stage, .. } => match stage {
@@ -95,6 +96,8 @@ impl Internal {
                     Code::B0112.into()
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
+                SuperviseError::DirectoryStream { .. } => Code::B0125.into(),
+                SuperviseError::StreamCopy { .. } => Code::B1008.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
                 | SuperviseError::Wait { .. }
@@ -111,6 +114,7 @@ impl Internal {
             Self::McpSchema(error) => match error {
                 McpSchemaError::WorkingDirectory { .. }
                 | McpSchemaError::Discover { .. }
+                | McpSchemaError::Sandboxed { .. }
                 | McpSchemaError::Credential { .. }
                 | McpSchemaError::UnsupportedPlacement { .. }
                 | McpSchemaError::CredsdSecret { .. }
@@ -132,6 +136,10 @@ impl Internal {
                 | containment::ContainmentError::ExpectedFile(_),
             ) => Code::B0115.into(),
             Self::Containment(_) => Code::B0108.into(),
+            #[cfg(target_os = "linux")]
+            Self::LauncherLimit { .. } => Code::B0124.into(),
+            #[cfg(target_os = "linux")]
+            Self::ResourceLimits { .. } => Code::B0123.into(),
             Self::Telemetry(_) => Code::T0103.into(),
             #[cfg(target_os = "linux")]
             Self::Relay(error) => match error {
@@ -174,6 +182,7 @@ impl ConfigError {
         use ::diagnostics::Code;
         match self {
             Self::ExperimentalFeatureUnavailable { .. }
+            | Self::ResourceLimitsUnsupported { .. }
             | Self::Contract { .. }
             | Self::Process { .. }
             | Self::ToolGrammar { .. }
@@ -301,6 +310,24 @@ pub(crate) enum Internal {
     #[error(transparent)]
     Relay(#[from] RelayError),
 
+    /// `[limits]` sets a resource cap this host cannot enforce.
+    #[cfg(target_os = "linux")]
+    #[error("this host cannot enforce {keys}, so the box did not start: {reason}")]
+    ResourceLimits {
+        keys: &'static str,
+        reason: crate::run::resource_limits::Unenforceable,
+    },
+
+    /// `[limits]` sets a cap that would take the workload out of a limit its launcher sets.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "{keys} would take the workload out of a launcher's limit, so the box did not start: {reason}"
+    )]
+    LauncherLimit {
+        keys: &'static str,
+        reason: crate::run::resource_limits::Unenforceable,
+    },
+
     #[error(transparent)]
     McpDiscovery(#[from] McpDiscoveryError),
 
@@ -372,6 +399,18 @@ pub(crate) enum McpSchemaError {
         source: std::io::Error,
     },
 
+    #[error(
+        "cannot list the tools of MCP server {server:?}: {source}. `policy generate-schema` starts \
+         a stdio server in its own sandbox, with the filesystem lists of its `[mcp.<name>]` table \
+         and no network. Add each file that the server needs to those lists, and install a server \
+         that its `command` downloads. If it can't start without the network, generate the schema \
+         from a box.toml without this server, and write its `mcp:call` rules by hand"
+    )]
+    Sandboxed {
+        server: String,
+        source: std::io::Error,
+    },
+
     #[error("cannot resolve the credential for MCP server {server:?}: {reason}")]
     Credential { server: String, reason: String },
 
@@ -426,6 +465,12 @@ pub(crate) enum ConfigError {
         "experimental feature `{feature}` requires a supported macOS or Linux ARM64 build with `native-filesystem-policy`"
     )]
     ExperimentalFeatureUnavailable { feature: &'static str },
+
+    #[error(
+        "{keys} is Linux only: macOS has no way to cap a whole process tree's processes, \
+         memory, or CPU time, so the box did not start. Remove the key, or run the box on Linux"
+    )]
+    ResourceLimitsUnsupported { keys: &'static str },
 
     #[error("invalid Box configuration: {reason}")]
     Contract { reason: String },
@@ -662,6 +707,9 @@ pub(crate) enum DaemonError {
 
     #[error("the egress proxy did not bind a port")]
     NoProxyPort,
+
+    #[error("cannot draw the egress gateway's caller token: {source}")]
+    CallerToken { source: std::io::Error },
 }
 
 /// The workload executable could not be resolved to one exec literal.
@@ -743,6 +791,9 @@ pub(crate) enum TrampolineError {
     #[error("create containment setup status pipe: {source}")]
     StatusPipe { source: std::io::Error },
 
+    #[error("create the channel that carries the workload environment: {source}")]
+    EnvironmentChannel { source: std::io::Error },
+
     #[error("read containment setup status: {source}")]
     StatusRead { source: std::io::Error },
 
@@ -799,6 +850,17 @@ pub(crate) enum SuperviseError {
 
     #[error("spawn contained workload: {source}")]
     Spawn { source: std::io::Error },
+
+    /// The launcher passed a directory as a standard stream.
+    #[error("the box's {stream} is a directory; redirect it from a file, a pipe, or /dev/null")]
+    DirectoryStream { stream: &'static str },
+
+    /// A copy between a redirected file and the workload's pipe stopped early.
+    #[error("copying the redirected {stream} failed, so part of it is missing: {source}")]
+    StreamCopy {
+        stream: &'static str,
+        source: std::io::Error,
+    },
 
     #[error("workload has no process id")]
     NoProcessId,
@@ -973,7 +1035,7 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 36] = [
+        let cases: [(BoxError, Kind); 37] = [
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),
@@ -1149,6 +1211,13 @@ mod tests {
             ),
             (McpDiscoveryError::NoOutcome.into(), Code::B0109.into()),
             (DaemonError::NoProxyPort.into(), Code::B0110.into()),
+            (
+                DaemonError::CallerToken {
+                    source: std::io::Error::other("no entropy"),
+                }
+                .into(),
+                Code::B0110.into(),
+            ),
             (
                 Internal::Telemetry(telemetry::TelemetryError::Config {
                     reason: "no target".into(),

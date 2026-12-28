@@ -18,12 +18,9 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+A standalone build of this package exports **67 names with `--all-features`, and 60 by default.**
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
-
-`PrincipalKind` left on 2026-08-18. The three enforcement-point principals collapsed into one
-`Agent`, so a kind enum named a distinction that no longer exists.
 
 | Item | Role |
 |---|---|
@@ -43,6 +40,7 @@ which add seven names.
 | `SchemaStage`, `PolicyDiagnostic`, `PolicyStagingError` | Runtime MCP schema staging results and errors. |
 | `generate_mcp_schema`, `validate_mcp_schema_composition`, `compose_action_schema`, `McpSchemaError` | MCP schema generation, validation, composition, and errors. |
 | `generate_mcp_schema_with_omissions`, `OmittedTool` | MCP schema generation that leaves out each tool whose own schema does not generate or compose with the Box schema, and the tool it left out. `ToolCatalogs::take_omitted` returns the tools that staging left out, for the box to report. |
+| `RemoteListOutcome` | What one remote MCP server's tool list did: accepted, replaced, or refused. `ToolCatalogs::take_remote_outcomes` returns each one once, for the box to record. |
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions, and why one is refused. |
@@ -438,7 +436,7 @@ Other facts in those events remain available until normal history pruning remove
 | Variant | Records |
 |---|---|
 | `Connect` | `host`, `port`, `address`, `connected` |
-| `Unresolved` | `host`, `port`, always as a `net:connect` error |
+| `Unresolved` | `host`, `port`, always as a `net:connect` response with `output.connected` false |
 | `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted`, `websocket` |
 | `ShellRun` | `command`, `program`, `args`, `cwd`, `status` |
 | `ShellSpawn` | the same, plus `program_path` |
@@ -486,7 +484,9 @@ event into history before it decides, and the event carries no verdict, so a
 `::request` predicate matches an attempt that was **refused**. A rule of the form "you
 may write only after reading the approval" written against `::request` is satisfied by
 asking for the approval and being denied. A `::response` exists only for an effect
-that happened, because only `PolicyEngine::record` emits one.
+that happened, because only `PolicyEngine::record` emits one. A connect is the exception:
+its `::response` also records a connect that failed, so a rule that needs an open socket
+names `output.connected: true`.
 
 Rules written against history:
 
@@ -494,12 +494,12 @@ Rules written against history:
   carries it as delivered. Pin the event kind (`::request` or `::response`) in
   a predicate so a sum reads one quantity.
 - A window measures elapsed seconds. A rule over `net:connect` counts one event
-  per pinned address, and one error for a host that fails to resolve; a rule over
+  per pinned address, and one for a host that fails to resolve; a rule over
   `http:request` counts one per exchange.
-- A `Connect` outcome records `host` and `port`. `connected`, the `status` on a `ShellRun`
-  or `ShellSpawn` outcome, and the failure category of a `Delivery` reach no event, so a
-  failure-rate rule over them matches nothing. An `Fs` outcome is the exception: it records
-  `result`.
+- A `Connect` outcome records `host` and `port`, always as a `::response`. The failure category
+  of a `Delivery` reaches no event, so a failure-rate rule over it matches nothing. `Connect`,
+  `Unresolved`, `Fs`, `ShellRun`, and `ShellSpawn` outcomes record `output.connected`,
+  `output.result`, and `output.status`.
 - Every window is bounded because each temporal operator carries an interval. The monitor
   drops state outside each rule's window. After each 10,000 submitted events, the durable
   engine attempts a checkpoint. A successful checkpoint snapshots monitor state and removes

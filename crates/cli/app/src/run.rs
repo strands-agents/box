@@ -18,11 +18,14 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, remove_if_present};
-use crate::host::{Host, box_home_base, canonical, default_box_home, resolved, tilde};
+use crate::files::{create_real_directory, io_error, read_regular, remove_if_present};
+use crate::host::{
+    Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
+};
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
+use crate::npx;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
@@ -166,7 +169,7 @@ pub(crate) fn refuse_owned_name(box_home: &Path, name: &str) -> Result<(), Error
 
 /// Whether the profile file `owner` still declares `name`.
 fn still_owns(owner: &Path, name: &str) -> bool {
-    std::fs::read_to_string(owner).is_ok_and(|text| {
+    read_regular(owner).is_ok_and(|text| {
         Profile::parse(&text, owner, crate::VERSION)
             .map(|profile| profile.declared_name() == Some(name))
             .unwrap_or(true)
@@ -284,6 +287,23 @@ fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Refuse `path` in the storage or run folder of a box home, where agents and tools write.
+fn refuse_in_box_storage(path: &Path, host: &Host) -> Result<(), Error> {
+    let folder = host
+        .box_homes()
+        .iter()
+        .flat_map(|home| [home.join("storage"), runs_root(home)])
+        .map(|folder| resolved(&folder))
+        .find(|folder| crate::host::within(path, folder));
+    match folder {
+        Some(folder) => Err(Error::ProfileInBoxStorage {
+            path: path.to_path_buf(),
+            folder,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
@@ -522,6 +542,7 @@ pub struct Launch {
     mcp_path_dropped: Vec<String>,
     mcp_skipped: Vec<(String, String, String)>,
     mcp_unread: Vec<(String, String)>,
+    limits_dropped: Option<String>,
     hooks: Vec<String>,
     project: Option<String>,
     mcp_names: Vec<String>,
@@ -741,7 +762,7 @@ impl Launcher {
             path: PathBuf::from(argument),
             source,
         };
-        let file = std::fs::canonicalize(argument).map_err(unreadable)?;
+        let file = canonicalize(Path::new(argument)).map_err(unreadable)?;
         let text = std::fs::read_to_string(&file).map_err(unreadable)?;
         observe(text.as_bytes());
         let profile = Profile::parse(&text, &file, crate::VERSION)?;
@@ -773,9 +794,11 @@ impl Launcher {
             }
         }
         refuse_in_workspace(&file, workspace)?;
+        refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
             refuse_in_workspace(&policy, workspace)?;
+            refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
         let policy = profile.load_policies()?;
@@ -1307,6 +1330,7 @@ impl Launcher {
                 mcp_path_dropped: compiled.path_dropped,
                 mcp_skipped: resolved.servers.skipped_lines(home),
                 mcp_unread: resolved.servers.unread_lines(home),
+                limits_dropped: compiled.limits_dropped,
                 hooks,
                 project,
                 mcp_names: resolved.mcp.keys().cloned().collect(),
@@ -1361,7 +1385,7 @@ pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Erro
     {
         create_real_directory(directory, home)?;
     }
-    Ok(())
+    npx::write_script_shell(&storage.launcher_caches, home)
 }
 
 /// Bring each link row of a tool's `[[storage.files]]` up to date with its source: make a missing
@@ -1506,11 +1530,16 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
         .map(|(path, reason)| (tilde(home, path), format!("not copied: {reason}")))
         .collect();
     let mut parts = Vec::new();
-    let record = if storage.files.iter().any(|file| file.sync) {
+    let record = if storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty() {
         storage_sync::load(&storage.root)?
     } else {
         storage_sync::Record::default()
     };
+    links.extend(
+        storage_sync::left_copies(storage, &record, home)
+            .into_iter()
+            .map(|(path, reason)| (path, format!("not copied: {reason}"))),
+    );
     for file in &storage.files {
         if file.sync && std::fs::symlink_metadata(&file.target).is_ok() {
             let update = storage_sync::update(
@@ -1647,6 +1676,8 @@ pub struct Preview {
     pub mcp_skipped: Vec<(String, String, String)>,
     /// Each MCP source file the run does not read, as `(file, reason)`.
     pub mcp_unread: Vec<(String, String)>,
+    /// The `[limits.workload]` caps the run leaves out off Linux, as the end of an `ignored` line.
+    pub limits_dropped: Option<String>,
     /// Each warning that Box Core reports about the policy, in its own words.
     pub warnings: Vec<String>,
     /// Each route with no secret, which only opens its hosts, as `(route, destinations)`.
@@ -1716,6 +1747,7 @@ impl Preview {
                 json!({"tool": tool, "reason": reason})
             }),
             "dropped": rows(&self.dropped, |(tool, path)| json!({"tool": tool, "path": path})),
+            "limits_ignored": self.limits_dropped,
             "open_routes": rows(&self.open_routes, |(route, destinations)| {
                 json!({"route": route, "destinations": destinations})
             }),
@@ -1899,6 +1931,7 @@ impl Launcher {
             mcp_path_dropped: compiled.path_dropped.clone(),
             mcp_skipped: resolved.servers.skipped_lines(home),
             mcp_unread: resolved.servers.unread_lines(home),
+            limits_dropped: compiled.limits_dropped.clone(),
             box_toml: compiled.box_toml,
             policy: compiled.policy,
             inputs: resolved
@@ -2450,6 +2483,11 @@ impl Launch {
         &self.mcp_path_dropped
     }
 
+    /// The `[limits.workload]` caps the run leaves out off Linux, as the end of an `ignored` line.
+    pub fn limits_dropped(&self) -> Option<&str> {
+        self.limits_dropped.as_deref()
+    }
+
     /// Each MCP server the run does not declare, as `(name, source file, reason)`.
     pub fn mcp_skipped(&self) -> &[(String, String, String)] {
         &self.mcp_skipped
@@ -2546,6 +2584,9 @@ impl Launch {
         }
         for (tool, why) in self.skipped() {
             eprintln!("box: skipped tool {tool}: {why}");
+        }
+        if let Some(line) = self.limits_dropped() {
+            eprintln!("box: warning: ignored {line}");
         }
         for (server, why) in self.mcp_unstarted() {
             eprintln!("box: no permit to start MCP server {server}: {why}");
@@ -2751,6 +2792,43 @@ fn answer_yes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_names_a_left_copy_when_the_only_synced_row_is_off() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let home = directory.path().canonicalize().expect("canonical");
+        let root = home.join(".strands/box/storage/agent/default");
+        std::fs::create_dir_all(root.join("config/notes")).expect("a folder");
+        std::fs::write(root.join("config/notes/a.md"), "kept").expect("a copy");
+        std::fs::write(
+            root.join(storage_sync::RECORD),
+            r#"{"version":1,"rows":{"config/notes":{"a.md":{"sha256":"0","size":4}}}}"#,
+        )
+        .expect("a record");
+        let storage = Storage {
+            root: root.clone(),
+            turned_off: vec![crate::lang::TurnedOff {
+                source: home.join("notes"),
+                target: root.join("config/notes"),
+                relative: "config/notes".into(),
+                turn_on: None,
+            }],
+            ..Storage::default()
+        };
+
+        let lines = describe_copies(&storage, &home).expect("the copies");
+
+        assert_eq!(
+            lines.links,
+            [(
+                "~/notes".to_string(),
+                "not copied: this profile no longer copies it, and the copy an earlier run made \
+                 stays in the box: delete ~/.strands/box/storage/agent/default/config/notes to \
+                 take it out"
+                    .to_string()
+            )]
+        );
+    }
 
     #[test]
     fn operator_packs_come_from_the_box_home() {
@@ -3000,6 +3078,9 @@ mod tests {
                 text("needs a key"),
             )],
             mcp_unread: vec![(text("~/.gemini/settings.json"), text("not JSON"))],
+            limits_dropped: Some(text(
+                "[limits] workload.memory: only Linux caps a box's processes, memory, and CPU",
+            )),
             warnings: vec![text("rule 1 never applies")],
             open_routes: vec![(
                 text("login"),
@@ -3040,6 +3121,7 @@ mod tests {
             "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],
             "dropped": [{"tool": "git", "path": "/opt/git/libexec"}],
+            "limits_ignored": "[limits] workload.memory: only Linux caps a box's processes, memory, and CPU",
             "open_routes": [{
                 "route": "login",
                 "destinations": ["login.example.com", "auth.example.com:8443"],

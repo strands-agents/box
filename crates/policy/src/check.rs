@@ -216,6 +216,14 @@ fn line_and_column(source: &str, offset: usize) -> (usize, usize) {
 
 /// The `@id` annotation of a rule rendered as Dogwood source.
 pub(crate) fn annotated_id(rendered: &str) -> Option<String> {
+    annotations(rendered)
+        .into_iter()
+        .find_map(|(name, value)| (name == "id").then_some(value).flatten())
+}
+
+/// The annotations of a rule rendered as Dogwood source, in order, each name with its value.
+pub(crate) fn annotations(rendered: &str) -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
     let mut rest = rendered.trim_start();
     while let Some(annotation) = rest.strip_prefix('@') {
         let name_end = annotation
@@ -224,13 +232,14 @@ pub(crate) fn annotated_id(rendered: &str) -> Option<String> {
         let name = &annotation[..name_end];
         let after_name = annotation[name_end..].trim_start();
         let Some(argument) = after_name.strip_prefix('(') else {
+            found.push((name.to_string(), None));
             rest = after_name;
             continue;
         };
         let argument = argument.trim_start();
         let mut characters = argument.char_indices();
         if characters.next().map(|(_, character)| character) != Some('"') {
-            return None;
+            return found;
         }
         let mut value = String::new();
         let mut end = None;
@@ -240,19 +249,45 @@ pub(crate) fn annotated_id(rendered: &str) -> Option<String> {
                     end = Some(index);
                     break;
                 }
-                '\\' => value.push(characters.next()?.1),
+                '\\' => match unescape(&mut characters) {
+                    Some(decoded) => value.push(decoded),
+                    None => return found,
+                },
                 other => value.push(other),
             }
         }
-        if name == "id" {
-            return Some(value);
-        }
-        rest = argument[end? + 1..]
-            .trim_start()
-            .strip_prefix(')')?
-            .trim_start();
+        found.push((name.to_string(), Some(value)));
+        let Some(after) = end.and_then(|end| argument[end + 1..].trim_start().strip_prefix(')'))
+        else {
+            return found;
+        };
+        rest = after.trim_start();
     }
-    None
+    found
+}
+
+/// The character a rendered escape stands for, read after its backslash.
+fn unescape(characters: &mut std::str::CharIndices<'_>) -> Option<char> {
+    match characters.next()?.1 {
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '0' => Some('\0'),
+        'u' => {
+            if characters.next()?.1 != '{' {
+                return None;
+            }
+            let mut code = String::new();
+            loop {
+                match characters.next()?.1 {
+                    '}' => break,
+                    digit => code.push(digit),
+                }
+            }
+            char::from_u32(u32::from_str_radix(&code, 16).ok()?)
+        }
+        other => Some(other),
+    }
 }
 
 /// A refusal, as the `PolicyError` that `open` returns and as the findings behind it.
@@ -322,6 +357,23 @@ mod tests {
         assert_eq!(
             annotated_id("@foo @id(\"x\") permit (principal, action, resource);").as_deref(),
             Some("x")
+        );
+    }
+
+    #[test]
+    fn annotations_are_read_in_order_and_decode_every_rendered_escape() {
+        assert_eq!(
+            annotations(
+                "@id(\"a\")\n@description(\"x\\ny\\t\\u{1b}\\\\\")\n@description(\"z\")\npermit (principal, action, resource);"
+            ),
+            vec![
+                ("id".to_string(), Some("a".to_string())),
+                (
+                    "description".to_string(),
+                    Some("x\ny\t\u{1b}\\".to_string())
+                ),
+                ("description".to_string(), Some("z".to_string())),
+            ]
         );
     }
 

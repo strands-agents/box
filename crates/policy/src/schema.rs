@@ -13,7 +13,7 @@ use crate::error::PolicyError;
 use crate::request::{DEFAULT_PRINCIPAL_ID, FsOperation, Request};
 
 const BOX_NAMESPACE: &str = "Box";
-const FIXED_ACTION_TYPE: &str = "Box::Action";
+pub(crate) const FIXED_ACTION_TYPE: &str = "Box::Action";
 
 /// The shipped Cedar schema source — the fixed action vocabulary. Embedded at
 /// build time so the crate carries its own schema with no filesystem dependency.
@@ -21,6 +21,7 @@ pub(crate) const SCHEMA_SRC: &str = include_str!("../schema/actions.cedarschema"
 
 /// The effective action schema used for policy validation and request binding.
 pub(crate) struct ActionSchema {
+    pub(crate) http_paths: crate::http_path::HttpPathRules,
     pub(crate) source: String,
     pub(crate) cedar: Schema,
     pub(crate) tool_actions: HashSet<EntityUid>,
@@ -46,6 +47,8 @@ pub(crate) fn composed_action_schema(
         let base = source.trim_end();
         source = format!("{base}\n{fragment}");
     }
+    #[cfg(test)]
+    schema_parses::count_cedar();
     let (cedar, warnings) = Schema::from_cedarschema_str(&source)
         .map_err(|error| PolicyError::Schema(error.to_string()))?;
     let warnings = warnings
@@ -65,11 +68,39 @@ pub(crate) fn composed_action_schema(
         .collect::<HashSet<_>>();
     let tool_inputs = crate::mcp_input::ToolInputs::new(&source, &tool_actions);
     Ok(ActionSchema {
+        http_paths: Default::default(),
         source,
         cedar,
         tool_actions,
         tool_inputs,
     })
+}
+
+/// Counts, on the calling thread, each composed Cedar schema and each Dogwood lowering, for the
+/// tests that pin how often one open does either.
+#[cfg(test)]
+pub(crate) mod schema_parses {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CEDAR: Cell<usize> = const { Cell::new(0) };
+        static LOWERINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one parse of a composed schema into a Cedar `Schema`.
+    pub(crate) fn count_cedar() {
+        CEDAR.set(CEDAR.get() + 1);
+    }
+
+    /// Count one Dogwood lowering, which parses the action schema text it lowers against.
+    pub(crate) fn count_lowering() {
+        LOWERINGS.set(LOWERINGS.get() + 1);
+    }
+
+    /// The Cedar parses and the lowerings counted since the last call, as `(cedar, lowerings)`.
+    pub(crate) fn take() -> (usize, usize) {
+        (CEDAR.replace(0), LOWERINGS.replace(0))
+    }
 }
 
 /// The sole Cedar principal type.
@@ -293,6 +324,9 @@ pub(crate) mod attr {
     pub(crate) const IP6: &str = "ip6";
     /// `context.input.ip` — removed. A destination address reads as [`IP4`] and [`IP6`].
     pub(crate) const REMOVED_IP: &str = "ip";
+    /// `output.connected` — whether the socket opened or may have opened, on a `net:connect`
+    /// response event.
+    pub(crate) const CONNECTED: &str = "connected";
     /// `context.input.method` — HTTP method (`http:request`).
     pub(crate) const METHOD: &str = "method";
     /// `output.status` — the upstream's reply status on an `http:request` response event, and
@@ -369,13 +403,13 @@ fn cached_uid(
 }
 
 /// The fixed principal UID.
-fn principal_uid(_principal: &Principal) -> Result<EntityUid, PolicyError> {
+pub(crate) fn principal_uid(_principal: &Principal) -> Result<EntityUid, PolicyError> {
     static AGENT: OnceLock<Result<EntityUid, String>> = OnceLock::new();
     cached_uid(&AGENT, AGENT_TYPE, DEFAULT_PRINCIPAL_ID)
 }
 
 /// The fixed resource UID.
-fn resource_uid() -> Result<EntityUid, PolicyError> {
+pub(crate) fn resource_uid() -> Result<EntityUid, PolicyError> {
     static RESOURCE: OnceLock<Result<EntityUid, String>> = OnceLock::new();
     cached_uid(&RESOURCE, RESOURCE_TYPE, UNUSED_RESOURCE_ID)
 }
@@ -524,6 +558,38 @@ fn credential_read_field(paths: &[String]) -> Option<(String, RestrictedExpressi
     })
 }
 
+pub(crate) fn http_input(
+    request: egress_gateway::HttpPathContext<'_>,
+    path: RestrictedExpression,
+) -> Result<Vec<(String, RestrictedExpression)>, PolicyError> {
+    let mut fields = vec![
+        (
+            attr::HOST.to_string(),
+            RestrictedExpression::new_string(request.host.to_string()),
+        ),
+        (
+            attr::PORT.to_string(),
+            RestrictedExpression::new_long(i64::from(request.port)),
+        ),
+        (
+            attr::METHOD.to_string(),
+            RestrictedExpression::new_string(request.method.to_string()),
+        ),
+        (attr::PATH.to_string(), path),
+    ];
+    if !request.websocket {
+        fields.push((
+            attr::BODY_BYTES.to_string(),
+            RestrictedExpression::new_long(usize_to_cedar_long(request.body_bytes)?),
+        ));
+    }
+    fields.push((
+        attr::INTERCEPTED.to_string(),
+        RestrictedExpression::new_bool(request.intercepted),
+    ));
+    Ok(fields)
+}
+
 /// Build the `context` record for a [`Request`], grouped under `input`. Every
 /// discriminating field lives here, never on the resource.
 ///
@@ -585,37 +651,17 @@ fn context_for(
             body_bytes,
             intercepted,
             websocket,
-        } => {
-            let mut fields = vec![
-                (
-                    attr::HOST.to_string(),
-                    RestrictedExpression::new_string((*host).to_string()),
-                ),
-                (
-                    attr::PORT.to_string(),
-                    RestrictedExpression::new_long(i64::from(*port)),
-                ),
-                (
-                    attr::METHOD.to_string(),
-                    RestrictedExpression::new_string((*method).to_string()),
-                ),
-                (
-                    attr::PATH.to_string(),
-                    RestrictedExpression::new_string((*path).to_string()),
-                ),
-            ];
-            if !websocket {
-                fields.push((
-                    attr::BODY_BYTES.to_string(),
-                    RestrictedExpression::new_long(usize_to_cedar_long(*body_bytes)?),
-                ));
-            }
-            fields.push((
-                attr::INTERCEPTED.to_string(),
-                RestrictedExpression::new_bool(*intercepted),
-            ));
-            fields
-        }
+        } => http_input(
+            egress_gateway::HttpPathContext {
+                host,
+                port: *port,
+                method,
+                body_bytes: *body_bytes,
+                intercepted: *intercepted,
+                websocket: *websocket,
+            },
+            RestrictedExpression::new_string((*path).to_string()),
+        )?,
         Request::McpCall {
             server,
             method,

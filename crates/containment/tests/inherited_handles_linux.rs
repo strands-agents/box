@@ -26,7 +26,18 @@ fn containment_and_reexec_remove_inherited_handles() {
         println!("skipping: this host cannot build a namespace mount view");
         return;
     }
-    assert_no_inherited_handles(None);
+    assert_no_inherited_handles(None, Carrier::Argument);
+}
+
+/// **The workload does not inherit the descriptor that carried its environment**, which the
+/// launcher gets on an inherited socket, as Box passes it.
+#[test]
+fn the_workload_does_not_inherit_the_target_environment_descriptor() {
+    if !the_host_can_build_a_view() {
+        println!("skipping: this host cannot build a namespace mount view");
+        return;
+    }
+    assert_no_inherited_handles(None, Carrier::Descriptor);
 }
 
 /// **The workload does not inherit the Unix socket channel to PID 1** when the box relays callers
@@ -37,12 +48,23 @@ fn the_workload_does_not_inherit_the_channel_to_pid_one() {
         println!("skipping: this host cannot build a namespace mount view");
         return;
     }
-    assert_no_inherited_handles(Some(Network::localhost().connect(43_125).listen(43_126)));
+    assert_no_inherited_handles(
+        Some(Network::localhost().connect(43_125).listen(43_126)),
+        Carrier::Argument,
+    );
+}
+
+/// How the launcher gets the target environment in one launch.
+enum Carrier {
+    /// `--target-env-json`, the text as one argument.
+    Argument,
+    /// `--target-env-fd`, an inherited socket that holds the text up to its end.
+    Descriptor,
 }
 
 /// Run the probe through the real trampoline, and assert that no descriptor above stderr reaches
 /// it. A `network` runs it in its own network namespace, with the channel the box keeps attached.
-fn assert_no_inherited_handles(network: Option<Network>) {
+fn assert_no_inherited_handles(network: Option<Network>, carrier: Carrier) {
     let sentinel = tempfile::tempfile().expect("sentinel file");
     let ordinary = duplicate_at_or_above(sentinel.as_raw_fd(), 10);
     let high = duplicate_at_or_above(sentinel.as_raw_fd(), 900);
@@ -121,14 +143,37 @@ fn assert_no_inherited_handles(network: Option<Network>) {
             .arg("--relay-control-fd")
             .arg(sandbox_side.as_raw_fd().to_string());
     }
+    let environment = match carrier {
+        Carrier::Argument => {
+            trampoline.arg("--target-env-json").arg("{}");
+            None
+        }
+        Carrier::Descriptor => {
+            use std::io::Write as _;
+            let (mut box_side, launcher_side) =
+                std::os::unix::net::UnixStream::pair().expect("environment carrier");
+            // SAFETY: clear close-on-exec on a descriptor that this test owns, as the box does.
+            assert_eq!(
+                unsafe { libc::fcntl(launcher_side.as_raw_fd(), libc::F_SETFD, 0) },
+                0,
+                "clear FD_CLOEXEC"
+            );
+            box_side.write_all(b"{}").expect("write the environment");
+            box_side
+                .shutdown(std::net::Shutdown::Write)
+                .expect("end the environment");
+            trampoline
+                .arg("--target-env-fd")
+                .arg(launcher_side.as_raw_fd().to_string());
+            Some((box_side, launcher_side))
+        }
+    };
     let output = trampoline
         .current_dir(work_dir.path())
         .arg("--config")
         .arg(config_file.path())
         .arg("--config-sha256")
         .arg(config_sha256)
-        .arg("--target-env-json")
-        .arg("{}")
         .arg("--")
         .arg(probe)
         .args([
@@ -139,6 +184,7 @@ fn assert_no_inherited_handles(network: Option<Network>) {
         ])
         .output()
         .expect("launch the real containment trampoline");
+    drop(environment);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(

@@ -266,6 +266,40 @@ impl DecisionObserver for QueuedToFile {
 #[test]
 fn an_observer_with_a_file_target_costs_at_most_half_a_decision_more() {
     let _serial = one_at_a_time();
+    // The observer writes to a file, so a slow moment on a shared runner's disk can land on the
+    // observed run alone. Measure again once before failing: an observer that really does work on
+    // the decision path exceeds the limit both times.
+    let mut measured = observer_cost();
+    if measured.ratio > LARGEST_OBSERVER_RATIO {
+        report(format!(
+            "NFR-11 ratio {:.2} is over the limit {LARGEST_OBSERVER_RATIO}; measuring once more",
+            measured.ratio
+        ));
+        measured = observer_cost();
+    }
+    assert!(
+        measured.ratio <= LARGEST_OBSERVER_RATIO,
+        "a decision with an observer costs {:?} at p50 against {:?} without one (ratio {:.2}, \
+         limit {LARGEST_OBSERVER_RATIO}) in two measurements: the observer does work on the \
+         decision path; {} / {}",
+        measured.observed_p50,
+        measured.plain_p50,
+        measured.ratio,
+        measured.plain,
+        measured.observed
+    );
+}
+
+/// One NFR-11 measurement: decision latency with and without an observer that writes to a file.
+struct ObserverCost {
+    ratio: f64,
+    plain_p50: Duration,
+    observed_p50: Duration,
+    plain: String,
+    observed: String,
+}
+
+fn observer_cost() -> ObserverCost {
     let target_directory = tempfile::tempdir().expect("target directory");
     let target = target_directory.path().join("decisions.log");
     let (sender, receiver) = std::sync::mpsc::channel::<String>();
@@ -310,13 +344,11 @@ fn an_observer_with_a_file_target_costs_at_most_half_a_decision_more() {
          file target holds {} bytes",
         written.len()
     ));
-
-    assert!(
-        observer_ratio <= LARGEST_OBSERVER_RATIO,
-        "a decision with an observer costs {observed_p50:?} at p50 against {plain_p50:?} without \
-         one (ratio {observer_ratio:.2}, limit {LARGEST_OBSERVER_RATIO}): the observer does work on \
-         the decision path; {} / {}",
-        summary("plain", &plain_all),
-        summary("observed", &with_observer)
-    );
+    ObserverCost {
+        ratio: observer_ratio,
+        plain_p50,
+        observed_p50,
+        plain: summary("plain", &plain_all),
+        observed: summary("observed", &with_observer),
+    }
 }

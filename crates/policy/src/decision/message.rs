@@ -83,6 +83,14 @@ fn describe(decision: &Decision, message: &mut String) -> Option<()> {
     }
 }
 
+/// `resource` in quotes as a denial shows it, cut at the resource limit.
+#[cfg(feature = "shell-adapter")]
+pub(crate) fn quoted(resource: &str) -> String {
+    let mut quoted = String::new();
+    let _ = append_resource(&mut quoted, resource);
+    quoted
+}
+
 fn append_resource(message: &mut String, resource: &str) -> Option<()> {
     append(message, "'")?;
     let mut budget = RESOURCE_LIMIT;

@@ -16,6 +16,8 @@ use serde_json::json;
 
 #[path = "support/fixture.rs"]
 mod fixture;
+#[path = "support/gateway_client.rs"]
+mod gateway_client;
 #[path = "support/runtime_mcp.rs"]
 mod runtime_mcp;
 
@@ -24,6 +26,8 @@ use runtime_mcp::{DiscoveryBehavior, RuntimeMcpBox, Server};
 const STARTUP: Duration = Duration::from_secs(45);
 const SHUTDOWN: Duration = Duration::from_secs(10);
 const REPORT: &str = "[mcp.alpha] runtime minimum, added by Core:";
+/// The file under its home where the workload writes its proxy URL for a client outside the box.
+const GATEWAY_URL: &str = "gateway.url";
 
 fn fixture(exit: i32, terminal: bool) -> RuntimeMcpBox {
     let box_ = RuntimeMcpBox::new("terminal-diagnostics");
@@ -358,13 +362,14 @@ impl StalledResponse {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let live: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(box_.live_record()).unwrap()).unwrap();
-        let proxy_port = u16::try_from(live["proxy_port"].as_u64().unwrap()).unwrap();
-        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        // This client outlives the workload, so it runs outside the box. The gateway serves only a
+        // caller that presents the run's proxy credentials, which the workload hands over.
+        let proxy = std::fs::read_to_string(box_.workload_path(GATEWAY_URL)).unwrap();
+        let (gateway, proxy_authorization) = gateway_client::gateway_of(&proxy);
+        let mut client = TcpStream::connect(gateway).unwrap();
         client.set_read_timeout(Some(SHUTDOWN)).unwrap();
         client.set_write_timeout(Some(SHUTDOWN)).unwrap();
-        write!(client, "GET http://127.0.0.1:{port}/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        write!(client, "GET http://127.0.0.1:{port}/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{proxy_authorization}Connection: close\r\n\r\n").unwrap();
         let deadline = Instant::now() + SHUTDOWN;
         let mut origin = loop {
             match listener.accept() {
@@ -437,12 +442,15 @@ fn interrupt_stalled_shutdown(terminal: bool, interrupt_workload: bool) {
         r#"permit (principal, action == Box::Action::"net:connect", resource);
 permit (principal, action == Box::Action::"http:request", resource);"#,
         &[],
-        r#"set -eu
+        &format!(
+            r#"set -eu
 trap ': > "$HOME/workload.exited"' EXIT
 trap 'trap - EXIT; exit 130' INT
+printf '%s' "$HTTP_PROXY" > "$HOME/{GATEWAY_URL}"
 : > "$HOME/workload.started"
 while [ ! -e "$HOME/release" ]; do :; done
-"#,
+"#
+        ),
     );
     let mut run = Run::start(box_.command_for_run(), terminal);
     run.wait_file(&box_.workload_path("workload.started"));

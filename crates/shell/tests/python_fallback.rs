@@ -18,6 +18,10 @@ struct PythonPermit(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl EffectPermit for PythonPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
         if let EffectOutcome::ShellCommand { reported_status } = outcome {
             self.0
@@ -37,6 +41,10 @@ struct Unrecorded;
 
 #[async_trait]
 impl EffectPermit for Unrecorded {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
         Ok(())
     }

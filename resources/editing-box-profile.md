@@ -378,7 +378,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
 | Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
-| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem` and `network` grants. No `[run]`, `[env]`, or `[filesystem]`. |
+| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
 
@@ -402,7 +402,7 @@ scheme. Put it on the route in the profile, and name the agent's variable in `se
 plugin's `[run] command` is `${{ inputs.<name> }}` for its `program` input, which `[options]` can set to
 another path, and one argument holds `{ref}`. A profile file that runs by its path holds no `[secret-source.<scheme>]`, and in `[options]` it sets no plugin's `program` input, and a plugin's other input only when it is a `bool` or the plugin lists its `values`: use a plugin in `~/.strands/box/plugins/<name>/`, the program on `PATH`, or a profile in `~/.strands/box/profiles/<name>/`. Such a file lists no plugin whose `[inputs]` or `[run] command` reads `${{ profile }}` or `${{ profile.file }}`, which there name that file and its folder: write a fixed path in the plugin. A plugin's `[run] command` and its own `[inputs]` read only the plugin's inputs, and no
 pack and no second plugin declares one of them. A `[secret-source.<scheme>]` in the profile reads no input: write its
-program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env` or an argument, is
+program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. Each element that holds `{ref}` passes the same checks with the name of each reference of that scheme in place of `{ref}`, read from `/` when it is a relative path. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env`, an argument, or another setting, such as a header, its `url`, or a local server's `cwd`, is
 left out. A `[[storage.files]]` row whose `source` is, holds, or lies in a path that a plugin's
 `[protect] paths` names, or that a profile's source lists in `reads` or `deny`, fails.
 Neither file sets run-owned `name`, `box_dir`, `workspace`, `policy`, or `[telemetry.records]`.
@@ -447,21 +447,20 @@ should change.
 
 ## Experimental native filesystem policy
 
-Box Core supports this experiment on macOS 27 or later and Linux ARM64. Use a CLI
+Box Core supports this experiment on macOS 27 or later and Linux ARM64 or x86-64. Use a CLI
 build that includes the Cargo feature `native-filesystem-policy`. On macOS, activating the feature
 requires a binary built with the macOS 27 software development kit (SDK) or later. The executable
 must have a valid signature and Apple's Endpoint Security entitlement
 (`com.apple.developer.endpoint-security.client`), which permits interception of selected system
 requests. The profile setting does not compile support into an existing binary.
 
-On Linux ARM64, the host must support seccomp user notifications and descriptor injection, which
+On Linux, the host must support seccomp user notifications and descriptor injection, which
 let Box pause a system call and supply an approved file descriptor. It also needs BPF Linux
 Security Module hooks and BPF type information so Box can load kernel checks for file identity.
 When any workload selects native checks, start the trusted Box process with `CAP_BPF` and
 `CAP_PERFMON`, the Linux capabilities for loading these programs and using their tracing hooks.
 A normal install does not provide these capabilities. Box loads its checks and drops these
 capabilities before launching workloads. Missing capabilities or kernel support stop launch.
-Linux x86-64 refuses selection.
 
 The feature adds policy checks for supported file operations that processes perform directly.
 It does not expand their filesystem grants, check every operation, or revoke access through an
@@ -631,8 +630,14 @@ that holds the input, such as `x=$(cat)` or `jq`, or a loop or group with a redi
 `while read ...; done > file` or `{ cat; } > file`, also needs `[limits] shell.max_output`:
 the bytes in each Shell output buffer, including command substitution, which Shell also applies when
 it loads a script with `source`. It is a whole number, 1048576 by default, and `0` disables it. Raising
-any size lets the Shell hold more data in the box's trusted process. No other `[limits]` key is
-accepted. Profile `file-attributes` defaults to `true`, except when Box
+any size lets the Shell hold more data in the box's trusted process. On Linux, `[limits]` also
+caps everything in the box together: `workload.processes` (1 to 4194304), `workload.memory` (bytes,
+or a string such as `"8G"`), `workload.memory-soft` (a percent of `workload.memory`, such as
+`"90%"`, which needs `workload.memory`), and `workload.cpu` (CPUs from `0.01` to `4096`). None has a
+default. On macOS `box` leaves them out and says so. Box Core's messages name them `limits.processes`,
+`limits.memory`, `limits.memory_soft`, and `limits.cpu`. A capped box needs a cgroup that systemd
+delegates to the user, so in a container leave the caps out and cap the container. No other
+`[limits]` key is accepted. Profile `file-attributes` defaults to `true`, except when Box
 CLI runs as root. On macOS it permits file times, set-ID bits, group changes, and ACL changes in
 writable folders.
 
@@ -696,7 +701,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
 can change it; name the real path. A missing required path can resolve but
-Box Core refuses it when the run starts. Use an entry table for a path that is optional or
+Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
+with its text. Use an entry table for a path that is optional or
 conditional:
 
 ```toml
@@ -706,8 +712,9 @@ read_file = [
 ]
 ```
 
-The only entry keys are required `path`, optional `optional` (default `false`), and `when`.
-An optional missing path or broken link is dropped.
+The only entry keys are required `path`, optional `optional` (default `false`), `missing`, and `when`.
+An optional missing path or broken link is dropped. `missing` is text that a refusal of a missing path
+adds after naming it, such as how to create it, and an entry cannot have both `missing` and `optional`.
 A `read_file` or `write_file` entry for an existing file inside a folder that the same table's
 `read` or `write` names is dropped too, unless the file is a link that points outside that
 folder. The folder entry covers the file, and a `deny` entry still refuses it.
@@ -732,7 +739,8 @@ command = [
 ```
 
 This replaces the complete inherited command; retain its other required arguments in a real
-edit. Element 0 has no `when`. A route's `secret` also has no `when`; condition the entire route.
+edit. Element 0 has no `when`. A route's `secret` and `credential`, and each credential in it, also have
+no `when`; condition the entire route.
 A `when` on `[agent.env]` removes all merged variables when false, so condition individual
 variables when only those should change. A pack's MCP grants accept conditions on filesystem
 entries, not on the MCP table.
@@ -758,6 +766,8 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.ref` | `env://<NAME>` reads a host variable; `aws://<profile>` signs with an AWS profile; `aws://` with no profile signs with the host's default AWS credential chain. A reference in a scheme that a plugin or the profile declares is read by that source's program. Input/environment `from` uses `env:<NAME>` instead. |
 | `secret.header` | Optional HTTP header, such as `x-api-key` |
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
+| `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
+| `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
 also forward the credential in `env` or through an input. Give a credentialed route one
@@ -1005,7 +1015,7 @@ settings files rather than copying credential files or entire credential-bearing
 | `mode = "link"` | Only in a tool's own storage. No copy: one read-only link to the host path, which each run brings up to date. |
 | `mode = "link-children"` | Only in a tool's own storage. No copy: a real folder with one read-only link for each entry inside the host folder. Each run adds links for new entries and removes links whose entry is gone. |
 | `mode = "copy"` | The default in an agent row. A tool row must write it. A tool row's copy is in the tool's own storage, and the agent cannot reach it. A link mode on an agent row is refused. |
-| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Avoid this for agent-maintained memory. |
+| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Avoid this for agent-maintained memory. When the row's `when` turns false, the copy remains; while a file that the record of copies names is still there, each run reports `not copied` with the path to delete. |
 | `fill = true` | Add each `keep` value only if absent; preserve existing values. A target that is a symlink, hard link, or non-file is left unchanged with a reason. |
 | `[[storage.files.set]]` | Rewrite each named value before every run, preserving the rest. Concurrent runs share the file, so the last run's values win. A row with a `when` that does not hold writes nothing and leaves the stored value. |
 | `[[storage.hooks]]` | Replace the hooks of the copy before every run with the hooks of `source` that each run one shell script, or remove them when the row's `when` is false. `kind = "json"` is the file format. `key` is the key path to each hook, with `"*"` for each key or item, and the row owns the value at its first key. `keep-above` names the keys an object above a hook keeps. `only = { key, equals }` selects the hooks that run a command. `command` and `args` name where a hook holds them. `keep` and `drop` name the other fields a hook can hold, and a `drop` entry of `{ key, equals }` accepts only that one value. `[[storage.hooks.set]]` rows give each imported hook its fields, with `${{ script }}` once for the script's real path. `disable-key` names the host's off switch, which the copy gets too. Each script gets one generated `fs:read` permit and no file grant. Agent edits to the hooks do not survive a run. |
@@ -1067,8 +1077,13 @@ imported agent configuration:
 read = ["${{ home }}/notes"]
 ```
 
-A pack can add only `filesystem` and `network`; a profile can add other server settings. If the
-server is absent, an extension is omitted and reported. A profile table with `type` replaces the
+A pack can add only `filesystem`, `network`, and `mach`; a profile can add other server settings.
+`mach` holds `register` and `lookup`, the macOS Mach services a local server may use, and these
+lists join across packs and the profile like the filesystem lists. Box Core checks each name, by
+the rules under Mach services in its configuration reference, and a name it refuses stops the run
+with the reason, before the agent starts. If the
+server is absent, an extension is omitted and reported. If the server is remote (`http`), found or
+declared, its `filesystem`, `mach`, and `network` are omitted and reported. A profile table with `type` replaces the
 discovered declaration. The host entry remains in the agent configuration import; the profile
 table supplies its permissions and Box configuration. If the host has no entry, supply the
 agent-side configuration separately. When the table changes the executable filename or
@@ -1142,12 +1157,12 @@ configuration. Arguments retain variable references. When a final stdio declarat
 local entry's executable filename and arguments, the entry gets the bare filename and omits `env`
 and variable-name forwarding fields, whatever directory its command named. It also omits them when its `env`, as written, holds the
 operator's value of a variable that a secret source's `pass-secret-env` entry covers, a prefix entry
-such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. A matching server name
+such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. An entry, local or remote, loses each other field that holds such a value, and one whose `url` holds it is not imported; its server is left out, and so is a remote server whose key variable holds such a value. The value is found as written, percent-encoded, or in a base64 word, each also after `box` fills in a variable of an `env` value, a `command`, or a remote key, and with `${NAME:-default}` or `{env:NAME:-default}` read as `default`, and in no other form. A matching server name
 or partial wildcard overlap is insufficient. Other entries retain their environment fields
 without host variable expansion, so literal keys in those fields remain visible to the agent, and
 the skip line says so when a profile table with `type` replaces the entry. A saved import keeps the
 fields it was written with until the operator refreshes it.
-Remote entries retain plain headers and variable references. Import copies no other host settings
+Other remote entries retain plain headers and variable references. Import copies no other host settings
 and grants no permissions.
 
 Local command collisions compare the executable's filename and arguments. Different installation

@@ -52,6 +52,30 @@ pub const PROJECT: &str = "{workspace}";
 /// case that did exactly that stopped testing anything once the refusal became per-`box_dir`.
 pub const BOX_DIR: &str = "{box_dir}";
 
+/// Bash that reads the box's gateway from `HTTP_PROXY`, for a workload that opens `/dev/tcp` itself.
+///
+/// It sets `gateway_host` and `gateway_port`, and `proxy_authorization`: the `Proxy-Authorization`
+/// line, with its line ending, that the credentials of the proxy URL make. Bash encodes the `Basic`
+/// form itself, because the workload's sandbox holds no base64 tool.
+pub const BASH_GATEWAY_CLIENT: &str = r#"gateway=${HTTP_PROXY#http://}; gateway=${gateway%/}
+credentials=${gateway%@*}; gateway=${gateway##*@}
+gateway_host=${gateway%:*}; gateway_port=${gateway##*:}
+alphabet=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
+basic=
+for ((i = 0; i < ${#credentials}; i += 3)); do
+  n=0
+  for ((j = 0; j < 3; j++)); do
+    byte=0
+    if ((i + j < ${#credentials})); then printf -v byte %d "'${credentials:i+j:1}"; fi
+    n=$(((n << 8) | byte))
+  done
+  basic+=${alphabet:n>>18&63:1}${alphabet:n>>12&63:1}
+  if ((i + 1 < ${#credentials})); then basic+=${alphabet:n>>6&63:1}; else basic+==; fi
+  if ((i + 2 < ${#credentials})); then basic+=${alphabet:n&63:1}; else basic+==; fi
+done
+proxy_authorization="Proxy-Authorization: Basic $basic"$'\r\n'
+"#;
+
 /// The directory under the operator home the fixture declares as the agent's `HOME`.
 const AGENT_HOME: &str = "agent-home";
 
@@ -226,13 +250,6 @@ impl Request {
     /// directory the harness happened to run from.
     pub fn with_config(name: &str, policy_text: &str, config_body: &str) -> Self {
         let mut request = Self::with_policy(name, policy_text);
-        request.config_body = Some(request.resolve_host_tokens(config_body));
-        request
-    }
-
-    /// A box created with a config file that names no policy at all.
-    pub fn with_config_only(name: &str, config_body: &str) -> Self {
-        let mut request = Self::with_nothing(name);
         request.config_body = Some(request.resolve_host_tokens(config_body));
         request
     }

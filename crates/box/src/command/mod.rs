@@ -30,6 +30,18 @@ pub(crate) fn execute(cli: Cli, options: crate::RunOptions<'_>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(unix)]
+    if matches!(cli.command, Command::Run { .. }) && options.terminal.is_none() {
+        // Before the configuration is read, which creates the box directory.
+        if let Err(error) = crate::run::contain::streams::refuse_directories() {
+            ::diagnostics::diag!({ error.code() }, "{error}");
+            refuse(error.code());
+            return ExitCode::FAILURE;
+        }
+        #[cfg(target_os = "linux")]
+        crate::run::contain::streams::reserve_descriptors();
+    }
+
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
     let native_setup = match &cli.command {
         Command::Run { config, .. } => {
@@ -55,7 +67,7 @@ pub(crate) fn execute(cli: Cli, options: crate::RunOptions<'_>) -> ExitCode {
     };
 
     // A plain multi-threaded runtime. The Shell is `!Send` and needs a `LocalSet`, but it builds its
-    // own runtime on its own thread, so a non-yielding Lua loop cannot pin the thread serving
+    // own runtime on its own thread, so a non-yielding Lua loop cannot pin a runtime thread.
     match runtime.block_on(async {
         let signals = if options.on_ready.is_some() {
             Some(crate::run::contain::supervise::Signals::listen()?)

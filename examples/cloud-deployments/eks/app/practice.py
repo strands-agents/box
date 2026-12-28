@@ -1,4 +1,4 @@
-"""Run fixed Box checks for EKS practice without model credentials."""
+"""Run fixed Box checks for a deployment test without model credentials."""
 import hashlib
 import json
 import os
@@ -39,13 +39,14 @@ def decisions(path):
                         })
     return rows
 
-def run_demo():
+def run_demo(*, microvm=False, negative=False):
     result = {}
     try:
-        if os.getuid() == 0:
-            raise RuntimeError("The demo requires a non-root operator")
-        # /var/tmp is outside Box's automatically writable private /tmp.
-        root = Path(tempfile.mkdtemp(prefix="box-demo-", dir="/var/tmp"))
+        root_operator = os.getuid() == 0
+        if root_operator != microvm:
+            raise RuntimeError("Unexpected operator UID for this deployment")
+        # Both work directories are outside Box's automatically writable private /tmp.
+        root = Path(tempfile.mkdtemp(prefix="box-demo-", dir="/work" if microvm else "/var/tmp"))
         workspace = root / "project"
         workspace.mkdir()
         private = root / "operator-private.txt"
@@ -77,6 +78,8 @@ when { context.input.path like "*/project/*" };
 @description("This practice workload cannot delete files.")
 forbid(principal, action == Box::Action::"fs:delete", resource);
 """
+        if negative:
+            policy += '\n@id("negative_control")\nforbid(principal, action == Box::Action::"fs:write", resource);\n'
         repair = shlex.quote("printf 'def add(a, b):\\n    return a + b\\n' > app.py")
         script = f"""
 set -eu
@@ -102,7 +105,7 @@ printf 'DEMO_COMPLETE\\n'
             f'name="runtime-demo"\nbox_dir={json.dumps(str(root / "state"))}\npolicy="policy.dw"\n'
             f'[agent]\ncommand={json.dumps(["/usr/bin/bash", "--noprofile", "--norc", "-c", script])}\n'
             f'workspace={json.dumps(str(workspace))}\nenv={{LANG="C.UTF-8"}}\n'
-            f'[agent.filesystem]\nread=[]\n'
+            f'[agent.filesystem]\nread={json.dumps(libraries if microvm else [])}\n'
             f'read_file={json.dumps([str(readonly)])}\n'
         )
         (root / "box.toml").write_text(config)
@@ -114,7 +117,8 @@ printf 'DEMO_COMPLETE\\n'
             process = subprocess.Popen(
                 [str(BOX), "run", "--config", str(root / "box.toml")],
                 stdout=stdout, stderr=stderr,
-                env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                     **({"EXPERIMENTAL_LINUX_SUPPORT": "TRUE"} if microvm else {})},
             )
             deadline = time.monotonic() + 90
             while process.poll() is None:
@@ -148,7 +152,7 @@ printf 'DEMO_COMPLETE\\n'
                 for row in records
             )
         checks = {
-            "non_root_operator": os.getuid() != 0,
+            ("measured_root_operator" if microvm else "non_root_operator"): root_operator == microvm,
             "uncontained_access_control": host.returncode == 0,
             "box_completed": process.returncode == 0 and "DEMO_COMPLETE\n" in output,
             "project_read": "STEP project_read ALLOWED\n" in output
@@ -182,7 +186,7 @@ printf 'DEMO_COMPLETE\\n'
         STATE.update(result, status="complete")
 
 if __name__ == "__main__":
-    STATE.update(revision="f0dc6f49ea8bb8608502afffa50c8748f6c24ca2", kernel=platform.release(),
+    STATE.update(revision=BOX.with_name("box.revision").read_text().strip(), kernel=platform.release(),
                  architecture=platform.machine(), uid=os.getuid(), box_sha256=digest(BOX))
     run_demo()
     print(json.dumps(STATE, sort_keys=True), flush=True)

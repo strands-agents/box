@@ -38,7 +38,8 @@ const DIAGNOSTIC_SOURCE: ::diagnostics::Source = ::diagnostics::Source::StrandsB
 /// Optional terminal attachment and host initialization for one run.
 #[derive(Default)]
 pub struct RunOptions<'a> {
-    /// The workload's controlling terminal; `None` inherits the process's standard streams.
+    /// The workload's controlling terminal; `None` inherits the process's standard streams,
+    /// with a pipe in place of each one that is a regular file.
     pub terminal: Option<std::fs::File>,
     /// Called after hardening and signal registration, before workload setup; an error aborts the run,
     /// and Linux native builds refuse a callback that enables native policy in a configuration that
@@ -116,6 +117,15 @@ impl std::fmt::Display for ReloadRefused {
 }
 
 impl std::error::Error for ReloadRefused {}
+
+pub use record::config::limits::{ResourceLimit, ResourceLimitRefusal};
+
+/// Check workload cap values as a configuration's `[limits]` reads them, on any platform, so a tool
+/// that writes the configuration can name its own key for a value Box would refuse. Each value is
+/// TOML text, such as `64`, `"8G"`, or `0.5`. Whether this host can enforce a cap is not checked.
+pub fn check_resource_limits(values: &[(ResourceLimit, &str)]) -> Result<(), ResourceLimitRefusal> {
+    record::config::limits::check_resource_limits(values)
+}
 
 /// Check the policy that a Box configuration selects, as a box checks it when it opens.
 pub fn check_policy(config: PathBuf) -> Result<PolicyCheck, CheckFailed> {

@@ -127,14 +127,14 @@ enum CredentialSource<'a> {
 /// reads from a source of `declared`.
 fn credential_steps(routes: &[Route], declared: &BTreeMap<String, Option<String>>) -> Vec<String> {
     let mut sources: Vec<CredentialSource> = Vec::new();
-    for route in routes {
-        let Some(credential) = route
-            .secret
-            .as_deref()
-            .and_then(|reference| Credential::from_reference(reference, declared))
-        else {
-            continue;
-        };
+    let credentials = routes.iter().flat_map(|route| {
+        route
+            .secrets
+            .iter()
+            .filter_map(|reference| Credential::from_reference(reference, declared))
+            .map(move |credential| (route, credential))
+    });
+    for (route, credential) in credentials {
         match credential {
             Credential::Environment(name) => {
                 let hosts = route.destinations.iter().map(String::as_str);
@@ -326,7 +326,9 @@ impl CreatedProfile {
         let _ = writeln!(out, "  {}", paint.wrap(self.policy_summary().trim(), 2));
         let mut notes = Vec::new();
         if let Some((program, missing)) = self.missing() {
-            notes.push(if missing.contains(crate::lang::PASSED_OVER) {
+            notes.push(if missing.contains(crate::lang::NOT_THERE) {
+                shown_text(&self.home, missing)
+            } else if missing.contains(crate::lang::PASSED_OVER) {
                 format!(
                     "{program} is not on this host as a program the box can run: {}.",
                     shown_text(&self.home, missing)
@@ -383,14 +385,26 @@ impl CreatedProfile {
         let mut out = paint.heading(&format!("Profile {}", self.name));
         let resolutions = self.resolutions();
         if let Some((program, missing)) = self.missing() {
-            let _ = writeln!(out, "{}", paint.section("Programs"));
-            for line in wrap(
-                &format!(
-                    "{program} is not on this host now: {}. `box run` looks again each time.",
-                    shown_text(&self.home, missing)
-                ),
-                WIDTH - 4,
-            ) {
+            // A path a pack explains is a step to take, not a program to install.
+            let (section, text) = if missing.contains(crate::lang::NOT_THERE) {
+                (
+                    "Before running",
+                    format!(
+                        "{} `box run` looks again each time.",
+                        shown_text(&self.home, missing)
+                    ),
+                )
+            } else {
+                (
+                    "Programs",
+                    format!(
+                        "{program} is not on this host now: {}. `box run` looks again each time.",
+                        shown_text(&self.home, missing)
+                    ),
+                )
+            };
+            let _ = writeln!(out, "{}", paint.section(section));
+            for line in wrap(&text, WIDTH - 4) {
                 let _ = writeln!(out, "  {}", paint.yellow(&line));
             }
             out.push('\n');

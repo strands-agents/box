@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_BYTES: u64 = 1_048_576;
@@ -20,18 +20,23 @@ pub(crate) struct Requirements {
 impl Requirements {
     pub(crate) fn extend(&mut self, other: Self) {
         self.read.extend(other.read);
-        self.read = crate::host::unique(std::mem::take(&mut self.read));
         self.read_file.extend(other.read_file);
+        self.list.extend(other.list);
+        self.sources.extend(other.sources);
+        self.normalize();
+    }
+
+    /// Drop duplicates, and each file or listing that a read already covers.
+    fn normalize(&mut self) {
+        self.read = crate::host::unique(std::mem::take(&mut self.read));
         self.read_file.sort();
         self.read_file.dedup();
         self.read_file
             .retain(|path| !self.read.iter().any(|root| path.starts_with(root)));
-        self.list.extend(other.list);
         self.list.sort();
         self.list.dedup();
         self.list
             .retain(|path| !self.read.iter().any(|root| path.starts_with(root)));
-        self.sources.extend(other.sources);
         self.sources.sort();
         self.sources.dedup();
     }
@@ -169,19 +174,7 @@ pub(crate) fn resolve(
             }
         }
     }
-    result.read = crate::host::unique(result.read);
-    result.read_file.sort();
-    result.read_file.dedup();
-    result
-        .read_file
-        .retain(|file| !result.read.iter().any(|root| file.starts_with(root)));
-    result.list.sort();
-    result.list.dedup();
-    result
-        .list
-        .retain(|dir| !result.read.iter().any(|root| dir.starts_with(root)));
-    result.sources.sort();
-    result.sources.dedup();
+    result.normalize();
     Ok(result)
 }
 
@@ -497,8 +490,7 @@ fn confined(
             domain.display()
         ));
     }
-    let domain = physical_domain;
-    if !real.starts_with(&domain) {
+    if !real.starts_with(domain) {
         return Err(format!(
             "installation dependency {} resolves outside {}",
             path.display(),
@@ -592,11 +584,7 @@ pub(crate) struct Resolved {
 /// Whether `real` is still the file that `resolved` chose, by device and inode.
 pub(crate) fn still_chosen(real: &Path, resolved: &Resolved) -> Result<(), String> {
     let metadata = fs::metadata(real).map_err(|error| format!("{}: {error}", real.display()))?;
-    if (
-        std::os::unix::fs::MetadataExt::dev(&metadata),
-        std::os::unix::fs::MetadataExt::ino(&metadata),
-    ) != resolved.identity
-    {
+    if metadata_identity(&metadata) != resolved.identity {
         return Err(format!(
             "resolved to {}, which changed while box read it",
             resolved.program.display()
@@ -610,7 +598,8 @@ pub(crate) fn unsupported_launcher(real: &Path) -> Option<&'static str> {
     if real.file_name().is_some_and(|name| name == "volta-shim") {
         return Some("Volta");
     }
-    if crate::program::shebang(real).is_empty() {
+    let words = crate::program::shebang(real);
+    if words.is_empty() {
         return None;
     }
     let text = real.to_string_lossy();
@@ -626,7 +615,6 @@ pub(crate) fn unsupported_launcher(real: &Path) -> Option<&'static str> {
     if text.contains("/.bun/install/global/") {
         return Some("Bun");
     }
-    let words = crate::program::shebang(real);
     if words.first().is_some_and(|first| first == "/bin/sh")
         && read_text(real).is_ok_and(|script| script.contains(".pnpm"))
     {
@@ -722,15 +710,14 @@ pub(crate) fn resolve_program(
             .chain(["package.json"])
             .collect();
         let dependency = tree.read_json(&file)?;
-        let file = tree.path(&file);
-        sources.push(file.clone());
+        sources.push(tree.path(&file));
         found.push(key.clone());
         let native = check_platform(&dependency, platform, platform.cpu)?;
         let translated = platform.os == "darwin"
             && platform.cpu == "arm64"
             && check_platform(&dependency, platform, "x64")?;
         if native || translated {
-            eligible.push((native, key.clone(), folder, dependency, file));
+            eligible.push((native, key.clone(), folder, dependency));
         }
     }
     let native: Vec<_> = eligible.iter().filter(|entry| entry.0).collect();
@@ -761,10 +748,9 @@ pub(crate) fn resolve_program(
             ));
         }
     };
-    let (_, key, folder, dependency, file) = chosen;
+    let (_, key, folder, dependency) = chosen;
     let folder: Vec<&str> = folder.iter().map(String::as_str).collect();
     let folder = folder.as_slice();
-    let _ = file;
     let (entry, manifest_file) = entrypoint(&tree, folder, dependency, name)
         .map_err(|why| format!("the platform package {key} of {package_name} {why}"))?;
     sources.extend(manifest_file);
@@ -841,19 +827,15 @@ fn entrypoint(
                 tree.path(&file).display()
             ));
         }
-        manifests.push((
+        manifests.push(
             ["vendor".to_string(), target.clone()]
                 .into_iter()
                 .chain(entry)
                 .collect::<Vec<_>>(),
-            tree.path(&file),
-        ));
+        );
     }
     match manifests.len() {
-        1 => {
-            let (entry, _) = manifests.remove(0);
-            Ok((entry, read))
-        }
+        1 => Ok((manifests.remove(0), read)),
         0 => Err(format!(
             "names no entry point for `{name}`: no `bin` and no vendor/<target>/codex-package.json"
         )),
@@ -975,6 +957,11 @@ fn identity(stat: &nix::libc::stat) -> (u64, u64) {
     (stat.st_dev as u64, stat.st_ino as u64)
 }
 
+/// The device and inode of `metadata`.
+fn metadata_identity(metadata: &fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
 /// An npm installation folder, opened once and walked by descriptor without following a link.
 struct Tree {
     root: PathBuf,
@@ -1059,12 +1046,7 @@ impl Tree {
         let (_open, stat) = self.regular(rel)?;
         let expected =
             fs::metadata(real).map_err(|error| format!("{}: {error}", real.display()))?;
-        if identity(&stat)
-            != (
-                std::os::unix::fs::MetadataExt::dev(&expected),
-                std::os::unix::fs::MetadataExt::ino(&expected),
-            )
-        {
+        if identity(&stat) != metadata_identity(&expected) {
             return Err(format!("{} changed while box read it", real.display()));
         }
         Ok(())
@@ -1087,12 +1069,7 @@ impl Tree {
         }
         let stat =
             crate::files::metadata_at(&fd, last).map_err(|error| self.refused(rel, error))?;
-        if identity(&stat)
-            != (
-                std::os::unix::fs::MetadataExt::dev(&metadata),
-                std::os::unix::fs::MetadataExt::ino(&metadata),
-            )
-        {
+        if identity(&stat) != metadata_identity(&metadata) {
             return Err(format!(
                 "{} changed while box read it",
                 self.path(rel).display()

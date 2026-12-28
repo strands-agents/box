@@ -17,6 +17,7 @@ The public API describes one complete request and applies it once:
 | `ContainmentConfig::allow` | Grant one `Operation` at one `Scope` on one path. A path needing read and write takes two calls. |
 | `ContainmentConfig::prepare_filesystem_path` / `allow_prepared` | Resolve a path's identity once, inspect it, then consume that same identity in a grant — the TOCTOU-free route for a path the caller must also use for something else. |
 | `ContainmentConfig::receive_mounts_from` | Select an already-opened directory for incoming Linux mounts. Retain its approved identity without adding access grants. Other platforms refuse this builder. |
+| `ContainmentConfig::state_workload_write` | State a tree or file that another process of the same workload may write, less the directories it keeps from itself. It grants this process nothing. A dependency chain it reaches is restricted as one this process can write: it gains no automatic read. |
 | `PreparedFilesystemPath` | Opaque existing path identity prepared once by containment. Callers read its canonical path and its kind, then consume it in a grant. |
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
@@ -223,7 +224,10 @@ Four properties of that block:
   executed but cannot be stat'd is reported as "command not found", so exec
   authority alone leaves the grant present and unreachable. The rule is
   **metadata only** — never `file-read*` — so the file's size and mode become
-  visible and its bytes stay unreadable. Execute-without-read still holds.
+  visible and its bytes stay unreadable. Execute-without-read still holds on
+  macOS. The Linux backend renders the same grant as a read-only bind mount,
+  which the contained process can also read; see
+  [execute without read](../../docs/design/platform-differences.md#behavior-and-configuration).
 - **`process-fork` is unscoped, and SBPL cannot scope it.** `posix_spawn` and
   `fork` need the operation, and the profile offers no effective path, argv,
   one-shot, or child-count filter for it. The exact exec literals scope the
@@ -321,18 +325,31 @@ trampoline image:
 
 ```text
 strands-box-contain-trampoline --config <file> --config-sha256 <64-lowercase-hex> \
-  --target-env-json <json-object> [--setup-status-fd <fd>] [--relay-control-fd <fd>] \
-  -- <command> [args...]
+  (--target-env-fd <fd> | --target-env-json <json-object>) \
+  [--setup-status-fd <fd>] [--relay-control-fd <fd>] -- <command> [args...]
 ```
 
-The first three flags are required, and each may appear only once.
+`--config`, `--config-sha256`, and exactly one of the two target-environment
+flags are required, and each may appear only once.
 `--setup-status-fd` and `--relay-control-fd` are optional. `--setup-status-fd`
 names an inherited descriptor for compact pre-exec failure reporting, and must
 not be `0`, `1`, or `2`. `--relay-control-fd` carries the workload's egress
 listener back to the box, and is Linux-only.
 
+The target environment is one JSON object of names and values.
+`--target-env-fd` names an inherited descriptor, which must not be `0`, `1`, or `2`.
+The trampoline reads the object from it up to the end of the stream and closes it.
+It does so before it closes inherited descriptors, waits for the launch gate, or applies
+containment. The writer must end the stream, and a seekable file must be at the
+position of the object. A descriptor that cannot be read, or that holds text that is not
+UTF-8, reports failure byte `4` and exit code `2` before apply.
+`--target-env-json` gives the object as one argument, which the process list shows.
+Use it only for values that are not private, such as a test fixture. Box passes the
+descriptor: [the trampoline](../../docs/design/binaries.md#trampoline---strands-box-contain-trampoline)
+gives the reason.
+
 Byte `128` reports completed preparation.
-Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment decode, or executable launch failure.
+Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment read or decode, or executable launch failure.
 The trampoline writes `128` after apply, environment decode, and working-directory selection, immediately before its executable launch attempt.
 A launch failure can therefore produce `128, 5`. The supervisor requires both completion markers on Linux, waits for channel closure, and lets a failure byte override completion.
 Channel closure without all required markers is a protocol failure. A successful executable launch closes the workload's descriptor through `FD_CLOEXEC`.
@@ -385,7 +402,7 @@ status. Pre-exec failures use these exit codes:
 
 | Code | Meaning |
 |------|---------|
-| `2` | Invocation, config loading, or platform support validation failed before apply. An unsupported platform refused fail-closed reports this code. |
+| `2` | Invocation, config loading, target-environment read, or platform support validation failed before apply. An unsupported platform refused fail-closed reports this code. |
 | `3` | Containment validation or kernel apply failed. |
 | `4` | Containment succeeded and target execution failed. |
 

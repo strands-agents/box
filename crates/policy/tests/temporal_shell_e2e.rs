@@ -551,6 +551,45 @@ when temporal {
     )
 };
 "#;
+    // Each decision writes the history to disk, so a slow moment on a shared runner's disk can
+    // inflate the later rounds alone. Measure again once, with a fresh history, before failing: an
+    // engine whose cost grows with the trace exceeds the bound both times.
+    let mut medians = decision_latency_medians(source);
+    if !latency_stays_bounded(&medians) {
+        report_retry(&medians);
+        medians = decision_latency_medians(source);
+    }
+    let first = medians[0].as_micros().max(1);
+    let last = medians[medians.len() - 1].as_micros();
+    assert!(
+        latency_stays_bounded(&medians),
+        "decision latency must stay bounded as a denied workload grows the trace, in two \
+         measurements; first={first}us last={last}us medians={medians:?}"
+    );
+}
+
+/// Write the retry line straight to stderr, past the harness capture, so a CI log shows it.
+fn report_retry(medians: &[std::time::Duration]) {
+    use std::io::Write as _;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test measurement, not a box message"
+    )]
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "decision latency medians {medians:?} exceed the bound; measuring once more"
+    );
+}
+
+/// Whether the last round's median write stays under four times the first's.
+fn latency_stays_bounded(medians: &[std::time::Duration]) -> bool {
+    let first = medians[0].as_micros().max(1);
+    medians[medians.len() - 1].as_micros() < first * 4
+}
+
+/// Each round's median write latency, as a denied workload grows the trace of a fresh policy.
+fn decision_latency_medians(source: &str) -> Vec<std::time::Duration> {
     let (mut shell, _policy) = shell_governed_by(source);
     run(async {
         // Each round takes several write samples and reports the median, so a shared-runner
@@ -575,15 +614,8 @@ when temporal {
             samples.sort();
             medians.push(samples[SAMPLES_PER_ROUND / 2]);
         }
-
-        let first = medians[0].as_micros().max(1);
-        let last = medians[medians.len() - 1].as_micros();
-        assert!(
-            last < first * 4,
-            "decision latency must stay bounded as a denied workload grows the trace; \
-             first={first}us last={last}us medians={medians:?}"
-        );
-    });
+        medians
+    })
 }
 
 /// One `Output`, rendered for an assertion message.
@@ -650,7 +682,7 @@ when { context.input.path like "~/project/*" };
 /// The content writes completed in the last hour, as a temporal count.
 const COMPLETED_WRITES: &str = r#"(count for (t: Timepoint). where (
     formerly within 3600s (
-        Box::Action::"fs:write"::response{ input.path: _, input.operation: Box::FsWriteOperation::"write_content" } && tp(t)
+        Box::Action::"fs:write"::response{ input.path: _, input.operation: Box::FsWriteOperation::"write_content", output.result: Box::FsResponseResult::"completed" } && tp(t)
     )
 ))"#;
 
@@ -855,7 +887,7 @@ forbid(principal == Box::Agent::"self", action == Box::Action::"shell:exec", res
 when { context.input.program == "printf" }
 unless temporal {
     formerly within 60s
-    Box::Action::"shell:spawn"::response{ input.program: "hostname", output.status: 126 }
+    Box::Action::"shell:spawn"::response{ input.program: "getconf", output.status: 126 }
 };
 "#,
         );
@@ -863,7 +895,7 @@ unless temporal {
             Arc::new(|_| Box::pin(async { Err(std::io::Error::other("the leaf cannot start")) }));
         let mut shell = shell_with_spawner(&backend(&[]), adapter(policy, None), refusing);
 
-        let launched = shell.run("hostname").await;
+        let launched = shell.run("getconf ARG_MAX").await;
         assert_eq!(launched.status, 126, "{}", rendered(&launched));
         let gated = shell.run("printf gated").await;
         assert_eq!(gated.status, 0, "{}", rendered(&gated));

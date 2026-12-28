@@ -484,11 +484,20 @@ fn check_protect(file: &toml::Table) -> Result<(), Refusal> {
                 return Err(Refusal::at(format!("{here} is a path, as a string"), &at));
             }
         };
-        if host_path(entry).is_none() {
+        let Some(path) = host_path(entry) else {
             return Err(Refusal::at(
                 format!(
                     "{here} = {entry:?} holds a placeholder that a path of a plugin does not \
                      take; write `${{{{ home }}}}/...`, `~/...`, or a full path"
+                ),
+                &at,
+            ));
+        };
+        if crate::host::is_double_slash_home(path.as_ref()) {
+            return Err(Refusal::at(
+                format!(
+                    "{here} = {entry:?} has a second `/` after `~`, so it names no path under \
+                     the home; write one `/` after `~`"
                 ),
                 &at,
             ));
@@ -505,6 +514,9 @@ fn host_path(entry: &str) -> Option<String> {
         [] => String::new(),
         [Piece::Text(path)] => path.clone(),
         [Piece::Name(name)] if name == "home" => "~".to_string(),
+        [Piece::Name(name), Piece::Text(rest)] if name == "home" && rest.starts_with('/') => {
+            format!("~/{}", rest.trim_start_matches('/'))
+        }
         [Piece::Name(name), Piece::Text(rest)] if name == "home" => format!("~{rest}"),
         _ => return None,
     };
@@ -1117,9 +1129,44 @@ pub(crate) fn refuse_pack_references(
     Ok(())
 }
 
+/// Each reference that `egress`, `mcp`, and `telemetry` name in the scheme of a secret source, by
+/// scheme, as `(the reference, its name)`. The name is the text after `://` without a `#FIELD` at
+/// its end, which is what Box Core writes in place of `{ref}` in the source's `command`. Box Core
+/// reads the reference of a route or an MCP server as written, white space at its end included,
+/// and the reference of a telemetry target without the white space at its ends, so the name is
+/// taken the same way. Keep this in step with Box Core's `split_reference` and
+/// `telemetry_secret_uri`, which Box Core does not export.
+pub(crate) fn reference_names(
+    egress: &toml::Table,
+    mcp: &toml::Table,
+    telemetry: &toml::Table,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let table = toml::Table::from_iter(
+        [("egress", egress), ("mcp", mcp), ("telemetry", telemetry)]
+            .map(|(section, entries)| (section.to_string(), toml::Value::Table(entries.clone()))),
+    );
+    let mut found: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (at, _, reference) in references(&table) {
+        let reference = if at.first().is_some_and(|section| section == "telemetry") {
+            reference.trim()
+        } else {
+            reference.as_str()
+        };
+        let Some((scheme, rest)) = reference.split_once("://") else {
+            continue;
+        };
+        let name = rest.split_once('#').map_or(rest, |(name, _)| name);
+        let names = found.entry(scheme.to_string()).or_default();
+        if !names.iter().any(|(_, held)| held == name) {
+            names.push((reference.to_string(), name.to_string()));
+        }
+    }
+    found
+}
+
 /// Each credential reference in `table`, as `(its key path, its key as written, the reference)`:
-/// the `secret` of each egress route, MCP server, and telemetry target, and the `auth` of each
-/// backend of a route.
+/// the `secret` and each `credential.<id>` of each egress route, MCP server, and telemetry target,
+/// and the `auth` of each backend of a route.
 fn references(table: &toml::Table) -> Vec<(Vec<String>, String, String)> {
     let mut found = Vec::new();
     for section in ["egress", "mcp", "telemetry"] {
@@ -1144,6 +1191,24 @@ fn references(table: &toml::Table) -> Vec<(Vec<String>, String, String)> {
                     &["secret", "ref"]
                 };
                 found.push((path(rest), format!("{owner} secret{key}"), reference));
+            }
+            let credentials = entry
+                .get("credential")
+                .map(lang::unwrapped)
+                .and_then(toml::Value::as_table);
+            for (id, credential) in credentials.into_iter().flatten() {
+                if let Some((key, reference)) = reference_of(Some(credential)) {
+                    let rest: &[&str] = if key.is_empty() {
+                        &["credential", id.as_str()]
+                    } else {
+                        &["credential", id.as_str(), "ref"]
+                    };
+                    found.push((
+                        path(rest),
+                        format!("{owner} credential.{id}{key}"),
+                        reference,
+                    ));
+                }
             }
             let backends = entry
                 .get("backends")
@@ -1962,6 +2027,12 @@ mod tests {
                 placeholder("${{ home }}/${{ home }}"),
             ),
             (
+                "[protect]\npaths = [\"~//op\"]\n".to_string(),
+                "`[protect] paths[0]` = \"~//op\" has a second `/` after `~`, so it names no \
+                 path under the home; write one `/` after `~`"
+                    .to_string(),
+            ),
+            (
                 "[protect]\npaths = [\"${{ home\"]\n".to_string(),
                 placeholder("${{ home"),
             ),
@@ -2009,7 +2080,7 @@ mod tests {
              env = [\"OP_CONNECT_TOKEN\", \"OP_SERVICE_ACCOUNT_TOKEN\", \"OP_CONNECT_TOKEN\"]\n\
              paths = [\"${{ home }}/.config/op\", \"~/.op\", \"/etc/op\", \
              \"${{ home }}/Library/Group Containers/2BUA8C4S2C.com.1password\", \
-             \"${{ home }}\", \"~\", \"${{ home }}/.op/*\", \".op/../x\"]\n",
+             \"${{ home }}\", \"~\", \"${{ home }}/.op/*\", \".op/../x\", \"${{ home }}//.op2\"]\n",
         );
         let layers = shelf.layers("plugins = [\"@box/op\"]").expect("a chain");
         let wanted: toml::Table = toml::from_str(
@@ -2023,7 +2094,7 @@ mod tests {
              pass-secret-env = [\"OP_SERVICE_ACCOUNT_TOKEN\", \"OP_CONNECT_TOKEN\"]\n\
              deny = [\"~/.config/op\", \"~/.op\", \"/etc/op\", \
              \"~/Library/Group Containers/2BUA8C4S2C.com.1password\", \"~\", \"~\", \
-             \"~/.op/*\", \".op/../x\"]\n",
+             \"~/.op/*\", \".op/../x\", \"~/.op2\"]\n",
         )
         .expect("TOML");
         assert_eq!(
@@ -2487,6 +2558,12 @@ mod tests {
                 "[egress.github]\ndestinations = [\"api.github.com\"]\n\
                  secret = \"op://Private/GitHub/token\"",
                 "[egress.github] secret",
+            ),
+            (
+                "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+                 credential.token.ref = \"op://Private/GitHub/token\"\n\
+                 credential.token.env = [\"GH_TOKEN\"]",
+                "[egress.github] credential.token.ref",
             ),
             (
                 "[egress.github]\ndestinations = [\"api.github.com\"]\n\

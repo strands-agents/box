@@ -484,11 +484,13 @@ fn is_other_program(program: &str, home: &Path) -> bool {
     if is_script_shell(program) {
         return false;
     }
-    let path = match program.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None if program.contains('/') => PathBuf::from(program),
-        None => return true,
-    };
+    if !program.contains('/') {
+        return true;
+    }
+    if crate::host::is_double_slash_home(program.as_ref()) {
+        return false;
+    }
+    let path = crate::host::expand_home(home, Path::new(program));
     let mut start = Vec::new();
     let read = admit(&path)
         .ok()
@@ -523,25 +525,26 @@ const SPACE_IN_PATH: &str = "the script's path holds a space, which the command 
 const OTHER_PROGRAM: &str = "the command starts a program other than sh, bash, or zsh; box \
      imports only a hook that runs one shell script";
 
-/// Whether `command`, without its quotes and its leading shell, is the path of a file on the host
-/// that holds a space and no other character outside a plain path.
+/// Whether `command`, without its quotes and its leading shell and with a leading `$HOME` or
+/// `${HOME}` read as the home, is the path of a host file that holds a space and no other
+/// character outside a plain path.
 fn names_a_path_with_a_space(command: &str, home: &Path) -> bool {
     let unquoted = command.replace('"', "");
     let path = match unquoted.split_once(' ') {
         Some((shell, rest)) if is_script_shell(shell) => rest.trim_start(),
         _ => unquoted.as_str(),
     };
-    let path = path
-        .strip_prefix("${HOME}/")
-        .or_else(|| path.strip_prefix("$HOME/"))
-        .or_else(|| path.strip_prefix("~/"))
+    let path = Path::new(path);
+    let path = ["$HOME", "${HOME}"]
+        .into_iter()
+        .find_map(|variable| path.strip_prefix(variable).ok())
         .map(|rest| home.join(rest))
-        .or_else(|| path.starts_with('/').then(|| PathBuf::from(path)));
-    path.is_some_and(|path| {
-        path.to_str().is_some_and(|text| {
+        .unwrap_or_else(|| crate::host::expand_home(home, path));
+    path.is_absolute()
+        && path.to_str().is_some_and(|text| {
             text.contains(' ') && text.chars().all(|c| c == ' ' || is_plain_path_character(c))
-        }) && std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir())
-    })
+        })
+        && std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
 /// The script that an exec-form command runs: `sh`, `bash`, or `zsh` with one argument, or a
@@ -619,16 +622,13 @@ fn script_path(written: &str, home: &Path, refusals: &Refusals) -> Result<PathBu
     {
         return Err("the hook's script is not one plain path".to_string());
     }
-    let path = match written.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None if written.starts_with('/') => PathBuf::from(written),
-        None => {
-            return Err(
-                "the script is not a full path; box imports only a script named from `/` or `~/`"
-                    .to_string(),
-            );
-        }
-    };
+    let path = crate::host::expand_home(home, Path::new(written));
+    if !path.is_absolute() {
+        return Err(
+            "the script is not a full path; box imports only a script named from `/` or `~/`"
+                .to_string(),
+        );
+    }
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
@@ -1364,6 +1364,22 @@ mod tests {
         }
     }
 
+    /// A script written `~//` and a full path is refused: a shell reads it under the home, so box
+    /// must not import the full path in its place.
+    #[test]
+    fn a_script_written_with_a_second_slash_after_the_tilde_is_refused() {
+        let fixture = Fixture::new();
+        let script = fixture.script("x.sh", "#!/bin/bash\nexit 0\n");
+        let written = format!("~/{}", script.display());
+        fixture.host(one_hook("Stop", "", command(&written)));
+        let imported = fixture.import(true);
+        assert_eq!(imported.scripts, Vec::<PathBuf>::new(), "{written}");
+        let [(_, why)] = imported.refused.as_slice() else {
+            panic!("{written}: one refusal, got {:?}", imported.refused);
+        };
+        assert!(why.contains("not a full path"), "{written}: {why}");
+    }
+
     /// A script in a path that a secret source protects is refused, as written or through a link,
     /// because the run would permit the agent's Shell to read it.
     #[test]
@@ -1884,7 +1900,7 @@ mod tests {
     }
 
     /// A command whose script path holds a space is refused with a reason of its own, quoted or
-    /// not, with or without a shell before it.
+    /// not, with or without a shell before it, and with any number of `/` after `$HOME`.
     #[test]
     fn a_script_path_with_a_space_is_refused_with_its_own_reason() {
         let fixture = Fixture::new();
@@ -1895,6 +1911,8 @@ mod tests {
             "~/.agent/my hooks/x.sh",
             "\"$HOME/.agent/my hooks/x.sh\"",
             "bash \"~/.agent/my hooks/x.sh\"",
+            "$HOME//.agent/my hooks/x.sh",
+            "bash \"${HOME}//.agent/my hooks/x.sh\"",
         ] {
             fixture.host(one_hook("Stop", "", command(written)));
             let imported = fixture.import(true);

@@ -580,7 +580,9 @@ pub const PROBE_RECORD: &str = "DET_PROBE";
 /// The probe's source: `egress-probe TAG PORT REQUEST [TIMEOUT_SECS] [abort]`, where `REQUEST` is
 /// the request bytes as hex, or `@path` naming a file holding them. It connects to
 /// `127.0.0.1:PORT`, writes the decoded request, then either closes at once (`abort`) or reads to
-/// EOF or the total deadline. Records, one per line on stdout:
+/// EOF or the total deadline. The box's gateway refuses a caller without the credentials of
+/// `$HTTP_PROXY`. So when that URL carries credentials, as in a box, the probe adds them as a
+/// `Proxy-Authorization` line after each `HTTP/1.1` request line. Records, one per line on stdout:
 ///
 /// | record | meaning |
 /// |---|---|
@@ -618,6 +620,30 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The `Proxy-Authorization` line that the credentials of `$HTTP_PROXY` make, or nothing when the
+/// URL names none.
+fn proxy_authorization() -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let proxy = std::env::var("HTTP_PROXY").unwrap_or_default();
+    let Some((credentials, _)) = proxy.trim_start_matches("http://").rsplit_once('@') else {
+        return Vec::new();
+    };
+    let mut line = b"Proxy-Authorization: Basic ".to_vec();
+    for chunk in credentials.as_bytes().chunks(3) {
+        let bits = chunk.iter().fold(0u32, |bits, &byte| (bits << 8) | u32::from(byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            line.push(if index <= chunk.len() {
+                ALPHABET[(bits >> (18 - 6 * index) & 63) as usize]
+            } else {
+                b'='
+            });
+        }
+    }
+    line.extend_from_slice(b"\r\n");
+    line
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
@@ -626,10 +652,23 @@ fn main() {
     }
     let tag = &args[1];
     let port: u16 = args[2].parse().expect("PORT is a number");
-    let request = match args[3].strip_prefix('@') {
+    let mut request = match args[3].strip_prefix('@') {
         Some(path) => std::fs::read(path).expect("REQUEST file is readable"),
         None => unhex(&args[3]).expect("REQUEST_HEX is hex"),
     };
+    // The gateway serves only a caller that presents the box's proxy credentials, so they follow
+    // each request line, also the line of a riding or smuggled request. A request with no such
+    // line goes out as the case wrote it.
+    let credentials = proxy_authorization();
+    if !credentials.is_empty() {
+        const LINE_END: &[u8] = b" HTTP/1.1\r\n";
+        let mut at = 0;
+        while let Some(found) = request[at..].windows(LINE_END.len()).position(|w| w == LINE_END) {
+            at += found + LINE_END.len();
+            request.splice(at..at, credentials.iter().copied());
+            at += credentials.len();
+        }
+    }
     let timeout: u64 = args.get(4).and_then(|t| t.parse().ok()).unwrap_or(15);
     let abort = args.get(5).map(String::as_str) == Some("abort");
     let mut out = std::io::stdout();
@@ -1510,6 +1549,47 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// The probe adds the credentials of `HTTP_PROXY` after each request line, also the line of a
+    /// request that rides a complete one, and it adds nothing when the URL carries none.
+    #[test]
+    fn the_probe_presents_the_proxy_credentials_after_each_request_line() {
+        let written = "POST http://h.test/first HTTP/1.1\r\nHost: h.test\r\nContent-Length: 5\r\n\r\n\
+                       helloGET http://h.test/second HTTP/1.1\r\nHost: h.test\r\n\r\n";
+        // The `Basic` form of `box:tok`.
+        let line = " HTTP/1.1\r\nProxy-Authorization: Basic Ym94OnRvaw==\r\n";
+        for (credentials, expected) in [
+            ("box:tok@", written.replace(" HTTP/1.1\r\n", line)),
+            ("", written.to_string()),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let length = expected.len();
+            let received = std::thread::spawn(move || {
+                let (mut tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut bytes = vec![0; length];
+                let read = tcp.read_exact(&mut bytes);
+                let _ = tcp.write_all(BARE_403);
+                read.map(|()| String::from_utf8_lossy(&bytes).into_owned())
+            });
+            let command =
+                probe_command(probe_binary(), "T", written.as_bytes(), 15, ProbeMode::Read);
+            let output = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "export HTTP_PROXY=http://{credentials}127.0.0.1:{port}\n{command}\n"
+                ))
+                .output()
+                .expect("bash is on PATH");
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                received.join().unwrap().expect("the request arrives whole"),
+                expected,
+                "credentials {credentials:?}"
+            );
+        }
     }
 
     /// A transcript string for `tag` carrying `bytes` and `end`.

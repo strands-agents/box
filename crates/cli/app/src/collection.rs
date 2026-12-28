@@ -89,12 +89,9 @@ pub(crate) fn read(collection: &Collection) -> Result<Menus, Error> {
         path: path.clone(),
         reason,
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Menus::default()),
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(table) = crate::starter::read_toml(&path)? else {
+        return Ok(Menus::default());
     };
-    let table: toml::Table = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
     let known = ["starters", crate::policy_starter::MENU_KEY];
     if let Some(key) = table.keys().find(|key| !known.contains(&key.as_str())) {
         return Err(invalid(format!(
@@ -143,7 +140,7 @@ pub(crate) fn read(collection: &Collection) -> Result<Menus, Error> {
             let Some(value) = menu.get(list) else {
                 continue;
             };
-            let names = strings(Some(value))
+            let names = crate::starter::string_list(value)
                 .ok_or_else(|| invalid(format!("`[{key}] {list}` is not a list of names")))?;
             if let Some(name) = names.iter().find(|name| {
                 name.strip_prefix(prefix)
@@ -183,15 +180,6 @@ fn is_scope(scope: &str) -> bool {
         && scope
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// The strings of the list `value`, or `None` when it is not a list of strings.
-fn strings(value: Option<&toml::Value>) -> Option<Vec<String>> {
-    value?
-        .as_array()?
-        .iter()
-        .map(|item| item.as_str().map(str::to_string))
-        .collect()
 }
 
 #[cfg(test)]

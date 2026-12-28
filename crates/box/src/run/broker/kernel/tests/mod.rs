@@ -78,6 +78,10 @@ struct Unrecorded;
 
 #[async_trait::async_trait]
 impl EffectPermit for Unrecorded {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
         Ok(())
     }

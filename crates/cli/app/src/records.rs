@@ -273,10 +273,11 @@ pub(crate) struct Saved {
 /// A missing or unreadable file gives `None`.
 pub(crate) fn saved(home: &Path, journal: &Path) -> Option<Saved> {
     let run = journal.parent()?;
-    let box_home = run.parent().and_then(Path::parent)?;
+    let runs = run.parent()?;
+    let box_home = runs.parent()?;
     let id = run.file_name().and_then(|id| id.to_str())?;
     if journal.file_name() != Some("records.jsonl".as_ref())
-        || run.parent().and_then(Path::file_name) != Some(crate::run::RUNS.as_ref())
+        || runs.file_name() != Some(crate::run::RUNS.as_ref())
     {
         return None;
     }
@@ -455,27 +456,26 @@ fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 }
 
 fn attribute<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
-    items(span, "attributes").find_map(|attribute| {
-        (attribute.get("key").and_then(Value::as_str) == Some(key))
-            .then(|| {
-                attribute
-                    .pointer("/value/stringValue")
-                    .and_then(Value::as_str)
-            })
-            .flatten()
+    attribute_value(span, key, |value| {
+        value.pointer("/value/stringValue")?.as_str()
     })
 }
 
 fn boolean_attribute(span: &Value, key: &str) -> Option<bool> {
-    items(span, "attributes").find_map(|attribute| {
-        (attribute.get("key").and_then(Value::as_str) == Some(key))
-            .then(|| {
-                attribute
-                    .pointer("/value/boolValue")
-                    .and_then(Value::as_bool)
-            })
-            .flatten()
+    attribute_value(span, key, |value| {
+        value.pointer("/value/boolValue")?.as_bool()
     })
+}
+
+/// The first value `read` gives from an attribute of `span` named `key`.
+fn attribute_value<'a, T>(
+    span: &'a Value,
+    key: &str,
+    read: impl FnMut(&'a Value) -> Option<T>,
+) -> Option<T> {
+    items(span, "attributes")
+        .filter(|attribute| attribute.get("key").and_then(Value::as_str) == Some(key))
+        .find_map(read)
 }
 
 fn timestamp(span: &Value) -> Option<DateTime<Utc>> {

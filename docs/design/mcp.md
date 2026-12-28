@@ -85,7 +85,12 @@ that address through the Box HTTP gateway, the gateway also preserves the empty 
 it forwards to the origin. Each request still requires its applicable policy checks.
 
 Box leaves URIs with other schemes exactly as the workload wrote them. Write each `uri` literal
-in the normalized form. Rules compare text exactly, so another spelling never matches.
+in the normalized form. Rules compare text exactly, so another spelling never matches. Box refuses
+to load an `mcp:call` rule whose `when` or `unless` clause compares `uri` with a literal in another
+spelling ([a rule that cannot fire is refused at
+load](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-one-warns)). A
+`like` pattern is checked only in part, and a temporal pattern is not checked;
+[the inert-rule check](policy.md) states both limits.
 
 A URI must include the delimiters its scheme requires. Otherwise, a URL parser can supply them
 and open a resource that Box never checked. RFC 8089 defines `local-path = path-absolute`, so a
@@ -371,7 +376,8 @@ a source consists of the request address and MCP session. Each call uses that so
 schema. Box selects a validated request schema and checks the call under the same policy lock.
 Selecting another unchanged catalog does not reinstall the policy or write a schema record.
 All sources share one policy history. Box writes no separate schema file, so each run learns the tools again. To read a server's action names and argument types before
-writing a rule, run `strands-box policy generate-schema`, which does the same generation offline.
+writing a rule, run `strands-box policy generate-schema`, which does the same generation offline. It
+starts each stdio server in that server's own sandbox, as a run does, but with no network.
 
 For the pages, the limits, and what happens when a server lists again, see [how Box discovers MCP
 tools](./mcp-discovery.md).
@@ -534,9 +540,18 @@ If `perPage` is 5, no `forbid` matches. The `mcp:call` permit allows the call to
 
 For a stdio server, the broker runs the same checks without the first, checks the tool list before
 `mcp:call`, and refuses with an MCP error. A legacy stdio server's own requests, such as `roots/list`, reach
-the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers. See [the client's reply to a server's own request is
+the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers, except a
+reply to `ping`, which crosses with no decision. A server request that reuses the ID of a request the harness
+has not answered gets an MCP error and does not reach the harness. So does a server request whose ID is a number
+other than an integer of at most 2^53 - 1 in magnitude, which a harness that reads numbers as doubles can take
+for another ID, as it takes `5.0` for `5`. See [the client's reply to a server's own request is
 decided](decisions.md#a-client-reply-to-a-server-request-is-decided). For each refusal message and its cause, see
 [troubleshooting](../user/mcp-policy.md#troubleshooting).
+
+The broker keys each request and reply on a stdio connection, and each cancellation on a modern one,
+by its ID. It accepts a string, or an integer of at most 2^53 - 1 in magnitude, and refuses any other
+ID. Every JSON reader holds these values exactly, so a peer that reads numbers as doubles cannot take
+two IDs that the broker keeps apart, such as `3` and `3.0`, for one.
 
 ## Modern stdio requests
 
