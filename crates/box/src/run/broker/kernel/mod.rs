@@ -46,6 +46,7 @@ pub(super) fn verify_gateway_ca(egress: &EgressRouting) -> io::Result<()> {
 /// A client that dials only the gateway, trusts only its CA, and follows no redirect.
 fn gateway_client(egress: &EgressRouting) -> io::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .connect_timeout(GATEWAY_DIAL_BOUND)
         .redirect(reqwest::redirect::Policy::none())
         .proxy(reqwest::Proxy::all(&egress.proxy_target).map_err(io::Error::other)?)
         .tls_built_in_root_certs(false)
@@ -55,6 +56,12 @@ fn gateway_client(egress: &EgressRouting) -> io::Result<reqwest::Client> {
         .build()
         .map_err(io::Error::other)
 }
+
+/// The time the gateway's own listener may take to accept a Shell connection.
+// A listener whose backlog is full drops the SYN, and an unbounded connect then waits for the
+// kernel's connect timeout. A loopback listener that accepts at all does so within milliseconds,
+// so two seconds fails only a connect that is not going to complete, even on a loaded host.
+const GATEWAY_DIAL_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Send one request through the gateway, which alone decides it; `req.insecure` is not read.
 async fn send(egress: &EgressRouting, req: HttpRequest) -> io::Result<HttpResponse> {

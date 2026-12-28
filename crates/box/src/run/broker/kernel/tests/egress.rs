@@ -195,6 +195,50 @@ fn run_each(egress: Option<EgressRouting>, commands: &[&str]) -> Vec<(i32, Strin
     })
 }
 
+/// A gateway listener that never accepts, with its backlog filled so the kernel drops each further
+/// SYN; the listener and the queued sockets must outlive the request.
+#[cfg(target_os = "linux")]
+fn unanswering_gateway() -> (EgressRouting, TcpListener, Vec<std::net::TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the silent gateway");
+    let address = listener.local_addr().expect("the gateway has an address");
+    let mut queued = Vec::new();
+    while queued.len() < 4096 {
+        match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+            Ok(stream) => queued.push(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return (routing(address), listener, queued);
+            }
+            Err(error) => panic!("required setup: filling the backlog of {address}: {error}"),
+        }
+    }
+    panic!("required setup: {address} accepted every connection without dropping one");
+}
+
+/// Both of the Shell's ways to the gateway, a proxied `http://` request and an `https://` tunnel,
+/// give up on a gateway that drops their SYN at the dial bound, not the kernel's connect timeout.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gateway_that_drops_the_dial_fails_curl_at_the_dial_bound() {
+    for url in ["http://a.example/", "https://a.example/"] {
+        let (routing, _listener, _queued) = unanswering_gateway();
+        let (done, finished) = mpsc::channel();
+        let command = format!("curl -sS {url}");
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let output = run(Some(routing), &command);
+            let _ = done.send((output, start.elapsed()));
+        });
+        let ((status, stdout, stderr), elapsed) = finished
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("curl {url} is still waiting on the dial after 20 s"));
+        assert_ne!(status, 0, "curl {url}: {stdout} {stderr}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "curl {url} waited {elapsed:?} on the dial"
+        );
+    }
+}
+
 #[test]
 fn with_no_gateway_every_request_is_refused() {
     let (status, _stdout, stderr) = run(None, "curl -sS https://a.example/");
