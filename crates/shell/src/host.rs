@@ -452,8 +452,7 @@ pub(super) async fn open(
         error_flag: Some(Arc::clone(&failed)),
     })?;
     let drain = Box::pin(drain(rx, file, failed));
-    // A `<>` counts as a write of the file at its close, as a `>` does.
-    let truncated = !flags.append;
+    let truncated = flags.truncate;
     Ok((
         fd,
         Some(Writer {
