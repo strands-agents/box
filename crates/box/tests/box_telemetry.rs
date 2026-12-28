@@ -1257,6 +1257,61 @@ when { context.input.path like "{box_home}/b.txt" };
     );
 }
 
+/// **A log-only run lets the Shell and Monty change only what the agent's sandbox can write.** Policy
+/// lets its denials through in that mode, so this bound keeps a trial from rewriting a file a later
+/// run trusts. An enforcing run leaves the same write to its policy.
+#[test]
+fn a_log_only_run_refuses_a_change_outside_the_agents_writes() {
+    needs_a_box!("a_log_only_run_refuses_a_change_outside_the_agents_writes");
+    let policy = r#"
+permit(principal, action, resource);
+@id("no-outside-write")
+forbid(principal, action == Box::Action::"fs:write", resource)
+when { context.input.path like "*outside*" };
+"#;
+    for (name, write) in [
+        ("shell", "zsh -c 'echo changed > {path}'"),
+        (
+            "monty",
+            r#"python3 -c "from pathlib import Path; Path('{path}').write_text('changed')""#,
+        ),
+    ] {
+        let trial = Request::with_policy(&format!("log-only-outside-{name}"), policy)
+            .log_only()
+            .expect();
+        let outside = trial.operator_home().join(format!("outside-{name}.txt"));
+        let inside = trial.box_home().join("inside.txt");
+        let output = trial.bash(&write.replace("{path}", &outside.display().to_string()));
+        assert!(
+            !outside.exists(),
+            "{name}: a write outside the agent's writes went ahead: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("outside what the agent may write"),
+            "{name}: the refusal names the bound: {output:?}"
+        );
+        let output = trial.bash(&write.replace("{path}", &inside.display().to_string()));
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(
+            inside.exists(),
+            "{name}: the agent's own home stays writable"
+        );
+
+        let enforced = Request::with_policy(
+            &format!("enforced-outside-{name}"),
+            "permit(principal, action, resource);",
+        )
+        .expect();
+        let outside = enforced.operator_home().join(format!("outside-{name}.txt"));
+        let output = enforced.bash(&write.replace("{path}", &outside.display().to_string()));
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(
+            outside.exists(),
+            "{name}: an enforcing run leaves the write to its policy: {output:?}"
+        );
+    }
+}
+
 /// **A target narrowed to refusals never fills with permits.**
 #[test]
 fn a_policy_denied_target_keeps_only_the_refusals() {

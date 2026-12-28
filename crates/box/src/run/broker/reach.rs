@@ -29,8 +29,10 @@ use std::path::{Component, Path, PathBuf};
 
 use policy::{PathRefusal, PathResolver};
 
+use containment::{Operation, Scope};
+
 use crate::record::config::AuthoritySource;
-use crate::record::config::filesystem::SearchPath;
+use crate::record::config::filesystem::{DirectReach, SearchPath};
 use crate::record::layout::{disk_identity, folded, has_ancestor_among, lies_within};
 use crate::run::broker::invalid_input;
 use crate::run::commands::CommandMutationRefusal;
@@ -92,6 +94,60 @@ impl Unchangeable {
     }
 }
 
+/// What the agent's own sandbox may write, which is all an interpreter may change in a log-only run.
+#[derive(Debug)]
+struct LogOnlyWrites {
+    /// The `write` trees, canonical, whose descendants are writable.
+    trees: Vec<PathBuf>,
+
+    /// The `write` files and directory entries, canonical, writable only as themselves.
+    entries: Vec<PathBuf>,
+
+    /// The `deny` and `deny_write` paths that stay unchangeable inside the trees.
+    kept: Unchangeable,
+}
+
+impl LogOnlyWrites {
+    fn new(agent: Option<&DirectReach>) -> Self {
+        let writes = agent
+            .into_iter()
+            .flat_map(|reach| &reach.grants)
+            .filter(|grant| grant.operation == Operation::Write);
+        let (trees, entries): (Vec<_>, Vec<_>) =
+            writes.partition(|grant| grant.scope == Scope::Root);
+        let trees: Vec<PathBuf> = trees
+            .into_iter()
+            .map(|grant| grant.resolved.clone())
+            .collect();
+        let kept: Vec<PathBuf> = agent
+            .into_iter()
+            .flat_map(|reach| {
+                reach
+                    .refusals
+                    .iter()
+                    .map(|refusal| refusal.path.clone())
+                    .chain(reach.write_protections.iter().cloned())
+            })
+            .collect();
+        Self {
+            trees,
+            entries: entries
+                .into_iter()
+                .map(|grant| grant.resolved.clone())
+                .collect(),
+            kept: Unchangeable::new(&kept, &[], OUTSIDE_THE_AGENTS_WRITES),
+        }
+    }
+
+    /// Whether the agent's own sandbox could change the canonical `path`: it lies in a `write` tree
+    /// or is a `write` entry, and changes no `deny` or `deny_write` path.
+    fn admits(&self, path: &Path) -> bool {
+        let granted = self.trees.iter().any(|tree| path.starts_with(tree))
+            || self.entries.iter().any(|entry| path == entry);
+        granted && !self.kept.changes_with(path)
+    }
+}
+
 /// The set of paths the interpreters may name, and the resolver that admits one.
 #[derive(Debug)]
 pub(super) struct Reach {
@@ -118,6 +174,9 @@ pub(super) struct Reach {
 
     /// Each set of host paths that no interpreter may change.
     unchangeable: Vec<Unchangeable>,
+
+    /// In a log-only run, the agent's own write reach, outside which no interpreter may change a path.
+    log_only_writes: Option<LogOnlyWrites>,
 
     /// The operator home both interpreters may name under policy.
     shared: Option<String>,
@@ -290,6 +349,7 @@ impl Reach {
             commands: std::sync::Arc::default(),
             installation: None,
             unchangeable: Vec::new(),
+            log_only_writes: None,
             shared: shared
                 .map(|home| utf8(&home, "the operator home"))
                 .transpose()?,
@@ -333,6 +393,12 @@ impl Reach {
             &places.names,
             SEARCH_DIRECTORY,
         ));
+        self
+    }
+
+    /// Keep every interpreter of a log-only run from changing what the agent's sandbox can't write.
+    pub(super) fn with_log_only_writes(mut self, agent: Option<&DirectReach>) -> Self {
+        self.log_only_writes = Some(LogOnlyWrites::new(agent));
         self
     }
 
@@ -541,6 +607,15 @@ impl Reach {
         {
             return Err(Refused::new(reported_as, ENCLOSES_BOX_STATE));
         }
+        // Last, so a path any other floor refuses keeps that floor's reason.
+        if mutates
+            && self
+                .log_only_writes
+                .as_ref()
+                .is_some_and(|writes| !writes.admits(approved))
+        {
+            return Err(Refused::new(reported_as, OUTSIDE_THE_AGENTS_WRITES));
+        }
         Ok(())
     }
 
@@ -625,6 +700,9 @@ const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server, 
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
+
+const OUTSIDE_THE_AGENTS_WRITES: &str = "is outside what the agent may write, and in log-only mode \
+     the Shell and Monty change only what the agent's sandbox can write";
 
 const AUTHORITY_SOURCE: &str =
     "resolves to an authority source that this run loaded, which no policy may open or change";
@@ -1807,6 +1885,160 @@ mod receiving_tests {
             !ordinary
                 .shell_binds()
                 .contains(&(selected_text, selected_text))
+        );
+    }
+}
+
+#[cfg(test)]
+mod log_only_write_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::record::config::process::{Filesystem, ProcessSpec};
+    use crate::record::config::{Enforcement, Record};
+    use crate::run::contain::boundary::judge_lists;
+
+    /// A home whose agent may write `work` except `work/kept` and `work/sealed`, and `notes.txt`.
+    fn fixture(agent: bool) -> (tempfile::TempDir, PathBuf, Option<DirectReach>) {
+        let temporary = tempfile::tempdir().expect("fixture directory");
+        let home = temporary.path().canonicalize().expect("canonical fixture");
+        for folder in ["work/kept", "work/sealed", "work/open", "outside"] {
+            std::fs::create_dir_all(home.join(folder)).expect("a fixture folder");
+        }
+        std::fs::write(home.join("notes.txt"), "").expect("a granted file");
+        std::fs::write(home.join("policy.dw"), "").expect("a file the next run trusts");
+        let spec = ProcessSpec {
+            file_watching: false,
+            mach: Default::default(),
+            native_filesystem_policy: None,
+            command: vec!["/bin/sh".to_string()],
+            workspace: None,
+            env: BTreeMap::new(),
+            filesystem: Filesystem {
+                read: vec![home.join("work")],
+                read_file: vec![home.join("notes.txt")],
+                write: vec![home.join("work")],
+                write_file: vec![home.join("notes.txt")],
+                deny: vec![home.join("work/kept")],
+                deny_write: vec![home.join("work/sealed")],
+                ..Default::default()
+            },
+            network: None,
+            grammar: None,
+            ingress: Vec::new(),
+        };
+        let record = Record {
+            enforcement: Enforcement::LogOnly,
+            version: crate::record::config::RECORD_VERSION,
+            experimental_features: Default::default(),
+            file_attributes: false,
+            monty: true,
+            gateway: Default::default(),
+            limits: Default::default(),
+            box_id: "log-only-writes".to_string(),
+            box_dir: home.join("box-state"),
+            name: "log-only-writes".to_string(),
+            policy: None,
+            agent: agent.then(|| spec.clone()),
+            tool: BTreeMap::new(),
+            egress: Default::default(),
+            remote_mcp: Default::default(),
+            mcp: Default::default(),
+            contained_mcp: BTreeMap::new(),
+            telemetry: Default::default(),
+            secret_source: Default::default(),
+        };
+        let approved = agent.then(|| {
+            judge_lists(&spec, "[agent]", &record.process_tables(), &[])
+                .expect("the agent's lists are approved")
+        });
+        (temporary, home, approved)
+    }
+
+    fn reach(home: &Path, approved: &Option<DirectReach>) -> Reach {
+        Reach::over(home, None, None)
+            .expect("reachable fixture")
+            .with_log_only_writes(approved.as_ref())
+    }
+
+    /// **In a log-only run the Shell and Monty change only what the agent's sandbox can write.**
+    /// Policy lets every denial through in that mode, so without this a trial could rewrite a file
+    /// the next run trusts, such as its `policy.dw`, or the operator's shell startup files.
+    #[test]
+    fn a_log_only_run_refuses_a_change_outside_the_agents_writes() {
+        let (_temporary, home, approved) = fixture(true);
+        let reach = reach(&home, &approved);
+        for relative in [
+            "policy.dw",
+            ".bashrc",
+            "outside/new.txt",
+            "outside",
+            // the folder above a write tree, and so the tree itself
+            "",
+            // `deny` and `deny_write` stay closed inside the tree, and so does a folder holding one
+            "work/kept/file",
+            "work/kept",
+            "work/sealed/file",
+            "work/sealed",
+            "work",
+            // a write file grants only itself
+            "notes.txt.bak",
+        ] {
+            let named = home.join(relative);
+            let refused = reach
+                .approve_mutation(&named, relative)
+                .expect_err("a change outside the agent's writes is refused");
+            assert_eq!(
+                refused.to_string(),
+                format!("{relative}: {OUTSIDE_THE_AGENTS_WRITES}")
+            );
+            reach
+                .approve(&named, relative)
+                .expect("a read is left to policy");
+        }
+        for relative in [
+            "work/open/main.rs",
+            "work/new.txt",
+            "work/open",
+            "notes.txt",
+        ] {
+            reach
+                .approve_mutation(&home.join(relative), relative)
+                .expect("the agent's own writes stay changeable");
+        }
+    }
+
+    /// **A log-only box with no `[agent]` table lets the interpreters change nothing.**
+    #[test]
+    fn a_log_only_run_without_an_agent_table_refuses_every_change() {
+        let (_temporary, home, approved) = fixture(false);
+        let reach = reach(&home, &approved);
+        for relative in ["work/open/main.rs", "notes.txt", "outside/new.txt"] {
+            assert!(
+                reach
+                    .approve_mutation(&home.join(relative), relative)
+                    .is_err(),
+                "{relative} is changeable with no agent write reach"
+            );
+        }
+    }
+
+    /// **A path another floor refuses keeps that floor's reason**, so the operator learns it is
+    /// Box state rather than a missing grant.
+    #[test]
+    fn a_change_to_box_state_keeps_the_floors_own_reason_in_log_only() {
+        let (_temporary, home, approved) = fixture(true);
+        let box_root = home.join("box-state");
+        std::fs::create_dir(&box_root).expect("the box directory");
+        let reach = Reach::over_box(&home, None, None, &box_root, &[], &[])
+            .expect("reachable fixture")
+            .with_log_only_writes(approved.as_ref());
+        let refused = reach
+            .approve_mutation(&box_root.join("record.json"), "record.json")
+            .expect_err("box state stays refused");
+        assert_eq!(
+            refused.to_string(),
+            format!("record.json: {BENEATH_THE_FLOOR}")
         );
     }
 }

@@ -1151,6 +1151,7 @@ impl HostedBox {
             std::sync::Arc::clone(approved.commands()),
             std::sync::Arc::clone(approved.installation()),
             approved.hosted_mount_roots(),
+            approved.table("[agent]"),
         )?;
         BoxLive::publish(root, proxy_port)?;
         let published = PublishedRecord(root.clone());

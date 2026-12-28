@@ -85,7 +85,8 @@ input: the command reads its input as empty.
 
 The reachable paths check is deny-only and runs after policy. It refuses host filesystem access
 outside the hosted roots, inside the box directory, and to the `box.toml` and `policy.dw` the run
-loaded, whatever a `permit` says.
+loaded, whatever a `permit` says. In [log-only mode](policy.md#log-only-mode) it also refuses a
+change outside what the agent's own sandbox can write.
 
 Once the alias hands a command to the Shell, each command in it runs as follows:
 

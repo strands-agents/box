@@ -780,6 +780,26 @@ caller would have to handle.
 **Cost.** The policy protects nothing while the mode is on. Code that reads an `Allow` must check
 `would_deny` before treating it as a permit the policy gave.
 
+<a id="log-only-interpreters-change-only-the-agents-writes"></a>
+### In log-only mode, the interpreters change only what the agent's sandbox can write
+
+The Shell and Monty run in the trusted process, outside OS containment, so policy alone bounds what
+they change. Log-only mode lets every policy denial through, so a trial could rewrite a file a later
+run trusts, such as a launcher's profile or `policy.dw`, or the operator's shell startup files. In
+log-only mode `Reach` refuses an interpreter's change to a path that the `[agent]` table's own
+sandbox can't write: outside its `write` trees and `write_file` entries, or at or above a `deny` or
+`deny_write` path. A box with no `[agent]` table lets them change nothing. Box knows that reach
+already, so the bound needs no configuration and names no launcher's files. Reads stay
+observe-only. An enforcing run leaves changes to policy.
+
+**Rejected.** A `[protected]` table in `box.toml` that names the paths a later run trusts: Core can't
+see a launcher's sources, so the launcher or the operator must list them, and the rest of the home
+stays changeable. Keeping a `forbid` on writes enforced during a trial, which is per-rule log-only
+and leaves the protection to each policy author.
+
+**Cost.** A trial no longer observes a change outside the agent's writes; it records the refusal,
+and a task that needs one stops at that step until the operator grants the folder.
+
 <a id="no-connection-is-opaque-to-the-boundary"></a>
 ### The gateway terminates every connection, and copies bytes only for a decided WebSocket
 

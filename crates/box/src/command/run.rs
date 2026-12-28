@@ -351,8 +351,9 @@ fn write_log_only_disclosure(
              enforced = false and the action goes ahead. The policy protects nothing in this run: \
              the Shell and Monty can read the operator's home, credential files, and cloud \
              metadata, and the gateway attaches each bound credential to a request the policy \
-             would deny. The sandbox, the reachable-paths floor, and credential isolation still \
-             apply. Trial a policy only where that is acceptable."
+             would deny. The Shell and Monty can change only what the agent's sandbox can write. \
+             The sandbox, the reachable-paths floor, and credential isolation still apply. Trial a \
+             policy only where that is acceptable."
         )?;
     }
     Ok(())
@@ -1204,6 +1205,7 @@ mod tests {
             "credential",
             "Shell and Monty",
             "goes ahead",
+            "change only what the agent's sandbox can write",
         ] {
             assert!(text.contains(named), "{named}: {text}");
         }
