@@ -87,8 +87,6 @@ json.dump({
     "write_protections": [],
     "identity_requirements": [],
     "network": {"localhost": {"connect": [43123], "listen": []}},
-    "process": {"signals": "isolated", "info": "isolated", "ipc": "shared_memory_only"},
-    "backend_override": "none",
 }, open(root + "/containment.json", "w"))
 PY
 

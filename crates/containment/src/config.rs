@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ContainmentError;
 use crate::mach::MachService;
 use crate::model::{
-    BackendOverride, CommandIdentity, IpcMode, Network, Operation, PathGrant,
-    PreparedFilesystemPath, ProcessInfoMode, Scope, SignalMode, WriteProtection,
+    CommandIdentity, Network, Operation, PathGrant, PreparedFilesystemPath, Scope, WriteProtection,
 };
 use crate::receiving::ReceivingMount;
 
@@ -45,8 +44,6 @@ pub struct ContainmentConfig {
     workload_writes: Vec<WorkloadWrite>,
     #[serde(deserialize_with = "deserialize_validated_network")]
     network: Network,
-    process: Process,
-    backend_override: BackendOverride,
     /// The home this caller resolved its `~/`-relative grants against, added to the floor's anchors.
     #[serde(deserialize_with = "deserialize_stated_home")]
     operator_home: Option<PathBuf>,
@@ -95,17 +92,6 @@ struct CredentialStoreGrant {
     operation: Operation,
 }
 
-/// What the contained process may observe or affect about other processes.
-///
-/// One group rather than three loose fields, so the model and the wire are the same shape.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Process {
-    pub(crate) signals: SignalMode,
-    pub(crate) info: ProcessInfoMode,
-    pub(crate) ipc: IpcMode,
-}
-
 impl ContainmentConfig {
     /// Create a deny-by-default configuration.
     #[must_use]
@@ -119,8 +105,6 @@ impl ContainmentConfig {
             command_identities: Vec::new(),
             workload_writes: Vec::new(),
             network: Network::Blocked,
-            process: Process::default(),
-            backend_override: BackendOverride::None,
             operator_home: None,
             credential_store_grants: Vec::new(),
             discovery_roots: Vec::new(),
@@ -492,34 +476,6 @@ impl ContainmentConfig {
         Ok(self)
     }
 
-    /// Set the signal-isolation mode.
-    #[must_use]
-    pub fn set_signal_mode(mut self, mode: SignalMode) -> Self {
-        self.process.signals = mode;
-        self
-    }
-
-    /// Set the process-information visibility mode.
-    #[must_use]
-    pub fn set_process_info_mode(mut self, mode: ProcessInfoMode) -> Self {
-        self.process.info = mode;
-        self
-    }
-
-    /// Set the IPC mode.
-    #[must_use]
-    pub fn set_ipc_mode(mut self, mode: IpcMode) -> Self {
-        self.process.ipc = mode;
-        self
-    }
-
-    /// Select an explicit backend-specific mechanism override.
-    #[must_use]
-    pub fn with_backend_override(mut self, backend_override: BackendOverride) -> Self {
-        self.backend_override = backend_override;
-        self
-    }
-
     /// Every grant pair that renders and that the caller should disclose before it applies.
     #[must_use]
     pub fn warnings(&self) -> Vec<crate::floors::ContainmentWarning> {
@@ -601,30 +557,6 @@ impl ContainmentConfig {
     #[must_use]
     pub fn network(&self) -> &Network {
         &self.network
-    }
-
-    /// Signal-isolation mode.
-    #[must_use]
-    pub fn signal_mode(&self) -> SignalMode {
-        self.process.signals
-    }
-
-    /// Process-information visibility mode.
-    #[must_use]
-    pub fn process_info_mode(&self) -> ProcessInfoMode {
-        self.process.info
-    }
-
-    /// IPC mode.
-    #[must_use]
-    pub fn ipc_mode(&self) -> IpcMode {
-        self.process.ipc
-    }
-
-    /// Backend-specific mechanism override.
-    #[must_use]
-    pub fn backend_override(&self) -> &BackendOverride {
-        &self.backend_override
     }
 
     pub(crate) fn write_protections(&self) -> &[WriteProtection] {

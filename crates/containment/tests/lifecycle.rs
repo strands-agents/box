@@ -1,10 +1,7 @@
 //! Facade apply-pipeline tests using the feature-gated mock backend.
 
 use containment::test_support::{MockContainment, RecordedCall};
-use containment::{
-    ContainmentConfig, ContainmentError, IpcMode, Network, Operation, ProcessInfoMode, Scope,
-    SignalMode,
-};
+use containment::{ContainmentConfig, ContainmentError, Network, Operation, Scope};
 
 #[test]
 fn successful_apply_records_apply() {
@@ -58,10 +55,7 @@ fn every_control_travels_through_the_one_irreversible_apply() {
         .allow(&file, Operation::Connect, Scope::File)
         .expect("socket grant")
         .set_network(Network::localhost().connect(8443))
-        .expect("proxy port")
-        .set_signal_mode(SignalMode::AllowAll)
-        .set_process_info_mode(ProcessInfoMode::AllowAll)
-        .set_ipc_mode(IpcMode::Full);
+        .expect("proxy port");
 
     containment.apply(&config).expect("mock apply");
 

@@ -1474,10 +1474,9 @@ contract also leaves unspecified what happens if a mechanism detaches while the 
 <a id="the-closed-choice-is-the-default"></a>
 ### An omitted field keeps the closed default
 
-A new set of sandbox grants carries no filesystem grants, no socket grants, blocked network,
-isolated signals and process information, inter-process communication limited to shared memory, and
-no backend override. An omitted field keeps that baseline. Forgetting a field therefore cannot widen
-access.
+A new set of sandbox grants carries no filesystem grants, no socket grants, and blocked network. An
+omitted field keeps that baseline. No field loosens how a sandbox isolates signals, process
+information, and inter-process communication. Forgetting a field therefore cannot widen access.
 
 <a id="every-failed-or-unsupported-apply-refuses-the-workload"></a>
 ### Every unsupported or failed apply refuses the workload

@@ -13,22 +13,21 @@ The public API describes one complete request and applies it once:
 
 | Item | Role |
 |------|------|
-| `ContainmentConfig` | Complete validated request: path grants, selected incoming mount sources, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
+| `ContainmentConfig` | Complete validated request: path grants, selected incoming mount sources, and network. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
 | `ContainmentConfig::allow` | Grant one `Operation` at one `Scope` on one path. A path needing read and write takes two calls. |
 | `ContainmentConfig::prepare_filesystem_path` / `allow_prepared` | Resolve a path's identity once, inspect it, then consume that same identity in a grant — the TOCTOU-free route for a path the caller must also use for something else. |
 | `ContainmentConfig::receive_mounts_from` | Select an already-opened directory for incoming Linux mounts. Retain its approved identity without adding access grants. Other platforms refuse this builder. |
 | `ContainmentConfig::state_workload_write` | State a tree or file that another process of the same workload may write, less the directories it keeps from itself. It grants this process nothing. A dependency chain it reaches is restricted as one this process can write: it gains no automatic read. |
 | `PreparedFilesystemPath` | Opaque existing path identity prepared once by containment. Callers read its canonical path and its kind, then consume it in a grant. |
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
-| `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
+| `Network` | Typed argument for `ContainmentConfig::set_network`. |
 | `Containment::apply(&config, egress_handoff, confirm_fd, native_filesystem_handoff)` | Detect the host backend and irreversibly contain the calling process. |
 | `ContainmentError`, `Platform` | Matchable failure and platform values. |
 | `ForbiddenClass`, `ContainmentError::forbidden_class` | What a floor row protects, and the class of the row that refused a grant. |
 
-The crate root exports **19 names**: `Containment`, `ContainmentConfig`,
+The crate root exports **15 names**: `Containment`, `ContainmentConfig`,
 `ContainmentError`, `ContainmentWarning`, `ForbiddenClass`, `Platform`,
-`PreparedFilesystemPath`, `Operation`, `Scope`, `Network`, `BackendOverride`,
-`IpcMode`, `ProcessInfoMode`, `SignalMode`, `os_minimum_cells`, `os_runtime_cells`,
+`PreparedFilesystemPath`, `Operation`, `Scope`, `Network`, `os_minimum_cells`, `os_runtime_cells`,
 `validate_grant`, `validate_grants`, and `home_relative_path_refusal`. The last one is the deny-only floor's own predicate,
 which judges a `~/`-relative spelling at authoring time so a caller that holds no
 resolved path still gets the one refusal this crate owns.
@@ -272,9 +271,8 @@ profile enforces would be honored only in part, and one carrying less would be
 over-enforced; either way the config and the enforcement disagree, and the
 profile is a checked-in file that cannot be adjusted to match. So any other shape
 — a writable file, an executable directory — is refused rather than widened or
-narrowed to fit. Direct network access, extra bind ports, and any non-isolated
-reach mode are refused as well. There is no second profile and no
-supervisor-side mode switch.
+narrowed to fit. Direct network access and extra bind ports are refused as well.
+There is no second profile and no supervisor-side mode switch.
 
 ### Every cell repeats, and two are required
 

@@ -52,10 +52,8 @@ json.dump({"operator_home": operator_home,
            "paths": paths,
            "write_protections": [],
            "identity_requirements": [],
-           "network": {"localhost": {"connect": [43123], "listen": []}},
-           "process": {"signals": "isolated", "info": "isolated",
-                       "ipc": "shared_memory_only"},
-           "backend_override": "none"}, open(root + "/c.json", "w"))
+           "network": {"localhost": {"connect": [43123], "listen": []}}},
+          open(root + "/c.json", "w"))
 PY
 }
 
