@@ -1087,12 +1087,12 @@ its response by `requestId`, sees a Shell write twice.
 ### Box batches history and accepts loss before a completed flush
 
 One box owns one engine, one policy source set, and one history file, and a restart reuses that
-file. `open` recovers decision-equivalent state from the saved history before returning an authority. If recovery
+file. The engine recovers decision-equivalent state from the saved history before it returns an authority. If recovery
 fails, it returns an error. The box never falls back to empty or partial history. The engine
 timestamps each event from the trusted system wall clock. Callers cannot supply timestamps. If the
 clock steps backwards, each append advances one nanosecond until it catches up. This can keep a
 restriction active longer than the apparent interval. The engine allows the newest timestamp to run
-at most five minutes ahead of the clock. Beyond that, `open` refuses the history, and during a run
+at most five minutes ahead of the clock. Beyond that, a start refuses the history, and during a run
 each append fails, until the clock comes within five minutes of the newest timestamp or the operator
 removes the box directory. An outcome refused this way is kept and recorded before the next decision
 or at shutdown, and every request is denied until it is. Without that bound, one forged
@@ -1132,7 +1132,7 @@ and `PolicyEngine::start_history_flusher` to start one owned timer for that engi
 `HistoryFlusher::shutdown` joins the worker, attempts a final flush, and returns observed errors.
 `HistoryFlusher::stop` joins without that final flush when producers cannot stop.
 `HistoryFlushSnapshot` carries call counts, elapsed time, and retained errors, not a count of
-persisted events. These interfaces keep Dogwood's engine-library types private. `PolicyEngine::open`
+persisted events. These interfaces keep Dogwood's engine-library types private. The engine
 uses per-event persistence until its caller selects periodic persistence. Box selects periodic persistence
 for each hosted run. See the [policy persistence interface](../../crates/policy/README.md#experimental-idle-history-flushing)
 for the caller contract.
@@ -1226,7 +1226,7 @@ those values. Union types and a standalone `null` are not lowered and cannot tak
 <a id="discovery-serves-the-schema-independent-subset"></a>
 ### While MCP discovery is pending, the box serves the schema-independent subset
 
-`open_staged` parses the authored bundle once and installs every rule that validates without a
+The box parses the authored bundle once and installs every rule that validates without a
 discovered schema, which covers `net:connect`, `http:request`, the filesystem and shell actions,
 coarse `mcp:call`, and name-level or method-level MCP rules. The box decides normally in that state,
 so there is no deny-all startup window and the model stays reachable while catalogs load. Only a
@@ -1264,8 +1264,8 @@ startup warning.
 <a id="the-policy-crate-exposes-one-facade"></a>
 ### The policy crate exposes one facade
 
-`PolicyEngine` is the one public authority, with the lifecycle `open`, `decide`, `record`, and
-`effective`. The engine, the event mapping, the request gate, the staged-authority transition, and
+`PolicyEngine` is the one public authority, with the lifecycle `open_staged_file_with_grammars`,
+`decide`, `record`, and `effective`. The engine, the event mapping, the request gate, the staged-authority transition, and
 every engine-library type stay private, so an enforcement adapter cannot skip parsing, composition,
 or strict validation. The authorizer moved from Cedar to Dogwood without changing a consumer
 signature. An adapter may narrow a verdict and must never manufacture an allow. A new engine or

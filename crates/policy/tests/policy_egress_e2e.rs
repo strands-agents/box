@@ -26,7 +26,7 @@ fn egress_interceptor(src: &str) -> Arc<dyn EffectInterceptor> {
 /// An interceptor whose engine includes the generated `demo` per-tool actions.
 fn egress_interceptor_with_demo_tools(src: &str) -> Arc<dyn EffectInterceptor> {
     let fragment = generate_mcp_schema("demo", DEMO_TOOLS).expect("the demo MCP schema generates");
-    let policy = support::open_policy_with_mcp_schemas(sources(src), &[fragment])
+    let policy = support::open_policy_with_mcp_schemas(sources(src), &[("demo", fragment)])
         .expect("egress effect policy and demo schema open");
     interceptor_from(policy)
 }
@@ -454,7 +454,7 @@ fn a_tool_call_with_enum_and_number_and_nested_args_is_gated_by_value() {
                    forbid (principal, action == demo::Action::"filter", resource)
                    when { context.input.state == "open" };"#,
             ),
-            &[fragment],
+            &[("demo", fragment)],
         )
         .expect("the policy and filter schema open"),
     );
@@ -489,7 +489,7 @@ fn a_rule_that_reads_context_output_outside_a_temporal_clause_is_refused_or_neve
         r#"permit(principal, action == Box::Action::"http:request", resource)
         when { context.output.status == 200 };"#,
     ));
-    let Err(policy::PolicyError::Schema(reason)) = bare else {
+    let Err(policy::PolicyStagingError::Policy(policy::PolicyError::Schema(reason))) = bare else {
         panic!("the bare spelling is refused at load, got {bare:?}");
     };
     assert!(reason.contains("optional attribute `output`"), "{reason}");

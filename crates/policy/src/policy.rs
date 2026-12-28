@@ -1,13 +1,15 @@
 //! The concrete policy authority.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 mod authority;
 
 use crate::check::{Finding, PolicyCheck};
-use crate::dogwood::{DogwoodEngine, check_and_expand, validate_staged_source};
+use crate::dogwood::{
+    DogwoodEngine, check_and_expand, validate_staged_source, validate_with_schemas,
+};
 use crate::request::ActionRequest;
 use crate::schema::GovernedBox;
 use crate::{
@@ -133,62 +135,6 @@ impl PolicyEngine {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// Open durable history, then parse and install owned policy sources for an unanchored operator.
-    pub fn open(sources: Vec<Policy>, history: &Path) -> Result<Self, PolicyError> {
-        Self::open_with_mcp_schemas(sources, &[], history)
-    }
-
-    /// Open durable history with generated MCP action-schema fragments.
-    pub fn open_with_mcp_schemas(
-        sources: Vec<Policy>,
-        mcp_schemas: &[String],
-        history: &Path,
-    ) -> Result<Self, PolicyError> {
-        let effective = EffectivePolicy {
-            engine: ENGINE_ID,
-            policy_id: effective_policy_id(&sources),
-        };
-
-        Ok(Self::assemble(
-            Authority::open_complete(sources, mcp_schemas, history)?,
-            ToolGrammars::default(),
-            effective,
-        ))
-    }
-
-    /// Open durable history and stage policies against runtime MCP schemas.
-    pub fn open_staged(
-        operator: &Operator,
-        sources: Vec<Policy>,
-        history: &Path,
-    ) -> Result<Self, PolicyStagingError> {
-        let effective = EffectivePolicy {
-            engine: ENGINE_ID,
-            policy_id: effective_policy_id(&sources),
-        };
-        Ok(Self::assemble(
-            Authority::open_staged(operator, sources, history)?,
-            ToolGrammars::default(),
-            effective,
-        ))
-    }
-
-    /// Open durable history through an already-open file and stage runtime MCP schemas.
-    pub fn open_staged_file(
-        operator: &Operator,
-        sources: Vec<Policy>,
-        history: File,
-        label: PathBuf,
-    ) -> Result<Self, PolicyStagingError> {
-        Self::open_staged_file_with_grammars(
-            operator,
-            sources,
-            ToolGrammars::default(),
-            history,
-            label,
-        )
-    }
-
     /// Open durable history through an already-open file with the schema of each tool grammar in
     /// `grammars`, and stage runtime MCP schemas over them. The engine owns `grammars`, and
     /// [`grammar_bindings`](Self::grammar_bindings) gives out bindings for exactly those.
@@ -199,26 +145,30 @@ impl PolicyEngine {
         history: File,
         label: PathBuf,
     ) -> Result<Self, PolicyStagingError> {
-        let effective = EffectivePolicy {
-            engine: ENGINE_ID,
-            policy_id: effective_policy_id(&sources),
-        };
-        let authority =
-            Authority::open_staged_file(operator, sources, grammars.schemas(), history, label)?;
-        Ok(Self::assemble(authority, grammars, effective))
+        let engine = DogwoodEngine::open_for_staging_file(history, label)?;
+        Self::stage(operator, sources, grammars.schemas(), grammars, engine)
     }
 
-    fn assemble(authority: Authority, grammars: ToolGrammars, effective: EffectivePolicy) -> Self {
+    fn stage(
+        operator: &Operator,
+        sources: Vec<Policy>,
+        grammar_schemas: Vec<String>,
+        grammars: ToolGrammars,
+        engine: DogwoodEngine,
+    ) -> Result<Self, PolicyStagingError> {
         let issuer = next_issuer();
-        Self {
-            authority,
+        Ok(Self {
+            effective: EffectivePolicy {
+                engine: ENGINE_ID,
+                policy_id: effective_policy_id(&sources),
+            },
+            authority: Authority::open(operator, sources, grammar_schemas, engine)?,
             bindings: GrammarBindings::installed(&grammars, issuer),
             grammars,
             issuer,
-            effective,
             observer: None,
             history_flusher_active: std::sync::atomic::AtomicBool::new(false),
-        }
+        })
     }
 
     /// The bindings of the tool grammars this engine installs, with no program declared yet.
@@ -256,68 +206,17 @@ impl PolicyEngine {
         )
     }
 
-    /// Open durable history with the schema fragment of each tool grammar in `grammars`.
+    /// Stage `sources` over an engine that a test opened with its own clock or faults, and over
+    /// the schema of each grammar that the test holds.
     #[cfg(test)]
-    pub(crate) fn open_with_grammars<'a>(
+    pub(crate) fn open_over(
         sources: Vec<Policy>,
-        grammars: impl IntoIterator<Item = &'a crate::grammar::Grammar>,
-        history: &Path,
-    ) -> Result<Self, PolicyError> {
-        let grammar_schemas: Vec<String> = grammars
-            .into_iter()
-            .map(crate::grammar::Grammar::schema)
-            .collect();
-        Self::open_complete_with_grammar_schemas(
-            sources,
-            &grammar_schemas,
-            ToolGrammars::default(),
-            history,
-        )
-    }
-
-    /// Open durable history with `grammars` installed, so the engine issues bindings for them.
-    #[cfg(all(test, feature = "shell-adapter"))]
-    pub(crate) fn open_with_tool_grammars(
-        sources: Vec<Policy>,
-        grammars: ToolGrammars,
-        history: &Path,
-    ) -> Result<Self, PolicyError> {
-        let schemas = grammars.schemas();
-        Self::open_complete_with_grammar_schemas(sources, &schemas, grammars, history)
-    }
-
-    #[cfg(test)]
-    fn open_complete_with_grammar_schemas(
-        sources: Vec<Policy>,
-        grammar_schemas: &[String],
-        grammars: ToolGrammars,
-        history: &Path,
-    ) -> Result<Self, PolicyError> {
-        let effective = EffectivePolicy {
-            engine: ENGINE_ID,
-            policy_id: effective_policy_id(&sources),
-        };
-        let authority =
-            Authority::open_complete_with_grammars(sources, grammar_schemas, &[], history)?;
-        Ok(Self::assemble(authority, grammars, effective))
-    }
-
-    /// Open with a fault injector on the durable log, for tests that pause the store.
-    #[cfg(test)]
-    pub(crate) fn open_with_faults(
-        sources: Vec<Policy>,
-        history: &Path,
-        faults: Arc<dogwood_local_engine::fault_injection::FaultInjector>,
-    ) -> Result<Self, PolicyError> {
-        let effective = EffectivePolicy {
-            engine: ENGINE_ID,
-            policy_id: effective_policy_id(&sources),
-        };
-        Ok(Self::assemble(
-            Authority::open_with_faults(sources, history, faults)?,
-            ToolGrammars::default(),
-            effective,
-        ))
+        grammar_schemas: Vec<String>,
+        engine: DogwoodEngine,
+    ) -> Result<Self, PolicyStagingError> {
+        let operator = Operator::unanchored();
+        let grammars = ToolGrammars::default();
+        Self::stage(&operator, sources, grammar_schemas, grammars, engine)
     }
 
     /// Puts the store into its terminal fault state, for fail-closed tests.
@@ -351,7 +250,7 @@ impl PolicyEngine {
 
     /// Strict-validate a candidate source set **without** producing an authority.
     ///
-    /// Answers "would `open` accept this text", and nothing else. There is no value to hold, so
+    /// Answers "would a box accept this text", and nothing else. There is no value to hold, so
     /// no history to accumulate and no `decide` to reach.
     ///
     /// This exists so a caller that must refuse bad text *before* writing it does not have to
@@ -372,13 +271,7 @@ impl PolicyEngine {
         sources: &[Policy],
         grammars: &ToolGrammars,
     ) -> Result<(), PolicyError> {
-        crate::dogwood::validate_with_schemas(
-            &authored(sources),
-            &grammars.schemas(),
-            &[],
-            operator,
-        )
-        .map(|_| ())
+        validate_with_schemas(&authored(sources), &grammars.schemas(), &[], operator)
     }
 
     /// Strict-validate candidate sources with generated MCP action-schema fragments.
@@ -387,11 +280,11 @@ impl PolicyEngine {
         sources: &[Policy],
         mcp_schemas: &[String],
     ) -> Result<(), PolicyError> {
-        DogwoodEngine::validate_with_mcp_schemas(&authored(sources), mcp_schemas, operator)
-            .map(|_| ())
+        validate_with_schemas(&authored(sources), &[], mcp_schemas, operator)
     }
 
-    /// Return every finding in `sources`, as `open` (`complete`) or `open_staged` would load them.
+    /// Return every finding in `sources`, with every rule judged (`complete`) or with the rules that
+    /// wait for an MCP schema left unchecked.
     pub fn check(operator: &Operator, sources: &[Policy], complete: bool) -> PolicyCheck {
         Self::check_with_grammars(operator, sources, complete, &ToolGrammars::default())
     }
@@ -732,7 +625,7 @@ impl PolicyEngine {
     }
 }
 
-/// The text the engine loads, shared by [`PolicyEngine::open`] and [`PolicyEngine::validate`].
+/// The text the engine loads, shared by its opener and [`PolicyEngine::validate`].
 fn authored(sources: &[Policy]) -> String {
     sources
         .iter()
@@ -756,15 +649,18 @@ fn effective_policy_id(sources: &[Policy]) -> String {
 #[cfg(test)]
 mod tests {
     use std::ops::Deref;
+    use std::path::Path;
 
     use super::*;
     use crate::path::ApprovedPath;
+    use crate::test_engine;
 
     #[cfg(feature = "shell-adapter")]
     #[test]
     fn a_server_requires_its_grammar_before_the_engine_has_any_bindings() {
         let directory = tempfile::tempdir().expect("a history directory");
-        let engine = PolicyEngine::open_with_tool_grammars(
+        let engine = test_engine::open_with_grammars(
+            &Operator::unanchored(),
             Vec::new(),
             ToolGrammars::corpus(&["git"]),
             &directory.path().join("history.redb"),
@@ -806,9 +702,9 @@ mod tests {
         }
     }
 
-    fn try_open(sources: Vec<Policy>) -> Result<PolicyFixture, PolicyError> {
+    fn try_open(sources: Vec<Policy>) -> Result<PolicyFixture, PolicyStagingError> {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = PolicyEngine::open(sources, &history.path().join("dogwood.redb"))?;
+        let authority = test_engine::open(sources, &history.path().join("dogwood.redb"))?;
         Ok(PolicyFixture {
             authority,
             _history: history,
@@ -853,16 +749,8 @@ mod tests {
     }
 
     fn policy_at(source: &str, history: &Path, now_secs: i64) -> PolicyEngine {
-        let sources = self::source(source);
-        PolicyEngine::assemble(
-            Authority::open_with_test_clock(sources.clone(), history, now_secs)
-                .expect("policy opens"),
-            ToolGrammars::default(),
-            EffectivePolicy {
-                engine: ENGINE_ID,
-                policy_id: effective_policy_id(&sources),
-            },
-        )
+        let engine = DogwoodEngine::open_with_test_clock(history, now_secs).expect("history opens");
+        PolicyEngine::open_over(self::source(source), Vec::new(), engine).expect("policy opens")
     }
 
     #[test]
@@ -897,7 +785,7 @@ unless temporal {
         };
 
         {
-            let authority = PolicyEngine::open(self::source(source), &path).expect("policy opens");
+            let authority = test_engine::open(self::source(source), &path).expect("policy opens");
             assert!(
                 !authority
                     .decide(&governed, &principal, &attempted_read)
@@ -909,7 +797,7 @@ unless temporal {
 
         {
             let recovered =
-                PolicyEngine::open(self::source(source), &path).expect("history recovers");
+                test_engine::open(self::source(source), &path).expect("history recovers");
             assert!(
                 !recovered
                     .decide(&governed, &principal, &dependent_write)
@@ -1133,10 +1021,15 @@ when temporal { formerly within 1h (Box::Action::"fs:read"::response{
 
         let history = tempfile::tempdir().expect("history directory");
         let faults = std::sync::Arc::new(FaultInjector::new());
-        let authority = PolicyEngine::open_with_faults(
-            self::source(r#"permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource);"#),
+        let engine = DogwoodEngine::open_with_faults(
             &history.path().join("dogwood.redb"),
             std::sync::Arc::clone(&faults),
+        )
+        .expect("history opens");
+        let authority = PolicyEngine::open_over(
+            self::source(r#"permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource);"#),
+            Vec::new(),
+            engine,
         )
         .expect("policy opens");
         let governed = GovernedBox::assigned("test-box");
@@ -1446,7 +1339,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
     fn an_observer_sees_a_permit_and_a_default_deny() {
         let history = tempfile::tempdir().expect("history directory");
         let recording = std::sync::Arc::new(Recording::default());
-        let authority = PolicyEngine::open(
+        let authority = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("observed.dw"),
                 text: r#"permit(principal, action == Box::Action::"fs:read", resource);"#
@@ -1505,7 +1398,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
         let observed_history = tempfile::tempdir().expect("history directory");
         let plain_history = tempfile::tempdir().expect("history directory");
         let make = |history: &tempfile::TempDir| {
-            PolicyEngine::open(
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("candidate.dw"),
                     text: source.to_string(),
@@ -1547,7 +1440,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
     fn an_undeclared_refinement_observes_one_final_allow() {
         let history = tempfile::tempdir().expect("history directory");
         let recording = std::sync::Arc::new(Recording::default());
-        let authority = PolicyEngine::open(
+        let authority = test_engine::open(
             source(r#"permit(principal, action == Box::Action::"mcp:call", resource);"#),
             &history.path().join("dogwood.redb"),
         )
@@ -1578,9 +1471,9 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
     fn a_refinement_no_match_observes_one_final_allow() {
         let history = tempfile::tempdir().expect("history directory");
         let recording = std::sync::Arc::new(Recording::default());
-        let authority = PolicyEngine::open_with_mcp_schemas(
+        let authority = test_engine::open_discovered(
             source(r#"permit(principal, action == Box::Action::"mcp:call", resource);"#),
-            &[mcp_fragment("issues-mcp", "read")],
+            &[("issues-mcp", mcp_fragment("issues-mcp", "read"))],
             &history.path().join("dogwood.redb"),
         )
         .expect("the policy opens")
@@ -1611,14 +1504,14 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
     fn a_refinement_forbid_observes_one_final_denial() {
         let history = tempfile::tempdir().expect("history directory");
         let recording = std::sync::Arc::new(Recording::default());
-        let authority = PolicyEngine::open_with_mcp_schemas(
+        let authority = test_engine::open_discovered(
             source(
                 r#"
 permit(principal, action == Box::Action::"mcp:call", resource);
 forbid(principal, action == issues_mcp::Action::"read", resource);
 "#,
             ),
-            &[mcp_fragment("issues-mcp", "read")],
+            &[("issues-mcp", mcp_fragment("issues-mcp", "read"))],
             &history.path().join("dogwood.redb"),
         )
         .expect("the policy opens")
@@ -1652,9 +1545,9 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
     fn a_refinement_internal_fault_observes_one_final_denial() {
         let history = tempfile::tempdir().expect("history directory");
         let recording = std::sync::Arc::new(Recording::default());
-        let authority = PolicyEngine::open_with_mcp_schemas(
+        let authority = test_engine::open_discovered(
             source(r#"permit(principal, action == Box::Action::"mcp:call", resource);"#),
-            &[mcp_fragment("issues-mcp", "read")],
+            &[("issues-mcp", mcp_fragment("issues-mcp", "read"))],
             &history.path().join("dogwood.redb"),
         )
         .expect("the policy opens")
@@ -1705,9 +1598,9 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
             }"#,
         )
         .expect("the MCP schema generates");
-        let authority = PolicyEngine::open_with_mcp_schemas(
+        let authority = test_engine::open_discovered(
             source(r#"permit(principal, action == Box::Action::"mcp:call", resource);"#),
-            &[schema],
+            &[("alpha", schema)],
             &history.path().join("dogwood.redb"),
         )
         .expect("the authority opens");
@@ -1795,8 +1688,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
                permit(principal, action == Box::Action::"fs:write", resource);"#,
         );
 
-        let engine = PolicyEngine::open_staged(&Operator::unanchored(), read_only, &path)
-            .expect("the first policy opens");
+        let engine = test_engine::open(read_only, &path).expect("the first policy opens");
         let target = reload_target();
 
         assert!(
@@ -1822,8 +1714,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
         let path = history.path().join("dogwood.redb");
 
         let working = source(r#"permit(principal, action == Box::Action::"fs:write", resource);"#);
-        let engine = PolicyEngine::open_staged(&Operator::unanchored(), working, &path)
-            .expect("the working policy opens");
+        let engine = test_engine::open(working, &path).expect("the working policy opens");
         let target = reload_target();
         assert!(
             write_allowed(&engine, &target),
@@ -1848,8 +1739,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
         let path = history.path().join("dogwood.redb");
 
         let working = source(r#"permit(principal, action == Box::Action::"fs:write", resource);"#);
-        let engine = PolicyEngine::open_staged(&Operator::unanchored(), working, &path)
-            .expect("the working policy opens");
+        let engine = test_engine::open(working, &path).expect("the working policy opens");
         let target = reload_target();
         assert!(
             write_allowed(&engine, &target),
@@ -1893,8 +1783,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
     #[test]
     fn a_reload_naming_an_undiscovered_server_is_refused_and_keeps_the_forbid() {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = PolicyEngine::open_staged(
-            &Operator::unanchored(),
+        let engine = test_engine::open(
             source(
                 r#"permit(principal, action, resource);
                    forbid(principal, action == gamma::Action::"read", resource);"#,
@@ -1946,12 +1835,8 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
                 when { context.input.server == "alpha" && context.input.method == "tools/list" };
             forbid(principal, action == alpha::Action::"read", resource);"#;
         let history = tempfile::tempdir().unwrap();
-        let engine = PolicyEngine::open_staged(
-            &Operator::unanchored(),
-            source(original),
-            &history.path().join("dogwood.redb"),
-        )
-        .unwrap();
+        let engine =
+            test_engine::open(source(original), &history.path().join("dogwood.redb")).unwrap();
         assert_eq!(
             engine.finish_mcp_discovery().unwrap(),
             vec!["alpha".to_string()]
@@ -1968,8 +1853,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
     #[test]
     fn a_degraded_tool_stays_denied_until_a_reload_drops_its_rule() {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = PolicyEngine::open_staged(
-            &Operator::unanchored(),
+        let engine = test_engine::open(
             source(
                 r#"permit(principal, action, resource);
                    forbid(principal, action == alpha::Action::"read", resource)
@@ -1997,7 +1881,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
     #[test]
     fn an_evaluation_fault_still_denies_in_log_only_mode() {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = PolicyEngine::open(
+        let engine = test_engine::open(
             source("permit(principal, action, resource);"),
             &history.path().join("dogwood.redb"),
         )
@@ -2037,7 +1921,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
             when { context.input.path like "*/drafts" };"#;
         let histories = [(); 2].map(|()| tempfile::tempdir().expect("history directory"));
         let open = |history: &tempfile::TempDir| {
-            PolicyEngine::open(source(rules), &history.path().join("dogwood.redb")).unwrap()
+            test_engine::open(source(rules), &history.path().join("dogwood.redb")).unwrap()
         };
         let trial = open(&histories[0]).log_only();
         let enforced = open(&histories[1]);
@@ -2097,8 +1981,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
     #[test]
     fn a_degraded_tool_still_denies_in_log_only_mode() {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = PolicyEngine::open_staged(
-            &Operator::unanchored(),
+        let engine = test_engine::open(
             source(
                 r#"permit(principal, action, resource);
                    forbid(principal, action == alpha::Action::"read", resource)

@@ -1675,7 +1675,7 @@ mod tests {
     use super::super::discovery::CompletionOutcome;
     use super::*;
     use crate::record::config::mcp::McpServer;
-    use crate::test_support::open_policy;
+    use crate::test_support::{engine, open_policy};
 
     const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1690,8 +1690,7 @@ mod tests {
     fn fixture(text: &str) -> Fixture {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &policy::Operator::unanchored(),
+            engine::open(
                 vec![policy::Policy {
                     origin: PathBuf::from("mcp.dw"),
                     text: text.to_string(),

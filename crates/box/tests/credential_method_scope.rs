@@ -1,5 +1,7 @@
 //! A credential binding attaches a secret only to a request the policy permits.
 
+#[path = "../../policy/tests/support/engine.rs"]
+mod engine;
 #[path = "../../egress-gateway/tests/harness/mod.rs"]
 mod harness;
 
@@ -15,7 +17,10 @@ use egress_gateway::{
     AuditDecision, CapabilitySet, CredentialCapability, MitmConfig, MitmInterceptor, StubEmitter,
 };
 use harness::{TlsUpstream, WorkloadClient};
-use policy::{EgressPolicyInterceptor, GovernedBox, Policy, PolicyEngine, Principal};
+use policy::{
+    EgressPolicyInterceptor, GovernedBox, Operator, Policy, PolicyEngine, PolicyStagingError,
+    Principal, SchemaStage, ToolGrammars,
+};
 
 const HOST: &str = "api.bound.test";
 const REAL_SECRET: &str = "sk_live_method_scope_7c1e";
@@ -52,7 +57,7 @@ fn vault_over(backend: Backend, locator: Locator, host: &str, port: u16) -> (Arc
 }
 
 fn get_only_policy(port: u16, history: &std::path::Path) -> PolicyEngine {
-    PolicyEngine::open(
+    engine::open(
         vec![Policy {
             origin: PathBuf::from("credential-method-scope.dw"),
             text: format!(

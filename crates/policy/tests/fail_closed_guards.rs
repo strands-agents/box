@@ -1,6 +1,6 @@
 //! Policy load-contract regression tests (Definition of Done).
 //!
-//! These tests drive the public `PolicyEngine::open` path.
+//! These tests drive the public opener of `PolicyEngine`.
 //!
 //! Covers:
 //! - unknown action and undeclared attribute: the schema strict gate
@@ -12,7 +12,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use policy::{GovernedBox, Policy, PolicyError, Principal, Request};
+use policy::{GovernedBox, Policy, PolicyError, PolicyStagingError, Principal, Request};
 
 fn src(text: &str) -> Policy {
     Policy {
@@ -26,7 +26,8 @@ fn src(text: &str) -> Policy {
 fn expect_load_error(text: &str) -> PolicyError {
     match support::open_policy(vec![src(text)]) {
         Ok(_) => panic!("load should have aborted for policy:\n{text}"),
-        Err(e) => e,
+        Err(PolicyStagingError::Policy(e)) => e,
+        Err(other) => panic!("expected a refused source, got {other}"),
     }
 }
 

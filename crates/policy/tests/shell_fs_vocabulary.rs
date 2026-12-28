@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use box_shell::{EffectAttempt, EffectInterceptor, FsOperation, FsPairOperation};
-use policy::{Decision, DecisionObserver, GovernedBox, Policy, Principal, ShellPolicyInterceptor};
+use policy::{Decision, DecisionObserver, Policy};
 
 const EFFECT_SOURCE: &str = include_str!("../../shell/src/effect.rs");
 
@@ -125,11 +125,7 @@ fn interceptor() -> (Arc<dyn EffectInterceptor>, Arc<Actions>) {
     }])
     .expect("policy loads")
     .observed_by(Arc::clone(&actions) as Arc<dyn DecisionObserver>);
-    let handle = ShellPolicyInterceptor::into_handle(
-        Arc::new(policy),
-        Principal::agent(),
-        GovernedBox::assigned("test-box"),
-    );
+    let handle = support::shell::adapter(Arc::new(policy), None);
     (handle, actions)
 }
 
@@ -262,11 +258,7 @@ async fn a_replaced_directory_is_deleted_as_remove_dir_and_a_file_as_remove_file
             ),
         }])
         .expect("policy loads");
-        let interceptor = ShellPolicyInterceptor::into_handle(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        );
+        let interceptor = support::shell::adapter(Arc::new(policy), None);
         let error = interceptor
             .intercept(&EffectAttempt::FilesystemPair {
                 from: SOURCE,
@@ -312,11 +304,7 @@ async fn setting_times_is_decided_as_write_content() {
             ),
         }])
         .expect("policy loads");
-        let interceptor = ShellPolicyInterceptor::into_handle(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        );
+        let interceptor = support::shell::adapter(Arc::new(policy), None);
         let outcome = interceptor
             .intercept(&EffectAttempt::Filesystem {
                 path: SOURCE,

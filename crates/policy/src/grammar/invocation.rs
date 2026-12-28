@@ -328,15 +328,17 @@ mod tests {
         )
         .expect("event schema derives");
         let signatures: Vec<_> = lowered.event_signatures().collect();
-        let engine = PolicyEngine::open_with_grammars(
+        let history = crate::test_engine::history_file(&path);
+        let engine = PolicyEngine::open_over(
             vec![Policy {
                 origin: "grammar-contract.dw".into(),
                 text: r#"permit(principal, action, resource);
                     forbid(principal, action == Tool::git::Action::"commit", resource);"#
                     .to_string(),
             }],
-            std::slice::from_ref(&git),
-            &path,
+            vec![git.schema()],
+            crate::dogwood::DogwoodEngine::open_for_staging_file(history, path.clone())
+                .expect("history opens"),
         )
         .expect("grammar authority opens");
         let git_file = ProgramFile::fixed("/usr/bin/git", 1);

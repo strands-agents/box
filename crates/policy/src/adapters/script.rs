@@ -560,6 +560,7 @@ mod tests {
     use super::*;
     use crate::Policy;
     use crate::rerun;
+    use crate::test_engine;
 
     const WARNING: &str = "policy: warning[P0301]: policy outcome recording was not confirmed";
 
@@ -599,7 +600,7 @@ mod tests {
         use crate::adapters::correlation_tests::{assert_pair, events, id};
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("rename-correlation.dw"),
                 text: r#"
@@ -642,7 +643,7 @@ mod tests {
 
     /// A policy that permits every Box action, so only the adapter can refuse.
     fn permit_all(directory: &Path) -> PolicyEngine {
-        PolicyEngine::open(
+        test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("permit-all.dw"),
                 text: "permit(principal, action, resource);".to_string(),
@@ -656,7 +657,7 @@ mod tests {
     #[test]
     fn a_positional_write_is_admitted_only_as_a_write() {
         let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(sources(), &history.path().join("dogwood.redb"))
+        let policy = test_engine::open(sources(), &history.path().join("dogwood.redb"))
             .expect("policy opens");
         let call = OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
             path: MontyPath::new("/work/out.bin".to_string()),
@@ -671,7 +672,7 @@ mod tests {
         permit.record(FsResult::Completed).expect("history records");
 
         let read_only = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("read-only.dw"),
                 text: r#"permit(principal, action == Box::Action::"fs:read", resource);"#
@@ -731,7 +732,7 @@ mod tests {
         use crate::adapters::correlation_tests::events;
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("rename-watch.dw"),
                 text: r#"
@@ -807,7 +808,7 @@ mod tests {
         ] {
             let history = tempfile::tempdir().expect("history directory");
             let path = history.path().join("dogwood.redb");
-            let policy = PolicyEngine::open(
+            let policy = test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("rename-outcomes.dw"),
                     text: r#"
@@ -856,12 +857,12 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let target = workspace.path().join("held.txt");
         let faults = Arc::new(FaultInjector::new());
-        let policy = PolicyEngine::open_with_faults(
-            sources(),
+        let engine = crate::dogwood::DogwoodEngine::open_with_faults(
             &history.path().join("dogwood.redb"),
             Arc::clone(&faults),
         )
-        .expect("policy opens");
+        .expect("history opens");
+        let policy = PolicyEngine::open_over(sources(), Vec::new(), engine).expect("policy opens");
         let interceptor = interceptor(&policy);
         let call = write_text(&target, "after the verdict");
         let (performed, effects) = mpsc::channel();
@@ -913,7 +914,7 @@ mod tests {
         let history = tempfile::tempdir().expect("history directory");
         let workspace = tempfile::tempdir().expect("workspace");
         let target = workspace.path().join("written.txt");
-        let policy = PolicyEngine::open(sources(), &history.path().join("dogwood.redb"))
+        let policy = test_engine::open(sources(), &history.path().join("dogwood.redb"))
             .expect("policy opens");
         let interceptor = interceptor(&policy);
         let permit = interceptor
@@ -949,7 +950,7 @@ mod tests {
         let history = tempfile::tempdir().expect("history directory");
         let workspace = tempfile::tempdir().expect("workspace");
         let secret = workspace.path().join("api-key.txt");
-        let policy = PolicyEngine::open(sources(), &history.path().join("dogwood.redb"))
+        let policy = test_engine::open(sources(), &history.path().join("dogwood.redb"))
             .expect("policy opens");
         let interceptor = interceptor(&policy);
         let reported = interceptor

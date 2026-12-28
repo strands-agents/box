@@ -23,12 +23,15 @@ fn check_staged(text: &str) -> PolicyCheck {
 
 fn open_staged(text: &str) -> bool {
     let history = tempfile::tempdir().expect("history directory");
-    PolicyEngine::open_staged(
-        &Operator::unanchored(),
-        vec![source(text)],
-        &history.path().join("dogwood.redb"),
-    )
-    .is_ok()
+    support::engine::open(vec![source(text)], &history.path().join("dogwood.redb")).is_ok()
+}
+
+/// Whether Box opens `text` and no rule of it waits for a server once discovery ends.
+fn open_complete(text: &str) -> bool {
+    let history = tempfile::tempdir().expect("history directory");
+    support::engine::open(vec![source(text)], &history.path().join("dogwood.redb"))
+        .and_then(|engine| engine.finish_mcp_discovery())
+        .is_ok_and(|waiting| waiting.is_empty())
 }
 
 const GOOD: &str =
@@ -182,7 +185,7 @@ fn a_check_refuses_exactly_what_open_refuses() {
     ] {
         assert_eq!(
             check(text).errors().is_empty(),
-            support::open_policy(vec![source(text)]).is_ok(),
+            open_complete(text),
             "{text}"
         );
     }
@@ -251,8 +254,7 @@ fn no_sources_load_with_no_findings() {
 #[test]
 fn a_staged_refusal_names_no_line_because_its_text_is_not_the_authored_text() {
     let history = tempfile::tempdir().expect("history directory");
-    let Err(refusal) = PolicyEngine::open_staged(
-        &Operator::unanchored(),
+    let Err(refusal) = support::engine::open(
         vec![source(&format!("{TYPED}\n{UNKNOWN_FIELD}"))],
         &history.path().join("dogwood.redb"),
     ) else {

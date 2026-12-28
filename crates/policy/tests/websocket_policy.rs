@@ -2,6 +2,7 @@
 
 #[path = "support/history.rs"]
 mod history;
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,7 +53,7 @@ impl Fixture {
             text: text.to_string(),
         });
         let policy = Arc::new(
-            PolicyEngine::open(sources.into(), &history.path().join("dogwood.redb"))
+            support::engine::open(sources.into(), &history.path().join("dogwood.redb"))
                 .expect("the sample policy loads"),
         );
         let egress = EgressPolicyInterceptor::into_handle(

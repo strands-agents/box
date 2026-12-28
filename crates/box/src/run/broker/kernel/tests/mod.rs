@@ -13,7 +13,7 @@ use std::sync::Arc;
 use box_shell::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, Filesystem, ShellKernel,
 };
-use policy::{GovernedBox, Policy, PolicyEngine, Principal, ShellPolicyInterceptor};
+use policy::{Policy, PolicyEngine};
 use strands_shell::Shell;
 
 /// Run a future on the current-thread runtime the Shell requires.
@@ -45,11 +45,7 @@ pub(super) fn policy(source: &str) -> Arc<PolicyEngine> {
 
 /// The Shell adapter over `policy`.
 pub(super) fn adapter(policy: Arc<PolicyEngine>) -> Arc<dyn EffectInterceptor> {
-    ShellPolicyInterceptor::into_handle(
-        policy,
-        Principal::agent(),
-        GovernedBox::assigned("test-box"),
-    )
+    crate::test_support::shell_adapter(policy, None)
 }
 
 /// The box's limits on a Shell over `kernel`.

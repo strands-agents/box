@@ -3410,11 +3410,7 @@ when temporal { formerly within 3600s ( Box::Action::"fs:write"::error{ input.pa
                         )
                         .expect("a filesystem"),
                     );
-                    let adapter = policy::ShellPolicyInterceptor::into_handle(
-                        Arc::clone(&policy),
-                        Principal::agent(),
-                        GovernedBox::assigned("codex"),
-                    );
+                    let adapter = crate::test_support::shell_adapter(Arc::clone(&policy), None);
                     let mut shell = box_shell::ShellKernel::over(filesystem, adapter).shell();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()

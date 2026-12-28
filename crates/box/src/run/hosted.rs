@@ -1408,6 +1408,8 @@ fn require_no_private_key(root: &BoxRoot, trust: &Path) -> Result<(), BoxError> 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -1672,10 +1674,11 @@ mod tests {
         args: &[&str],
     ) -> Result<(), String> {
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        policy::ShellPolicyInterceptor::into_handle(
+        policy::ShellPolicyInterceptor::into_handle_with_spawn_credentials(
             Arc::clone(engine),
             Principal::agent(),
             GovernedBox::assigned("codex"),
+            BTreeMap::new(),
         )
         .intercept(&box_shell::EffectAttempt::ShellSpawn {
             command: program,
@@ -1807,10 +1810,11 @@ mod tests {
             Ok(()),
             "no grammar binds the server's name, so `shell:spawn` decides the start"
         );
-        let by_the_agent = policy::ShellPolicyInterceptor::into_handle(
+        let by_the_agent = policy::ShellPolicyInterceptor::into_handle_with_spawn_credentials(
             Arc::clone(&engine),
             Principal::agent(),
             GovernedBox::assigned("codex"),
+            BTreeMap::new(),
         )
         .intercept(&box_shell::EffectAttempt::ShellSpawn {
             command: "git-mcp",
@@ -2323,7 +2327,8 @@ when temporal {
         let recover_copy = |name: &str| {
             let copied = operator.path().join(name);
             std::fs::copy(root.dogwood_database(), &copied).expect("copy the persisted database");
-            PolicyEngine::open(sources.clone(), &copied).expect("copied history recovers")
+            crate::test_support::engine::open(sources.clone(), &copied)
+                .expect("copied history recovers")
         };
         let (mut hosted, _collector, engine) =
             open_hosted_with_sources(&operator, &root, &record, sources.clone());
@@ -2485,7 +2490,8 @@ when temporal {
         let recover_copy = |name: &str| {
             let copied = operator.path().join(name);
             std::fs::copy(root.dogwood_database(), &copied).expect("copy the persisted database");
-            PolicyEngine::open(sources.clone(), &copied).expect("copied history recovers")
+            crate::test_support::engine::open(sources.clone(), &copied)
+                .expect("copied history recovers")
         };
         assert!(
             allows_write(&recover_copy("before.redb")),

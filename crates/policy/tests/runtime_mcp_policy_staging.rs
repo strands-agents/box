@@ -1,5 +1,7 @@
 //! Runtime MCP policy staging through the public policy facade.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -75,8 +77,7 @@ fn http_request() -> Request<'static> {
 }
 
 fn staged(sources: Vec<Policy>, history: &Path) -> PolicyEngine {
-    PolicyEngine::open_staged(&policy::Operator::unanchored(), sources, history)
-        .expect("the staged policy opens")
+    support::engine::open(sources, history).expect("the staged policy opens")
 }
 
 fn staged_engine(text: &str, history: &Path) -> PolicyEngine {
@@ -2455,8 +2456,7 @@ fn a_rule_that_reads_the_input_across_a_tool_action_is_refused_before_its_schema
         ),
     ] {
         let history = tempfile::tempdir().expect("history directory");
-        let refusal = PolicyEngine::open_staged(
-            &policy::Operator::unanchored(),
+        let refusal = support::engine::open(
             vec![source(name, text)],
             &history.path().join("dogwood.redb"),
         )
@@ -2832,7 +2832,7 @@ fn partial_staging_retains_the_unchanged_authority_and_adds_the_staged_tool() {
     let governed = GovernedBox::assigned("test-box");
     let principal = Principal::agent();
     {
-        let authority = PolicyEngine::open(
+        let authority = support::engine::open(
             vec![
                 source("canonical.dw", canonical),
                 source("coarse.dw", coarse),
@@ -2960,7 +2960,7 @@ fn discovering_record_observes_an_outcome() {
     let coarse = r#"permit(principal, action == Box::Action::"mcp:call", resource)
                     when { context.input.server == "alpha" };"#;
     {
-        PolicyEngine::open(
+        support::engine::open(
             vec![
                 source("canonical.dw", canonical),
                 source("coarse.dw", coarse),
@@ -3112,84 +3112,12 @@ fn schema_arrival_order_produces_the_same_durable_authority() {
 }
 
 #[test]
-fn restart_recovers_a_namespaced_event_with_an_escaped_tool_id() {
-    let history = tempfile::tempdir().expect("history directory");
-    let path = history.path().join("dogwood.redb");
-    let tool = "read.\"wiki\":item";
-    let tools = serde_json::json!({
-        "result": {
-            "tools": [{
-                "name": tool,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"]
-                }
-            }]
-        }
-    });
-    let fragment =
-        generate_mcp_schema("issues-mcp", &tools.to_string()).expect("the schema generates");
-    let policy = source(
-        "escaped.dw",
-        r#"
-permit(principal, action == issues_mcp::Action::"read.\"wiki\":item", resource);
-permit(principal, action == Box::Action::"shell:exec", resource);
-forbid(principal, action == Box::Action::"shell:exec", resource)
-when temporal {
-    formerly within 60s (
-        issues_mcp::Action::"read.\"wiki\":item"::request{
-            input.path: "/workspace/secret"
-        }
-    )
-};
-"#,
-    );
-    let arguments = json!({"path": "/workspace/secret"});
-
-    {
-        let authority = PolicyEngine::open_with_mcp_schemas(
-            vec![policy.clone()],
-            std::slice::from_ref(&fragment),
-            &path,
-        )
-        .expect("the namespaced policy opens");
-        assert!(
-            authority
-                .refine_tool_call(
-                    &GovernedBox::assigned("test-box"),
-                    &Principal::agent(),
-                    "issues-mcp",
-                    tool,
-                    &arguments,
-                )
-                .0
-                .is_allow()
-        );
-    }
-
-    let recovered = PolicyEngine::open_with_mcp_schemas(vec![policy], &[fragment], &path)
-        .expect("the namespaced history recovers");
-    assert!(
-        !recovered
-            .decide(
-                &GovernedBox::assigned("test-box"),
-                &Principal::agent(),
-                &shell_request(),
-            )
-            .0
-            .is_allow(),
-        "the recovered namespaced request must satisfy the temporal forbid"
-    );
-}
-
-#[test]
 fn upgrading_retires_global_identities_without_moving_their_temporal_state() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
     // The engine is 1.1.2; only the captured event fields or action vocabulary are old.
     // Initialize its history generation on an empty store before installing that historical fixture.
-    drop(PolicyEngine::open(Vec::new(), &path).expect("current history generation recorded"));
+    drop(support::engine::open(Vec::new(), &path).expect("current history generation recorded"));
 
     let old_fragment = r#"
 namespace Mcp::alpha {
@@ -3388,7 +3316,7 @@ fn an_existing_store_uses_one_batch_and_retains_temporal_state() {
     let coarse = r#"permit(principal, action == Box::Action::"mcp:call", resource)
                     when { context.input.server == "alpha" };"#;
     {
-        let authority = PolicyEngine::open(
+        let authority = support::engine::open(
             vec![source("budget.dw", BUDGET), source("coarse.dw", coarse)],
             &path,
         )
@@ -3492,12 +3420,12 @@ fn an_existing_store_deletes_obsolete_policies_before_replacing_the_schema() {
     let path = history.path().join("dogwood.redb");
     let obsolete = generated("obsolete", "read", "path", "string");
     {
-        PolicyEngine::open_with_mcp_schemas(
+        support::engine::open_discovered(
             vec![source(
                 "obsolete.dw",
                 r#"permit(principal, action == obsolete::Action::"read", resource);"#,
             )],
-            &[obsolete],
+            &[("obsolete", obsolete)],
             &path,
         )
         .expect("the obsolete authority installs");

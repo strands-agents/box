@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -236,12 +236,6 @@ impl Drop for DogwoodEngine {
 /// authored policy. The runtime supplies `Box::Resource::"unused"` for every event.
 const EVENTS_DWSCHEMA: &str = include_str!("../schema/events.dwschema");
 
-/// Open durable history at `path`.
-fn open_history(path: &Path, config: DurableConfig) -> Result<DurableTemporalEngine, DurableError> {
-    let log = DurableLog::open(path).map_err(|error| DurableError::Log(error.to_string()))?;
-    recover_history(log, path.to_path_buf(), config, SNAPSHOT_INTERVAL)
-}
-
 /// Recover durable history, and checkpoint when the replayed records reach `interval`.
 fn recover_history(
     log: DurableLog,
@@ -328,96 +322,27 @@ pub(crate) fn service_schema() -> Result<ServiceSchema, PolicyError> {
 }
 
 impl DogwoodEngine {
-    /// Open durable history and install authored sources against the shipped schema.
-    #[cfg(test)]
-    pub(crate) fn open(source: &str, history: &Path) -> Result<Self, PolicyError> {
-        Self::open_with_mcp_schemas(source, &[], history, &Operator::unanchored())
-            .map(|(engine, _)| engine)
-    }
-
-    /// Open durable history and install sources against canonical plus MCP schemas.
-    #[cfg(test)]
-    pub(crate) fn open_with_mcp_schemas(
-        source: &str,
-        mcp_schemas: &[String],
-        history: &Path,
-        operator: &Operator,
-    ) -> Result<(Self, Vec<PolicyWarning>), PolicyError> {
-        Self::open_with_schemas(source, &[], mcp_schemas, history, operator)
-    }
-
-    /// Open durable history and install sources against canonical, tool grammar, and MCP schemas.
-    pub(crate) fn open_with_schemas(
-        source: &str,
-        grammar_schemas: &[String],
-        mcp_schemas: &[String],
-        history: &Path,
-        operator: &Operator,
-    ) -> Result<(Self, Vec<PolicyWarning>), PolicyError> {
-        let effective_schema = composed_action_schema(grammar_schemas, mcp_schemas)?;
-        let (canonical_policies, effective_schema, warnings) =
-            check_against(source, effective_schema, operator, true, &[])
-                .map_err(Refused::into_error)?;
-        let fragments: Vec<String> = grammar_schemas.iter().chain(mcp_schemas).cloned().collect();
-        let mut engine = open_history(history, durable_config()).map_err(durable_history_error)?;
-        reconcile_policy_set(
-            &mut engine,
-            &canonical_policies,
-            &fragments,
-            &effective_schema.source,
-        )?;
-
-        Ok((
-            Self {
-                rule_ids: rule_ids(&engine),
-                engine: Mutex::new(engine),
-                request_scope: Arc::new(()),
-                request_schema: effective_schema.into(),
-                pending_outcomes: Mutex::new(Vec::new()),
-                #[cfg(test)]
-                fixed_clock: None,
-            },
-            warnings,
-        ))
-    }
-
-    /// Open durable history without changing its installed authority.
-    pub(crate) fn open_for_staging(history: &Path) -> Result<Self, PolicyStagingError> {
-        let effective_schema = action_schema(&[])?;
-        let engine = open_history(history, durable_config())
-            .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(engine, effective_schema.into())
-    }
-
+    /// Open durable history through its open file, without changing its installed authority.
     pub(crate) fn open_for_staging_file(
         history: File,
         label: PathBuf,
+    ) -> Result<Self, PolicyStagingError> {
+        Self::open_configured(history, label, durable_config())
+    }
+
+    /// [`open_for_staging_file`](Self::open_for_staging_file) under `config`, so that a test can
+    /// drive the clock and the faults of the log.
+    fn open_configured(
+        history: File,
+        label: PathBuf,
+        config: DurableConfig,
     ) -> Result<Self, PolicyStagingError> {
         let effective_schema = action_schema(&[])?;
         let log = DurableLog::open(opened_file_path(&history))
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
         drop(history);
-        let engine = recover_history(log, label, durable_config(), SNAPSHOT_INTERVAL)
+        let engine = recover_history(log, label, config, SNAPSHOT_INTERVAL)
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(engine, effective_schema.into())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_for_staging_with_faults(
-        history: &Path,
-        faults: Arc<dogwood_local_engine::fault_injection::FaultInjector>,
-    ) -> Result<Self, PolicyStagingError> {
-        let effective_schema = action_schema(&[])?;
-        let config = durable_config().with_fault_injector(faults);
-        let engine = open_history(history, config)
-            .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(engine, effective_schema.into())
-    }
-
-    fn from_staging_engine(
-        engine: DurableTemporalEngine,
-        request_schema: RequestSchema,
-    ) -> Result<Self, PolicyStagingError> {
         if engine.has_policy() && engine.event_schema().as_deref() != Some(EVENTS_DWSCHEMA) {
             return Err(PolicyStagingError::Durable(
                 "dogwood history uses a different event schema".to_string(),
@@ -428,7 +353,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
-            request_schema,
+            request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             #[cfg(test)]
             fixed_clock: None,
@@ -507,15 +432,6 @@ impl DogwoodEngine {
             .conform(&identity.cedar_uid()?, arguments)
     }
 
-    /// Parse, lower, and strict-validate sources against canonical plus MCP schemas.
-    pub(crate) fn validate_with_mcp_schemas(
-        source: &str,
-        mcp_schemas: &[String],
-        operator: &Operator,
-    ) -> Result<Vec<PolicyWarning>, PolicyError> {
-        validate_and_expand(source, mcp_schemas, operator).map(|(_, _, warnings)| warnings)
-    }
-
     /// Install a validated staged bundle and its request schema.
     pub(crate) fn commit_staged(
         &mut self,
@@ -568,74 +484,37 @@ impl DogwoodEngine {
             .unwrap_or_default()
     }
 
-    /// Open with a fault injector on the durable log, for tests that pause the store.
+    /// Open the history at `path` with a fault injector on its log, for tests that pause the store.
     #[cfg(test)]
     pub(crate) fn open_with_faults(
-        source: &str,
-        history: &Path,
+        path: &std::path::Path,
         faults: Arc<dogwood_local_engine::fault_injection::FaultInjector>,
-    ) -> Result<Self, PolicyError> {
-        let (canonical_policies, effective_schema, _) =
-            validate_and_expand(source, &[], &Operator::unanchored())?;
-        let config = durable_config().with_fault_injector(faults);
-        let mut engine = open_history(history, config).map_err(durable_history_error)?;
-        reconcile_policy_set(
-            &mut engine,
-            &canonical_policies,
-            &[],
-            &effective_schema.source,
-        )?;
-
-        Ok(Self {
-            rule_ids: rule_ids(&engine),
-            engine: Mutex::new(engine),
-            request_scope: Arc::new(()),
-            request_schema: effective_schema.into(),
-            pending_outcomes: Mutex::new(Vec::new()),
-            fixed_clock: None,
-        })
+    ) -> Result<Self, PolicyStagingError> {
+        Self::open_configured(
+            crate::test_engine::history_file(path),
+            path.to_path_buf(),
+            durable_config().with_fault_injector(faults),
+        )
     }
 
-    /// Open with a driven clock, for tests that need to cross a window boundary.
+    /// Open the history at `path` with a driven clock, for tests that need to cross a window
+    /// boundary.
     #[cfg(test)]
     pub(crate) fn open_with_test_clock(
-        source: &str,
-        history: &Path,
+        path: &std::path::Path,
         start_secs: i64,
-    ) -> Result<Self, PolicyError> {
-        Self::open_with_test_clock_and_mcp(source, &[], history, start_secs)
-    }
-
-    /// [`Self::open_with_test_clock`] with MCP tool schemas composed in.
-    #[cfg(test)]
-    pub(crate) fn open_with_test_clock_and_mcp(
-        source: &str,
-        mcp_schemas: &[String],
-        history: &Path,
-        start_secs: i64,
-    ) -> Result<Self, PolicyError> {
-        let (canonical_policies, effective_schema, _) =
-            validate_and_expand(source, mcp_schemas, &Operator::unanchored())?;
+    ) -> Result<Self, PolicyStagingError> {
         let now = Arc::new(AtomicI64::new(start_secs.saturating_mul(NANOS_PER_SECOND)));
-        let config = durable_config().with_clock(Box::new(FixedClock {
+        let clock = FixedClock {
             now: Arc::clone(&now),
-        }));
-        let mut engine = open_history(history, config).map_err(durable_history_error)?;
-        reconcile_policy_set(
-            &mut engine,
-            &canonical_policies,
-            mcp_schemas,
-            &effective_schema.source,
+        };
+        let mut engine = Self::open_configured(
+            crate::test_engine::history_file(path),
+            path.to_path_buf(),
+            durable_config().with_clock(Box::new(clock)),
         )?;
-
-        Ok(Self {
-            rule_ids: rule_ids(&engine),
-            engine: Mutex::new(engine),
-            request_scope: Arc::new(()),
-            request_schema: effective_schema.into(),
-            pending_outcomes: Mutex::new(Vec::new()),
-            fixed_clock: Some(now),
-        })
+        engine.fixed_clock = Some(now);
+        Ok(engine)
     }
 
     /// Advance the driven clock by `seconds`.
@@ -1478,19 +1357,10 @@ pub(crate) fn validate_with_schemas(
     grammar_schemas: &[String],
     mcp_schemas: &[String],
     operator: &Operator,
-) -> Result<Vec<PolicyWarning>, PolicyError> {
+) -> Result<(), PolicyError> {
     check_and_expand(source, grammar_schemas, mcp_schemas, operator, true, &[])
-        .map(|(_, _, warnings)| warnings)
+        .map(|_| ())
         .map_err(Refused::into_error)
-}
-
-/// Parse and validate a bundle before the durable engine installs it.
-fn validate_and_expand(
-    source: &str,
-    mcp_schemas: &[String],
-    operator: &Operator,
-) -> Result<(Vec<String>, crate::schema::ActionSchema, Vec<PolicyWarning>), PolicyError> {
-    check_and_expand(source, &[], mcp_schemas, operator, true, &[]).map_err(Refused::into_error)
 }
 
 /// Parse and validate a bundle, keeping the findings of a refusal, located when `source` is authored.
@@ -2392,70 +2262,6 @@ fn reconcile_staged_policy_set(
         ));
     }
 
-    let (additions, mut changes) = policy_set_change_parts(engine, canonical_policies);
-    if engine.action_schema().as_deref() != Some(effective_schema) {
-        changes.push(Verb::SetActionSchema {
-            action_schema: effective_schema.to_string(),
-        });
-    }
-    changes.extend(additions);
-    engine.batch(changes).map(|_| ())
-}
-
-/// The policy source a fresh store installs before the authored set is reconciled onto it.
-const EMPTY_POLICY_SOURCE: &str = "";
-
-fn reconcile_policy_set(
-    engine: &mut DurableTemporalEngine,
-    canonical_policies: &[String],
-    mcp_schemas: &[String],
-    effective_schema: &str,
-) -> Result<(), PolicyError> {
-    let installed = !engine.has_policy();
-    if installed {
-        engine
-            .install(EMPTY_POLICY_SOURCE, SCHEMA_SRC, Some(EVENTS_DWSCHEMA), None)
-            .map_err(durable_history_error)?;
-    }
-
-    if engine.event_schema().as_deref() != Some(EVENTS_DWSCHEMA) {
-        return Err(PolicyError::Schema(
-            "dogwood history uses a different event schema".to_string(),
-        ));
-    }
-
-    let mut changes = Vec::new();
-    if engine.action_schema().as_deref() != Some(effective_schema) {
-        if !installed {
-            changes.push(Verb::SetActionSchema {
-                action_schema: SCHEMA_SRC.to_string(),
-            });
-        }
-        changes.extend(
-            mcp_schemas
-                .iter()
-                .cloned()
-                .map(|fragment| Verb::AppendActionSchema { fragment }),
-        );
-    }
-    changes.extend(policy_set_changes(engine, canonical_policies));
-    if !changes.is_empty() {
-        engine.batch(changes).map_err(durable_history_error)?;
-    }
-
-    Ok(())
-}
-
-fn policy_set_changes(engine: &DurableTemporalEngine, canonical_policies: &[String]) -> Vec<Verb> {
-    let (mut additions, deletions) = policy_set_change_parts(engine, canonical_policies);
-    additions.extend(deletions);
-    additions
-}
-
-fn policy_set_change_parts(
-    engine: &DurableTemporalEngine,
-    canonical_policies: &[String],
-) -> (Vec<Verb>, Vec<Verb>) {
     let existing = engine.list();
     let mut retained = vec![false; existing.len()];
     let mut additions = Vec::new();
@@ -2473,18 +2279,19 @@ fn policy_set_change_parts(
         }
     }
 
-    let deletions = existing
+    let mut changes: Vec<Verb> = existing
         .into_iter()
         .enumerate()
         .filter(|(index, _)| !retained[*index])
         .map(|(_, entry)| Verb::Delete { id: entry.token })
         .collect();
-
-    (additions, deletions)
-}
-
-fn durable_history_error(error: DurableError) -> PolicyError {
-    PolicyError::Evaluation(error.to_string())
+    if engine.action_schema().as_deref() != Some(effective_schema) {
+        changes.push(Verb::SetActionSchema {
+            action_schema: effective_schema.to_string(),
+        });
+    }
+    changes.extend(additions);
+    engine.batch(changes).map(|_| ())
 }
 
 /// The same tool call carrying `arguments` in place of its own.
@@ -3005,12 +2812,14 @@ fn clamp(bytes: usize) -> i64 {
 mod tests {
     use std::io::Write as _;
     use std::ops::Deref;
+    use std::path::Path;
     use std::time::Duration;
 
     use dogwood_local_engine::fault_injection::{FaultInjector, FaultPoint};
     use dogwood_local_engine::{DurableLog, Record};
 
     use super::*;
+    use crate::test_engine::history_file;
 
     const BUDGET: &str = r#"
 permit(principal == Box::Agent::"self", action == Box::Action::"http:request", resource)
@@ -3031,6 +2840,50 @@ when temporal {
         GovernedBox::assigned("test-box")
     }
 
+    /// Open the history at `path` as Box does, with no policy installed.
+    fn open_history(path: &Path) -> Result<DogwoodEngine, PolicyStagingError> {
+        DogwoodEngine::open_for_staging_file(history_file(path), path.to_path_buf())
+    }
+
+    /// The canonical rules of `source`, and its action schema over the grammar and MCP schemas.
+    fn checked(
+        source: &str,
+        grammar_schemas: &[String],
+        mcp_schemas: &[String],
+    ) -> (Vec<String>, ActionSchema) {
+        let operator = Operator::unanchored();
+        let (policies, schema, _) =
+            check_and_expand(source, grammar_schemas, mcp_schemas, &operator, true, &[])
+                .expect("the policy validates");
+        (policies, schema)
+    }
+
+    /// Install `source` in `engine` over the tool grammar and MCP schemas.
+    fn installed(
+        mut engine: DogwoodEngine,
+        source: &str,
+        grammar_schemas: &[String],
+        mcp_schemas: &[String],
+    ) -> DogwoodEngine {
+        let (policies, schema) = checked(source, grammar_schemas, mcp_schemas);
+        engine
+            .commit_staged(&policies, schema)
+            .expect("the policy installs");
+        engine
+    }
+
+    /// Open the history at `path` with `source` installed.
+    fn open(source: &str, path: &Path) -> DogwoodEngine {
+        let engine = open_history(path).expect("history opens");
+        installed(engine, source, &[], &[])
+    }
+
+    /// [`open`] with a clock that starts at `start_secs` and that the test drives.
+    fn open_at(source: &str, path: &Path, start_secs: i64) -> DogwoodEngine {
+        let engine = DogwoodEngine::open_with_test_clock(path, start_secs).expect("history opens");
+        installed(engine, source, &[], &[])
+    }
+
     struct EngineFixture {
         authority: DogwoodEngine,
         _history: tempfile::TempDir,
@@ -3046,8 +2899,7 @@ when temporal {
 
     fn engine() -> EngineFixture {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = DogwoodEngine::open(BUDGET, &history.path().join("dogwood.redb"))
-            .expect("policy loads");
+        let authority = open(BUDGET, &history.path().join("dogwood.redb"));
         EngineFixture {
             authority,
             _history: history,
@@ -3062,14 +2914,12 @@ when temporal {
         )))
         .expect("the git grammar loads");
         let history = tempfile::tempdir().expect("history directory");
-        let (engine, _) = DogwoodEngine::open_with_schemas(
+        let engine = installed(
+            open_history(&history.path().join("dogwood.redb")).expect("history opens"),
             "permit (principal, action, resource);",
             &[grammar.schema()],
             &[],
-            &history.path().join("dogwood.redb"),
-            &Operator::unanchored(),
-        )
-        .expect("policy loads");
+        );
         let args = ["push".to_string(), "origin".to_string()];
         let invocation = crate::grammar::GrammarInvocation::new(
             &grammar,
@@ -3173,15 +3023,8 @@ when temporal {
                 .is_allow()
         };
         let open = |fragment: &str, path: &Path| {
-            DogwoodEngine::open_with_schemas(
-                source,
-                &[fragment.to_string()],
-                &[],
-                path,
-                &Operator::unanchored(),
-            )
-            .expect("policy loads")
-            .0
+            let engine = open_history(path).expect("history opens");
+            installed(engine, source, &[fragment.to_string()], &[])
         };
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
@@ -3212,7 +3055,7 @@ when temporal {
     fn fresh_history_keeps_its_generation_and_activity_after_restart() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let engine = DogwoodEngine::open(BUDGET, &path).expect("fresh history opens");
+        let engine = open(BUDGET, &path);
         let request_id = permitted_http_request(&engine);
         engine
             .observe_outcome(
@@ -3230,7 +3073,7 @@ when temporal {
                 Some(HISTORY_GENERATION.to_vec())
             );
             drop(log);
-            let engine = DogwoodEngine::open(BUDGET, &path).expect("current history reopens");
+            let engine = open(BUDGET, &path);
             assert!(
                 !engine
                     .decide(
@@ -3245,7 +3088,7 @@ when temporal {
     }
 
     #[test]
-    fn old_history_is_refused_without_changing_records_through_path_or_file() {
+    fn old_history_is_refused_without_changing_records() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
         std::fs::write(
@@ -3267,31 +3110,19 @@ when temporal {
         };
         let before = saved();
         assert!(!before.0.is_empty(), "fixture contains actual old records");
-        for through_file in [false, true] {
-            let result = if through_file {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .unwrap();
-                DogwoodEngine::open_for_staging_file(file, path.clone())
-            } else {
-                DogwoodEngine::open_for_staging(&path)
-            };
-            let error = match result {
-                Ok(_) => panic!("old history returned an authority"),
-                Err(error) => error,
-            };
-            assert!(
-                error
-                    .to_string()
-                    .contains("existing history has no supported Box history format"),
-                "{error}"
-            );
-            assert_eq!(saved(), before, "refusal changed old history");
-            let log = DurableLog::open(&path).unwrap();
-            assert_eq!(log.get_meta(HISTORY_GENERATION_KEY).unwrap(), None);
-        }
+        let error = match open_history(&path) {
+            Ok(_) => panic!("old history returned an authority"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("existing history has no supported Box history format"),
+            "{error}"
+        );
+        assert_eq!(saved(), before, "refusal changed old history");
+        let log = DurableLog::open(&path).unwrap();
+        assert_eq!(log.get_meta(HISTORY_GENERATION_KEY).unwrap(), None);
     }
 
     #[test]
@@ -3349,7 +3180,7 @@ when temporal {
             }])
             .unwrap();
             drop(log);
-            let error = match DogwoodEngine::open_for_staging(&path) {
+            let error = match open_history(&path) {
                 Ok(_) => panic!("unsupported history returned an authority"),
                 Err(error) => error,
             };
@@ -3385,7 +3216,7 @@ when temporal {
                 .expect("history installs with the default event schema");
         }
 
-        let error = match DogwoodEngine::open_for_staging(&path) {
+        let error = match open_history(&path) {
             Ok(_) => panic!("staged open must reject the incompatible history schema"),
             Err(error) => error,
         };
@@ -3401,12 +3232,7 @@ when temporal {
 
     fn engine_with_clock(start_secs: i64) -> EngineFixture {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = DogwoodEngine::open_with_test_clock(
-            BUDGET,
-            &history.path().join("dogwood.redb"),
-            start_secs,
-        )
-        .expect("policy loads");
+        let authority = open_at(BUDGET, &history.path().join("dogwood.redb"), start_secs);
         EngineFixture {
             authority,
             _history: history,
@@ -3417,8 +3243,7 @@ when temporal {
     fn request_identifiers_follow_log_offsets_when_the_clock_stalls_or_moves_backward() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let engine =
-            DogwoodEngine::open_with_test_clock(BUDGET, &path, 1_000).expect("policy loads");
+        let engine = open_at(BUDGET, &path, 1_000);
         let mut identifiers = Vec::new();
         for seconds in [0, 0, -100, 1] {
             engine.advance_clock(seconds);
@@ -3481,8 +3306,7 @@ when temporal {
                 {effect}(principal, action, resource);
                 "#
             );
-            let authority = DogwoodEngine::open(&source, &history.path().join("dogwood.redb"))
-                .expect("policy loads");
+            let authority = open(&source, &history.path().join("dogwood.redb"));
             let tokens: Vec<_> = authority
                 .engine
                 .lock()
@@ -3547,8 +3371,7 @@ when temporal {
                 forbid(principal, action, resource)
                 when {{ 9223372036854775807 + 1 > 0 }};"#
             );
-            let authority = DogwoodEngine::open(&source, &history.path().join("dogwood.redb"))
-                .expect("policy loads");
+            let authority = open(&source, &history.path().join("dogwood.redb"));
             let offset = authority.log_offset();
             let decision = authority
                 .decide(
@@ -3600,15 +3423,14 @@ when temporal {
             permit(principal, action == Box::Action::"http:request", resource);"#;
         let forbid = r#"@id("forbid-http")
             forbid(principal, action == Box::Action::"http:request", resource);"#;
-        let mut authority = DogwoodEngine::open_for_staging(&path).expect("staging opens");
+        let mut authority = open_history(&path).expect("history opens");
 
         for (source, allow) in [
             (format!("{permit}\n{forbid}"), false),
             (forbid.to_string(), false),
             (permit.to_string(), true),
         ] {
-            let (policies, schema, _) =
-                validate_and_expand(&source, &[], &Operator::unanchored()).expect("valid policy");
+            let (policies, schema) = checked(&source, &[], &[]);
             authority
                 .commit_staged(&policies, schema)
                 .expect("policy installs");
@@ -3658,7 +3480,7 @@ when temporal {
                 expected
             );
             drop(authority);
-            authority = DogwoodEngine::open_for_staging(&path).expect("history recovers");
+            authority = open_history(&path).expect("history opens");
             assert_eq!(
                 authority
                     .decide(
@@ -3683,8 +3505,7 @@ when temporal {
 
     /// Consume the whole `BUDGET` in a history stamped at `at_secs`.
     fn exhaust_budget_at(path: &Path, at_secs: i64) {
-        let authority = DogwoodEngine::open_with_test_clock(BUDGET, path, at_secs)
-            .expect("policy installs before clock rollback");
+        let authority = open_at(BUDGET, path, at_secs);
         let request_id = permitted_http_request(&authority);
         authority
             .observe_outcome(
@@ -3696,82 +3517,50 @@ when temporal {
             .expect("budget consumption records");
     }
 
-    /// The number of production open paths that [`open_by_path`] covers.
-    const OPEN_PATHS: usize = 4;
-
-    /// Open `path` on the system wall clock through open path `mode`.
-    fn open_by_path(mode: usize, path: &Path) -> Result<DogwoodEngine, String> {
-        match mode {
-            0 => DogwoodEngine::open(BUDGET, path).map_err(|error| error.to_string()),
-            1 => DogwoodEngine::open_for_staging(path).map_err(|error| error.to_string()),
-            2 => {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .expect("history file");
-                DogwoodEngine::open_for_staging_file(file, path.to_path_buf())
-                    .map_err(|error| error.to_string())
-            }
-            _ => DogwoodEngine::open_for_staging_with_faults(path, Arc::new(FaultInjector::new()))
-                .map_err(|error| error.to_string()),
-        }
-    }
-
     #[test]
-    fn wall_clock_rollback_within_the_skew_bound_preserves_history_across_every_open_path() {
+    fn wall_clock_rollback_within_the_skew_bound_preserves_history() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
         exhaust_budget_at(&path, wall_clock_secs() + 60);
 
-        for mode in 0..OPEN_PATHS {
-            let authority = open_by_path(mode, &path)
-                .unwrap_or_else(|error| panic!("open mode {mode} must open: {error}"));
-            assert_eq!(
-                authority
-                    .decide(
-                        &governed(),
-                        &Principal::agent(),
-                        ActionRequest::Request(&http())
-                    )
-                    .0,
-                Decision::Deny {
-                    reason: DenyReason::NoMatch,
-                    rule: RuleId::default_deny(),
-                    attribution: Vec::new(),
-                    resource: String::new(),
-                },
-                "open mode {mode} must retain the consumed budget after clock rollback"
-            );
-        }
+        let authority = open_history(&path).expect("the history must open");
+        assert_eq!(
+            authority
+                .decide(
+                    &governed(),
+                    &Principal::agent(),
+                    ActionRequest::Request(&http())
+                )
+                .0,
+            Decision::Deny {
+                reason: DenyReason::NoMatch,
+                rule: RuleId::default_deny(),
+                attribution: Vec::new(),
+                resource: String::new(),
+            },
+            "the history must retain the consumed budget after clock rollback"
+        );
     }
 
     #[test]
-    fn history_stamped_beyond_the_skew_bound_is_refused_by_every_open_path() {
+    fn history_stamped_beyond_the_skew_bound_is_refused() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
         exhaust_budget_at(&path, wall_clock_secs() + 3_600);
 
-        for mode in 0..OPEN_PATHS {
-            let Err(error) = open_by_path(mode, &path) else {
-                panic!("open mode {mode} must refuse a high-water mark an hour ahead of the clock");
-            };
-            assert!(
-                error.contains("maximum allowed future skew"),
-                "open mode {mode} must refuse for clock skew: {error}"
-            );
-        }
+        let Err(error) = open_history(&path) else {
+            panic!("a high-water mark an hour ahead of the clock must be refused");
+        };
+        assert!(
+            error.to_string().contains("maximum allowed future skew"),
+            "the refusal must be for clock skew: {error}"
+        );
     }
 
     #[test]
     fn a_clock_behind_history_beyond_the_skew_bound_denies_until_it_returns_within_it() {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = DogwoodEngine::open_with_test_clock(
-            BUDGET,
-            &history.path().join("dogwood.redb"),
-            1_000_000,
-        )
-        .expect("policy loads");
+        let engine = open_at(BUDGET, &history.path().join("dogwood.redb"), 1_000_000);
         let decide = || {
             engine
                 .decide(
@@ -3805,8 +3594,7 @@ when temporal {
     fn a_skew_refused_outcome_is_recorded_before_the_next_decision_and_survives_a_restart() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let engine =
-            DogwoodEngine::open_with_test_clock(BUDGET, &path, 1_000_000).expect("policy loads");
+        let engine = open_at(BUDGET, &path, 1_000_000);
         let decide = |engine: &DogwoodEngine| {
             engine
                 .decide(
@@ -3849,8 +3637,7 @@ when temporal {
         );
 
         drop(engine);
-        let reopened =
-            DogwoodEngine::open_with_test_clock(BUDGET, &path, 1_000_020).expect("history reopens");
+        let reopened = open_at(BUDGET, &path, 1_000_020);
         assert_eq!(
             decide(&reopened),
             budget_spent,
@@ -3867,18 +3654,18 @@ when temporal {
                 "properties":{"user_name":{"type":"string"}},"required":["user_name"]}}]}}"#,
         )
         .expect("the desk schema generates");
-        let engine = DogwoodEngine::open_with_test_clock_and_mcp(
+        let engine = installed(
+            DogwoodEngine::open_with_test_clock(&history.path().join("dogwood.redb"), 1_000_000)
+                .expect("history opens"),
             r#"
 permit(principal, action == Box::Action::"mcp:call", resource);
 permit(principal, action == desk::Action::"reset", resource);
 forbid(principal, action == desk::Action::"reset", resource)
 when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user_name: _ } ) };
 "#,
+            &[],
             &[fragment],
-            &history.path().join("dogwood.redb"),
-            1_000_000,
-        )
-        .expect("policy loads");
+        );
         let arguments = serde_json::json!({ "user_name": "u" });
         fn call(arguments: Option<&serde_json::Value>) -> Request<'_> {
             Request::McpCall {
@@ -3942,6 +3729,68 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         );
     }
 
+    /// The complete policy set, installed in one step, keeps the state of a rule that reads a tool
+    /// with an escaped ID. A box installs such a rule anew once its tools are listed, so there it
+    /// starts with empty state at each run.
+    #[test]
+    fn restart_recovers_a_namespaced_event_with_an_escaped_tool_id() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+        let tool = "read.\"wiki\":item";
+        let tools = serde_json::json!({
+            "result": {
+                "tools": [{
+                    "name": tool,
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }]
+            }
+        });
+        let fragment = crate::mcp_schema::generate_mcp_schema("issues-mcp", &tools.to_string())
+            .expect("the schema generates");
+        let policy = r#"
+permit(principal, action == issues_mcp::Action::"read.\"wiki\":item", resource);
+permit(principal, action == Box::Action::"shell:exec", resource);
+forbid(principal, action == Box::Action::"shell:exec", resource)
+when temporal {
+    formerly within 60s (
+        issues_mcp::Action::"read.\"wiki\":item"::request{
+            input.path: "/workspace/secret"
+        }
+    )
+};
+"#;
+        let arguments = serde_json::json!({"path": "/workspace/secret"});
+        let call = Request::McpCall {
+            server: "issues-mcp",
+            method: "tools/call",
+            tool: Some(tool),
+            prompt: None,
+            uri: None,
+            arguments: Some(&arguments),
+        };
+        let open = || {
+            let engine = open_history(&path).expect("the history opens");
+            installed(engine, policy, &[], std::slice::from_ref(&fragment))
+        };
+        let allows = |engine: &DogwoodEngine, request| {
+            let request = ActionRequest::Request(request);
+            engine
+                .decide(&governed(), &Principal::agent(), request)
+                .0
+                .is_allow()
+        };
+
+        assert!(allows(&open(), &call));
+        assert!(
+            !allows(&open(), &exec()),
+            "the recovered namespaced request must satisfy the temporal forbid"
+        );
+    }
+
     #[test]
     fn only_the_complete_clock_skew_rejection_is_retryable() {
         let clock = "durable timestamp 1000000000000002 is 400000000002 ns ahead of the current clock 999600000000000, exceeding the maximum allowed future skew of 300000000000 ns; refusing the operation rather than issuing future-dated timestamps";
@@ -3971,14 +3820,11 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
 
     fn history_with_a_kept_outcome() -> (tempfile::TempDir, Arc<DogwoodEngine>) {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = Arc::new(
-            DogwoodEngine::open_with_test_clock(
-                BUDGET,
-                &history.path().join("dogwood.redb"),
-                1_000_000,
-            )
-            .expect("policy loads"),
-        );
+        let engine = Arc::new(open_at(
+            BUDGET,
+            &history.path().join("dogwood.redb"),
+            1_000_000,
+        ));
         engine
             .set_periodic_history(u32::MAX, Duration::from_secs(3600))
             .expect("automatic flush thresholds remain out of reach");
@@ -4001,12 +3847,7 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
     #[test]
     fn explicit_flush_persists_accepted_events_while_an_outcome_waits_for_clock() {
         let history = tempfile::tempdir().expect("history directory");
-        let engine = DogwoodEngine::open_with_test_clock(
-            BUDGET,
-            &history.path().join("dogwood.redb"),
-            1_000_000,
-        )
-        .expect("policy opens");
+        let engine = open_at(BUDGET, &history.path().join("dogwood.redb"), 1_000_000);
         engine
             .set_periodic_history(u32::MAX, Duration::from_secs(3600))
             .expect("disable automatic flush thresholds");
@@ -4075,8 +3916,7 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
             let copied = history.path().join(name);
             std::fs::copy(history.path().join("dogwood.redb"), &copied)
                 .expect("copy the persisted history");
-            let recovered = DogwoodEngine::open_with_test_clock(BUDGET, &copied, 1_000_020)
-                .expect("copied history recovers");
+            let recovered = open_at(BUDGET, &copied, 1_000_020);
             recovered
                 .decide(
                     &governed(),
@@ -4116,8 +3956,7 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
     fn a_kept_outcome_is_recorded_when_the_engine_shuts_down() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let engine =
-            DogwoodEngine::open_with_test_clock(BUDGET, &path, 1_000_000).expect("policy loads");
+        let engine = open_at(BUDGET, &path, 1_000_000);
         let request_id = permitted_http_request(&engine);
         engine.advance_clock(-400);
         assert!(
@@ -4134,8 +3973,7 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
 
         engine.advance_clock(410);
         drop(engine);
-        let reopened =
-            DogwoodEngine::open_with_test_clock(BUDGET, &path, 1_000_020).expect("history reopens");
+        let reopened = open_at(BUDGET, &path, 1_000_020);
         assert_eq!(
             reopened
                 .decide(
@@ -4159,7 +3997,7 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
         for _ in 0..3 {
-            let engine = DogwoodEngine::open(BUDGET, &path).expect("policy loads");
+            let engine = open(BUDGET, &path);
             let request_id = permitted_http_request(&engine);
             engine
                 .observe_outcome(
@@ -4279,7 +4117,7 @@ when temporal {
 
         // A valid history, so a reopen by path succeeds and the assertions decide.
         let decoy = history.path().join("decoy.redb");
-        drop(DogwoodEngine::open(BUDGET, &decoy).expect("decoy history"));
+        drop(open(BUDGET, &decoy));
         let decoy_bytes = std::fs::read(&decoy).expect("decoy reads");
         let moved = path.with_extension("moved");
         std::fs::rename(&path, &moved).expect("move the opened history");
@@ -4585,17 +4423,14 @@ when temporal {{
             for _ in 0..3 {
                 drop(engine.take());
                 let started = std::time::Instant::now();
-                engine = Some(
-                    DogwoodEngine::open_with_test_clock(policy, &path, at)
-                        .expect("history recovers"),
-                );
+                engine = Some(open_at(policy, &path, at));
                 timings.push(started.elapsed());
             }
             timings.sort_unstable();
             (engine.expect("an engine"), timings[1])
         };
         let half = events / 2;
-        let engine = DogwoodEngine::open_with_test_clock(policy, &path, START).expect("opens");
+        let engine = open_at(policy, &path, START);
         let append_first_half = append(&engine, half);
         drop(engine);
         let bytes_at_half = std::fs::metadata(&path).expect("history file").len();
@@ -4679,7 +4514,7 @@ when temporal {{
         let egress = Principal::agent();
 
         let offset_before_reopen = {
-            let engine = DogwoodEngine::open(BUDGET, &path).expect("policy loads");
+            let engine = open(BUDGET, &path);
             let request_id = permitted_http_request(&engine);
             engine
                 .observe_outcome(&governed(), &egress, &request_id, &delivered(150))
@@ -4687,7 +4522,7 @@ when temporal {{
             engine.log_offset()
         };
 
-        let recovered = DogwoodEngine::open(BUDGET, &path).expect("history recovers");
+        let recovered = open(BUDGET, &path);
         assert_eq!(
             recovered.log_offset(),
             offset_before_reopen,
@@ -4706,17 +4541,14 @@ when temporal {{
     fn policy_reconciliation_does_not_checkpoint() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
-        let (policies, schema, _) =
-            validate_and_expand(BUDGET, &[], &Operator::unanchored()).expect("policy validates");
+        let (policies, schema) = checked(BUDGET, &[], &[]);
         let changed = format!(
             r#"permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource);
 
 {BUDGET}
 "#
         );
-        let (changed_policies, changed_schema, _) =
-            validate_and_expand(&changed, &[], &Operator::unanchored())
-                .expect("changed policy validates");
+        let (changed_policies, changed_schema) = checked(&changed, &[], &[]);
         let faults = Arc::new(FaultInjector::new());
         let config = DurableConfig::new(SNAPSHOT_INTERVAL).with_fault_injector(Arc::clone(&faults));
         let mut engine =
@@ -4724,23 +4556,12 @@ when temporal {{
 
         faults.arm(FaultPoint::CheckpointBeforePrune);
         let worker = std::thread::spawn(move || {
-            let result = reconcile_policy_set(&mut engine, &policies, &[], &schema.source)
-                .and_then(|()| {
-                    reconcile_policy_set(
-                        &mut engine,
-                        &changed_policies,
-                        &[],
-                        &changed_schema.source,
-                    )
-                })
-                .and_then(|()| {
-                    reconcile_policy_set(
-                        &mut engine,
-                        &changed_policies,
-                        &[],
-                        &changed_schema.source,
-                    )
-                });
+            let mut reconcile = |policies: &[String], schema: &ActionSchema| {
+                reconcile_staged_policy_set(&mut engine, policies, &schema.source)
+            };
+            let result = reconcile(&policies, &schema)
+                .and_then(|()| reconcile(&changed_policies, &changed_schema))
+                .and_then(|()| reconcile(&changed_policies, &changed_schema));
             (result, engine)
         });
         let checkpointed_before_release = faults.wait_until_reached(Duration::from_millis(250));
@@ -4753,7 +4574,7 @@ when temporal {{
     }
 
     #[test]
-    fn boot_installs_canonical_schema_then_appends_mcp_fragments() {
+    fn an_install_stores_the_canonical_schema_with_every_mcp_fragment() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
         let first = crate::mcp_schema::generate_mcp_schema(
@@ -4791,13 +4612,12 @@ when temporal {{
         let fragments = vec![first, second];
         let expected = action_schema(&fragments).expect("effective schema");
 
-        let (authority, _) = DogwoodEngine::open_with_mcp_schemas(
+        let authority = installed(
+            open_history(&path).expect("history opens"),
             BUDGET,
+            &[],
             &fragments,
-            &path,
-            &Operator::unanchored(),
-        )
-        .expect("schema fragments install");
+        );
         let offset = authority.log_offset();
         assert_eq!(
             authority
@@ -4811,42 +4631,16 @@ when temporal {{
         );
         drop(authority);
 
-        let log = DurableLog::open(&path).expect("reopen durable log");
-        let mut schema_changes = Vec::new();
-        log.scan_from(0, |_, bytes| {
-            match Record::decode(bytes).expect("record decodes") {
-                Record::SetActionSchema { action_schema, .. } => {
-                    schema_changes.push(("set", action_schema));
-                }
-                Record::AppendActionSchema { fragment, .. } => {
-                    schema_changes.push(("append", fragment));
-                }
-                _ => {}
-            }
-        })
-        .expect("scan schema changes");
-        assert_eq!(
-            schema_changes,
-            vec![
-                ("set", SCHEMA_SRC.to_string()),
-                ("append", fragments[0].clone()),
-                ("append", fragments[1].clone()),
-            ],
-            "the durable install must set the canonical schema before appending each fragment"
-        );
-        drop(log);
-
-        let (reopened, _) = DogwoodEngine::open_with_mcp_schemas(
+        let reopened = installed(
+            open_history(&path).expect("history reopens"),
             BUDGET,
+            &[],
             &fragments,
-            &path,
-            &Operator::unanchored(),
-        )
-        .expect("the unchanged schema reopens");
+        );
         assert_eq!(
             reopened.log_offset(),
             offset,
-            "an unchanged effective schema must not append the fragments again"
+            "an unchanged effective schema must not add a record"
         );
     }
 
@@ -4869,7 +4663,7 @@ when temporal {
         let egress = Principal::agent();
 
         {
-            let engine = DogwoodEngine::open(MACRO_BUDGET, &path).expect("policy loads");
+            let engine = open(MACRO_BUDGET, &path);
             let request_id = permitted_http_request(&engine);
             engine
                 .observe_outcome(&governed(), &egress, &request_id, &delivered(150))
@@ -4885,7 +4679,7 @@ when temporal {
 
         let reformatted = MACRO_BUDGET.replace("(sum_within(b,", "(   sum_within(b,");
         assert_ne!(reformatted, MACRO_BUDGET, "the edit must change the source");
-        let recovered = DogwoodEngine::open(&reformatted, &path).expect("reformatted bundle loads");
+        let recovered = open(&reformatted, &path);
         assert!(
             !recovered
                 .decide(&governed(), &egress, ActionRequest::Request(&http()))
@@ -4902,7 +4696,7 @@ when temporal {
         let egress = Principal::agent();
 
         {
-            let engine = DogwoodEngine::open(BUDGET, &path).expect("policy loads");
+            let engine = open(BUDGET, &path);
             let request_id = permitted_http_request(&engine);
             engine
                 .observe_outcome(&governed(), &egress, &request_id, &delivered(150))
@@ -4915,7 +4709,7 @@ when temporal {
 {BUDGET}
 "#
         );
-        let recovered = DogwoodEngine::open(&changed, &path).expect("changed bundle loads");
+        let recovered = open(&changed, &path);
         assert!(
             !recovered
                 .decide(&governed(), &egress, ActionRequest::Request(&http()))
@@ -4991,6 +4785,7 @@ mod rule_heads {
 mod shared_lowering {
     use super::*;
     use crate::schema::schema_parses;
+    use crate::test_engine;
 
     const ACROSS: &str = r#"@id("across") forbid(principal, action in [Box::Action::"fs:read", Box::Action::"net:connect"], resource) when { context.input has host };"#;
     const REMOVED_IP: &str = r#"@id("metadata") forbid(principal, action == Box::Action::"net:connect", resource) when { context.input has ip && context.input.ip like "169.254.*" };"#;
@@ -5108,8 +4903,7 @@ mod shared_lowering {
                 .join("\n");
             let history = tempfile::tempdir().expect("history directory");
             schema_parses::take();
-            crate::PolicyEngine::open_staged(
-                &Operator::unanchored(),
+            test_engine::open(
                 vec![crate::Policy {
                     origin: "policy.dw".into(),
                     text: source,

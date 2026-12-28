@@ -6,6 +6,8 @@
 //! that server and resets its history. `fixtures/actions-v0.2.2.cedarschema` is the Box schema of
 //! the release an operator can roll back to; refresh it when a release ships.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use cedar_policy::{Schema, SchemaFragment};
@@ -44,8 +46,7 @@ when temporal {
 
 /// Open the budget over `history` and stage desk's generated schema, as a start of this build does.
 fn desk(history: &Path) -> PolicyEngine {
-    let authority = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let authority = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("policy.dw"),
             text: ONE_RESET_AN_HOUR.to_string(),

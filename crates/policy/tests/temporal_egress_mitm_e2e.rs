@@ -244,7 +244,7 @@ fn streamed_http_and_mcp_history_waits_for_upstream_termination() {
                     }};"#
                 ),
             }],
-            &[schema],
+            &[("demo", schema)],
         )
         .unwrap();
         let interceptor = EgressPolicyInterceptor::into_handle(

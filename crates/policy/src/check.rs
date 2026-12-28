@@ -290,7 +290,7 @@ fn unescape(characters: &mut std::str::CharIndices<'_>) -> Option<char> {
     }
 }
 
-/// A refusal, as the `PolicyError` that `open` returns and as the findings behind it.
+/// A refusal, as the `PolicyError` that opening the engine returns and as the findings behind it.
 #[derive(Debug)]
 pub(crate) struct Refused {
     pub(crate) error: crate::PolicyError,

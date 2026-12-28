@@ -342,7 +342,7 @@ mod tests {
                 origin: PathBuf::from("mcp.dw"),
                 text: text.to_string(),
             }],
-            &[schema],
+            &[("issues-mcp", schema)],
         )
         .observed_by(Arc::new(crate::run::telemetry::PolicyDecisionObserver))
     }

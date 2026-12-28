@@ -4,6 +4,7 @@
 mod event_schema;
 #[path = "support/history.rs"]
 mod history;
+mod support;
 
 use event_schema::assert_reserved_fields;
 use history::{events, identifier};
@@ -59,7 +60,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
     let signatures: Vec<_> = lowered.event_signatures().collect();
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    let engine = PolicyEngine::open_with_mcp_schemas(
+    let engine = support::engine::open_discovered(
         vec![Policy {
             origin: PathBuf::from("schema-contract.dw"),
             text: r#"permit(principal, action, resource);
@@ -67,7 +68,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                 when { context.input.host == "blocked.example" };"#
                 .to_string(),
         }],
-        &[generated],
+        &[("catalog", generated)],
         &path,
     )
     .expect("authority opens");

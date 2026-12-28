@@ -1,11 +1,13 @@
 //! A rule's path, host, request path, and resource uri literals are judged at load against the spelling a decision
 //! reads.
 
+mod support;
+
 use std::path::PathBuf;
 
 use policy::{
     ApprovedPath, FsOperation, GovernedBox, Operator, PathResolver, Policy, PolicyEngine,
-    PolicyError, PolicyStagingError, PolicyWarning, Principal, Request,
+    PolicyError, PolicyStagingError, PolicyWarning, Principal, Request, ToolGrammars,
 };
 
 struct Home {
@@ -43,7 +45,12 @@ impl Home {
     }
 
     fn open(&self, name: &str, text: &str) -> Result<PolicyEngine, PolicyStagingError> {
-        PolicyEngine::open_staged(&self.operator(), vec![source(text)], &self.history(name))
+        support::engine::open_with_grammars(
+            &self.operator(),
+            vec![source(text)],
+            ToolGrammars::default(),
+            &self.history(name),
+        )
     }
 }
 
@@ -381,7 +388,7 @@ fn an_unanchored_operator_judges_no_literal_against_a_home() {
         when {{ context.input.path == "{}" }};"#,
         home.canonical.join("project/notes.md").display()
     );
-    PolicyEngine::open(vec![source(&absolute)], &home.history("unanchored"))
+    support::engine::open(vec![source(&absolute)], &home.history("unanchored"))
         .expect("without a home there is nothing to judge the literal against");
     assert!(
         PolicyEngine::validate(&Operator::unanchored(), &[source(&absolute)]).is_ok(),
@@ -971,7 +978,7 @@ fn shell_working_directory_boundaries_remain_loadable() {
             when {{ context.input.cwd == "{}/project" }};"#,
             home.canonical.display()
         );
-        PolicyEngine::open(
+        support::engine::open(
             vec![source(&text)],
             &home.history(&format!("cwd-unanchored-{action}")),
         )

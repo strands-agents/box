@@ -40,43 +40,6 @@ pub struct ShellPolicyInterceptor {
 }
 
 impl ShellPolicyInterceptor {
-    /// Construct the Shell effect-interceptor handle.
-    pub fn into_handle(
-        policy: Arc<PolicyEngine>,
-        principal: Principal,
-        governed: GovernedBox,
-    ) -> Arc<dyn EffectInterceptor> {
-        Arc::new(Self {
-            policy,
-            principal,
-            governed,
-            home: None,
-            spawn_credentials: Arc::new(BTreeMap::new()),
-            starter: Starter::Agent,
-        })
-    }
-
-    /// Construct the handle, reporting every path under `home` as `~/<relative>`.
-    ///
-    /// A policy is checked into the operator's repository and must hold in every clone, and a host
-    /// path holds only on the machine that wrote it. The effect is unaffected: `as_path` still
-    /// answers the canonical identity the Shell resolved, and this crate keeps acting on that.
-    pub fn into_handle_reporting_under(
-        policy: Arc<PolicyEngine>,
-        principal: Principal,
-        governed: GovernedBox,
-        home: impl Into<std::path::PathBuf>,
-    ) -> Arc<dyn EffectInterceptor> {
-        Arc::new(Self {
-            policy,
-            principal,
-            governed,
-            home: Some(home.into()),
-            spawn_credentials: Arc::new(BTreeMap::new()),
-            starter: Starter::Agent,
-        })
-    }
-
     /// Construct the handle with credential paths for selected host binaries.
     pub fn into_handle_with_spawn_credentials(
         policy: Arc<PolicyEngine>,
@@ -94,7 +57,12 @@ impl ShellPolicyInterceptor {
         })
     }
 
-    /// Construct the reporting handle with credential paths for selected host binaries.
+    /// Construct the handle with credential paths for selected host binaries, reporting every path
+    /// under `home` as `~/<relative>`.
+    ///
+    /// A policy is checked into the operator's repository and must hold in every clone, and a host
+    /// path holds only on the machine that wrote it. The effect is unaffected: `as_path` still
+    /// answers the canonical identity the Shell resolved, and this crate keeps acting on that.
     pub fn into_handle_reporting_under_with_spawn_credentials(
         policy: Arc<PolicyEngine>,
         principal: Principal,
@@ -815,6 +783,7 @@ mod tests {
     use crate::Policy;
     use crate::grammar::ProgramFile;
     use crate::rerun;
+    use crate::test_engine;
 
     struct InterceptorFixture {
         interceptor: Arc<dyn EffectInterceptor>,
@@ -841,9 +810,21 @@ mod tests {
         }
     }
 
+    /// The adapter over `policy`, reporting under `home` when there is one.
+    fn adapter(policy: Arc<PolicyEngine>, home: Option<&Path>) -> Arc<dyn EffectInterceptor> {
+        Arc::new(ShellPolicyInterceptor {
+            policy,
+            principal: Principal::agent(),
+            governed: GovernedBox::assigned("test-box"),
+            home: home.map(Path::to_path_buf),
+            spawn_credentials: Arc::default(),
+            starter: Starter::Agent,
+        })
+    }
+
     fn interceptor(source: &str) -> InterceptorFixture {
         let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("shell-adapter-test.cedar"),
                 text: source.to_string(),
@@ -851,11 +832,7 @@ mod tests {
             &history.path().join("dogwood.redb"),
         )
         .expect("policy opens");
-        let interceptor = ShellPolicyInterceptor::into_handle(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        );
+        let interceptor = adapter(Arc::new(policy), None);
         InterceptorFixture {
             interceptor,
             _history: history,
@@ -864,7 +841,7 @@ mod tests {
 
     fn interceptor_under_home(source: &str, home: &Path) -> InterceptorFixture {
         let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("shell-adapter-test.cedar"),
                 text: source.to_string(),
@@ -872,12 +849,7 @@ mod tests {
             &history.path().join("dogwood.redb"),
         )
         .expect("policy opens");
-        let interceptor = ShellPolicyInterceptor::into_handle_reporting_under(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-            home,
-        );
+        let interceptor = adapter(Arc::new(policy), Some(home));
         InterceptorFixture {
             interceptor,
             _history: history,
@@ -1403,7 +1375,8 @@ mod tests {
         history: tempfile::TempDir,
         bind: impl FnOnce(&mut crate::GrammarBindings),
     ) -> InterceptorFixture {
-        let policy = PolicyEngine::open_with_tool_grammars(
+        let policy = test_engine::open_with_grammars(
+            &crate::Operator::unanchored(),
             vec![Policy {
                 origin: PathBuf::from("shell-adapter-test.dw"),
                 text: source.to_string(),
@@ -1418,11 +1391,7 @@ mod tests {
             .bound_by(bindings)
             .expect("the engine issued the bindings");
         InterceptorFixture {
-            interceptor: ShellPolicyInterceptor::into_handle(
-                Arc::new(policy),
-                Principal::agent(),
-                GovernedBox::assigned("test-box"),
-            ),
+            interceptor: adapter(Arc::new(policy), None),
             _history: history,
         }
     }
@@ -1463,7 +1432,8 @@ mod tests {
 
     fn engine_with_inline_git(source: &str) -> (PolicyEngine, tempfile::TempDir) {
         let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open_with_tool_grammars(
+        let policy = test_engine::open_with_grammars(
+            &crate::Operator::unanchored(),
             vec![Policy {
                 origin: PathBuf::from("shell-adapter-test.dw"),
                 text: source.to_string(),
@@ -1504,10 +1474,9 @@ mod tests {
         let mut bindings = policy.grammar_bindings();
         bindings.declare(&programs.file("git"), "git");
         let interceptor = InterceptorFixture {
-            interceptor: ShellPolicyInterceptor::into_handle(
+            interceptor: adapter(
                 Arc::new(policy.bound_by(bindings).expect("the engine issued them")),
-                Principal::agent(),
-                GovernedBox::assigned("test-box"),
+                None,
             ),
             _history: history,
         };
@@ -1590,11 +1559,9 @@ mod tests {
         bindings.declare(&programs.file("mise"), "git");
         programs.replace("mise");
         let interceptor = InterceptorFixture {
-            interceptor: ShellPolicyInterceptor::into_handle_reporting_under(
+            interceptor: adapter(
                 Arc::new(policy.bound_by(bindings).expect("the engine issued them")),
-                Principal::agent(),
-                GovernedBox::assigned("test-box"),
-                "/",
+                Some(Path::new("/")),
             ),
             _history: history,
         };
@@ -1639,7 +1606,7 @@ mod tests {
         }
         let history = tempfile::tempdir().expect("history directory");
         let resources = Arc::new(Resources::default());
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("shell-adapter-test.dw"),
                 text: r#"@id("no_node_22")
@@ -1651,11 +1618,7 @@ mod tests {
         )
         .expect("policy opens")
         .observed_by(Arc::clone(&resources) as Arc<dyn crate::DecisionObserver>);
-        let interceptor = ShellPolicyInterceptor::into_handle(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        );
+        let interceptor = adapter(Arc::new(policy), None);
 
         for (path, tail) in [
             (
@@ -2141,7 +2104,7 @@ mod tests {
         let today = interceptor(POLICY);
         let engine = {
             let history = tempfile::tempdir().expect("history directory");
-            let engine = PolicyEngine::open(
+            let engine = test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("shell-adapter-test.dw"),
                     text: POLICY.to_string(),
@@ -2216,7 +2179,7 @@ mod tests {
     async fn a_permit_records_through_a_failed_store() {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open(
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("shell-store-faults.dw"),
                     text: r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);"#
@@ -2226,11 +2189,7 @@ mod tests {
             )
             .expect("policy opens"),
         );
-        let interceptor = ShellPolicyInterceptor::into_handle(
-            Arc::clone(&policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        );
+        let interceptor = adapter(Arc::clone(&policy), None);
         let permit = interceptor
             .intercept(&EffectAttempt::ShellRun {
                 command: "printf allowed",

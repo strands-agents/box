@@ -114,7 +114,7 @@ fn an_unrecorded_operation_does_not_trip_a_response_limit() {
 fn durable_http_history_preserves_one_identifier_for_each_operation() {
     let history = tempfile::tempdir().expect("the history directory");
     let path = history.path().join("dogwood.redb");
-    let engine = PolicyEngine::open(permit(), &path).expect("the HTTP policy opens");
+    let engine = support::engine::open(permit(), &path).expect("the HTTP policy opens");
     for _ in 0..2 {
         let request_id = admitted(&engine);
         completed(&engine, &request_id);
@@ -211,7 +211,7 @@ fn assert_forbidden_by(decision: &Decision, annotation: &str) {
 fn identical_interleaved_requests_keep_their_ids_when_responses_finish_in_reverse_order() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    let engine = PolicyEngine::open(permit(), &path).expect("authority opens");
+    let engine = support::engine::open(permit(), &path).expect("authority opens");
     let first = admitted(&engine);
     let second = admitted(&engine);
     let unfinished = admitted(&engine);
@@ -250,12 +250,8 @@ fn identical_interleaved_requests_keep_their_ids_when_responses_finish_in_revers
 #[test]
 fn a_literal_request_id_predicate_observes_the_matching_response() {
     let history = tempfile::tempdir().expect("history directory");
-    let engine = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
-        permit(),
-        &history.path().join("dogwood.redb"),
-    )
-    .expect("authority opens");
+    let engine = support::engine::open(permit(), &history.path().join("dogwood.redb"))
+        .expect("authority opens");
     let request_id = admitted(&engine);
     completed(&engine, &request_id);
     // A new statement starts its temporal history at installation, so install the literal
@@ -344,7 +340,7 @@ fn failed_http_outcomes_trip_identifier_error_predicates_and_leave_response_pred
 fn a_refusal_before_submission_returns_no_token_and_records_no_event() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    let engine = PolicyEngine::open(permit(), &path).expect("authority opens");
+    let engine = support::engine::open(permit(), &path).expect("authority opens");
     let (decision, request_id) = engine.decide(
         &GovernedBox::assigned("request-id-test"),
         &Principal::agent(),
@@ -383,7 +379,7 @@ fn a_refusal_before_submission_returns_no_token_and_records_no_event() {
 fn a_denied_request_records_an_id_without_fabricating_an_outcome() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    let engine = PolicyEngine::open(
+    let engine = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("denied.dw"),
             text: r#"forbid(principal, action == Box::Action::"http:request", resource);"#
@@ -416,8 +412,7 @@ fn a_denied_request_records_an_id_without_fabricating_an_outcome() {
 fn reload_keeps_in_flight_tokens_and_reopen_never_reuses_a_recorded_identifier() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    let engine = PolicyEngine::open_staged(&policy::Operator::unanchored(), permit(), &path)
-        .expect("authority opens");
+    let engine = support::engine::open(permit(), &path).expect("authority opens");
     let before_reload = admitted(&engine);
     engine.reload(&permit()).expect("unchanged policy reloads");
     let after_reload = admitted(&engine);
@@ -425,8 +420,7 @@ fn reload_keeps_in_flight_tokens_and_reopen_never_reuses_a_recorded_identifier()
     completed(&engine, &after_reload);
     drop(engine);
     let before_reopen = stored_events(&path);
-    let engine = PolicyEngine::open_staged(&policy::Operator::unanchored(), permit(), &path)
-        .expect("existing history reopens");
+    let engine = support::engine::open(permit(), &path).expect("existing history reopens");
     let after_reopen = admitted(&engine);
     assert_ne!(before_reload.as_str(), after_reopen.as_str());
     assert_ne!(after_reload.as_str(), after_reopen.as_str());
@@ -462,7 +456,7 @@ fn a_token_from_another_open_history_cannot_record_an_outcome() {
     let first = support::open_policy(permit()).expect("first authority opens");
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
-    let second = PolicyEngine::open(permit(), &path).expect("second authority opens");
+    let second = support::engine::open(permit(), &path).expect("second authority opens");
     let foreign = admitted(&first);
     let own = admitted(&second);
     assert!(
@@ -509,7 +503,7 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
     let path = history.path().join("dogwood.redb");
     // The engine is 1.1.2; only the captured event fields or action vocabulary are old.
     // Initialize its history generation on an empty store before installing that historical fixture.
-    drop(PolicyEngine::open(Vec::new(), &path).expect("current history generation recorded"));
+    drop(support::engine::open(Vec::new(), &path).expect("current history generation recorded"));
 
     let actions = compose_action_schema(&[]).expect("fixed schema composes");
     let mut old = DurableTemporalEngine::open(&path, 10_000).expect("legacy store opens");
@@ -548,7 +542,7 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
             text: LEGACY_GUARDS.to_string(),
         }]
     };
-    let engine = PolicyEngine::open(sources(), &path)
+    let engine = support::engine::open(sources(), &path)
         .expect("legacy event fields reopen under the recorded current engine");
     let probe = |path| Request::Http {
         host: "api.example.com",
@@ -591,7 +585,7 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
         &before,
         "opening and adding correlated events never rewrite old facts"
     );
-    let engine = PolicyEngine::open(sources(), &path).expect("mixed old/new history reopens");
+    let engine = support::engine::open(sources(), &path).expect("mixed old/new history reopens");
     for (path, annotation) in [("/host-probe", "legacy-host"), ("/id-probe", "request-id")] {
         let (decision, _) = engine.decide(
             &GovernedBox::assigned("request-id-test"),
@@ -619,7 +613,7 @@ fn an_identifier_guard_stays_closed_across_checkpoints_and_reopen() {
                 .to_string(),
         }]
     };
-    let engine = PolicyEngine::open(sources(), &path).expect("authority opens");
+    let engine = support::engine::open(sources(), &path).expect("authority opens");
     let first = admitted(&engine);
     let mut identifiers = BTreeSet::from([first.as_str().to_string()]);
     completed(&engine, &first);
@@ -658,7 +652,7 @@ fn an_identifier_guard_stays_closed_across_checkpoints_and_reopen() {
             "the persisted checkpoint must include the second ten-thousand-event interval"
         );
     }
-    let engine = PolicyEngine::open(sources(), &path).expect("checkpointed history reopens");
+    let engine = support::engine::open(sources(), &path).expect("checkpointed history reopens");
     let (decision, request_id) = decide(&engine);
     assert!(
         !decision.is_allow(),

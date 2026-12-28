@@ -36,6 +36,9 @@ mod schema;
 mod spelling;
 
 #[cfg(test)]
+#[path = "../tests/support/engine.rs"]
+mod test_engine;
+#[cfg(test)]
 #[path = "../tests/support/event_schema.rs"]
 mod test_event_schema;
 #[cfg(test)]

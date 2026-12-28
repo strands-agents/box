@@ -704,7 +704,9 @@ permit(principal == Box::Agent::"self", action == Box::Action::"fs:write", resou
 {cap}"#
     );
     match try_policy(&beside_a_broad_permit) {
-        Err(policy::PolicyError::InertTemporalPermit(reason)) => assert_eq!(
+        Err(policy::PolicyStagingError::Policy(policy::PolicyError::InertTemporalPermit(
+            reason,
+        ))) => assert_eq!(
             reason,
             "rule @id(\"write_budget\") (rule 3) carries a temporal clause beside rule \
              @id(\"all_writes\") (rule 2), which permits the same action with no condition; a permit \

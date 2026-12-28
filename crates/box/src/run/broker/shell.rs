@@ -729,7 +729,7 @@ mod tests {
 
     use crate::record::config::AuthoritySource;
     use crate::run::telemetry::{EffectiveRule, EffectiveVerdict, PolicyDecisionObserver};
-    use crate::test_support::open_policy;
+    use crate::test_support::{open_policy, shell_adapter};
 
     #[derive(Clone, Copy)]
     enum RecordingMode {
@@ -892,11 +892,7 @@ mod tests {
             }])
             .observed_by(Arc::new(PolicyDecisionObserver)),
         );
-        let adapter = ShellPolicyInterceptor::into_handle(
-            policy,
-            Principal::agent(),
-            GovernedBox::assigned("codex"),
-        );
+        let adapter = shell_adapter(policy, None);
 
         for operation in [
             FsOperation::ReadContent,
@@ -1030,11 +1026,7 @@ mod tests {
         ReachFloor {
             host_spawner: None,
             reach,
-            inner: ShellPolicyInterceptor::into_handle(
-                policy,
-                Principal::agent(),
-                GovernedBox::assigned("codex"),
-            ),
+            inner: shell_adapter(policy, None),
             recorder: DecisionRecorder::discarding(),
         }
     }
@@ -1053,11 +1045,7 @@ mod tests {
             ReachFloor {
                 host_spawner: None,
                 reach,
-                inner: ShellPolicyInterceptor::into_handle(
-                    policy,
-                    Principal::agent(),
-                    GovernedBox::assigned("codex"),
-                ),
+                inner: shell_adapter(policy, None),
                 recorder: Arc::clone(&recorder),
             },
             recorder,
@@ -1265,12 +1253,7 @@ mod tests {
         let floor = ReachFloor {
             host_spawner: None,
             reach,
-            inner: ShellPolicyInterceptor::into_handle_reporting_under(
-                policy,
-                Principal::agent(),
-                GovernedBox::assigned("codex"),
-                &shared,
-            ),
+            inner: shell_adapter(policy, Some(&shared)),
             recorder: Arc::clone(&recorder),
         };
         let refused_text = refused.to_string_lossy();
@@ -1327,12 +1310,7 @@ mod tests {
         let floor = ReachFloor {
             host_spawner: None,
             reach: Arc::new(reach),
-            inner: ShellPolicyInterceptor::into_handle_reporting_under(
-                Arc::new(policy),
-                Principal::agent(),
-                GovernedBox::assigned("fixture"),
-                &home,
-            ),
+            inner: shell_adapter(Arc::new(policy), Some(&home)),
             recorder: DecisionRecorder::discarding(),
         };
         for prefix in [&home, &visible] {
@@ -1429,12 +1407,7 @@ mod tests {
         let floor = ReachFloor {
             host_spawner: None,
             reach,
-            inner: ShellPolicyInterceptor::into_handle_reporting_under(
-                policy,
-                Principal::agent(),
-                GovernedBox::assigned("codex"),
-                &shared,
-            ),
+            inner: shell_adapter(policy, Some(&shared)),
             recorder: DecisionRecorder::discarding(),
         };
         let metadata = box_shell::FsOperation::ReadMetadata {
@@ -1501,12 +1474,7 @@ mod tests {
         ReachFloor {
             host_spawner: None,
             reach,
-            inner: ShellPolicyInterceptor::into_handle_reporting_under(
-                policy,
-                Principal::agent(),
-                GovernedBox::assigned("codex"),
-                shared,
-            ),
+            inner: shell_adapter(policy, Some(shared)),
             recorder: DecisionRecorder::discarding(),
         }
     }

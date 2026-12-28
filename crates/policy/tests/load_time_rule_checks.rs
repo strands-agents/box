@@ -17,7 +17,10 @@ fn source(text: &str) -> Policy {
 }
 
 fn open(text: &str) -> Result<PolicyEngine, PolicyError> {
-    support::open_policy(vec![source(text)])
+    support::open_policy(vec![source(text)]).map_err(|error| match error {
+        PolicyStagingError::Policy(error) => error,
+        other => panic!("expected a refused source, got {other}"),
+    })
 }
 
 fn validate(text: &str) -> Result<(), PolicyError> {
@@ -136,8 +139,7 @@ fn every_shared_id_is_named_with_every_rule_that_carries_it() {
 #[test]
 fn the_staged_load_path_refuses_one_id_on_two_rules_and_counts_every_authored_rule() {
     let history = tempfile::tempdir().expect("history directory");
-    let result = PolicyEngine::open_staged(
-        &Operator::unanchored(),
+    let result = support::engine::open(
         vec![source(
             r#"permit(principal, action == Box::Action::"shell:exec", resource);
                permit(principal, action == Box::Action::"mcp:call", resource);
@@ -159,8 +161,7 @@ fn the_staged_load_path_refuses_one_id_on_two_rules_and_counts_every_authored_ru
     }
 
     let history = tempfile::tempdir().expect("history directory");
-    let result = PolicyEngine::open_staged(
-        &Operator::unanchored(),
+    let result = support::engine::open(
         vec![source(
             r#"permit(principal, action == Box::Action::"shell:exec", resource);
                permit(principal, action == alpha::Action::"read", resource);
@@ -328,11 +329,7 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
         )
     );
     let history = tempfile::tempdir().expect("history directory");
-    match PolicyEngine::open_staged(
-        &Operator::unanchored(),
-        vec![source(waiting)],
-        &history.path().join("dogwood.redb"),
-    ) {
+    match support::engine::open(vec![source(waiting)], &history.path().join("dogwood.redb")) {
         Err(PolicyStagingError::Policy(PolicyError::UnknownAnnotation(reason))) => {
             assert_eq!(reason, expected);
         }
@@ -457,11 +454,7 @@ fn every_staged_load_path_refuses_a_repeated_annotation_on_a_rule_that_waits_for
         "rule @id(\"alpha_read\") (rule 2) carries `@description` 2 times (\"one\", \"two\")"
     );
     let history = tempfile::tempdir().expect("history directory");
-    match PolicyEngine::open_staged(
-        &Operator::unanchored(),
-        vec![source(waiting)],
-        &history.path().join("dogwood.redb"),
-    ) {
+    match support::engine::open(vec![source(waiting)], &history.path().join("dogwood.redb")) {
         Err(PolicyStagingError::Policy(PolicyError::RepeatedAnnotation(reason))) => {
             assert_eq!(reason, expected);
         }
@@ -597,28 +590,19 @@ when temporal {{ {} }};"#,
 }
 
 #[test]
-fn the_inert_cap_refusal_fires_before_the_engine_opens_the_history() {
+fn the_staged_load_path_refuses_a_cap_written_as_a_permit() {
     let history = tempfile::tempdir().expect("history directory");
-    let path = history.path().join("dogwood.redb");
     let source = format!(
         r#"permit(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource);
 {}"#,
         permit_shaped_cap("write_budget")
     );
-    let opened = PolicyEngine::open(vec![self::source(&source)], &path);
-    inert_cap_refusal(opened.map(|_| ()));
-    assert!(
-        !path.exists(),
-        "a refused load must not create the history file"
-    );
-
-    let staged = PolicyEngine::open_staged(
-        &Operator::unanchored(),
+    let staged = support::engine::open(
         vec![self::source(&format!(
             r#"permit(principal, action == alpha::Action::"read", resource);
 {source}"#
         ))],
-        &path,
+        &history.path().join("dogwood.redb"),
     );
     match staged {
         Err(PolicyStagingError::Policy(PolicyError::InertTemporalPermit(reason))) => {
@@ -770,16 +754,15 @@ when { context.input.x.unsupported() };"#,
         let history = tempfile::tempdir().expect("history directory");
         assert!(
             matches!(
-                PolicyEngine::open_staged(
-                    &Operator::unanchored(),
+                support::engine::open(
                     vec![self::source(source)],
-                    &history.path().join("dogwood.redb"),
+                    &history.path().join("dogwood.redb")
                 ),
                 Err(PolicyStagingError::Policy(
                     PolicyError::MixedActionNamespaces(_)
                 ))
             ),
-            "{label}: open_staged"
+            "{label}: open"
         );
     }
 }

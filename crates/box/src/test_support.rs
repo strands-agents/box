@@ -1,8 +1,16 @@
 //! Shared policy fixtures for unit tests.
 
-use std::cell::RefCell;
+#[path = "../../policy/tests/support/engine.rs"]
+pub(crate) mod engine;
 
-use policy::{Policy, PolicyEngine};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use policy::{
+    GovernedBox, Operator, Policy, PolicyEngine, PolicyStagingError, Principal, SchemaStage,
+    ShellPolicyInterceptor, ToolGrammars,
+};
 use tempfile::TempDir;
 
 thread_local! {
@@ -15,20 +23,39 @@ pub(crate) fn open_policy(sources: Vec<Policy>) -> PolicyEngine {
     open_policy_with_mcp_schemas(sources, &[])
 }
 
-/// Open one policy with MCP schemas against a fresh durable database.
+/// Open one policy with the schema of each `(server, schema)` pair against a fresh durable database.
 pub(crate) fn open_policy_with_mcp_schemas(
     sources: Vec<Policy>,
-    mcp_schemas: &[String],
+    schemas: &[(&str, String)],
 ) -> PolicyEngine {
     let directory = tempfile::tempdir().expect("Dogwood database directory");
-    let policy = PolicyEngine::open_with_mcp_schemas(
-        sources,
-        mcp_schemas,
-        &directory.path().join("dogwood.redb"),
-    )
-    .expect("test policy opens");
+    let policy = engine::open_discovered(sources, schemas, &directory.path().join("dogwood.redb"))
+        .expect("test policy opens");
     DATABASES.with_borrow_mut(|databases| databases.push(directory));
     policy
+}
+
+/// The Shell adapter over `policy`, reporting under `home` when there is one.
+pub(crate) fn shell_adapter(
+    policy: Arc<PolicyEngine>,
+    home: Option<&Path>,
+) -> Arc<dyn box_shell::EffectInterceptor> {
+    let (principal, governed) = (Principal::agent(), GovernedBox::assigned("test-box"));
+    match home {
+        Some(home) => ShellPolicyInterceptor::into_handle_reporting_under_with_spawn_credentials(
+            policy,
+            principal,
+            governed,
+            home,
+            BTreeMap::new(),
+        ),
+        None => ShellPolicyInterceptor::into_handle_with_spawn_credentials(
+            policy,
+            principal,
+            governed,
+            BTreeMap::new(),
+        ),
+    }
 }
 
 // One lock over `HOME` for every test in this module tree.

@@ -69,7 +69,7 @@ fn gateway(source: &str, mut config: MitmConfig) -> (MitmHandle, StubEmitter) {
     let engine = if config.mcp_servers.is_empty() {
         support::open_policy(sources)
     } else {
-        support::open_policy_with_mcp_schemas(sources, &[schema])
+        support::open_policy_with_mcp_schemas(sources, &[("demo", schema)])
     }
     .unwrap();
     config.dns_overrides = vec![(HOST.to_string(), "127.0.0.1".parse().unwrap())];

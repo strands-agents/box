@@ -1387,8 +1387,9 @@ const FAILURE_REPORT_VARIABLE: &str = "STRANDS_BOX_TELEMETRY_DEBUG";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{engine, open_policy, open_policy_with_mcp_schemas};
     use egress_gateway::RequestId;
-    use policy::{EgressPolicyInterceptor, GovernedBox, Policy, PolicyEngine, Principal};
+    use policy::{EgressPolicyInterceptor, GovernedBox, Policy, Principal};
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -1434,8 +1435,7 @@ mod tests {
     fn a_remote_catalog_reports_the_tools_it_leaves_out() {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &policy::Operator::unanchored(),
+            engine::open(
                 vec![Policy {
                     origin: PathBuf::from("left-out.dw"),
                     text: r#"permit(principal, action == Box::Action::"http:request", resource);
@@ -1506,8 +1506,7 @@ mod tests {
         collector: Arc<Collector>,
     ) -> Arc<dyn EgressEffectInterceptor> {
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &policy::Operator::unanchored(),
+            engine::open(
                 vec![Policy {
                     origin: PathBuf::from("lists.dw"),
                     text: r#"permit(principal, action == Box::Action::"mcp:call", resource);
@@ -1870,7 +1869,6 @@ mod tests {
     /// An empty `policy` stands for one that permits no connection, since an engine with no policy
     /// at all never lets a denial through.
     fn connect_decision(policy: &str, log_only: bool) -> Decision {
-        let history = tempfile::tempdir().expect("history directory");
         let text = if policy.is_empty() {
             r#"permit(principal, action == Box::Action::"fs:read", resource);"#
         } else {
@@ -1880,8 +1878,7 @@ mod tests {
             origin: PathBuf::from("policy.dw"),
             text: text.to_string(),
         }];
-        let engine = PolicyEngine::open(sources, &history.path().join("dogwood.redb"))
-            .expect("policy opens");
+        let engine = open_policy(sources);
         let engine = if log_only { engine.log_only() } else { engine };
         engine
             .decide(
@@ -2019,9 +2016,7 @@ mod tests {
 
     #[test]
     fn empty_attribution_keeps_policy_denial_classes_distinct() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(Vec::new(), &history.path().join("dogwood.redb"))
-            .expect("policy opens");
+        let policy = open_policy(Vec::new());
         let (no_match, _) = policy.decide(
             &GovernedBox::assigned("test-box"),
             &Principal::agent(),
@@ -2141,9 +2136,8 @@ mod tests {
           {"name":"add","inputSchema":{"type":"object",
             "properties":{"a":{"type":"integer"}},"required":["a"]}}
         ]}}"#;
-        let history = tempfile::tempdir().expect("history directory");
         let schema = policy::generate_mcp_schema("demo", TOOLS).expect("schema generates");
-        let policy = PolicyEngine::open_with_mcp_schemas(
+        let policy = open_policy_with_mcp_schemas(
             vec![Policy {
                 origin: PathBuf::from("remote-mcp-telemetry.cedar"),
                 text: r#"
@@ -2161,10 +2155,8 @@ mod tests {
                 "#
                 .to_string(),
             }],
-            &[schema],
-            &history.path().join("dogwood.redb"),
+            &[("demo", schema)],
         )
-        .expect("policy opens")
         .observed_by(Arc::new(PolicyDecisionObserver));
         let policy = EgressPolicyInterceptor::into_handle(
             Arc::new(policy),
@@ -2320,11 +2312,9 @@ mod tests {
     /// `http:request` gates.
     #[test]
     fn ordinary_egress_records_the_policy_that_decided_it() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
-            vec![Policy {
-                origin: PathBuf::from("ordinary-egress-telemetry.cedar"),
-                text: r#"
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("ordinary-egress-telemetry.cedar"),
+            text: r#"
                     @id("reach-the-model") @description("the model endpoint")
                     permit(principal, action == Box::Action::"net:connect", resource)
                     when { context.input.host == "api.example.com" };
@@ -2332,11 +2322,8 @@ mod tests {
                     permit(principal, action == Box::Action::"http:request", resource)
                     when { context.input.method == "POST" };
                 "#
-                .to_string(),
-            }],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("policy opens")
+            .to_string(),
+        }])
         .observed_by(Arc::new(PolicyDecisionObserver));
         let recorder = DecisionRecorder::discarding();
         let interceptor = EgressDecisionInterceptor::over(
@@ -2458,16 +2445,11 @@ mod tests {
     /// still says `deny`, unenforced, with the policy's own class.
     #[test]
     fn a_log_only_request_leg_goes_ahead_and_records_the_denial() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
-            vec![Policy {
-                origin: PathBuf::from("policy.dw"),
-                text: r#"permit(principal, action == Box::Action::"net:connect", resource);"#
-                    .to_string(),
-            }],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("policy opens")
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("policy.dw"),
+            text: r#"permit(principal, action == Box::Action::"net:connect", resource);"#
+                .to_string(),
+        }])
         .observed_by(Arc::new(PolicyDecisionObserver))
         .log_only();
         let recorder = DecisionRecorder::discarding();
@@ -2524,18 +2506,13 @@ mod tests {
     /// record keeps the denial as `websocket:connect`, unenforced**, the same as a request leg.
     #[test]
     fn a_log_only_websocket_handshake_goes_ahead_and_records_the_denial() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
-            vec![Policy {
-                origin: PathBuf::from("policy.dw"),
-                text: r#"permit(principal, action == Box::Action::"net:connect", resource);
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("policy.dw"),
+            text: r#"permit(principal, action == Box::Action::"net:connect", resource);
 @id("no-realtime")
 forbid(principal, action == Box::Action::"websocket:connect", resource);"#
-                    .to_string(),
-            }],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("policy opens")
+                .to_string(),
+        }])
         .observed_by(Arc::new(PolicyDecisionObserver))
         .log_only();
         let recorder = DecisionRecorder::discarding();
@@ -2626,15 +2603,10 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
     /// gateway's own label rather than take what is waiting there.
     #[test]
     fn a_held_verdict_reaches_no_other_exchange() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
-            vec![Policy {
-                origin: PathBuf::from("held-verdict.cedar"),
-                text: r#"@id("reach-anything") permit(principal, action, resource);"#.to_string(),
-            }],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("policy opens")
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("held-verdict.cedar"),
+            text: r#"@id("reach-anything") permit(principal, action, resource);"#.to_string(),
+        }])
         .observed_by(Arc::new(PolicyDecisionObserver));
         let recorder = DecisionRecorder::discarding();
         let interceptor = EgressDecisionInterceptor::over(
@@ -2724,17 +2696,12 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
     /// a floor may refuse what policy permitted, and it is not that permit that decided.
     #[test]
     fn a_gate_that_overrides_the_policy_verdict_keeps_its_own_label() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
-            vec![Policy {
-                origin: PathBuf::from("gate-override.cedar"),
-                text: r#"permit(principal, action == Box::Action::"net:connect", resource)
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("gate-override.cedar"),
+            text: r#"permit(principal, action == Box::Action::"net:connect", resource)
                          when { context.input.host == "allowed.example" };"#
-                    .to_string(),
-            }],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("policy opens");
+                .to_string(),
+        }]);
         let connect = |host: &'static str| {
             policy
                 .decide(
@@ -2790,11 +2757,9 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
     /// identifiable, and an empty `@id` identifies nothing.
     #[test]
     fn an_authored_id_is_preferred_and_the_rule_id_is_the_fallback() {
-        let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
-            vec![Policy {
-                origin: PathBuf::from("authored-id.cedar"),
-                text: r#"
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("authored-id.cedar"),
+            text: r#"
                     @id("named") permit(principal, action == Box::Action::"net:connect", resource)
                     when { context.input.port == 443 };
                     @id("") permit(principal, action == Box::Action::"net:connect", resource)
@@ -2802,11 +2767,8 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                     permit(principal, action == Box::Action::"net:connect", resource)
                     when { context.input.port == 9443 };
                 "#
-                .to_string(),
-            }],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("policy opens");
+            .to_string(),
+        }]);
         let identifier = |port: u16| {
             let (decision, _) = policy.decide(
                 &GovernedBox::assigned("test-box"),

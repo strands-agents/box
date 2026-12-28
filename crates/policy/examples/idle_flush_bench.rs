@@ -1,8 +1,8 @@
 //! Measures Box policy decisions with and without periodic idle flushing.
 mod benchmark {
     use policy::{
-        ApprovedPath, FsOperation, FsResult, GovernedBox, Outcome, PathResolver, Policy,
-        PolicyEngine, Principal, Request,
+        ApprovedPath, FsOperation, FsResult, GovernedBox, Operator, Outcome, PathResolver, Policy,
+        PolicyEngine, Principal, Request, ToolGrammars,
     };
     use serde_json::{Value, json};
     use std::{
@@ -89,15 +89,23 @@ mod benchmark {
         fs::create_dir_all(&directory).expect("workdir");
         let directory = directory.canonicalize().expect("absolute workdir");
         let db = directory.join("history.redb");
-        assert!(!db.exists(), "each run requires a fresh store");
+        let history_file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&db)
+            .expect("each run requires a fresh store");
         let rules = fs::read_to_string(&policy_path).expect("policy fixture");
         let engine = Arc::new(
-            PolicyEngine::open(
+            PolicyEngine::open_staged_file_with_grammars(
+                &Operator::unanchored(),
                 vec![Policy {
                     origin: policy_path.clone(),
                     text: rules,
                 }],
-                &db,
+                ToolGrammars::default(),
+                history_file,
+                db,
             )
             .expect("open Box policy"),
         );

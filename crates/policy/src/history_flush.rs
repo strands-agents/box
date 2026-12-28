@@ -199,6 +199,7 @@ fn record(stats: &Mutex<HistoryFlushSnapshot>, elapsed: Duration, outcome: Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_engine;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -306,7 +307,7 @@ mod tests {
     fn shutdown_returns_a_final_flush_error_and_releases_worker_ownership() {
         let directory = tempfile::tempdir().expect("temporary history directory");
         let engine = Arc::new(
-            PolicyEngine::open(Vec::new(), &directory.path().join("history.redb"))
+            test_engine::open(Vec::new(), &directory.path().join("history.redb"))
                 .expect("history opens"),
         );
         let mut flusher = engine
@@ -328,7 +329,7 @@ mod tests {
     fn stopping_without_a_final_flush_releases_the_worker_without_flushing() {
         let directory = tempfile::tempdir().expect("temporary history directory");
         let engine = Arc::new(
-            PolicyEngine::open(Vec::new(), &directory.path().join("history.redb"))
+            test_engine::open(Vec::new(), &directory.path().join("history.redb"))
                 .expect("history opens"),
         );
         let calls = Arc::new(AtomicU64::new(0));
