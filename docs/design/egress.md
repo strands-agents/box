@@ -254,11 +254,12 @@ either leg, it ends both connections.
 ### Cloud instance metadata
 
 For gateway traffic, policy provides the only check on metadata endpoints. The gateway has no
-built-in block. Strands Shell `curl` and Monty `fetch()` also refuse a literal metadata address
+built-in block. Strands Shell `curl` and Monty `fetch()` also refuse some literal metadata addresses
 before the request leaves, but a name that resolves to one reaches policy. A policy
 needs two `forbid` rules on `net:connect`: one for the metadata hostnames `metadata.google.internal`
 and `metadata.azure.internal`, and one for the metadata addresses `169.254.*`, `fd00:ec2::254`,
-Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, and the IPv6 link-local range.
+Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, Volcengine `100.96.0.96`, and the
+IPv6 link-local range.
 
 ### A service on the operator's machine
 
@@ -430,9 +431,10 @@ gets placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values, so an A
 request, and the gateway replaces the signature.
 
 Both forms resolve through the AWS SDK: `aws://PROFILE` resolves only the named profile (never the
-ambient env keys or instance metadata, and a missing profile is refused), and a bare `aws://`
-resolves the default chain, the host's ambient identity, with a [warning](../user/egress.md#credential-sources).
-The decision
+ambient env keys or instance metadata unless the profile, or a source profile of its role, names
+the environment, the container endpoint or instance metadata as its `credential_source`, and a
+missing profile is refused), and a bare `aws://` resolves the default chain, the host's ambient
+identity, with a [warning](../user/egress.md#credential-sources). The decision
 [Both aws:// forms resolve through the AWS SDK and share one risk](decisions.md#a-bare-aws-resolves-the-default-credential-chain)
 states both forms and the writable-`~/.aws` cost.
 

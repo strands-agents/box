@@ -4107,6 +4107,9 @@ pub struct Storage {
     pub files: Vec<StorageFile>,
     /// Each host import omitted because its environment-derived root is unsafe.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
+    /// whose target no other row copies to.
+    pub turned_off: Vec<TurnedOff>,
     /// Each link that a `mode = "link"` or `"link-children"` row of a tool's `[[storage.files]]`
     /// puts in its storage.
     pub links: Vec<StorageLink>,
@@ -4116,6 +4119,21 @@ pub struct Storage {
     /// to read.
     pub hook_scripts: Vec<PathBuf>,
     pub refusals: Refusals,
+}
+
+/// One `sync = true` row of `[[storage.files]]` that its `when` turns off, whose earlier copy
+/// stays in storage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnedOff {
+    /// The host path that the row copies when it is on.
+    pub source: PathBuf,
+    /// Where the copy is in storage.
+    pub target: PathBuf,
+    /// The target relative to the storage root, which the record of copies names.
+    pub relative: String,
+    /// The option that turns the row on again, as `[options]` writes it, when its `when` names
+    /// an input.
+    pub turn_on: Option<String>,
 }
 
 /// One `[[storage.hooks]]` row, resolved.
@@ -4284,6 +4302,8 @@ struct Resolver<'a, S> {
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Each turned-off row that [`Storage::turned_off`] holds.
+    turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
     entries: Vec<(String, String, PathBuf)>,
     /// The process and list of the filesystem list that the walk is in.
@@ -4414,6 +4434,7 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
         grants: Vec::new(),
@@ -4488,6 +4509,7 @@ pub(crate) fn expand(
         launcher_caches: Vec::new(),
         files,
         skipped: resolver.skipped.into_values().collect(),
+        turned_off: resolver.turned_off,
         links,
         hooks,
         hook_scripts: Vec::new(),
@@ -4606,9 +4628,9 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Each link that the resolution of `path` goes through, as the real folder that holds it and the
-/// path it leads to. A part of `path` that does not exist ends the list.
-fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+/// Each link that the resolution of `path` goes through, as its name in the real folder that holds it
+/// and the path it leads to. A part of `path` that does not exist ends the list.
+pub(crate) fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
     let mut remaining = path.to_path_buf();
     let mut current = PathBuf::new();
@@ -4628,9 +4650,9 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
                 let next = current.join(name);
                 match std::fs::read_link(&next) {
                     Ok(target) => {
-                        remaining = target.join(rest);
                         let holder = canonical(&current).unwrap_or_else(|| current.clone());
-                        found.push((holder, current.join(target)));
+                        found.push((holder.join(name), current.join(&target)));
+                        remaining = target.join(rest);
                         continue;
                     }
                     Err(_) if std::fs::symlink_metadata(&next).is_err() => break,
@@ -4643,13 +4665,15 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-/// Whether `path`, as written or through its links, lies in `root` or in the real `root`.
+/// Whether `path`, as written or real, or a link on the way to it, lies in `root` or in the real
+/// `root`.
 pub(crate) fn lies_under(path: &Path, root: &Path) -> bool {
-    let real = resolved(path);
     let real_root = resolved(root);
-    [root, real_root.as_path()]
+    let links = links(path).into_iter().map(|(link, _)| link);
+    [path.to_path_buf(), resolved(path)]
         .into_iter()
-        .any(|root| within(path, root) || within(&real, root))
+        .chain(links)
+        .any(|path| within(&path, root) || within(&path, &real_root))
 }
 
 fn is_one_name(name: &str) -> bool {
@@ -4838,8 +4862,8 @@ impl<S: Sources> Resolver<'_, S> {
             .map(|(root, _)| resolved(root))
             .collect();
         for (at, written, path) in &self.entries {
-            for (holder, target) in links(path) {
-                if let Some(root) = roots.iter().find(|root| holder.starts_with(root)) {
+            for (link, target) in links(path) {
+                if let Some(root) = roots.iter().find(|root| link.starts_with(root)) {
                     return Err(format!(
                         "`{at}` = {written:?} resolves through a link to {}, inside {}, which \
                          the box can write; name a path with no link in it",
@@ -5454,6 +5478,7 @@ impl<S: Sources> Resolver<'_, S> {
     ) -> Result<Vec<StorageFile>, String> {
         let mut files: Vec<StorageFile> = Vec::new();
         let mut gates: Vec<Option<String>> = Vec::new();
+        let mut stale: Vec<TurnedOff> = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let at = match tool {
                 None => format!("storage.files[{index}]"),
@@ -5516,6 +5541,22 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(when) = row.get("when")
                 && !self.when(when, &format!("{at} when"))?
             {
+                // A synced copy that an earlier run made stays in storage when its row turns
+                // off. The copy step gets the row and checks it against its record of copies.
+                if tool.is_none()
+                    && row.get("sync") == Some(&toml::Value::Boolean(true))
+                    && let Some(source) = row.get("source").and_then(toml::Value::as_str)
+                    && let Some(relative) = row.get("target").and_then(toml::Value::as_str)
+                    && let Ok((target, relative)) = self.target_in(relative, &at, None)
+                    && let Ok(source) = self.substitute(source, &format!("{at} source"), true)
+                {
+                    stale.push(TurnedOff {
+                        source: crate::host::expand_home(self.inputs.home, Path::new(&source)),
+                        target,
+                        relative,
+                        turn_on: self.turn_on(when),
+                    });
+                }
                 continue;
             }
             let optional = match row.get("optional") {
@@ -5610,7 +5651,37 @@ impl<S: Sources> Resolver<'_, S> {
                 exclude,
             });
         }
+        // Another row that copies to the same target, such as the row with the opposite `when`,
+        // keeps it current.
+        for row in stale {
+            if !files.iter().any(|file| file.target == row.target)
+                && !self
+                    .turned_off
+                    .iter()
+                    .any(|other| other.target == row.target)
+            {
+                self.turned_off.push(row);
+            }
+        }
         Ok(files)
+    }
+
+    /// The option that makes a `{ variable, equals }` `when` on an input hold, as `[options]`
+    /// writes it, such as `claude.import-agents = true`, or `None` when no option does.
+    fn turn_on(&self, when: &toml::Value) -> Option<String> {
+        let input = when.get("variable")?.as_str()?.strip_prefix("inputs.")?;
+        let equals = when.get("equals")?.as_str()?;
+        let bool = self
+            .declarations
+            .get(input)
+            .is_some_and(|declaration| declaration.kind == "bool");
+        if bool {
+            // A `bool` input takes only these two, so no option makes another value hold.
+            matches!(equals, "true" | "false").then(|| format!("{input} = {equals}"))
+        } else {
+            let value = toml::Value::String(equals.to_string());
+            Some(format!("{input} = {value}"))
+        }
     }
 
     /// Resolve an import path, retaining a refusal of its environment-derived root.

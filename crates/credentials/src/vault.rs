@@ -18,6 +18,9 @@ use crate::{
     RouteSpec, Secret, Skipped, VaultConfig,
 };
 
+/// The `basic_auth` password length, in characters, below which Box warns at open.
+const SHORT_PASSWORD_CHARS: usize = 16;
+
 /// The correlation id the eager load uses for its audit records.
 const LOAD_CORRELATION: &str = "credential-store-load";
 
@@ -51,11 +54,24 @@ impl BoundSecret {
             }
             Self::Rotating(token) => {
                 acquired = token.acquire()?;
-                acquired.as_ref()
+                crate::legs::attach_secret(inject, acquired.as_str(), attachment);
+                // A token the vault replaced can still be valid at its issuer, so the scrubber
+                // covers it too, and any token read while this response streams.
+                return Ok(Some(ResponseRedactor::rotating(
+                    token,
+                    inject,
+                    Some(&acquired),
+                )));
             }
         };
         Ok(attach_fixed(secret, inject, attachment, paired))
     }
+}
+
+/// The secret a response to a destination is scanned for.
+enum Held<'a> {
+    Fixed(&'a Secret),
+    Rotating(&'a Arc<RotatingToken>),
 }
 
 /// Attach `secret`, with a scrubber for it when the caller keeps one.
@@ -331,6 +347,9 @@ impl Vault {
                         missing,
                         &mut skipped,
                     )? {
+                        if let BoundSecret::Fixed(fixed) = &secret {
+                            vault.warn_on_short_password(route, inject, fixed);
+                        }
                         // Routes naming one credential (by reference and prefix) share one phantom,
                         // so a single placeholder works at every destination the credential serves.
                         // A new credential mints one (which records its per-destination mapping); a
@@ -380,6 +399,7 @@ impl Vault {
                         missing,
                         &mut skipped,
                     )? {
+                        vault.warn_on_short_password(route, inject, &secret);
                         vault.box_owned.push((
                             route.destination().clone(),
                             BoxOwnedBinding {
@@ -595,6 +615,37 @@ impl Vault {
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
     }
 
+    /// Warn, once per line in this process, when a fixed `basic_auth` credential is short.
+    fn warn_on_short_password(&self, route: &RouteSpec, inject: &InjectMode, secret: &Secret) {
+        // Only `basic_auth` is checked, and the route opens either way.
+        if !matches!(inject, InjectMode::BasicAuth) {
+            return;
+        }
+        // The lengths measured are those of the forms the gateway replaces in a response, so
+        // `wire_forms` stays the one place that lists them. The shortest is the password, the
+        // user name when the password is empty, or the whole value otherwise.
+        let forms = crate::legs::wire_forms(inject, secret.as_str());
+        if forms
+            .iter()
+            .all(|form| form.text.chars().count() >= SHORT_PASSWORD_CHARS)
+        {
+            return;
+        }
+        // The split only picks the words that name the short part.
+        let what = match secret.as_str().split_once(':') {
+            None => "credential, which has no `:`,",
+            Some(("", "")) => "credential, with an empty user name and password,",
+            Some((_, "")) => "user name, with an empty password,",
+            Some(_) => "password",
+        };
+        self.warn_at_open(&format!(
+            "{destination} sends a basic_auth {what} shorter than {SHORT_PASSWORD_CHARS} \
+             characters. The route still opens. A random value of at least \
+             {SHORT_PASSWORD_CHARS} characters is recommended.",
+            destination = route.destination_display(),
+        ));
+    }
+
     /// Whether this vault signs a request to `destination` rather than swapping a placeholder.
     #[must_use]
     pub fn signs(&self, destination: &Destination<'_>) -> bool {
@@ -666,28 +717,45 @@ impl Vault {
         }
     }
 
-    /// Scan for the fixed secret bound to this destination, if any.
+    /// Scan for the secret bound to this destination, if any, and every token it still redacts.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        let (secret, inject) = self.response_secret(&res.destination)?;
-        Redactions::scan(&res, secret, inject)
+        match self.response_secret(&res.destination)? {
+            (Held::Fixed(secret), inject) => Redactions::scan(&res, secret, inject),
+            (Held::Rotating(token), inject) => {
+                let forms: Vec<_> = token
+                    .redactable()
+                    .iter()
+                    .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+                    .collect();
+                // One pass over the original body, as a streamed one gets, so a token that starts
+                // with another is replaced whole in both.
+                Redactions::scan_forms(&res, &forms, crate::legs::scans_tokens_together(inject))
+            }
+        }
     }
 
-    /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.
+    /// Create a scrubber for the secret bound to `destination`, which for a rotating token covers
+    /// each token it still redacts and each one read later, without reading a new one itself.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
-        let (secret, inject) = self.response_secret(&destination)?;
-        Some(ResponseRedactor::new(secret, inject))
+        match self.response_secret(&destination)? {
+            (Held::Fixed(secret), inject) => Some(ResponseRedactor::new(secret, inject)),
+            (Held::Rotating(token), inject) => {
+                Some(ResponseRedactor::rotating(token, inject, None))
+            }
+        }
     }
 
-    /// Return the fixed secret bound to `destination` and the placement that puts it on the wire.
-    fn response_secret(&self, destination: &Destination<'_>) -> Option<(&Secret, &InjectMode)> {
+    /// Return the secret bound to `destination` and the placement that puts it on the wire.
+    fn response_secret(&self, destination: &Destination<'_>) -> Option<(Held<'_>, &InjectMode)> {
         if let Some(owner) = Self::first_match(&self.box_owned, destination) {
-            return Some((&owner.secret, &owner.inject));
+            return Some((Held::Fixed(&owner.secret), &owner.inject));
         }
         let binding = self.resolve_opaque(destination).ok()??;
-        match &binding.secret {
-            BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
-            BoundSecret::Rotating(_) => None,
-        }
+        let held = match &binding.secret {
+            BoundSecret::Fixed(secret) => Held::Fixed(secret),
+            BoundSecret::Rotating(token) => Held::Rotating(token),
+        };
+        Some((held, &binding.inject))
     }
 
     /// Resolve the opaque binding for `dest`, failing closed on ambiguity.
@@ -1457,6 +1525,14 @@ mod tests {
         )
     }
 
+    /// [`token_reply`] carrying `token` in place of its own.
+    fn token_reply_of(expires_at: &str, token: &str) -> String {
+        let reply = token_reply(expires_at);
+        let (head, rest) = reply.split_once(r#""token":""#).unwrap();
+        let (_, tail) = rest.split_once('"').unwrap();
+        format!(r#"{head}"token":"{token}"{tail}"#)
+    }
+
     /// An opaque `credsd://` route on `host`, attached as a bearer token.
     fn credsd_token_route(host: &str) -> RouteSpec {
         RouteSpec::opaque(
@@ -1615,6 +1691,1105 @@ mod tests {
             .to_owned()
     }
 
+    /// Scrub `body` with `redactor` in one chunk.
+    fn scrubbed(mut redactor: ResponseRedactor, body: &[u8]) -> Vec<u8> {
+        let mut output = redactor.push(body);
+        output.extend(redactor.finish());
+        output
+    }
+
+    /// A vault holding one token route on `first.example.com` whose first token expires at 100s
+    /// and whose second never does, with the request that presents the placeholder.
+    fn rotating_vault(name: &str, check: PhantomCheck) -> (Vault, String) {
+        let second = token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token");
+        let first = token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token");
+        let socket = credsd_answering(name, [first, second]);
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com").phantom_check(check)),
+        )
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_owned();
+        (opened.into_vault(), phantom)
+    }
+
+    /// Move past the first token's refresh deadline and let the vault read the second.
+    fn rotate(vault: &Vault, clock: &crate::rotating::tests::ManualClock, request: Outbound<'_>) {
+        clock.set(85);
+        assert_eq!(attached(vault, request), "Bearer first-token");
+        rotating_token(vault, "first.example.com").wait_settled();
+        assert_eq!(attached(vault, request), "Bearer second-token");
+    }
+
+    #[test]
+    fn a_replaced_token_is_redacted_until_it_expires_and_a_grace_passes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-retired", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+
+        // The first token is still valid at its issuer until 100s, so a later response hides it.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let body = b"old first-token new second-token";
+        assert_eq!(
+            scrubbed(redactor.unwrap(), body),
+            b"old [REDACTED] new [REDACTED]"
+        );
+        let scrub = |vault: &Vault| {
+            vault
+                .redact_leaks(Inbound {
+                    destination: dest("first.example.com", 443, "/"),
+                    headers: &[],
+                    body,
+                })
+                .and_then(|found| found.body().map(<[u8]>::to_vec))
+        };
+        assert_eq!(scrub(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
+
+        // Kept for 30 seconds past its expiry at 100s, then forgotten.
+        clock.set(129);
+        assert_eq!(scrub(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
+        clock.set(130);
+        assert_eq!(scrub(&vault).unwrap(), b"old first-token new [REDACTED]");
+    }
+
+    #[test]
+    fn a_response_that_started_before_a_rotation_hides_the_next_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-streaming", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(b"first first-token, then ");
+        rotate(&vault, &clock, request);
+        body.extend(redactor.push(b"second-"));
+        body.extend(redactor.push(b"token"));
+        body.extend(redactor.finish());
+        assert_eq!(body, b"first [REDACTED], then [REDACTED]");
+    }
+
+    /// A token read while a response streams is found when it starts in bytes the scrubber still
+    /// holds and ends in a later chunk.
+    #[test]
+    fn a_token_read_mid_response_is_hidden_across_the_held_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let third = "third-token-that-is-much-longer";
+        let socket = credsd_answering(
+            "rotate-split",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:03:20Z""#, "second-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, third),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // The scrubber looks for the second and first tokens and holds eleven bytes, so the first
+        // ten bytes of the third token are all still held when Box reads it.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(format!("{}{}", "x".repeat(40), &third[..10]).as_bytes());
+        clock.set(180);
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        rotating_token(&vault, "first.example.com").wait_settled();
+        assert_eq!(attached(&vault, request), format!("Bearer {third}"));
+        body.extend(redactor.push(&third.as_bytes()[10..]));
+        body.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{}[REDACTED]", "x".repeat(40))
+        );
+    }
+
+    /// A replaced token stays redacted until both clocks pass its grace, so a wall-clock step
+    /// forward alone does not stop redacting it.
+    #[test]
+    fn a_wall_clock_step_does_not_stop_redacting_a_replaced_token_early() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-wallstep", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // 86 s of real time have passed, so the first token is valid until 100 s; the wall clock
+        // alone steps to 200 s.
+        clock.set_split(86, 200);
+        let found = vault
+            .redact_leaks(Inbound {
+                destination: dest("first.example.com", 443, "/"),
+                headers: &[],
+                body: b"old first-token",
+            })
+            .and_then(|found| found.body().map(<[u8]>::to_vec));
+        assert_eq!(found.as_deref(), Some(&b"old [REDACTED]"[..]));
+    }
+
+    /// A response that stays open stops scanning for a token once it is past its grace and Box
+    /// has read again, and the bytes held at that read come out in order.
+    #[test]
+    fn a_response_open_across_reads_stops_scanning_for_a_token_past_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-forget",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:05:00Z""#, "second-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "third-token"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // The scrubber looks for the second and first tokens. It holds the last eleven bytes,
+        // which end on `first-to`, the start of the first token.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(b"a first-token b second-token c first-toward-and-on");
+        // Past the first token's grace and the second token's refresh deadline, Box reads the third.
+        clock.set(260);
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        rotating_token(&vault, "first.example.com").wait_settled();
+        assert_eq!(attached(&vault, request), "Bearer third-token");
+        body.extend(redactor.push(b" d third-token e second-token f first-token g"));
+        body.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "a [REDACTED] b [REDACTED] c first-toward-and-on d [REDACTED] e [REDACTED] f first-token g"
+        );
+    }
+
+    /// A `query_param` token route hides each encoded spelling of the held token and of a
+    /// replaced one, in a response that streams across the read, in a whole body, and in a header.
+    #[test]
+    fn a_rotating_query_param_token_is_redacted_in_each_encoded_spelling() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-query",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "b a b"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "c/d e"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("first.example.com").unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    InjectMode::query_param("api_key").unwrap(),
+                )),
+        )
+        .unwrap()
+        .into_vault();
+        let token = rotating_token(&vault, "first.example.com");
+        let destination = dest("first.example.com", 443, "/");
+        // `b+a+b`, the literal and `b%20a%20b` each start on the last byte of the one before.
+        let before = "x b+a+b a b%20a%20b y ";
+        // The second token with lowercase hex, encoded twice and with `+` for its space, then
+        // the first token encoded twice.
+        let after = "c%2fd%20e c%252fd%2520e c%2Fd+e b%2520a%2520b z";
+        let expected = "x [REDACTED] y [REDACTED] [REDACTED] [REDACTED] [REDACTED] z";
+
+        let mut streamed = vault.response_redactor(destination).unwrap();
+        let mut body = streamed.push(before.as_bytes());
+        clock.set(85);
+        assert_eq!(token.acquire().unwrap().as_str(), "b a b");
+        token.wait_settled();
+        assert_eq!(token.acquire().unwrap().as_str(), "c/d e");
+        body.extend(streamed.push(after.as_bytes()));
+        body.extend(streamed.finish());
+        assert_eq!(String::from_utf8(body).unwrap(), expected);
+
+        let whole = format!("{before}{after}");
+        let headers = [("x-request-url".to_owned(), whole.clone())];
+        let found = vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &headers,
+                body: whole.as_bytes(),
+            })
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            found.set_headers().collect::<Vec<_>>(),
+            [("x-request-url", expected)]
+        );
+        for split in 0..=whole.len() {
+            let mut redactor = vault.response_redactor(destination).unwrap();
+            let mut body = redactor.push(&whole.as_bytes()[..split]);
+            body.extend(redactor.push(&whole.as_bytes()[split..]));
+            body.extend(redactor.finish());
+            assert_eq!(String::from_utf8(body).unwrap(), expected, "split {split}");
+        }
+    }
+
+    /// A token replaced faster than its earlier tokens pass their grace keeps every one of them
+    /// redacted, and warns once that it holds more than four.
+    #[test]
+    fn more_than_four_replaced_tokens_are_all_redacted_and_warned_about_once() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let tenant = "kept-tokens";
+        let reply =
+            |expires_at: &str, value: &str| token_reply_of(&format!("\"{expires_at}\""), value);
+        let socket = credsd_answering(
+            "rotate-many",
+            [
+                reply("1970-01-01T00:01:40Z", "token-0"),
+                reply("1970-01-01T00:01:45Z", "token-1"),
+                reply("1970-01-01T00:01:50Z", "token-2"),
+                reply("1970-01-01T00:01:55Z", "token-3"),
+                reply("1970-01-01T00:02:00Z", "token-4"),
+                reply("1970-01-01T00:02:05Z", "token-5"),
+                reply("2099-01-01T00:00:00Z", "token-6"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), tenant)
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap()
+        .into_vault();
+        let token = rotating_token(&vault, "first.example.com");
+        let warnings = || -> Vec<String> {
+            CAPTURED_OPERATOR_WARNINGS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(from, _)| from == tenant)
+                .map(|(_, message)| message.clone())
+                .collect()
+        };
+        // Each read falls past the held token's refresh deadline and before its expiry.
+        for (index, at) in [80, 100, 108, 114, 119, 124].into_iter().enumerate() {
+            clock.set(at);
+            assert_eq!(token.acquire().unwrap().as_str(), format!("token-{index}"));
+            token.wait_settled();
+            // The fifth replaced token is the first past four kept.
+            assert_eq!(
+                warnings().len(),
+                usize::from(index >= 4),
+                "after read {index}"
+            );
+        }
+        assert_eq!(token.acquire().unwrap().as_str(), "token-6");
+        assert_eq!(
+            warnings(),
+            [
+                "Box holds more than 4 earlier tokens of credsd credential \"github\", each until \
+              30s past its expiry; it scans responses on the credential's routes for every one \
+              of them. This happens when the daemon gives tokens that live under about 10 \
+              seconds; have it give tokens that live longer"
+            ]
+        );
+        let body = "token-0 token-1 token-2 token-3 token-4 token-5 token-6";
+        let found = vault
+            .redact_leaks(Inbound {
+                destination: dest("first.example.com", 443, "/"),
+                headers: &[],
+                body: body.as_bytes(),
+            })
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            ["[REDACTED]"; 7].join(" ")
+        );
+    }
+
+    /// A token that expired with no read since is scanned for until its grace ends, and not after.
+    #[test]
+    fn a_held_token_past_its_grace_with_no_read_is_no_longer_scanned_for() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, _) = rotating_vault("rotate-unread", PhantomCheck::Optional);
+        let destination = dest("first.example.com", 443, "/");
+        // One second before the grace ends on both clocks, then on either clock alone.
+        for (monotonic, wall) in [(129, 129), (129, 4000), (4000, 129)] {
+            clock.set_split(monotonic, wall);
+            let held = vault.response_redactor(destination).unwrap();
+            assert_eq!(
+                scrubbed(held, b"first-token"),
+                b"[REDACTED]",
+                "{monotonic} {wall}"
+            );
+        }
+        clock.set(130);
+        let held = vault.response_redactor(destination).unwrap();
+        assert_eq!(scrubbed(held, b"first-token"), b"first-token");
+    }
+
+    /// A token read after the last chunk of a response is still found in the bytes the scrubber
+    /// holds when the response ends.
+    #[test]
+    fn a_token_read_before_a_response_ends_is_hidden_in_the_held_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-finish",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token-that-is-longer"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "tok-2"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        // Shorter than the first token, so the scrubber holds every byte.
+        let mut body = redactor.push(b"now tok-2 end");
+        assert!(body.is_empty());
+        clock.set(85);
+        assert_eq!(
+            attached(&vault, request),
+            "Bearer first-token-that-is-longer"
+        );
+        rotating_token(&vault, "first.example.com").wait_settled();
+        assert_eq!(attached(&vault, request), "Bearer tok-2");
+        body.extend(redactor.finish());
+        assert_eq!(body, b"now [REDACTED] end");
+    }
+
+    /// A response open across a read holds back one tail for all its tokens, as long as the
+    /// longest of them less one byte.
+    #[test]
+    fn a_response_open_across_a_read_holds_back_one_tail_for_all_its_tokens() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-tails", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let chunk = [b'x'; 100];
+        let (first_tail, second_tail) = ("first-token".len() - 1, "second-token".len() - 1);
+        assert_eq!(redactor.push(&chunk), vec![b'x'; 100 - first_tail]);
+        rotate(&vault, &clock, request);
+        // The tail grows to the second token's, by one byte, and is held once.
+        assert_eq!(
+            redactor.push(&chunk),
+            vec![b'x'; 100 + first_tail - second_tail]
+        );
+        assert_eq!(redactor.push(&chunk), chunk);
+        assert_eq!(redactor.finish(), vec![b'x'; second_tail]);
+    }
+
+    /// A token that expired and could not be read again is still scanned for until its grace ends.
+    #[test]
+    fn a_token_whose_next_read_failed_is_still_redacted_within_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-failed",
+            [token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token")],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        // The daemon answers no second read, so the expired token is refused and set aside.
+        clock.set(100);
+        assert!(vault.attach_with_redactor(request).is_err());
+        rotating_token(&vault, "first.example.com").wait_settled();
+        let held = vault.response_redactor(request.destination).unwrap();
+        assert_eq!(scrubbed(held, b"old first-token"), b"old [REDACTED]");
+    }
+
+    /// A read that returns the token Box already holds still stops the scan for a token past its
+    /// grace, and the bytes held at that read come out in order.
+    #[test]
+    fn a_read_of_the_same_token_stops_the_scan_for_a_token_past_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-same",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:05:00Z""#, "second-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // The scrubber looks for the second and first tokens, and holds a start of the first.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(b"a first-token b first-toward-and-on");
+        clock.set(260);
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        rotating_token(&vault, "first.example.com").wait_settled();
+        body.extend(redactor.push(b" c first-token d second-token"));
+        body.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "a [REDACTED] b first-toward-and-on c first-token d [REDACTED]"
+        );
+    }
+
+    /// A header of a response is masked for a token read after its request, before any body
+    /// chunk has passed through the scrubber.
+    #[test]
+    fn a_header_is_masked_for_a_token_read_after_the_request() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-header", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let redactor = redactor.unwrap();
+        let value = "was first-token, is second-token";
+        assert_eq!(
+            redactor.redact_header(value).as_deref(),
+            Some("was [REDACTED], is second-token")
+        );
+        rotate(&vault, &clock, request);
+        assert_eq!(
+            redactor.redact_header(value).as_deref(),
+            Some("was [REDACTED], is [REDACTED]")
+        );
+    }
+
+    /// A response that is open when a token passes its grace keeps scanning for it until Box
+    /// next reads the token.
+    #[test]
+    fn a_response_keeps_scanning_for_a_token_past_its_grace_until_the_next_read() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-unfollowed", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        rotate(&vault, &clock, request);
+        // The scrubber looks for the second and first tokens, and the second never expires.
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        clock.set(131);
+        assert_eq!(
+            scrubbed(redactor.unwrap(), b"old first-token new second-token"),
+            b"old [REDACTED] new [REDACTED]"
+        );
+    }
+
+    /// A token the daemon issues a second time while Box still keeps its first copy is replaced
+    /// in a response that is open across the reads, which still holds back one tail.
+    #[test]
+    fn a_token_issued_again_is_replaced_in_an_open_response() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "rotate-again",
+            [
+                token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token"),
+                token_reply_of(r#""1970-01-01T00:03:20Z""#, "second-token"),
+                token_reply_of(r#""1970-01-01T00:03:05Z""#, "third-token"),
+                token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token"),
+            ],
+        );
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket)
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let phantom = vault.phantoms()[0].token().to_owned();
+        let vault = vault.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let token = rotating_token(&vault, "first.example.com");
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        // Three reads with no chunk between them: the second token, the third, the second again.
+        for (at, held) in [
+            (85, "first-token"),
+            (180, "second-token"),
+            (184, "third-token"),
+        ] {
+            clock.set(at);
+            assert_eq!(attached(&vault, request), format!("Bearer {held}"));
+            token.wait_settled();
+        }
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        let tail = "second-token".len() - 1;
+        assert_eq!(redactor.push(&[b'x'; 100]), vec![b'x'; 100 - tail]);
+        let mut rest = redactor.push(b" second-token third-token first-token");
+        rest.extend(redactor.finish());
+        assert_eq!(
+            String::from_utf8(rest).unwrap(),
+            format!("{} [REDACTED] [REDACTED] [REDACTED]", "x".repeat(tail))
+        );
+    }
+
+    #[test]
+    fn an_optional_token_is_redacted_from_a_response_to_a_request_without_it() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-optional", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let without = Outbound {
+            headers: &[],
+            ..request
+        };
+        let (attachment, redactor) = vault.attach_with_redactor(without).unwrap().unwrap();
+        assert_eq!(attachment.set_headers().count(), 0, "nothing is attached");
+        assert_eq!(
+            scrubbed(redactor.unwrap(), b"echo first-token"),
+            b"echo [REDACTED]"
+        );
+        // After a rotation it covers both tokens, still without reading one for this request.
+        rotate(&vault, &clock, request);
+        let (_, redactor) = vault.attach_with_redactor(without).unwrap().unwrap();
+        assert_eq!(
+            scrubbed(redactor.unwrap(), b"first-token second-token"),
+            b"[REDACTED] [REDACTED]"
+        );
+    }
+
+    /// A bearer token route whose daemon answers each of `tokens` in turn, as `(expiry, token)`.
+    fn bearer_rotating_vault<const N: usize>(name: &str, tokens: [(&str, &str); N]) -> Vault {
+        rotating_vault_of(name, tokens, header_mode())
+    }
+
+    /// A token route on `first.example.com` under `inject` whose daemon answers each of `tokens`
+    /// in turn, as `(expiry, token)`.
+    fn rotating_vault_of<const N: usize>(
+        name: &str,
+        tokens: [(&str, &str); N],
+        inject: InjectMode,
+    ) -> Vault {
+        let replies = tokens.map(|(expires_at, token)| {
+            let expires_at = format!("\"{expires_at}\"");
+            token_reply_of(&expires_at, token)
+        });
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(credsd_answering(name, replies))
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("first.example.com").unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    inject,
+                )),
+        )
+        .unwrap()
+        .into_vault()
+    }
+
+    /// Let `token` read at `seconds`, where it still holds `held`, and check that it read `next`.
+    fn read_next(
+        token: &Arc<RotatingToken>,
+        clock: &crate::rotating::tests::ManualClock,
+        seconds: u64,
+        held: &str,
+        next: &str,
+    ) {
+        clock.set(seconds);
+        assert_eq!(token.acquire().unwrap().as_str(), held);
+        token.wait_settled();
+        assert_eq!(token.acquire().unwrap().as_str(), next);
+    }
+
+    /// An earlier token that starts with the held one is replaced whole in a body, in a stream
+    /// split anywhere, and in a header, because every token is found in the original bytes.
+    #[test]
+    fn an_earlier_token_that_starts_with_the_held_one_is_replaced_whole() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let vault = bearer_rotating_vault(
+            "rotate-prefix",
+            [
+                ("1970-01-01T00:01:40Z", "tok-a-longer"),
+                ("2099-01-01T00:00:00Z", "tok-a"),
+            ],
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        read_next(&token, &clock, 85, "tok-a-longer", "tok-a");
+        let destination = dest("first.example.com", 443, "/");
+        let whole = "x tok-a-longer y tok-a z";
+        let expected = "x [REDACTED] y [REDACTED] z";
+        let headers = [("x-echoed-text".to_owned(), whole.to_owned())];
+        let found = vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &headers,
+                body: whole.as_bytes(),
+            })
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            found.set_headers().collect::<Vec<_>>(),
+            [("x-echoed-text", expected)]
+        );
+        for split in 0..=whole.len() {
+            let mut redactor = vault.response_redactor(destination).unwrap();
+            let mut body = redactor.push(&whole.as_bytes()[..split]);
+            body.extend(redactor.push(&whole.as_bytes()[split..]));
+            body.extend(redactor.finish());
+            assert_eq!(String::from_utf8(body).unwrap(), expected, "split {split}");
+        }
+    }
+
+    /// A response that opened when Box had no token to look for is scanned for a token read
+    /// while it is still arriving.
+    #[test]
+    fn a_response_opened_with_no_token_to_look_for_follows_a_later_read() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-late", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        // The first token is past its grace and no request has asked for another.
+        clock.set(130);
+        let mut open = vault.response_redactor(request.destination).unwrap();
+        let mut body = open.push(b"a first-token b ");
+        assert_eq!(body, b"a first-token b ", "nothing is held back");
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        body.extend(open.push(b"second-token c"));
+        body.extend(open.finish());
+        assert_eq!(body, b"a first-token b [REDACTED] c");
+    }
+
+    /// A response keeps looking for the token its request carried after that token's grace, and
+    /// a response whose request carried none does not.
+    #[test]
+    fn a_response_keeps_looking_for_the_token_its_request_carried_past_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let vault = bearer_rotating_vault(
+            "rotate-carried",
+            [
+                ("1970-01-01T00:01:40Z", "first-token"),
+                ("1970-01-01T00:05:00Z", "second-token"),
+                ("2099-01-01T00:00:00Z", "third-token"),
+            ],
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let first = token.acquire().unwrap();
+        let mut carried = ResponseRedactor::rotating(&token, &header_mode(), Some(&first));
+        let mut without = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut bodies = [carried.push(b"a "), without.push(b"a ")];
+        read_next(&token, &clock, 85, "first-token", "second-token");
+        // Past the first token's grace, Box reads the third.
+        read_next(&token, &clock, 260, "second-token", "third-token");
+        bodies[0].extend(carried.push(b"first-token b third-token"));
+        bodies[0].extend(carried.finish());
+        bodies[1].extend(without.push(b"first-token b third-token"));
+        bodies[1].extend(without.finish());
+        assert_eq!(bodies[0], b"a [REDACTED] b [REDACTED]");
+        assert_eq!(bodies[1], b"a first-token b [REDACTED]");
+    }
+
+    /// The base64 text a `basic_auth` route sends for `pair`.
+    fn base64_of(pair: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(pair)
+    }
+
+    /// A `basic_auth` response that opened when Box had no token to look for is scanned for
+    /// every form of a token read while it is still arriving.
+    #[test]
+    fn a_basic_auth_response_opened_with_no_token_to_look_for_follows_a_later_read() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (first, second) = ("fake-user:first-pass-0123", "fake-user:second-pass-0123");
+        let vault = rotating_vault_of(
+            "rotate-late-basic",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", second),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        clock.set(130);
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut body = open.push(format!("a {first} b ").as_bytes());
+        // The first token has expired, so this request waits for the read of the second.
+        assert_eq!(token.acquire().unwrap().as_str(), second);
+        token.wait_settled();
+        let rest = format!("{second} c {} d second-pass-0123 e", base64_of(second));
+        body.extend(open.push(rest.as_bytes()));
+        body.extend(open.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("a {first} b [REDACTED] c [REDACTED] d [REDACTED] e")
+        );
+    }
+
+    /// A new `basic_auth` token that equals the password of a kept one is scanned for in its own
+    /// base64 form too.
+    #[test]
+    fn a_new_basic_auth_token_equal_to_a_kept_tokens_password_is_scanned_in_each_form() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (first, second) = ("fake-user:fake-pass-0123", "fake-pass-0123");
+        let vault = rotating_vault_of(
+            "rotate-same-form",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", second),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut body = open.push(b"x ");
+        read_next(&token, &clock, 85, first, second);
+        body.extend(open.push(format!("{} y", base64_of(second)).as_bytes()));
+        body.extend(open.finish());
+        assert_eq!(body, b"x [REDACTED] y");
+    }
+
+    /// A `basic_auth` response open across reads keeps every form of the token its request
+    /// carried, and one whose request carried none stops scanning for a token past its grace
+    /// and releases the bytes that token's scrubbers held, in order.
+    #[test]
+    fn a_basic_auth_response_open_across_reads_keeps_only_the_token_its_request_carried() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (first, second, third) = (
+            "fake-user:first-pass-0123",
+            "fake-user:second-pass-0123",
+            "fake-user:third-pass-0123",
+        );
+        let vault = rotating_vault_of(
+            "rotate-carried-basic",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("1970-01-01T00:05:00Z", second),
+                ("2099-01-01T00:00:00Z", third),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let sent = token.acquire().unwrap();
+        let mut carried =
+            ResponseRedactor::rotating(&token, &InjectMode::basic_auth(), Some(&sent));
+        let mut without = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        // The chunk ends inside the pair and inside the password, so each scrubber holds bytes.
+        let opening = b"a first-pass-0123 b fake-user:first-pa";
+        let mut bodies = [carried.push(opening), without.push(opening)];
+        read_next(&token, &clock, 85, first, second);
+        // Past the first token's grace, Box reads the third.
+        read_next(&token, &clock, 260, second, third);
+        let rest = format!(
+            "ss-9 c first-pass-0123 d {} e third-pass-0123 f {first} g",
+            base64_of(first)
+        );
+        bodies[0].extend(carried.push(rest.as_bytes()));
+        bodies[0].extend(carried.finish());
+        bodies[1].extend(without.push(rest.as_bytes()));
+        bodies[1].extend(without.finish());
+        assert_eq!(
+            String::from_utf8(bodies[0].clone()).unwrap(),
+            "a [REDACTED] b fake-user:first-pass-9 c [REDACTED] d [REDACTED] e [REDACTED] f \
+             [REDACTED] g"
+        );
+        assert_eq!(
+            String::from_utf8(bodies[1].clone()).unwrap(),
+            format!(
+                "a first-pass-0123 b fake-user:first-pass-9 c first-pass-0123 d {} e [REDACTED] f \
+                 {first} g",
+                base64_of(first)
+            )
+        );
+    }
+
+    /// When a `basic_auth` response stops scanning for a token past its grace, the bytes that
+    /// token's scrubbers held pass through the scrubbers of a token Box still keeps, so the
+    /// body comes out in order.
+    #[test]
+    fn a_basic_auth_token_past_its_grace_passes_its_held_bytes_on_in_order() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let tokens = [
+            ("1970-01-01T00:01:40Z", "fake-user:first-pass-0123"),
+            ("1970-01-01T00:01:50Z", "fake-user:second-pass-0123"),
+            ("1970-01-01T00:02:16Z", "fake-user:third-pass-0123"),
+            ("2099-01-01T00:00:00Z", "fake-user:fourth-pass-0123"),
+        ];
+        let vault = rotating_vault_of("rotate-order-basic", tokens, InjectMode::basic_auth());
+        let token = rotating_token(&vault, "first.example.com");
+        read_next(&token, &clock, 85, tokens[0].1, tokens[1].1);
+        read_next(&token, &clock, 106, tokens[1].1, tokens[2].1);
+        // The scrubbers of the third token come first, then the first token's, then the second's.
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let opening: Vec<u8> = (b'a'..=b'z').cycle().take(300).collect();
+        let mut body = open.push(&opening);
+        // Each token holds back its pair, its base64 text and its password, less one byte each.
+        let tails = 2 * (24 + 35 + 14) + (25 + 35 + 15);
+        assert_eq!(body.len(), opening.len() - tails);
+        // The first token is past its grace at 130 and the second is kept until 140.
+        read_next(&token, &clock, 131, tokens[2].1, tokens[3].1);
+        body.extend(open.finish());
+        assert_eq!(body, opening);
+    }
+
+    /// A `basic_auth` response holds back one tail for each form of a token, and looks once for
+    /// the token its request carried, which Box also still holds.
+    #[test]
+    fn a_basic_auth_response_holds_back_one_tail_for_each_form_of_a_token() {
+        let _clock = crate::rotating::tests::ManualClock::install();
+        let vault = rotating_vault_of(
+            "rotate-tails-basic",
+            [("2099-01-01T00:00:00Z", "fake-user:first-pass-0123")],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let sent = token.acquire().unwrap();
+        let mut carried =
+            ResponseRedactor::rotating(&token, &InjectMode::basic_auth(), Some(&sent));
+        // The pair, its base64 text and the password, less one byte each.
+        assert_eq!(carried.push(&[b'x'; 200]).len(), 200 - (24 + 35 + 14));
+    }
+
+    /// A token read while a response streams is found whole in the bytes still held, after
+    /// earlier bytes were released.
+    #[test]
+    fn a_token_read_mid_response_is_hidden_in_the_held_bytes_after_a_release() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let first = "first-token-that-is-longer";
+        let vault = bearer_rotating_vault(
+            "rotate-released",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", "tok-2"),
+            ],
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let mut body = open.push(format!("{} tok-2 end", "x".repeat(40)).as_bytes());
+        assert_eq!(body, vec![b'x'; 25], "all but the held tail is released");
+        read_next(&token, &clock, 85, first, "tok-2");
+        body.extend(open.finish());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{} [REDACTED] end", "x".repeat(40))
+        );
+    }
+
+    /// A `query_param` token read while a response streams is replaced in the bytes still held,
+    /// and text there that differs from it outside its hex digits is kept.
+    #[test]
+    fn a_query_param_token_read_mid_response_is_matched_exactly_in_the_held_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let first = "b a b a b a b a b";
+        let vault = rotating_vault_of(
+            "rotate-query-held",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", "c/d e"),
+            ],
+            InjectMode::query_param("api_key").unwrap(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let mut open = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        // Shorter than the longest spelling of the first token, so every byte is held.
+        let mut body = open.push(b"x C%2FD%20E y c%2fd+e z");
+        assert!(body.is_empty());
+        read_next(&token, &clock, 85, first, "c/d e");
+        body.extend(open.finish());
+        assert_eq!(body, b"x C%2FD%20E y [REDACTED] z");
+    }
+
+    /// Whether a header named `name` is refused for the tokens `scrubber` follows.
+    fn name_is_refused(scrubber: &ResponseRedactor, name: &str) -> bool {
+        ResponseRedactor::finds_in_header_name(std::slice::from_ref(scrubber), name)
+    }
+
+    /// A header name is checked for the tokens the scrubber was made with, as its header values
+    /// are, and for the tokens Box keeps when the headers arrive: one read after the scrubber
+    /// was made. A scrubber made after an earlier token's grace is not checked for that token.
+    #[test]
+    fn a_header_name_is_checked_for_the_tokens_kept_when_the_headers_arrive() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-names", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let scrubber = vault.response_redactor(request.destination).unwrap();
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+        assert!(!name_is_refused(&scrubber, "x-second-token"));
+        assert!(!name_is_refused(&scrubber, "x-first-toke"));
+
+        // Box reads the second token after the scrubber was made, and still keeps the first.
+        rotate(&vault, &clock, request);
+        assert!(name_is_refused(&scrubber, "X-Second-Token-Echo"));
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+
+        // One second before the first token's grace ends, and then at its end.
+        clock.set(129);
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+        clock.set(130);
+        assert!(name_is_refused(&scrubber, "x-second-token"));
+        // The scrubber was made with the first token, and still replaces it in a header value.
+        assert!(name_is_refused(&scrubber, "x-first-token"));
+        assert_eq!(
+            ResponseRedactor::redact_header_all(std::slice::from_ref(&scrubber), "first-token")
+                .as_deref(),
+            Some("[REDACTED]")
+        );
+        // A scrubber made now is not checked for the first token.
+        let later = vault.response_redactor(request.destination).unwrap();
+        assert!(!name_is_refused(&later, "x-first-token"));
+        assert!(name_is_refused(&later, "x-second-token"));
+    }
+
+    /// A header name stays checked for the token the request carried after that token's grace.
+    #[test]
+    fn a_header_name_is_checked_for_the_token_the_request_carried_past_its_grace() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-names-carried", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, carried) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let carried = carried.unwrap();
+        rotate(&vault, &clock, request);
+        clock.set(130);
+        assert!(name_is_refused(&carried, "x-first-token"));
+        assert!(name_is_refused(&carried, "x-second-token"));
+    }
+
+    /// On a `basic_auth` token route a header name is checked for the base64 value of each kept
+    /// pair and for a user name that is the whole credential, and not for a password beside a
+    /// user name.
+    #[test]
+    fn a_basic_auth_header_name_is_checked_for_each_kept_token_in_its_name_forms() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        // 24 bytes, so its base64 value has no `=` padding.
+        let (first, second) = ("fake-user:first-pass-012", "second-key-0123:");
+        let vault = rotating_vault_of(
+            "rotate-names-basic",
+            [
+                ("1970-01-01T00:01:40Z", first),
+                ("2099-01-01T00:00:00Z", second),
+            ],
+            InjectMode::basic_auth(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let scrubber = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        let first_base64 = format!("x-{}", base64_of(first).to_ascii_lowercase());
+        assert!(name_is_refused(&scrubber, &first_base64));
+        assert!(!name_is_refused(&scrubber, "x-first-pass-012"));
+        assert!(!name_is_refused(&scrubber, "x-second-key-0123"));
+
+        read_next(&token, &clock, 85, first, second);
+        assert!(name_is_refused(&scrubber, "x-second-key-0123"));
+        assert!(name_is_refused(&scrubber, &first_base64));
+        assert!(!name_is_refused(&scrubber, "x-first-pass-012"));
+
+        // A scrubber made after the first pair's grace is not checked for it.
+        clock.set(130);
+        let later = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        assert!(!name_is_refused(&later, &first_base64));
+        assert!(name_is_refused(&later, "x-second-key-0123"));
+        assert!(name_is_refused(&scrubber, &first_base64));
+    }
+
+    /// A header name is checked for a fixed credential and for a kept token together, whichever
+    /// scrubber comes first, and when one scrubber scans after the other's forms.
+    #[test]
+    fn a_header_name_is_checked_for_a_fixed_credential_beside_a_kept_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-names-beside", PhantomCheck::Optional);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let inject = InjectMode::header("Bearer {}", None).unwrap();
+        let fixed = || {
+            let secret = Secret::new(
+                zeroize::Zeroizing::new("fake-fixed-value".to_owned()),
+                "test://fixed",
+            )
+            .unwrap();
+            ResponseRedactor::new(&secret, &inject)
+        };
+        let rotating = || vault.response_redactor(request.destination).unwrap();
+        let lists = [
+            vec![fixed(), rotating()],
+            vec![rotating(), fixed()],
+            vec![fixed().followed_by(rotating())],
+        ];
+        rotate(&vault, &clock, request);
+        for list in &lists {
+            for name in ["x-fake-fixed-value", "x-first-token", "x-second-token"] {
+                assert!(ResponseRedactor::finds_in_header_name(list, name), "{name}");
+            }
+            assert!(!ResponseRedactor::finds_in_header_name(
+                list,
+                "x-request-id"
+            ));
+        }
+    }
+
+    /// On a `query_param` token route a header name is checked for each encoded spelling of
+    /// the held token and of one read after the scrubber was made.
+    #[test]
+    fn a_query_param_header_name_is_checked_for_each_spelling_of_a_kept_token() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let vault = rotating_vault_of(
+            "rotate-names-query",
+            [
+                ("1970-01-01T00:01:40Z", "b a b"),
+                ("2099-01-01T00:00:00Z", "c/d e"),
+            ],
+            InjectMode::query_param("api_key").unwrap(),
+        );
+        let token = rotating_token(&vault, "first.example.com");
+        let scrubber = vault
+            .response_redactor(dest("first.example.com", 443, "/"))
+            .unwrap();
+        assert!(name_is_refused(&scrubber, "x-b+a+b"));
+        assert!(!name_is_refused(&scrubber, "x-c%2fd+e"));
+        read_next(&token, &clock, 85, "b a b", "c/d e");
+        assert!(name_is_refused(&scrubber, "x-c%2fd+e"));
+        assert!(name_is_refused(&scrubber, "x-b%2520a%2520b"));
+    }
+
     #[test]
     fn credsd_refresh_is_shared_audited_backed_off_and_pins_each_response() {
         let clock = crate::rotating::tests::ManualClock::install();
@@ -1663,7 +2838,11 @@ mod tests {
                 .to_string()
                 .contains("paired")
         );
-        assert!(vault.response_redactor(request.destination).is_none());
+        // An expired token may still be valid at its issuer for a short while, so a response is
+        // still scanned for it, without a read.
+        let held = vault.response_redactor(request.destination).unwrap();
+        let sent = original.set_headers().next().unwrap().1.as_str()["Bearer ".len()..].to_owned();
+        assert_eq!(scrubbed(held, sent.as_bytes()), b"[REDACTED]");
 
         // A missing placeholder cannot provoke an acquisition.
         assert!(
@@ -2046,6 +3225,199 @@ mod tests {
         assert_eq!(reports(), 2);
         drop(clock);
         let _ = std::fs::remove_file(&socket);
+    }
+
+    /// The warnings opening one `basic_auth` route to `host` holding `credential` prints. Each
+    /// call names its own host, because the same line prints once in a process.
+    fn basic_auth_open_warnings(host: &str, credential: &'static str) -> Vec<String> {
+        drain_captured_warnings();
+        let _opened = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource(credential))), "t").route(
+                RouteSpec::opaque(
+                    DestinationPattern::parse(host).unwrap(),
+                    a_ref(),
+                    InjectMode::basic_auth(),
+                ),
+            ),
+        )
+        .expect("a short basic_auth credential still opens");
+        drain_captured_warnings()
+    }
+
+    /// The whole line Box prints for `host`, with `what` naming the part that is short. The user
+    /// page quotes this line.
+    fn short_basic_auth_line(host: &str, what: &str) -> String {
+        format!(
+            "strands-box: warning[B0602]: {host} sends a basic_auth {what} shorter than 16 \
+             characters. The route still opens. A random value of at least 16 characters is \
+             recommended."
+        )
+    }
+
+    #[test]
+    fn a_fifteen_character_basic_auth_password_warns_at_open_and_still_opens() {
+        assert_eq!(
+            basic_auth_open_warnings("short.example.com", "fake-user:0123456789abcde"),
+            [short_basic_auth_line("short.example.com", "password")],
+            "the line names the destination and never the user name or the password"
+        );
+        // Characters, not bytes: 15 two-byte characters are still short.
+        assert_eq!(
+            basic_auth_open_warnings("multibyte.example.com", "u:ééééééééééééééé"),
+            [short_basic_auth_line("multibyte.example.com", "password")]
+        );
+    }
+
+    #[test]
+    fn a_sixteen_character_basic_auth_password_does_not_warn() {
+        assert!(basic_auth_open_warnings("long.example.com", "u:0123456789abcdef").is_empty());
+        // The password is measured, not the whole value: a long user name does not make up for it.
+        assert_eq!(
+            basic_auth_open_warnings(
+                "long-user.example.com",
+                "0123456789abcdef-user:0123456789abcde"
+            ),
+            [short_basic_auth_line("long-user.example.com", "password")]
+        );
+    }
+
+    /// With an empty password the user name is the part measured, at the same length.
+    #[test]
+    fn a_basic_auth_user_name_with_an_empty_password_warns_below_sixteen_characters() {
+        assert_eq!(
+            basic_auth_open_warnings("short-user.example.com", "0123456789abcde:"),
+            [short_basic_auth_line(
+                "short-user.example.com",
+                "user name, with an empty password,"
+            )]
+        );
+        assert!(
+            basic_auth_open_warnings("long-user-only.example.com", "0123456789abcdef:").is_empty()
+        );
+    }
+
+    /// A `basic_auth` value with no `:` is measured whole, at the same length.
+    #[test]
+    fn a_basic_auth_value_without_a_colon_warns_below_sixteen_characters() {
+        assert_eq!(
+            basic_auth_open_warnings("nocolon.example.com", "0123456789abcde"),
+            [short_basic_auth_line(
+                "nocolon.example.com",
+                "credential, which has no `:`,"
+            )]
+        );
+        assert!(
+            basic_auth_open_warnings("nocolon-long.example.com", "0123456789abcdef").is_empty()
+        );
+    }
+
+    /// With an empty user name and password the whole value, `:`, is measured.
+    #[test]
+    fn an_empty_basic_auth_pair_warns() {
+        assert_eq!(
+            basic_auth_open_warnings("empty.example.com", ":"),
+            [short_basic_auth_line(
+                "empty.example.com",
+                "credential, with an empty user name and password,"
+            )]
+        );
+    }
+
+    /// Only `basic_auth` placement is checked.
+    #[test]
+    fn a_short_secret_in_another_placement_does_not_warn() {
+        drain_captured_warnings();
+        let _opened = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource("short"))), "t")
+                .route(opaque_route("header.example.com"))
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("query.example.com").unwrap(),
+                    a_ref(),
+                    InjectMode::query_param("api_key").unwrap(),
+                ))
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse("path.example.com").unwrap(),
+                    a_ref(),
+                    InjectMode::url_path("/v1/{}/models").unwrap(),
+                )),
+        )
+        .unwrap();
+        assert!(drain_captured_warnings().is_empty());
+    }
+
+    /// The short-credential lines opening one `basic_auth` credsd token route to `host` prints,
+    /// for a `fake-user:fake-pass-0123` token the daemon serves with `expires_at`.
+    fn basic_auth_token_open_warnings(name: &str, host: &str, expires_at: &str) -> Vec<String> {
+        drain_captured_warnings();
+        let socket = credsd_answering_once(
+            name,
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"gh\",\"material\":{{\"type\":\"access_token\",\"token\":\"fake-user:fake-pass-0123\",\"token_type\":\"Bearer\"}},\"expires_at\":{expires_at}}}}}\n"
+            ),
+        );
+        let _opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse(host).unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    InjectMode::basic_auth(),
+                )),
+        )
+        .expect("the token route opens");
+        let _ = std::fs::remove_file(&socket);
+        let mut warnings = drain_captured_warnings();
+        warnings.retain(|line| line.contains("basic_auth"));
+        warnings
+    }
+
+    /// A credsd token is measured when it has no expiry, and not when it has one.
+    #[test]
+    fn a_short_basic_auth_credsd_token_warns_only_without_an_expiry() {
+        assert_eq!(
+            basic_auth_token_open_warnings("short-fixed", "token-fixed.example.com", "null"),
+            [short_basic_auth_line("token-fixed.example.com", "password")]
+        );
+        assert!(
+            basic_auth_token_open_warnings(
+                "short-expiring",
+                "token-expiring.example.com",
+                r#""2099-01-01T00:00:00Z""#
+            )
+            .is_empty()
+        );
+    }
+
+    /// A route Box attaches by itself, with no placeholder, is measured the same way.
+    #[test]
+    fn a_short_basic_auth_password_on_a_box_owned_route_warns() {
+        drain_captured_warnings();
+        let _opened = Vault::open(
+            VaultConfig::new(
+                backend_with(Box::new(FixedSource("u:0123456789abcde"))),
+                "t",
+            )
+            .route(RouteSpec::box_owned(
+                DestinationPattern::parse("owned.example.com").unwrap(),
+                a_ref(),
+                InjectMode::basic_auth(),
+            )),
+        )
+        .expect("a short basic_auth credential still opens");
+        assert_eq!(
+            drain_captured_warnings(),
+            [short_basic_auth_line("owned.example.com", "password")]
+        );
+    }
+
+    /// A second vault with the same route in one process does not print the line again.
+    #[test]
+    fn a_short_basic_auth_password_warns_once_per_destination_in_a_process() {
+        assert_eq!(
+            basic_auth_open_warnings("twice.example.com", "u:fake-pass"),
+            [short_basic_auth_line("twice.example.com", "password")]
+        );
+        assert!(basic_auth_open_warnings("twice.example.com", "u:fake-pass").is_empty());
     }
 
     /// A token with no expiry opens with no warning.

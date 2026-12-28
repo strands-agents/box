@@ -1,5 +1,6 @@
 //! The configured programs that no workload may change during one run: of each tool, of each secret
-//! source, and of each stdio MCP server.
+//! source, of each stdio MCP server, and of each AWS `credential_process` helper, and the scripts that
+//! the program of a secret source runs.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -15,10 +16,12 @@ use crate::record::config::grammar::called_name;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::secret_source::SecretSourceEntry;
 use crate::record::layout::{
-    disk_identity, end_and_way, lies_within, open_without_following, resolved_through_links,
+    disk_identity, end_and_way, lies_within, open_without_following, operator_home_directory,
+    resolved_through_links,
 };
 
-use super::contain::executable::{candidates, resolve};
+use super::aws_helpers::{AwsHelper, AwsHelpers};
+use super::contain::executable::{candidates, resolve, shebang_interpreter_chain};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
@@ -28,18 +31,31 @@ pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
-    /// The program of each stdio `[mcp.<name>]` table.
-    servers: Vec<ServerProgram>,
+    /// The program of each stdio `[mcp.<name>]` table, the files of each AWS helper, and the files that
+    /// the program of a secret source runs.
+    on_demand: Vec<OnDemand>,
+    aws_helpers: AwsHelpers,
+    /// Each file of an AWS helper that has more than one name.
+    linked_helper_files: Vec<ConfiguredCommand>,
 }
 
-/// The program of one stdio MCP server, which starts on demand, so a run does not pin its file.
+/// What starts on demand, so a run does not pin its file.
 #[derive(Debug)]
-struct ServerProgram {
-    table: String,
-    /// The program as `command` spells it.
-    program: String,
-    /// Each place where a change makes `program` start another file, whether one is there or not.
+struct OnDemand {
+    starter: Starter,
+    /// Each place where a change makes another file start, whether one is there or not.
     places: Vec<PathBuf>,
+    /// Each of them that is a folder, where a change of a file inside can do the same.
+    folders: Vec<PathBuf>,
+}
+
+/// Which part of the configuration starts a program on demand.
+#[derive(Debug)]
+enum Starter {
+    /// A stdio MCP server, with its program as `command` spells it.
+    Server { table: String, program: String },
+    /// A program that Box starts outside every sandbox, as a refusal names it.
+    Unsandboxed { program: String },
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -162,17 +178,48 @@ impl ConfiguredCommands {
             })
             .collect::<Result<_, BoxError>>()?;
         let sources = Self::source_programs(&record.secret_source)?;
-        let servers = record
+        let on_demand = record
             .contained_mcp
             .iter()
             .filter(|(_, server)| !grammar_refuses_a_late_program(record, &server.spec))
-            .map(|(name, server)| ServerProgram::of(format!("[mcp.{name}]"), &server.spec))
+            .map(|(name, server)| OnDemand::server(format!("[mcp.{name}]"), &server.spec))
+            .chain(OnDemand::secret_sources(&record.secret_source))
             .collect();
         Ok(Self {
             tools,
             sources,
-            servers,
+            on_demand,
+            aws_helpers: AwsHelpers::default(),
+            linked_helper_files: Vec::new(),
         })
+    }
+
+    /// Protect each file of `helpers` too, under each of its names.
+    pub(crate) fn add_aws_helpers(&mut self, helpers: &AwsHelpers) -> Result<(), BoxError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        for helper in helpers.iter() {
+            self.on_demand.push(OnDemand::aws_helper(helper));
+            for file in &helper.files {
+                let Ok(path) = file.canonicalize() else {
+                    continue;
+                };
+                if path
+                    .metadata()
+                    .is_ok_and(|it| it.is_file() && it.nlink() > 1)
+                {
+                    let table = helper.table.clone();
+                    let file = ConfiguredCommand::open(table, path.clone(), path, Vec::new())?;
+                    self.linked_helper_files.push(file);
+                }
+            }
+        }
+        self.aws_helpers = helpers.clone();
+        Ok(())
+    }
+
+    pub(crate) fn aws_helpers(&self) -> &AwsHelpers {
+        &self.aws_helpers
     }
 
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.
@@ -181,6 +228,7 @@ impl ConfiguredCommands {
     ) -> Result<Self, BoxError> {
         Ok(Self {
             sources: Self::source_programs(entries)?,
+            on_demand: OnDemand::secret_sources(entries),
             ..Self::default()
         })
     }
@@ -220,9 +268,9 @@ impl ConfiguredCommands {
         self.sources.get(scheme)
     }
 
-    /// Whether this value holds the program of a secret source.
-    pub(crate) fn has_sources(&self) -> bool {
-        !self.sources.is_empty()
+    /// Whether this value holds a program that runs outside every sandbox.
+    pub(crate) fn run_outside(&self) -> bool {
+        !self.sources.is_empty() || self.aws_helpers.iter().next().is_some()
     }
 
     /// Each program that no write grant may hold: of a tool, and of a secret source.
@@ -325,10 +373,16 @@ impl ConfiguredCommands {
         }
     }
 
-    /// Each place that decides which file a stdio server's `command` starts.
-    pub(crate) fn server_places(&self) -> Vec<PathBuf> {
-        let places = self.servers.iter().flat_map(|server| &server.places);
+    /// Each place that decides which file a stdio server's `command` or an AWS helper starts.
+    pub(crate) fn on_demand_places(&self) -> Vec<PathBuf> {
+        let places = self.on_demand.iter().flat_map(|started| &started.places);
         places.cloned().collect()
+    }
+
+    /// Each folder of [`Self::on_demand_places`], where no file may change either.
+    pub(crate) fn on_demand_folders(&self) -> Vec<PathBuf> {
+        let folders = self.on_demand.iter().flat_map(|started| &started.folders);
+        folders.cloned().collect()
     }
 
     pub(crate) fn mutation_refusal(&self, path: &Path) -> Option<CommandMutationRefusal> {
@@ -379,35 +433,32 @@ impl ConfiguredCommands {
                     .into());
                 }
             }
-            // `deny_write` and `deny` keep the program of a stdio server, and of no tool or source
             let kept = kept_trees(&reach.refusals, &reach.write_protections);
-            for server in &self.servers {
+            for started in &self.on_demand {
+                // `deny_write` and `deny` keep only what runs in a sandbox
+                let kept = match started.starter {
+                    Starter::Server { .. } => kept.as_slice(),
+                    Starter::Unsandboxed { .. } => &[],
+                };
                 let changes = |place: &&PathBuf| match grant.scope {
                     // by identity, because the file can be a second name of the program
                     Scope::File => lies_within(place, &grant.resolved),
-                    Scope::Root | Scope::Dir => grant.can_replace(place, &kept),
+                    Scope::Root | Scope::Dir => grant.can_replace(place, kept),
                 };
-                let Some(place) = server.places.iter().find(changes) else {
+                let fills = |folder: &&PathBuf| lies_within(&grant.resolved, folder);
+                let filled = || started.folders.iter().find(fills);
+                let Some(place) = started.places.iter().find(changes).or_else(filled) else {
                     continue;
                 };
-                let or_keep = match grant.scope {
-                    Scope::File => "",
-                    Scope::Root | Scope::Dir => {
-                        ", or list an existing folder that holds it in that process's `deny_write`"
-                    }
-                };
+                let folder = place.parent().and_then(|folder| grant.kept_by(folder));
+                let or_keep = folder.map_or_else(String::new, |folder| {
+                    let folder = folder.display();
+                    format!(", or list {folder} in that process's `deny_write`")
+                });
                 return Err(ConfigError::Filesystem {
                     table: table.to_string(),
                     entry: grant.authored.clone(),
-                    reason: format!(
-                        "this write grant can change {} command {} or its path, at {}. Keep the \
-                         program of each stdio MCP server, and each link on the way to it, outside \
-                         every process's write grants{or_keep}, or give `command` the full \
-                         path of a program outside them",
-                        server.table,
-                        server.program,
-                        place.display(),
-                    ),
+                    reason: started.starter.refusal(place, &or_keep),
                 }
                 .into());
             }
@@ -442,6 +493,8 @@ impl ConfiguredCommands {
     fn mutable_aliases(&self, target: &Path) -> Vec<(u64, u64)> {
         let directory = std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_dir());
         self.protected()
+            .map(Arc::as_ref)
+            .chain(&self.linked_helper_files)
             .filter(|command| {
                 command.needs_alias_scan && (!directory || !command.every_name_beside(target))
             })
@@ -450,21 +503,99 @@ impl ConfiguredCommands {
     }
 }
 
-impl ServerProgram {
+impl OnDemand {
     /// The program of the stdio server that `spec` states in `table`; one that cannot run refuses
     /// its own start later, and not the box.
-    fn of(table: String, spec: &ProcessSpec) -> Self {
+    fn server(table: String, spec: &ProcessSpec) -> Self {
+        let program = spec.program().to_string();
+        let files = candidates(Path::new(&program), &spec.search_path());
+        Self::of(Starter::Server { table, program }, &files)
+    }
+
+    /// The files that the program of each secret source runs: each path that a later element of
+    /// `command` names, there or not, and each interpreter in a `#!` line.
+    fn secret_sources(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<Self> {
+        let home = operator_home_directory().unwrap_or_default();
+        let started = entries.iter().map(|(scheme, entry)| {
+            let mut elements = entry.command.iter();
+            let program = elements.next().map(PathBuf::from);
+            // the program starts in `/`, with a fixed `PATH`, and can read `~/` itself
+            let full = |path: &str| match path.strip_prefix("~/") {
+                Some(below) => home.join(below),
+                None => Path::new("/").join(path),
+            };
+            let mut files = Vec::new();
+            for element in elements {
+                let whole = element.splitn(2, '=').filter(|it| it.contains('/'));
+                let whole: Vec<_> = whole.map(full).collect();
+                if !whole.iter().any(|path| path.exists()) {
+                    files.extend(paths_inside(element).iter().map(|path| full(path)));
+                }
+                files.extend(whole);
+            }
+            let run = program.iter().chain(&files);
+            let run =
+                run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
+            files.extend(run.collect::<Vec<_>>());
+            let program = format!("the `command` of [secret-source.{scheme}]");
+            Self::of(Starter::Unsandboxed { program }, &files)
+        });
+        started.collect()
+    }
+
+    fn aws_helper(helper: &AwsHelper) -> Self {
+        let program = format!(
+            "the `credential_process` helper of AWS profile {:?}, for {}",
+            helper.profile, helper.table
+        );
+        let starter = Starter::Unsandboxed { program };
+        Self::of(starter, &helper.files)
+    }
+
+    fn of(starter: Starter, files: &[PathBuf]) -> Self {
+        let home = operator_home_directory().unwrap_or_default();
+        let (mut places, mut folders) = (Vec::new(), Vec::new());
+        for file in files {
+            let (end, way) = end_and_way(file);
+            places.extend(way);
+            // a folder that holds the whole home says nothing about what runs
+            if end.is_dir() && !lies_within(&home, &end) {
+                folders.push(end.clone());
+            }
+            places.push(end);
+        }
         Self {
-            table,
-            program: spec.program().to_string(),
-            places: candidates(Path::new(spec.program()), &spec.search_path())
-                .iter()
-                .flat_map(|candidate| {
-                    let (end, mut places) = end_and_way(candidate);
-                    places.push(end);
-                    places
-                })
-                .collect(),
+            starter,
+            places,
+            folders,
+        }
+    }
+}
+
+/// Each path inside `text`, such as a script in the text of `sh -c` or a folder right after an option.
+fn paths_inside(text: &str) -> Vec<String> {
+    let text = text.replace("${HOME}/", "~/").replace("$HOME/", "~/");
+    let words = text.split(|next: char| next.is_whitespace() || "\"'`=:;,|&<>()$".contains(next));
+    let paths = words.filter_map(|word| Some(&word[word.find("~/").or_else(|| word.find('/'))?..]));
+    paths.map(str::to_string).collect()
+}
+
+impl Starter {
+    /// Why a write grant that can change `place` is refused, with `or_keep` after the first fix.
+    fn refusal(&self, place: &Path, or_keep: &str) -> String {
+        let place = place.display();
+        match self {
+            Self::Server { table, program } => format!(
+                "this write grant can change {table} command {program} or its path, at {place}. \
+                 Keep the program of each stdio MCP server, and each link on the way to it, outside \
+                 every process's write grants{or_keep}, or give `command` the full path of a \
+                 program outside them"
+            ),
+            Self::Unsandboxed { program } => format!(
+                "this write grant can change {place}, and {program} uses it outside every sandbox. \
+                 Keep each path that the command names, each interpreter in a `#!` line, and each \
+                 link on the way to one, outside every process's write grants"
+            ),
         }
     }
 }
@@ -489,7 +620,27 @@ impl ConfiguredCommand {
         search_path: &std::ffi::OsStr,
     ) -> Result<Self, BoxError> {
         let resolved = super::contain::executable::resolve(program, search_path)?;
-        let path = resolved.granted_path().to_path_buf();
+        let invoked = resolved.invoked().to_path_buf();
+        let mut routes = vec![invoked.clone()];
+        let authored = Path::new(program);
+        if authored.is_absolute() && !routes.iter().any(|route| route == authored) {
+            routes.push(authored.to_path_buf());
+        }
+        Self::open(
+            table,
+            resolved.granted_path().to_path_buf(),
+            invoked,
+            routes,
+        )
+    }
+
+    /// Open and check the regular file at `path`, which each of `routes` leads to.
+    fn open(
+        table: String,
+        path: PathBuf,
+        invoked: PathBuf,
+        routes: Vec<PathBuf>,
+    ) -> Result<Self, BoxError> {
         let opened = open_without_following(&path)
             .map_err(|error| refusal(&table, &path, &format!("cannot be opened: {error}")))?;
         let metadata = opened
@@ -511,12 +662,6 @@ impl ConfiguredCommand {
                     loaded.links
                 ),
             ));
-        }
-        let invoked = resolved.invoked().to_path_buf();
-        let mut routes = vec![invoked.clone()];
-        let authored = Path::new(program);
-        if authored.is_absolute() && !routes.iter().any(|route| route == authored) {
-            routes.push(authored.to_path_buf());
         }
         let command = Self {
             table,
@@ -882,6 +1027,28 @@ mod tests {
             .validate_reach("[agent]", &reach(&home, &output))
             .expect("an unrelated folder stays writable");
         assert!(commands.mutation_refusal(&output.join("file")).is_none());
+    }
+
+    /// A script that a secret source names is a place that no interpreter changes, there or missing.
+    #[test]
+    fn a_script_of_a_secret_source_is_kept_from_the_interpreters() {
+        let directory = tempfile::tempdir().expect("directory");
+        let script = directory.path().join("vault.sh");
+        std::fs::write(&script, "").expect("a script");
+        let script = script.canonicalize().expect("a real path");
+        let mut record = source_record(Path::new("/bin/sh"));
+        let source = record.secret_source.get_mut("op").expect("the source");
+        let missing = script.with_file_name("missing.sh");
+        for file in [&script, &missing] {
+            source.command.push(file.display().to_string());
+        }
+        source.command.push("--key=~/absent/key".into());
+        let home = operator_home_directory().expect("a home");
+        let home = home.canonicalize().expect("a real path");
+        let commands = ConfiguredCommands::load(&record).expect("the program loads");
+        for file in [script, missing, home.join("absent/key")] {
+            assert!(commands.on_demand_places().contains(&file), "{file:?}");
+        }
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.

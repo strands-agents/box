@@ -72,9 +72,9 @@ Between two runs, a workload must not replace the program. So Box treats the pro
 a configured tool command. It refuses a write grant that covers the path in `command`, the file
 that the path resolves to, a symbolic link on the way, or a folder that holds one of them. The
 interpreters refuse a change to them. Box makes that check before the program starts for the
-first time, so a box that it refuses never runs the program. The check covers that one file and
-its path. It doesn't cover a file that the program loads or that an argument names, so a script
-must be the program itself.
+first time, so a box that it refuses never runs the program. The check also covers each file that an
+argument names and each interpreter in a `#!` line. It doesn't cover a file that the program loads by
+itself.
 
 A workload must not reach the vault around Box either. The table lists the vault's own paths in
 `reads` and `deny`, and the variables that hold the vault's credential in `pass-secret-env`. In
@@ -159,7 +159,14 @@ A refresh before expiry runs in the background while requests keep the old token
 concurrent requests wait for one shared refresh. A failed refresh keeps serving the old token until
 it expires, and only then refuses the request. Box waits longer after each failed refresh, from 1
 to 10 seconds, so a failing daemon is not called on every request. Each response is
-scrubbed with the token its request carried, even after another request has refreshed it. Two
+scrubbed with the token its request carried, even after another request has refreshed it, and with
+each token Box replaced or let expire, for 30 seconds past that token's expiry, because the issuer
+can still accept it. [Credential sources](../user/egress.md#credential-sources) on the user page
+states how long each token is replaced, which responses that covers, and how much of a streamed
+response is held back. Every placement but `basic_auth` finds all of a route's tokens in one scan
+of the original bytes, so the held tail is the longest form's length less one byte and a token
+that starts with another is replaced whole; `basic_auth` keeps one pass for each form of each
+token. Two
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 
@@ -397,24 +404,43 @@ gateway replaces that signature, so the placeholder keys never reach AWS.
 and the signing path is synchronous. A bare `aws://` resolves the default chain (the host's ambient
 identity). `aws://PROFILE` resolves only the named profile, through a profile-only provider: it
 reads that profile's static keys, `credential_process`, assume-role, or web identity, never the
-ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than falling
-through to the ambient identity. The worker owns a current-thread runtime and a refresh
-cache keyed by profile: it serves a cached credential while valid, resolves again near expiry, and
-on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
-restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
-again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
-by a timeout, so a stuck request cannot wedge the worker. The identity each form
-signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
-[the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
-in [the egress guide](../user/egress.md#credential-sources).
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
+names the environment, the container endpoint or instance metadata as its `credential_source`, and
+a missing profile is refused rather than falling through to the ambient identity. The worker owns a
+current-thread runtime and a refresh cache keyed by profile: it serves a cached credential while
+valid, resolves again near expiry, and on a failed refresh serves a still-valid cached one rather
+than dropping it. When the host was restored from a snapshot or cloned since a resolve, the cache
+drops that credential and resolves again, because the old one belongs to the identity of the
+machine that took the snapshot. Each resolve is bounded by a timeout, so a stuck request cannot
+wedge the worker. The identity each form signs with, the SSO exclusion, and the writable-`~/.aws`
+cost are stated in
+[the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view
+is in [the egress guide](../user/egress.md#credential-sources).
 
 **Box runs each `credential_process` helper itself**, with the runner of a
 [declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
 `sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
-project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
-`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
-`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
-which file a profile names, so it can't refuse a grant over a helper file outside those folders.
+project that the workload can write. Box starts `/bin/sh` in `/`, with the operator's variables and with
+the folders of the operator's `PATH` that no process of the box can write.
+
+Before the first vault opens, the box crate judges each folder of that `PATH` against the write grants of
+every process table (`HelperPath::judge`). It leaves out a folder that one meets. `deny_write` doesn't
+keep a folder in: it holds for one run, and the folder can hold a file that a process of an earlier run
+left there. A box with an active `.venv` in a writable project so starts without a change, and the helper
+comes from the next folder. Box also leaves out a folder that is missing. The next run finds it when it
+exists by then, so the Shell and Monty can't make it, as they can't change a folder that is left. They can
+change a folder that a write grant meets, because the next run of the same configuration leaves it out
+again.
+
+`aws_helper_files` then takes the folders that are left, and answers which profile's helper runs for an
+`aws://` reference and which files its line names. The runner starts that helper with the same folders. The
+box crate refuses a write grant over one of those files, as over the program of a declared secret source.
+The line can only be a program with its arguments. Shell syntax stops the box, also inside quotes, because
+`sh -c` reads a quoted word again. So Box needs no shell parser of its own, and what it reads is what
+`/bin/sh` runs. AWS documents the setting as a program with its arguments too, and a script holds the rest.
+The AWS configuration can still gain a helper during the run, so the runner starts a
+helper only when `aws_helper_files` answered for its profile and its line. The refusal sits there because
+the AWS files are read again on each resolve, long after the write grants were judged.
 
 When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
 sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared
@@ -473,7 +499,8 @@ instead. With `always`, a plain `git ls-remote` works.
 | A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
+| A copy of an `env://` secret in a response is redacted | A short secret that also matches other text in a response: every match is replaced. Box warns at open about a short `basic_auth` secret; see [placement](../user/egress.md#placement). A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
+| A copy of a credsd token is redacted from a response of its route while Box holds it, and until 30 seconds past the expiry the daemon gave for it | A token returned later than that: by an issuer whose clock is more than 30 seconds behind the daemon's, or by one that accepts a token past the expiry the daemon gave. A response from a destination outside the token's route. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 

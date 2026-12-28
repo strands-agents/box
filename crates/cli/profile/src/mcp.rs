@@ -8,10 +8,11 @@ use serde_json::{Map, Value};
 use strands_box::ReservedEnv;
 
 use crate::compile::authority;
-use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
+use crate::host::{canonical, is_executable_file, resolved, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
+use crate::npx;
 use crate::reference::{Credentials, Sources};
 use crate::storage_files::Refusals;
 
@@ -522,6 +523,8 @@ pub struct Servers {
     pub targets: Vec<Target>,
     pub configs: Vec<Config>,
     pub sources: Vec<(PathBuf, Reading)>,
+    /// Each file that a run imports servers from, existing or not, and each link on the way to it.
+    pub settings: Vec<PathBuf>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
     /// Each grant left out of a remote server that the profile declares, as
@@ -938,13 +941,19 @@ pub(crate) fn detect(
             servers.configs.push(Config {
                 target: target.clone(),
                 servers: Map::new(),
+                withheld: false,
             });
         }
         let entry = (row.file.clone(), read(row, &mut documents, &mut found));
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }
+        if row.refused.is_none() {
+            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
+            servers.settings.extend(links.chain([resolved(&row.file)]));
+        }
     }
+    servers.settings = unique(servers.settings);
     let path_reach = sources
         .search_path()
         .into_iter()
@@ -967,7 +976,23 @@ pub(crate) fn detect(
             path_reach.as_deref(),
             launchers,
         );
-        if let Some(target) = target {
+        let own = mcp.get(&name).and_then(toml::Value::as_table);
+        let own = own.cloned().unwrap_or_default();
+        let declared = own.contains_key("type");
+        let unclear = converted
+            .as_ref()
+            .ok()
+            .filter(|_| !declared)
+            .and_then(|server| {
+                let mut table = server.table.clone();
+                lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
+                npx::unclear_package(&table, context.home)
+                    .or_else(|| npx::project_registry(&table, context.home))
+            });
+        // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
+        if let Some(target) = target
+            && unclear.is_none()
+        {
             imports.insert(
                 name.clone(),
                 Import {
@@ -984,7 +1009,7 @@ pub(crate) fn detect(
                 },
             );
         }
-        match converted {
+        match unclear.map_or(converted, Err) {
             Ok(Converted {
                 installations,
                 table,
@@ -1400,29 +1425,21 @@ pub(crate) fn detect(
         });
     }
     for (name, mut import) in imports {
-        let holds = import
-            .value
-            .as_object()
-            .is_some_and(|fields| imports_credential(fields, &*sources, context.credentials));
-        let argument = import
-            .value
-            .as_object()
-            .is_some_and(|fields| imports_argument(fields, &*sources, context.credentials));
         let program = declared_stdio(&import, mcp);
-        if argument && let Some(fields) = import.value.as_object_mut() {
-            fields.remove("args");
-        }
-        if (holds || program.is_some())
-            && let Some(fields) = import.value.as_object_mut()
-        {
-            fields.remove("env");
-            for field in &import.env_fields {
-                fields.remove(field);
+        let Some(copy) = agent_copy(&import, program, &*sources, context.credentials) else {
+            // The saved copy of a target that lost a server is still compared.
+            if let Some(config) = servers
+                .configs
+                .iter_mut()
+                .find(|config| config.target == import.target)
+            {
+                config.withheld = true;
             }
-            if let Some(program) = program {
-                fields.insert("command".into(), Value::String(program));
-            }
-        } else if declared.contains(&name)
+            continue;
+        };
+        import.value = copy;
+        // A copy that a declaration covers has lost its environment fields.
+        if declared.contains(&name)
             && carries_env(&import)
             && let Some(skip) = servers.skipped.iter_mut().find(|skip| skip.name == name)
         {
@@ -1446,6 +1463,49 @@ pub(crate) fn detect(
         .skipped
         .sort_by(|left, right| left.name.cmp(&right.name));
     servers
+}
+
+/// The agent's copy of `import`, or `None` when the entry stays out as a whole: the entry without
+/// each setting that holds the operator's value of a variable that a secret source passes to its
+/// program, and, when its `env` holds or sets one or a declaration runs `program` for it, without
+/// its environment and with `program` as its `command`.
+fn agent_copy(
+    import: &Import,
+    program: Option<String>,
+    sources: &impl Sources,
+    credentials: &Credentials,
+) -> Option<Value> {
+    let Some(fields) = import.value.as_object() else {
+        // An entry that is no table has no field to lose.
+        return (!bare_credential(&import.value, sources, credentials))
+            .then(|| import.value.clone());
+    };
+    let settings: Vec<String> = held_settings(fields, sources, credentials)
+        .into_iter()
+        .map(|(field, ..)| field)
+        .collect();
+    // An entry cannot lose its `url`.
+    if settings.iter().any(|field| field == "url") {
+        return None;
+    }
+    let holds = imports_credential(fields, sources, credentials);
+    let mut fields = fields.clone();
+    for field in &settings {
+        fields.remove(field);
+    }
+    if holds || program.is_some() {
+        fields.remove("env");
+        for field in &import.env_fields {
+            fields.remove(field);
+        }
+        // A `command` that holds the value stays out, and so does its filename.
+        if let Some(program) = program
+            && !settings.iter().any(|field| field == "command")
+        {
+            fields.insert("command".into(), Value::String(program));
+        }
+    }
+    Some(Value::Object(fields))
 }
 
 /// The filename that an imported stdio entry runs on `PATH` when a final stdio declaration covers
@@ -1681,6 +1741,10 @@ fn convert(
         Some(Value::Bool(true)) => return Err("is turned off (disabled = true)".into()),
         Some(_) => return Err("`disabled` is not true or false".into()),
     }
+    // Before each check that names a value in its reason, such as the one of `type`.
+    if let Some(reason) = holds_setting(fields, &*sources, context.credentials) {
+        return Err(reason);
+    }
     let transport = transport_of(fields)?;
     if let Some(syntax) = syntax
         && let Some(reason) = unread(fields, roles, syntax)
@@ -1740,6 +1804,35 @@ fn convert(
                 "takes its key from {}, which {source}, so the box sends its value to no host",
                 key.variable
             ));
+        }
+        let value = sources.env(&key.variable).unwrap_or_default();
+        let named = std::iter::once((key.variable.as_str(), value.as_str()));
+        if let Some((name, variable, source)) =
+            held_credential(named, &*sources, context.credentials)
+        {
+            return Err(format!(
+                "takes its key from {name}, and {name} holds the value of {variable}, which \
+                 {source}, so the box sends its value to no host"
+            ));
+        }
+        // The text before the key and the key can hold the value together.
+        let before = match &key.placement {
+            Placement::Bearer => Some(("Authorization", "Bearer ")),
+            Placement::Header { name, prefix } => Some((name.as_str(), prefix.as_str())),
+            Placement::Query(_) => None,
+        };
+        if let Some((name, prefix)) = before {
+            let sent = format!("{prefix}{value}");
+            let named = std::iter::once((name, sent.as_str()));
+            if let Some((name, variable, source)) =
+                held_credential(named, &*sources, context.credentials)
+            {
+                return Err(format!(
+                    "its header {name}, with {} filled in, holds the value of {variable}, which \
+                     {source}, so the box sends its value to no host",
+                    key.variable
+                ));
+            }
         }
     }
     keys.retain(|key| {
@@ -2178,6 +2271,17 @@ fn local_env(
             },
         })
     };
+    // Before a reason prints a filled-in value, and before a value is kept for the box.
+    let checked = |name: &str, value: String| -> Result<String, String> {
+        let named = std::iter::once((name, value.as_str()));
+        match held_credential(named, sources, context.credentials) {
+            Some((name, variable, source)) => Err(format!(
+                "its env {name} holds the value of {variable}, which {source}, so no server in \
+                 the box gets its value"
+            )),
+            None => Ok(value),
+        }
+    };
     for (name, origin) in named {
         if !is_variable(&name) {
             return Err(format!(
@@ -2200,15 +2304,17 @@ fn local_env(
             if gateway_routing(&name) {
                 let kept = match value_of(origin) {
                     Err(reason) => Held::Unset(reason),
-                    Ok(value) if !names_ca_file(&name) => Held::Value(value),
-                    Ok(value) => ca_file(&name, value, sources, context),
+                    Ok(value) => match checked(&name, value)? {
+                        value if !names_ca_file(&name) => Held::Value(value),
+                        value => ca_file(&name, value, sources, context),
+                    },
                 };
                 held.insert(name.clone(), kept);
             }
             dropped.push((name, "the box sets it itself".to_string()));
             continue;
         }
-        let value = value_of(origin)?;
+        let value = checked(&name, value_of(origin)?)?;
         if matches!(name.as_str(), "HOME" | "TMPDIR") {
             let path = Path::new(&value);
             if !path.is_absolute() {
@@ -2291,14 +2397,14 @@ fn key_variables(entry: &toml::Value) -> Vec<&str> {
 /// Why a stdio server cannot come in, when one of its fields reads a variable that a secret source
 /// passes to its program, or a field that `box` fills in reads a variable that holds the stand-in
 /// of a key from a secret source: a name in a `variable-names` field, or a variable that a
-/// `references` field writes in `syntax`. `args` is never filled in, so the harness passes the
-/// stand-in there.
+/// `references` field writes in `syntax`, as `(the variable, the reason)`. `args` is never filled
+/// in, so the harness passes the stand-in there.
 fn reads_credential(
     fields: &Map<String, Value>,
     roles: &BTreeMap<String, Role>,
     syntax: Option<&Syntax>,
     context: &Context<'_>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let strings = |value: &Value| -> Vec<String> {
         match value {
             Value::String(text) => vec![text.clone()],
@@ -2334,8 +2440,9 @@ fn reads_credential(
             .iter()
             .find_map(|name| Some((name, context.credentials.passing(name)?)))
         {
-            return Some(format!(
-                "reads {name}, which {source}, so no server in the box gets its value"
+            return Some((
+                name.clone(),
+                format!("reads {name}, which {source}, so no server in the box gets its value"),
             ));
         }
         if let Some((name, owner)) = names
@@ -2343,8 +2450,11 @@ fn reads_credential(
             .filter(|_| field != "args")
             .find_map(|name| Some((name, context.stand_ins.get(name)?)))
         {
-            return Some(format!(
-                "reads {name}, which {owner}, and the host's value of {name} is not that key"
+            return Some((
+                name.clone(),
+                format!(
+                    "reads {name}, which {owner}, and the host's value of {name} is not that key"
+                ),
             ));
         }
     }
@@ -2362,6 +2472,14 @@ fn holds_credential(
     let env = env
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
+    // A name that holds the value is not printed, so the names are compared first.
+    let names = env.clone().map(|(name, _)| ("", name));
+    if let Some((_, variable, source)) = held_credential(names, sources, credentials) {
+        return Some(format!(
+            "the name of a variable in its env holds the value of {variable}, which {source}, so \
+             no server in the box gets its value"
+        ));
+    }
     let (name, variable, source) = held_credential(env, sources, credentials)?;
     Some(format!(
         "its env {name} holds the value of {variable}, which {source}, so no server in the box \
@@ -2383,9 +2501,125 @@ fn sets_credential(fields: &Map<String, Value>, credentials: &Credentials) -> Op
     })
 }
 
+/// `text` with each `%XX` escape replaced by its byte, as a URL carries a character such as `/` or
+/// `+`. An escape that is not two hex digits stays as written, so a stray `%` hides no value after
+/// it.
+fn percent_unescaped(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escape = (byte == b'%')
+            .then(|| after.get(..2))
+            .flatten()
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match escape {
+            Some(unescaped) => {
+                bytes.push(unescaped);
+                rest = &after[2..];
+            }
+            None => {
+                bytes.push(byte);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Each word of `text`, and of `text` with each `%XX` read as its byte, that is standard or URL-safe
+/// base64, decoded, as the `user:password` of an `Authorization: Basic` header or a query value
+/// such as `?auth=<base64>` carries a value. A word is a run of letters, digits, `+`, `/`, `-`,
+/// and `_`, so it ends at white space and at any other sign, such as `=`, `&`, `#`, `.`, or a
+/// quote: `token=<base64>`, `%3D` padding, and each part of a dotted token are read too. Each
+/// part of a word between two `/` is read as a word too, as a URL path carries one.
+fn base64_words(text: &str) -> impl Iterator<Item = String> {
+    let decoded = text.contains('%').then(|| percent_unescaped(text));
+    let digit = |sign: char| sign.is_ascii_alphanumeric() || matches!(sign, '+' | '/' | '-' | '_');
+    let words: Vec<String> = [Some(text.to_string()), decoded]
+        .into_iter()
+        .flatten()
+        .flat_map(|text| {
+            // A `/` is a base64 digit, and it also ends a word, as in a URL path.
+            let whole = text.split(|sign: char| !digit(sign));
+            let parts = text.split(|sign: char| sign == '/' || !digit(sign));
+            whole
+                .chain(parts)
+                .filter(|word| word.len() >= 2)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    words.into_iter().filter_map(|word| base64_decoded(&word))
+}
+
+/// `word` decoded from standard or URL-safe base64, with or without its `=` padding.
+fn base64_decoded(word: &str) -> Option<String> {
+    let digits = word.trim_end_matches('=');
+    let mut bytes = Vec::with_capacity(digits.len() * 3 / 4);
+    let mut buffer = 0_u32;
+    let mut bits = 0;
+    for byte in digits.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(digit);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `text` with each `${NAME:-default}` and `{env:NAME:-default}` replaced by `default`, as a
+/// variable that is not set fills it in, when `text` holds one.
+fn with_defaults(text: &str) -> Option<String> {
+    let mut filled = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut found = false;
+    while let Some((at, open)) = ["${", "{env:"]
+        .iter()
+        .filter_map(|open| Some((rest.find(open)?, open.len())))
+        .min()
+    {
+        let after = &rest[at + open..];
+        let length = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let default = after[length..]
+            .strip_prefix(":-")
+            .and_then(|tail| tail.split_once('}'));
+        match default {
+            Some((default, tail)) if is_variable(&after[..length]) => {
+                filled.push_str(&rest[..at]);
+                filled.push_str(default);
+                rest = tail;
+                found = true;
+            }
+            _ => {
+                filled.push_str(&rest[..at + open]);
+                rest = after;
+            }
+        }
+    }
+    filled.push_str(rest);
+    found.then_some(filled)
+}
+
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
-/// variable, its source)`.
+/// variable, its source)`. A value holds it as written, in percent-encoded form, or in a base64
+/// word, each also with every `${NAME:-default}` or `{env:NAME:-default}` read as `default`, a
+/// default inside a default included, and in no other form.
 fn held_credential<'a>(
     env: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     sources: &impl Sources,
@@ -2401,12 +2635,22 @@ fn held_credential<'a>(
             .map(move |(variable, value)| (variable, value, source.clone()))
     });
     named.chain(prefixed).find_map(|(variable, value, source)| {
-        if value.trim().is_empty() {
+        // A value read from a file or a command can end in a newline that no pasted copy holds.
+        let value = value.trim();
+        if value.is_empty() {
             return None;
         }
-        let (name, _) = env
-            .clone()
-            .find(|(_, held)| held.contains(value.as_str()))?;
+        let holds = |held: &str| {
+            held.contains(value)
+                || (held.contains('%') && percent_unescaped(held).contains(value))
+                || base64_words(held).any(|decoded| decoded.contains(value))
+        };
+        // A default can hold another default, so the defaults are read until none is left.
+        let (name, _) = env.clone().find(|(_, held)| {
+            holds(held)
+                || std::iter::successors(with_defaults(held), |filled| with_defaults(filled))
+                    .any(|filled| holds(&filled))
+        })?;
         Some((name, variable, source))
     })
 }
@@ -2431,24 +2675,6 @@ fn holds_argument(
     ))
 }
 
-/// Whether the imported stdio entry `fields` writes, in its `args`, the operator's value of a
-/// variable that a `pass-secret-env` entry covers, which the agent would read in its own
-/// configuration.
-fn imports_argument(
-    fields: &Map<String, Value>,
-    sources: &impl Sources,
-    credentials: &Credentials,
-) -> bool {
-    let Some(Value::Array(args)) = fields.get("args") else {
-        return false;
-    };
-    let args: Vec<String> = args
-        .iter()
-        .filter_map(|argument| argument.as_str().map(str::to_string))
-        .collect();
-    transport_of(fields) == Ok("stdio") && holds_argument(&args, sources, credentials).is_some()
-}
-
 /// Whether the imported stdio entry `fields` writes, in its `env`, the operator's value of a
 /// variable that a `pass-secret-env` entry covers, or sets such a variable, which the agent would
 /// read in its own configuration.
@@ -2468,6 +2694,96 @@ fn imports_credential(
             || sets_credential(fields, credentials).is_some())
 }
 
+/// Each string in `value`, at any depth, and each key of a table in it, with the key of the table
+/// entry that holds it, if one does.
+fn texts<'a>(value: &'a Value, key: Option<&'a str>, found: &mut Vec<(Option<&'a str>, &'a str)>) {
+    match value {
+        Value::String(text) => found.push((key, text)),
+        Value::Array(items) => items.iter().for_each(|item| texts(item, key, found)),
+        Value::Object(entries) => {
+            for (inner, entry) in entries {
+                found.push((key, inner));
+                texts(entry, Some(inner), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `value`, which is no table, holds the operator's value of a variable that a secret
+/// source passes to its program, so the import cannot remove a field of it.
+fn bare_credential(value: &Value, sources: &impl Sources, credentials: &Credentials) -> bool {
+    let mut found = Vec::new();
+    texts(value, None, &mut found);
+    held_credential(
+        found.iter().map(|(_, text)| ("", *text)),
+        sources,
+        credentials,
+    )
+    .is_some()
+}
+
+/// Each setting of the server `fields` that holds the operator's value of a variable that a secret
+/// source passes to its program, a prefix entry included, in a form that `held_credential` reads,
+/// as `(the field, its place in a message, the variable, its source)`. The name of a field counts
+/// as a part of the field, and the place of a field whose name holds such a value is `field name`,
+/// so no place holds the value.
+fn held_settings(
+    fields: &Map<String, Value>,
+    sources: &impl Sources,
+    credentials: &Credentials,
+) -> Vec<(String, String, String, String)> {
+    fields
+        .iter()
+        .filter_map(|(field, value)| {
+            let holds = |name: &str| {
+                held_credential(std::iter::once(("", name)), sources, credentials).is_some()
+            };
+            let mut found = vec![(None, field.as_str())];
+            texts(value, None, &mut found);
+            let places: Vec<(String, &str)> = found
+                .into_iter()
+                .map(|(key, text)| {
+                    // A field name or a key that holds the value is not named.
+                    let place = match key.filter(|key| !holds(key)) {
+                        _ if holds(field) => "field name".to_string(),
+                        Some(key) => format!("{field} {key}"),
+                        None => field.clone(),
+                    };
+                    (place, text)
+                })
+                .collect();
+            let named = places.iter().map(|(place, text)| (place.as_str(), *text));
+            let (place, variable, source) = held_credential(named, sources, credentials)?;
+            Some((field.clone(), place.to_string(), variable, source))
+        })
+        .collect()
+}
+
+/// Why a server cannot come in, when one of its settings, such as a header, its `url`, or a stdio
+/// server's `cwd`, holds the operator's value of a variable that a secret source passes to its
+/// program. The reason names the setting, and never its value.
+fn holds_setting(
+    fields: &Map<String, Value>,
+    sources: &impl Sources,
+    credentials: &Credentials,
+) -> Option<String> {
+    let stdio = transport_of(fields) == Ok("stdio");
+    // A stdio server's `args` and `env` have checks of their own, which name an argument or a
+    // variable.
+    let (_, place, variable, source) = held_settings(fields, sources, credentials)
+        .into_iter()
+        .find(|(field, ..)| !(stdio && matches!(field.as_str(), "args" | "env")))?;
+    let end = if stdio {
+        "no server in the box gets its value"
+    } else {
+        "the box sends its value to no host"
+    };
+    Some(format!(
+        "its {place} holds the value of {variable}, which {source}, so {end}"
+    ))
+}
+
 fn stdio(
     fields: &Map<String, Value>,
     roles: &BTreeMap<String, Role>,
@@ -2477,8 +2793,17 @@ fn stdio(
     path_reach: Option<&str>,
     launchers: &mut Launchers<'_>,
 ) -> Result<Converted, String> {
-    if let Some(reason) = reads_credential(fields, roles, syntax, context) {
-        return Err(reason);
+    if let Some((named, reason)) = reads_credential(fields, roles, syntax, context) {
+        // The reason names the variable, and a name that holds the value is not printed.
+        let named = std::iter::once(("", named.as_str()));
+        let held = held_credential(named, &*sources, context.credentials);
+        return Err(match held {
+            Some((_, variable, source)) => format!(
+                "reads a variable whose name holds the value of {variable}, which {source}, so \
+                 no server in the box gets its value"
+            ),
+            None => reason,
+        });
     }
     let expands = |field: &str| roles.get(field).is_some_and(|role| role.expands());
     let read = std::cell::RefCell::new(BTreeSet::new());
@@ -2499,6 +2824,15 @@ fn stdio(
         Some(_) => return Err("`command` is not a string".into()),
         None => return Err("names no command".into()),
     };
+    // After `box` fills it in, and before a reason prints it.
+    let filled = std::iter::once(("command", program.as_str()));
+    if let Some((place, variable, source)) = held_credential(filled, &*sources, context.credentials)
+    {
+        return Err(format!(
+            "its {place} holds the value of {variable}, which {source}, so no server in the box \
+             gets its value"
+        ));
+    }
     let args: Vec<String> = match fields.get("args") {
         None => Vec::new(),
         Some(Value::Array(items)) => items
@@ -2529,15 +2863,22 @@ fn stdio(
         }
     });
     let mut names = read.borrow().clone();
+    // Before `local_env`, whose reasons print a name or a value of `env`.
+    if let Some(Value::Object(written)) = fields.get("env") {
+        let written = written
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
+            .collect();
+        if let Some(reason) = holds_credential(&written, &*sources, context.credentials) {
+            return Err(reason);
+        }
+    }
     let LocalEnv {
         env,
         dropped,
         options,
         held,
     } = local_env(fields, roles, expanded, &*sources, context)?;
-    if let Some(reason) = holds_credential(&env, &*sources, context.credentials) {
-        return Err(reason);
-    }
     if let Some(reason) = sets_credential(fields, context.credentials) {
         return Err(reason);
     }
@@ -2627,6 +2968,19 @@ fn stdio(
         }
     }
     let chain = interpreters(&real, sources)?;
+    for path in std::iter::once(&real)
+        .chain(&chain.interpreters)
+        .flat_map(|script| crate::program::line_paths(script))
+    {
+        let path = context.workspace.join(path);
+        let mut roots = context.refusals.roots.iter();
+        if let Some((_, what)) = roots.find(|(root, _)| lang::lies_under(&path, root)) {
+            return Err(format!(
+                "its `#!` line names {}, which lies in {what}; box runs no program from there",
+                tilde(context.home, &path)
+            ));
+        }
+    }
     for env in chain.envs {
         if let Some(reason) = refuse("its interpreter", &env) {
             return Err(reason);
@@ -2635,7 +2989,8 @@ fn stdio(
         helper_files.push(env);
     }
     let interpreters = chain.spellings;
-    for interpreter in chain.interpreters {
+    for (path, interpreter) in interpreters.iter().zip(chain.interpreters) {
+        stays(path, &interpreter, "its interpreter", context)?;
         if let Some(reason) = refuse("its interpreter", &interpreter) {
             return Err(reason);
         }
@@ -2781,11 +3136,18 @@ fn stdio(
         .collect();
     names.extend(env.keys().cloned());
     let mut env = env;
+    let mut start = None;
     if let Some(launcher) = &launcher {
-        writes.push(toml::Value::from(
-            utf8(&launcher.cache).map_err(|error| error.to_string())?,
-        ));
+        let cache = utf8(&launcher.cache).map_err(|error| error.to_string())?;
+        writes.push(toml::Value::from(cache.clone()));
         env.extend(launcher.env.clone());
+        // npm takes a package, `node`, and its settings from the folder it starts in before its own.
+        if name == npx::PROGRAM && context.project.reads() {
+            let script_shell = npx::script_shell(&launcher.cache);
+            env.extend(npx::env(&script_shell, context.workspace)?);
+            helper_files.push(script_shell);
+            start = Some(cache);
+        }
     }
     let mut filesystem = toml::Table::from_iter(
         [("read", entries), ("write", writes)]
@@ -2840,6 +3202,9 @@ fn stdio(
     ]);
     if argument_wildcards {
         table.insert("argument_wildcards".to_string(), toml::Value::Boolean(true));
+    }
+    if let Some(start) = start {
+        table.insert("workspace".to_string(), toml::Value::from(start));
     }
     let names: Vec<String> = names.into_iter().collect();
     if !env.is_empty() {
@@ -2961,7 +3326,8 @@ pub(crate) fn check_links(
     Ok(())
 }
 
-/// The `host[:port]` destination of an `http://` or `https://` URL, or why it has none.
+/// The `host[:port]` destination of an `http://` or `https://` URL, or why it has none, in a
+/// reason that prints no part of the URL.
 fn destination(url: &str) -> Result<String, String> {
     if has_variable(url, None) {
         return Err(VARIABLE_IN_URL.into());
@@ -2969,7 +3335,7 @@ fn destination(url: &str) -> Result<String, String> {
     let (rest, plain) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
         (Some(rest), _) => (rest, false),
         (None, Some(rest)) => (rest, true),
-        (None, None) => return Err(format!("its url {url:?} is not an http:// or https:// URL")),
+        (None, None) => return Err("its url is not an http:// or https:// URL".into()),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.contains('@') {
@@ -2979,7 +3345,7 @@ fn destination(url: &str) -> Result<String, String> {
         Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
             (host, Some(port))
         }
-        Some(_) => return Err(format!("its url {url:?} has no valid port")),
+        Some(_) => return Err("its url has no valid port".into()),
         None => (authority, None),
     };
     if host.is_empty()
@@ -2987,7 +3353,7 @@ fn destination(url: &str) -> Result<String, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
     {
-        return Err(format!("its url {url:?} names no host name"));
+        return Err("its url names no host name".into());
     }
     let host = host.to_ascii_lowercase();
     Ok(match (port, plain) {
@@ -3062,6 +3428,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+    use crate::fixtures::pipe;
 
     /// A home, a workspace below it, and programs on a search path outside both.
     struct Host {
@@ -3075,6 +3442,7 @@ mod tests {
         credentials: Credentials,
         read_grants: BTreeMap<PathBuf, (strands_box::GrantRefusal, String)>,
         launchers: BTreeMap<String, Result<Launcher, String>>,
+        project: crate::profile::ProjectAccess,
     }
 
     impl Host {
@@ -3092,12 +3460,53 @@ mod tests {
                 credentials: Credentials::default(),
                 read_grants: BTreeMap::new(),
                 launchers: BTreeMap::new(),
+                project: crate::profile::ProjectAccess::Write,
                 root,
             }
         }
 
         fn home(&self) -> PathBuf {
             self.root.join("home")
+        }
+
+        /// Put `npx` and its launcher on the host, and give its cache.
+        fn npx(&mut self) -> PathBuf {
+            let npx = self.program("npm/npx", "/bin/sh");
+            self.link("npx", &npx);
+            let cache = self.home().join(".strands/box/storage/p/w/mcp-cache/npx");
+            self.launchers.insert(
+                "npx".into(),
+                Ok(Launcher {
+                    pack: "@box/npx".into(),
+                    hosts: Vec::new(),
+                    env: BTreeMap::new(),
+                    read: Vec::new(),
+                    list: Vec::new(),
+                    deny: Vec::new(),
+                    cache: cache.clone(),
+                }),
+            );
+            cache
+        }
+
+        /// Why the run declares no server for `entry`, with `own` in the profile: then the agent's
+        /// settings get no entry either.
+        fn unclear(&self, entry: &Value, own: &str) -> Option<String> {
+            let settings = serde_json::json!({"s": {"t": entry}}).to_string();
+            let mut source = row(&self.file(".claude.json", &settings), &["s"]);
+            source.target = Some(Target {
+                path: self.home().join(".strands/box/storage/agent.json"),
+                kind: Format::Json,
+                key: vec!["s".into()],
+            });
+            let mut mcp = toml::from_str(own).expect("a profile's servers");
+            let servers = self.detect(&[source], &mut mcp);
+            let imported = servers.configs[0].servers.contains_key("t");
+            assert_eq!(imported, mcp.contains_key("t"), "{entry}: {mcp:?}");
+            let reason = reasons(&servers)
+                .first()
+                .map(|(_, reason)| reason.to_string());
+            reason.filter(|_| !imported)
         }
 
         fn workspace(&self) -> PathBuf {
@@ -3157,7 +3566,7 @@ mod tests {
                     os: std::env::consts::OS,
                     home: &home,
                     workspace: &workspace,
-                    project: crate::profile::ProjectAccess::Write,
+                    project: self.project,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
                     grant_sources: &BTreeMap::new(),
@@ -4700,25 +5109,45 @@ mod tests {
     #[test]
     fn a_program_deeper_in_the_chain_that_a_box_can_write_skips_the_server() {
         let host = Host::new();
-        let planted = host.root.join("home/shared/interp");
-        std::fs::create_dir_all(planted.parent().expect("a parent")).expect("a folder");
-        std::fs::write(&planted, "#!/bin/sh\n").expect("a program");
-        let mid = host.program("bin/mid", &planted.display().to_string());
-        host.program("bin/server", &mid.display().to_string());
-        let file = host.file(
-            ".claude.json",
-            r#"{"s": {"server": {"command": "server"}}}"#,
-        );
-        let mut mcp = toml::Table::new();
-        let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
-        assert!(!mcp.contains_key("server"), "{mcp:?}");
-        let skipped = reasons(&servers);
-        assert!(
-            skipped
-                .iter()
-                .any(|(name, reason)| *name == "server" && reason.contains("its interpreter")),
-            "{skipped:?}"
-        );
+        let shared = host.root.join("home/shared");
+        host.program("home/shared/interp", "/bin/sh");
+        let real = host.program("bin/real", "/bin/sh");
+        symlink(&real, shared.join("linked")).expect("a link");
+        symlink("/usr/bin/env", shared.join("env")).expect("a link");
+        host.link("outside", &shared.join("linked"));
+        let argument = format!("{} {}/interp", real.display(), shared.display());
+        host.program("bin/argument", &argument);
+        let shared = shared.display();
+        let outside = host.root.join("bin/outside");
+        for line in [
+            format!("{shared}/interp"),
+            format!("{shared}/linked"),
+            format!("{shared}/env real"),
+            outside.display().to_string(),
+            "/usr/bin/env outside".to_string(),
+            format!("/usr/bin/env -S{shared}/interp real"),
+            format!("/usr/bin/env PATH=/usr/bin:{shared} real"),
+            argument,
+            "/usr/bin/env argument".to_string(),
+        ] {
+            let mid = host.program("bin/mid", &line);
+            host.program("bin/server", &mid.display().to_string());
+            host.program("bin/direct", &line);
+            let file = host.file(
+                ".claude.json",
+                r#"{"s": {"server": {"command": "server"}, "direct": {"command": "direct"}}}"#,
+            );
+            let mut mcp = toml::Table::new();
+            let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
+            assert!(mcp.is_empty(), "{line}: {mcp:?}");
+            let of_line = ["its interpreter", "its `#!` line names"];
+            for (name, reason) in reasons(&servers) {
+                assert!(
+                    of_line.iter().any(|part| reason.contains(part)),
+                    "{name} {line}: {reason}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5244,7 +5673,11 @@ mod tests {
             ),
             (
                 "https://[::1]:443",
-                Err("its url \"https://[::1]:443\" names no host name".to_string()),
+                Err("its url names no host name".to_string()),
+            ),
+            (
+                "https://api.example.com:80a/mcp?key=typed-in-key",
+                Err("its url has no valid port".to_string()),
             ),
             (
                 "https://${HOST}/mcp",
@@ -5252,7 +5685,7 @@ mod tests {
             ),
             (
                 "ws://x",
-                Err("its url \"ws://x\" is not an http:// or https:// URL".to_string()),
+                Err("its url is not an http:// or https:// URL".to_string()),
             ),
             (
                 "http://mcp.example.com/x",
@@ -6135,6 +6568,7 @@ mod tests {
                 "arg-mixed": {"command": "tool", "args": ["--arg-mixed", "--as", "ops_real:${OP_ACCOUNT}"], "env": {"LEVEL": "info"}},
                 "arg-off": {"command": "tool", "args": ["--arg-off", "Bearer ops_real"], "enabled": false},
                 "arg-plain": {"command": "tool", "args": ["--arg-plain", "", "ops_other"]},
+                "arg-encoded": {"command": "tool", "args": ["--arg-encoded", "--url=https://x.example.com/?k=ops%5Freal"]},
                 "remote": {"url": "https://vault.example.com", "headers": {"X-Key": "${OP_SERVICE_ACCOUNT_TOKEN}"}}
             }}"#,
         );
@@ -6218,6 +6652,7 @@ mod tests {
                 vault_source(variable)
             )
         };
+        let arg_encoded = argument(2, "OP_SERVICE_ACCOUNT_TOKEN");
         let (arg_mixed, arg_pasted, arg_session) = (
             argument(3, "OP_SERVICE_ACCOUNT_TOKEN"),
             argument(2, "OP_SERVICE_ACCOUNT_TOKEN"),
@@ -6236,6 +6671,7 @@ mod tests {
             reasons(&servers),
             vec![
                 ("alias", alias.as_str()),
+                ("arg-encoded", arg_encoded.as_str()),
                 ("arg-mixed", arg_mixed.as_str()),
                 ("arg-off", other("arg-off")),
                 ("arg-pasted", arg_pasted.as_str()),
@@ -6287,7 +6723,8 @@ mod tests {
                 "arg-session",
                 "arg-mixed",
                 "arg-off",
-                "arg-plain"
+                "arg-plain",
+                "arg-encoded"
             ]
             .map(|name| imported[name].clone()),
             [
@@ -6302,11 +6739,977 @@ mod tests {
                 serde_json::json!({"command": "tool", "env": {"LEVEL": "info"}}),
                 serde_json::json!({"command": "tool", "enabled": false}),
                 serde_json::json!({"command": "tool", "args": ["--arg-plain", "", "ops_other"]}),
+                serde_json::json!({"command": "tool"}),
             ],
             "the agent's copy of a server that writes the value of a credential keeps no `env`, \
              and of one that writes it in an argument no `args`, whatever skips it, and a \
              reference to another variable stays"
         );
+    }
+
+    /// A base64 word decodes with or without its padding, in the standard and the URL-safe
+    /// alphabet, and a word with another sign decodes to nothing.
+    #[test]
+    fn a_base64_word_decodes_with_or_without_padding() {
+        assert_eq!(
+            base64_decoded("dXNlcjpvcHNfcmVhbA==").as_deref(),
+            Some("user:ops_real")
+        );
+        assert_eq!(
+            base64_decoded("dXNlcjpvcHNfcmVhbA").as_deref(),
+            Some("user:ops_real")
+        );
+        assert_eq!(base64_decoded("Pz8_").as_deref(), Some("???"));
+        assert_eq!(base64_decoded("Pz8/").as_deref(), Some("???"));
+        assert_eq!(base64_decoded("Pj4-").as_deref(), Some(">>>"));
+        assert_eq!(base64_decoded("Pj4+").as_deref(), Some(">>>"));
+        assert_eq!(base64_decoded("not base64!"), None);
+        assert!(base64_words("Basic dXNlcjpvcHNfcmVhbA==").any(|word| word == "user:ops_real"));
+    }
+
+    /// A base64 word is read after and before each ASCII character that is no letter, digit,
+    /// `+`, `-`, or `_`, and each character outside ASCII. A word joined to other text by a
+    /// letter, a digit, `+`, `-`, or `_` is not read alone. A word of two digits is read, and a
+    /// word that holds a `/` is read whole.
+    #[test]
+    fn a_base64_word_is_read_after_each_separator() {
+        let joins = |sign: char| sign.is_ascii_alphanumeric() || matches!(sign, '+' | '-' | '_');
+        let separators = (0_u8..128)
+            .map(char::from)
+            .filter(|sign| !joins(*sign))
+            .chain(['é', '\u{a0}', '\u{2028}']);
+        for separator in separators {
+            let text = format!("{separator}dXNlcjpvcHNfcmVhbA{separator}");
+            assert!(
+                base64_words(&text).any(|word| word == "user:ops_real"),
+                "between {separator:?}"
+            );
+        }
+        for digit in ['+', '-', '_', 'x', '7'] {
+            let text = format!("x{digit}dXNlcjpvcHNfcmVhbA");
+            assert!(
+                !base64_words(&text).any(|word| word.contains("ops_real")),
+                "after {digit:?}"
+            );
+        }
+        assert!(base64_words("Basic YWI=").any(|word| word == "ab"));
+        assert!(base64_words("Basic YQ").any(|word| word == "a"));
+        // `ops/real?` in base64 holds a `/`.
+        assert!(base64_words("a b3BzL3JlYWw/ b").any(|word| word == "ops/real?"));
+    }
+
+    /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
+    /// text stays as written and hides no value after it.
+    #[test]
+    fn a_percent_escape_is_two_hex_digits() {
+        assert_eq!(percent_unescaped("100%+a%2Fb%2fc%"), "100%+a/b/c%");
+        assert_eq!(percent_unescaped("%zz%4"), "%zz%4");
+        assert_eq!(percent_unescaped("p%C3%A4ss"), "päss");
+    }
+
+    /// A remote server whose settings hold, as written, the operator's value of a variable that a
+    /// secret source passes to its program is left out, and the agent's copy of it loses each
+    /// setting that holds the value, in its name, a string, or a key at any depth, or the whole
+    /// server when its `url` holds it, as written or in percent-encoded form. No reason names the
+    /// value. A remote server that takes its key from another variable with that value is left
+    /// out too.
+    #[test]
+    fn a_remote_server_that_holds_the_value_of_a_vault_credential_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("OP_SESSION_my", "session_real"),
+            ("MY_OP", "Bearer ops_real"),
+            ("OTHER_KEY", "ops_other"),
+            ("OP_CONNECT_TOKEN", ""),
+        ];
+        host.credentials = vault_credentials();
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "header": {"url": "https://header.example.com", "headers": {"X-Team": "docs", "Authorization": "Bearer ops_real"}},
+                "url": {"type": "http", "url": "https://url.example.com/mcp?key=session_real"},
+                "path": {"url": "https://path.example.com/session_real/mcp", "headers": {"X-Team": "docs"}},
+                "alias": {"url": "https://alias.example.com", "headers": {"X-Key": "${MY_OP}"}},
+                "alias-query": {"url": "https://query.example.com/mcp?key=${MY_OP}"},
+                "off": {"url": "https://off.example.com", "enabled": false, "headers": {"X-Key": "ops_real"}},
+                "sse": {"type": "sse", "url": "https://sse.example.com", "headers": {"X-Key": "ops_real"}},
+                "other-field": {"url": "https://field.example.com", "oauth": {"clientSecret": "ops_real"}, "note": ["keep"]},
+                "two-fields": {"url": "https://two.example.com", "headers": {"X-Key": "session_real"}, "oauth": {"clientSecret": "ops_real"}},
+                "array": {"url": "https://array.example.com", "tags": ["x", {"deep": ["ops_real"]}]},
+                "type": {"type": "ops_real", "url": "https://type.example.com"},
+                "key": {"url": "https://key.example.com", "meta": {"session_real": "ops_real"}},
+                "key-only": {"url": "https://keyonly.example.com", "meta": {"ops_real": "x"}},
+                "top-key": {"url": "https://topkey.example.com", "ops_real": "x"},
+                "top-both": {"url": "https://topboth.example.com", "session_real": {"k": "ops_real"}},
+                "disabled": {"url": "https://disabled.example.com/ops_real", "disabled": true},
+                "encoded-url": {"url": "https://enc.example.com/mcp?pct=100%&key=ops%5freal"},
+                "encoded-header": {"url": "https://ench.example.com", "headers": {"X-Callback": "https://cb.example.com/?t=session%5Freal"}},
+                "encoded-other": {"url": "https://enco.example.com/mcp?pct=100%&key=ops%5Fother"},
+                "bare": "session_real",
+                "plain": {"url": "https://plain.example.com", "headers": {"X-Key": "ops_other"}},
+                "other-key": {"url": "https://other.example.com", "headers": {"X-Key": "${OTHER_KEY}"}}
+            }}"#,
+        );
+        let codex = host.file(
+            ".codex/config.toml",
+            r#"
+            [mcp_servers.static]
+            url = "https://static.example.com"
+            http_headers = { Authorization = "Bearer ops_real" }
+
+            [mcp_servers.bearer-alias]
+            url = "https://bearer.example.com"
+            bearer_token_env_var = "MY_OP"
+
+            [mcp_servers.header-alias]
+            url = "https://named.example.com"
+            env_http_headers = { X-Key = "MY_OP" }
+            "#,
+        );
+        let mut codex_row = with_roles(
+            row(&codex, &["mcp_servers"]),
+            &[
+                ("bearer_token_env_var", "bearer-variable"),
+                ("env_http_headers", "header-variables"),
+            ],
+        );
+        codex_row.env_var_syntax = None;
+        let mut claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+                ("headers", "header-references"),
+            ],
+        );
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row, codex_row], &mut mcp);
+        let held = |place: &str, variable: &str| {
+            format!(
+                "its {place} holds the value of {variable}, which {} passes to its program as a \
+                 credential, so the box sends its value to no host",
+                vault_source(variable)
+            )
+        };
+        let alias = "takes its key from MY_OP, and MY_OP holds the value of \
+                     OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
+                     program as a credential, so the box sends its value to no host";
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("alias", alias),
+                ("alias-query", alias),
+                (
+                    "array",
+                    held("tags deep", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("bare", "is not a table"),
+                ("bearer-alias", alias),
+                ("disabled", "is turned off (disabled = true)"),
+                (
+                    "encoded-header",
+                    held("headers X-Callback", "OP_SESSION_my").as_str()
+                ),
+                (
+                    "encoded-url",
+                    held("url", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "header",
+                    held("headers Authorization", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("header-alias", alias),
+                ("key", held("meta", "OP_SERVICE_ACCOUNT_TOKEN").as_str()),
+                (
+                    "key-only",
+                    held("meta", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("off", "is turned off (enabled = false)"),
+                (
+                    "other-field",
+                    held("oauth clientSecret", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("path", held("url", "OP_SESSION_my").as_str()),
+                (
+                    "sse",
+                    held("headers X-Key", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "static",
+                    held("http_headers Authorization", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "top-both",
+                    held("field name", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "top-key",
+                    held("field name", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "two-fields",
+                    held("headers X-Key", "OP_SESSION_my").as_str()
+                ),
+                ("type", held("type", "OP_SERVICE_ACCOUNT_TOKEN").as_str()),
+                ("url", held("url", "OP_SESSION_my").as_str()),
+            ]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["encoded-other", "other-key", "plain"],
+            "a header with another key, pasted or in a variable, comes in, and so does a URL \
+             with another key in percent-encoded form"
+        );
+        assert_eq!(
+            mcp["other-key"]["secret"]["ref"].as_str(),
+            Some("env://OTHER_KEY")
+        );
+        let imported = &servers.configs[0].servers;
+        assert_eq!(
+            imported.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "alias",
+                "alias-query",
+                "array",
+                "encoded-header",
+                "encoded-other",
+                "header",
+                "key",
+                "key-only",
+                "off",
+                "other-field",
+                "other-key",
+                "plain",
+                "sse",
+                "top-both",
+                "top-key",
+                "two-fields",
+                "type"
+            ],
+            "the agent's copy holds no server whose `url` holds the value of a credential, and \
+             no entry that is no table and holds it"
+        );
+        assert_eq!(
+            [
+                "header",
+                "off",
+                "sse",
+                "other-field",
+                "two-fields",
+                "array",
+                "type",
+                "key",
+                "key-only",
+                "top-key",
+                "top-both",
+                "encoded-header",
+                "encoded-other",
+                "alias",
+                "plain"
+            ]
+            .map(|name| imported[name].clone()),
+            [
+                serde_json::json!({"url": "https://header.example.com"}),
+                serde_json::json!({"url": "https://off.example.com", "enabled": false}),
+                serde_json::json!({"type": "sse", "url": "https://sse.example.com"}),
+                serde_json::json!({"url": "https://field.example.com", "note": ["keep"]}),
+                serde_json::json!({"url": "https://two.example.com"}),
+                serde_json::json!({"url": "https://array.example.com"}),
+                serde_json::json!({"url": "https://type.example.com"}),
+                serde_json::json!({"url": "https://key.example.com"}),
+                serde_json::json!({"url": "https://keyonly.example.com"}),
+                serde_json::json!({"url": "https://topkey.example.com"}),
+                serde_json::json!({"url": "https://topboth.example.com"}),
+                serde_json::json!({"url": "https://ench.example.com"}),
+                serde_json::json!({"url": "https://enco.example.com/mcp?pct=100%&key=ops%5Fother"}),
+                serde_json::json!({"url": "https://alias.example.com", "headers": {"X-Key": "${MY_OP}"}}),
+                serde_json::json!({"url": "https://plain.example.com", "headers": {"X-Key": "ops_other"}}),
+            ],
+            "the agent's copy of a remote server loses each setting that holds the value of a \
+             credential, whatever skips the server, and keeps a reference to another variable \
+             and another key"
+        );
+    }
+
+    /// The servers of `json` read with Claude Code's roles, as `(skipped names, declared names,
+    /// the agent's copy)`.
+    fn detect_claude_servers(host: &Host, json: &str) -> (Vec<String>, Vec<String>, Value) {
+        let claude = host.file(".claude.json", json);
+        let mut claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+                ("headers", "header-references"),
+            ],
+        );
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        (
+            reasons(&servers)
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+            mcp.keys().cloned().collect(),
+            serde_json::to_value(&servers.configs[0].servers).expect("JSON"),
+        )
+    }
+
+    /// A remote server whose header puts text before a variable, so that the two together are the
+    /// operator's value of a vault credential, is left out, and `box.toml` holds neither half as
+    /// a key. A header with the same text before another variable comes in.
+    #[test]
+    fn a_remote_key_that_holds_a_vault_credential_with_the_text_before_it_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("TAIL", "real"),
+            ("OTHER", "other"),
+        ];
+        host.credentials = vault_credentials();
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "split": {"url": "https://split.example.com/mcp", "headers": {"Authorization": "ops_${TAIL}"}},
+                "whole": {"url": "https://whole.example.com/mcp", "headers": {"Authorization": "ops_${OTHER}"}}
+            }}"#,
+        );
+        let claude_row = with_roles(row(&claude, &["s"]), &[("headers", "header-references")]);
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "split",
+                "its header Authorization, with TAIL filled in, holds the value of \
+                 OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program \
+                 as a credential, so the box sends its value to no host"
+            )]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["whole"]
+        );
+        assert_eq!(mcp["whole"]["secret"]["ref"].as_str(), Some("env://OTHER"));
+    }
+
+    /// A target whose only server stays out of the agent's copy still has its saved settings
+    /// compared, so the run reports a server that an earlier run saved there. A target that has no
+    /// server for another reason is left alone, also beside one that lost a server.
+    #[test]
+    fn a_saved_copy_of_a_server_that_the_import_leaves_out_is_reported() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        let saved = r#"{"s": {"query": {"url": "https://mcp.example.com/?auth=ops_real"}}}"#;
+        let base = host.home().join(".strands/box");
+        let target = Target {
+            path: base.join("storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        };
+        std::fs::create_dir_all(base.join("storage")).expect("a folder");
+        std::fs::write(&target.path, saved).expect("a saved copy");
+        for (document, expected) in [
+            (
+                saved,
+                crate::mcp_config::Import::Different {
+                    missing: Vec::new(),
+                    changed: Vec::new(),
+                    extra: vec!["query".to_string()],
+                },
+            ),
+            (r#"{"s": {}}"#, crate::mcp_config::Import::Empty),
+        ] {
+            let mut claude_row = row(&host.file(".claude.json", document), &["s"]);
+            claude_row.target = Some(target.clone());
+            let servers = host.detect(&[claude_row], &mut toml::Table::new());
+            assert!(servers.configs[0].servers.is_empty(), "{document}");
+            assert_eq!(
+                servers.configs[0]
+                    .copy_if_absent(&base, &base)
+                    .expect("a comparison"),
+                expected,
+                "{document}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target.path).expect("the saved copy"),
+                saved
+            );
+        }
+        let other = Target {
+            path: base.join("storage/other.json"),
+            ..target.clone()
+        };
+        std::fs::write(&other.path, saved).expect("a saved copy");
+        let mut first = row(&host.file(".other.json", r#"{"s": {}}"#), &["s"]);
+        first.target = Some(other.clone());
+        let mut second = row(&host.file(".claude.json", saved), &["s"]);
+        second.target = Some(target.clone());
+        let servers = host.detect(&[first, second], &mut toml::Table::new());
+        let outcomes: Vec<_> = servers
+            .configs
+            .iter()
+            .map(|config| {
+                let outcome = config.copy_if_absent(&base, &base).expect("a comparison");
+                (config.target.path.clone(), outcome)
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (other.path, crate::mcp_config::Import::Empty),
+                (
+                    target.path,
+                    crate::mcp_config::Import::Different {
+                        missing: Vec::new(),
+                        changed: Vec::new(),
+                        extra: vec!["query".to_string()],
+                    }
+                ),
+            ]
+        );
+    }
+
+    /// A local server that names, in a `variable-names` field, a variable whose name holds the
+    /// operator's value of a vault credential is left out, and its reason prints no such name.
+    #[test]
+    fn a_variable_name_that_holds_a_vault_credential_is_not_passed() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("X_ops_real", "set"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let file = host.file(
+            ".agent.json",
+            r#"{"s": {"named": {"command": "tool", "env_vars": ["X_ops_real"]}}}"#,
+        );
+        let source = with_roles(row(&file, &["s"]), &[("env_vars", "variable-names")]);
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[source], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "named",
+                "its env_vars holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the plugin \
+                 @box/1password passes to its program as a credential, so no server in the box \
+                 gets its value"
+            )]
+        );
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
+    /// A setting that holds the operator's value of a vault credential once `${NAME:-default}` is
+    /// read as `default`, a default inside a default included, leaves its server out, and the
+    /// agent's copy loses that setting. A default that makes another value comes in.
+    #[test]
+    fn a_vault_credential_that_a_default_completes_is_found() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("SET", "other"),
+            ("HEAD", "ops"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {
+                "header": {"url": "https://h.example.com/mcp", "headers": {"X-Key": "ops_${UNSET:-real}"}},
+                "local": {"command": "tool", "args": ["--local"], "env": {"X": "ops_${UNSET:-real}"}},
+                "local-set": {"command": "tool", "args": ["--set"], "env": {"X": "ops_${SET:-real}"}},
+                "argument": {"command": "tool", "args": ["--key=ops_${UNSET:-real}"]},
+                "encoded": {"url": "https://e.example.com/mcp", "headers": {"X-Key": "Basic ${UNSET:-dXNlcjpvcHNfcmVhbA==}"}},
+                "form": {"url": "https://f.example.com/mcp", "headers": {"X-Key": "ops_{env:UNSET:-real}"}},
+                "both": {"command": "tool", "args": ["--both"], "env": {"X": "${HEAD}_${UNSET:-real}"}},
+                "nested": {"command": "tool", "args": ["--nested"], "env": {"X": "ops_${UNSET:-${NONE:-real}}"}},
+                "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
+            }}"#,
+        );
+        assert_eq!(
+            skipped,
+            [
+                "argument",
+                "both",
+                "encoded",
+                "form",
+                "header",
+                "local",
+                "local-set",
+                "nested"
+            ],
+            "imported {imported:?}"
+        );
+        assert_eq!(
+            copy,
+            serde_json::json!({
+                "header": {"url": "https://h.example.com/mcp"},
+                "local": {"command": "tool", "args": ["--local"]},
+                "local-set": {"command": "tool", "args": ["--set"]},
+                "argument": {"command": "tool"},
+                "encoded": {"url": "https://e.example.com/mcp"},
+                "form": {"url": "https://f.example.com/mcp"},
+                "both": {"command": "tool", "args": ["--both"], "env": {"X": "${HEAD}_${UNSET:-real}"}},
+                "nested": {"command": "tool", "args": ["--nested"]},
+                "other": {"url": "https://o.example.com/mcp", "headers": {"X-Team": "ops_${UNSET:-other}"}}
+            })
+        );
+        assert_eq!(with_defaults("a${B}c$d"), None);
+        assert_eq!(
+            with_defaults("${A:-1}${B}${1:-x}${C:-}${D:-2").as_deref(),
+            Some("1${B}${1:-x}${D:-2")
+        );
+        assert_eq!(
+            with_defaults("{env:A:-1}{env:B}${C:-2}{env:").as_deref(),
+            Some("1{env:B}2{env:")
+        );
+    }
+
+    /// A remote server that takes its bearer key from a variable, so that `Bearer ` and the
+    /// variable's value together are the operator's value of a vault credential, is left out. One
+    /// that takes it from another variable comes in.
+    #[test]
+    fn a_remote_bearer_key_that_holds_a_vault_credential_after_its_scheme_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "Bearer ops_real"),
+            ("TAIL", "ops_real"),
+            ("OTHER", "ops_other"),
+            ("OP_CONNECT_TOKEN", "ops_session"),
+        ];
+        host.credentials = vault_credentials();
+        let codex = host.file(
+            ".codex/config.toml",
+            r#"
+            [mcp_servers.split]
+            url = "https://split.example.com"
+            bearer_token_env_var = "TAIL"
+
+            [mcp_servers.whole]
+            url = "https://whole.example.com"
+            bearer_token_env_var = "OTHER"
+
+            [mcp_servers.named]
+            url = "https://named.example.com"
+            bearer_token_env_var = "OP_SESSION_ops_session"
+            "#,
+        );
+        let mut codex_row = with_roles(
+            row(&codex, &["mcp_servers"]),
+            &[("bearer_token_env_var", "bearer-variable")],
+        );
+        codex_row.env_var_syntax = None;
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[codex_row], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "named",
+                    "its bearer_token_env_var holds the value of OP_CONNECT_TOKEN, which the \
+                     plugin @box/1password passes to its program as a credential, so the box \
+                     sends its value to no host"
+                ),
+                (
+                    "split",
+                    "its header Authorization, with TAIL filled in, holds the value of \
+                     OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
+                     program as a credential, so the box sends its value to no host"
+                )
+            ]
+        );
+        assert!(!format!("{:?}", servers.skipped).contains("ops_session"));
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["whole"]
+        );
+    }
+
+    /// A local server whose `command` holds the operator's value of a vault credential in its
+    /// filename, and that a typed table of the profile matches, keeps no `command` in the
+    /// agent's copy.
+    #[test]
+    fn a_command_that_holds_a_vault_credential_is_not_copied_as_its_filename() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        let file = host.file(
+            ".agent.json",
+            r#"{"s": {"server": {"command": "/opt/bin/ops_real", "args": ["--fixed"], "env": {"KEY": "host-key"}}}}"#,
+        );
+        let mut source = with_roles(row(&file, &["s"]), &[("command", "references")]);
+        source.target = Some(Target {
+            path: host.home().join(".strands/box/storage/agent.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp: toml::Table =
+            toml::from_str("[server]\ntype = \"stdio\"\ncommand = [\"ops_real\", \"--fixed\"]")
+                .expect("TOML");
+        let servers = host.detect(&[source], &mut mcp);
+        assert_eq!(
+            servers.configs[0].servers["server"],
+            serde_json::json!({"args": ["--fixed"]})
+        );
+    }
+
+    /// A base64 value in a URL query, as written or with its `=` or one of its letters
+    /// percent-encoded, after `token=` in a header, as one part of a dotted token, or right after
+    /// a `/` of a URL, holds the operator's value of a vault credential, so the server is left
+    /// out, and the agent's copy keeps no encoded value.
+    #[test]
+    fn a_base64_value_in_a_query_or_after_an_equals_sign_is_found() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        // `user:ops_real` in base64.
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {
+                "query": {"url": "https://q.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA=="},
+                "encoded": {"url": "https://e.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA%3D%3D"},
+                "header": {"url": "https://h.example.com", "headers": {"X-Auth": "token=dXNlcjpvcHNfcmVhbA"}},
+                "dotted": {"url": "https://d.example.com", "headers": {"Authorization": "Bearer aaaa.dXNlcjpvcHNfcmVhbA.cccc"}},
+                "fragment": {"url": "https://f.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA#top"},
+                "letter": {"url": "https://l.example.com/mcp?auth=dXNlcjpvcHNfcmVh%62A%3D%3D"},
+                "userinfo": {"url": "https://dXNlcjpvcHNfcmVhbA@u.example.com/mcp"},
+                "path": {"url": "https://p.example.io/dXNlcjpvcHNfcmVhbA/mcp"}
+            }}"#,
+        );
+        assert_eq!(
+            skipped,
+            [
+                "dotted", "encoded", "fragment", "header", "letter", "path", "query", "userinfo"
+            ],
+            "imported {imported:?}"
+        );
+        assert!(!copy.to_string().contains("dXNlcjpvcHNfcmVh"), "{copy}");
+    }
+
+    /// The operator's value of a vault credential with a trailing newline, as a value read from a
+    /// file keeps, is found without it.
+    #[test]
+    fn a_vault_credential_with_a_trailing_newline_is_found() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real\n")];
+        host.credentials = vault_credentials();
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {"header": {"url": "https://h.example.com", "headers": {"Authorization": "Bearer ops_real"}}}}"#,
+        );
+        assert_eq!(skipped, ["header"], "imported {imported:?}");
+        assert!(!copy.to_string().contains("ops_real"), "{copy}");
+    }
+
+    /// A local server whose `env` has a variable named with the operator's value of a vault
+    /// credential is left out, and the agent's copy keeps no such name.
+    #[test]
+    fn a_vault_credential_in_a_local_servers_env_name_is_found() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {"local": {"command": "tool", "args": ["--x"], "env": {"ops_real": "1"}}}}"#,
+        );
+        assert_eq!(skipped, ["local"], "imported {imported:?}");
+        assert!(!copy.to_string().contains("ops_real"), "{copy}");
+    }
+
+    /// A remote server whose `Authorization: Basic` header carries, base64-encoded, the
+    /// operator's value of a variable that a secret source passes to its program is left out, and
+    /// the agent's copy of it loses that header.
+    #[test]
+    fn a_remote_server_with_the_value_of_a_vault_credential_in_a_basic_header_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        // `user:ops_real` and `user:ops_other` in base64.
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "basic": {"url": "https://basic.example.com", "headers": {"Authorization": "Basic dXNlcjpvcHNfcmVhbA=="}},
+                "other": {"url": "https://other.example.com", "headers": {"Authorization": "Basic dXNlcjpvcHNfb3RoZXI="}}
+            }}"#,
+        );
+        let mut claude_row = with_roles(row(&claude, &["s"]), &[("headers", "header-references")]);
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        assert_eq!(
+            reasons(&servers),
+            vec![(
+                "basic",
+                "its headers Authorization holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the \
+                 plugin @box/1password passes to its program as a credential, so the box sends \
+                 its value to no host"
+            )]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["other"]
+        );
+        assert_eq!(
+            servers.configs[0].servers["basic"],
+            serde_json::json!({"url": "https://basic.example.com"})
+        );
+    }
+
+    /// A stdio server whose `cwd` or `url` holds, as written or in percent-encoded form, the
+    /// operator's value of a variable that a secret source passes to its program is left out, and
+    /// the agent's copy of it loses that `cwd`, or the whole server for a `url`. No reason names
+    /// the value.
+    #[test]
+    fn a_local_server_whose_other_settings_hold_the_value_of_a_vault_credential_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("OP_SESSION_my", "session_real"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "cwd": {"command": "tool", "args": ["--cwd"], "cwd": "/srv/ops_real"},
+                "url": {"command": "tool", "args": ["--url"], "url": "https://x.example.com/?k=session%5Freal"},
+                "plain": {"command": "tool", "args": ["--plain"], "cwd": "/srv/ops_other"}
+            }}"#,
+        );
+        let mut claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        // A server with a `command` and a `url` is of neither transport, so its reason is the one
+        // of a remote server.
+        let held = |place: &str, variable: &str, end: &str| {
+            format!(
+                "its {place} holds the value of {variable}, which {} passes to its program as a \
+                 credential, so {end}",
+                vault_source(variable)
+            )
+        };
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "cwd",
+                    held(
+                        "cwd",
+                        "OP_SERVICE_ACCOUNT_TOKEN",
+                        "no server in the box gets its value"
+                    )
+                    .as_str()
+                ),
+                (
+                    "url",
+                    held("url", "OP_SESSION_my", "the box sends its value to no host").as_str()
+                ),
+            ]
+        );
+        assert!(!format!("{servers:?}").contains("ops_real"));
+        let imported = &servers.configs[0].servers;
+        assert_eq!(
+            imported.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["cwd", "plain"],
+            "the agent's copy holds no stdio server whose `url` holds the value"
+        );
+        assert_eq!(
+            imported["cwd"],
+            serde_json::json!({"command": "tool", "args": ["--cwd"]})
+        );
+    }
+
+    /// A local server whose `args` or `env` is no list or table of strings, and holds the operator's
+    /// value of a vault credential at any depth, is left out, and the agent's copy keeps neither.
+    #[test]
+    fn a_local_server_with_a_vault_credential_in_args_or_env_of_another_shape_keeps_neither() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {
+                "args-nested": {"command": "tool", "args": ["--k", ["ops_real"]]},
+                "args-text": {"command": "tool", "args": "--token=ops_real"},
+                "env-nested": {"command": "tool", "args": ["--a"], "env": {"A": {"b": "ops_real"}}},
+                "env-list": {"command": "tool", "args": ["--b"], "env": ["ops_real"]},
+                "other": {"command": "tool", "args": ["--c", ["ops_other"]]}
+            }}"#,
+        );
+        assert_eq!(
+            skipped,
+            [
+                "args-nested",
+                "args-text",
+                "env-list",
+                "env-nested",
+                "other"
+            ],
+            "imported {imported:?}"
+        );
+        assert_eq!(
+            copy,
+            serde_json::json!({
+                "args-nested": {"command": "tool"},
+                "args-text": {"command": "tool"},
+                "env-nested": {"command": "tool", "args": ["--a"]},
+                "env-list": {"command": "tool", "args": ["--b"]},
+                "other": {"command": "tool", "args": ["--c", ["ops_other"]]}
+            })
+        );
+    }
+
+    /// A local server that takes the operator's value of a vault credential from another variable,
+    /// in its `command` or in an `env` value that `box` fills in, is left out, also when another
+    /// check would print the filled-in text, and when the box keeps the variable for itself.
+    #[test]
+    fn a_local_server_that_fills_in_a_vault_credential_from_another_variable_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops-real"),
+            ("MY_OP", "ops-real"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        host.program("bin/other", "/bin/sh");
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "home": {"command": "tool", "args": ["--home"], "env": {"HOME": "${MY_OP}"}},
+                "tmp": {"command": "tool", "args": ["--tmp"], "env": {"TMPDIR": "x/${MY_OP}"}},
+                "name": {"command": "${MY_OP}", "args": ["--name"]},
+                "path": {"command": "/opt/${MY_OP}/tool", "args": ["--path"]},
+                "proxied": {"command": "other", "env": {"HTTPS_PROXY": "http://u:${MY_OP}@proxy.example.com:8080"}}
+            }}"#,
+        );
+        let claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        let mut mcp: toml::Table =
+            toml::from_str("[proxied.network]\ncontain_egress = false").expect("an addition");
+        let servers = host.detect(&[claude_row], &mut mcp);
+        let held = |place: &str| {
+            format!(
+                "its {place} holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the plugin \
+                 @box/1password passes to its program as a credential, so no server in the box \
+                 gets its value"
+            )
+        };
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("home", held("env HOME").as_str()),
+                ("name", held("command").as_str()),
+                ("path", held("command").as_str()),
+                ("proxied", held("env HTTPS_PROXY").as_str()),
+                ("tmp", held("env TMPDIR").as_str()),
+            ]
+        );
+        assert!(
+            !toml::to_string(&mcp).expect("TOML").contains("ops-real"),
+            "{mcp:?}"
+        );
+        assert!(!format!("{servers:?}").contains("ops-real"));
+    }
+
+    /// A reason for a local server's `env` names no variable and prints no value that holds the
+    /// operator's value of a vault credential, also when another check of `env` would name it.
+    #[test]
+    fn a_reason_for_a_local_servers_env_prints_no_vault_credential() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops-real"),
+            ("OP_CONNECT_TOKEN", "ops_session"),
+        ];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "name": {"command": "tool", "args": ["--name"], "env": {"ops-real": "1"}},
+                "loads": {"command": "tool", "args": ["--loads"], "env": {"PYTHON_ops-real": "1"}},
+                "home": {"command": "tool", "args": ["--home"], "env": {"HOME": "ops-real"}},
+                "both": {"command": "tool", "args": ["--both"], "env": {"ops-real": "ops-real"}},
+                "reads": {"command": "tool", "args": ["--k=${OP_SESSION_ops_session}"]},
+                "reads-env": {"command": "tool", "args": ["--e"], "env": {"X": "${OP_SESSION_ops_session}"}},
+                "other": {"command": "tool", "args": ["--other"], "env": {"HOME": "ops-other"}}
+            }}"#,
+        );
+        let claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        let read = "reads a variable whose name holds the value of OP_CONNECT_TOKEN, which the \
+                    plugin @box/1password passes to its program as a credential, so no server in \
+                    the box gets its value";
+        let named = "the name of a variable in its env holds the value of \
+                     OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
+                     program as a credential, so no server in the box gets its value";
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("both", named),
+                (
+                    "home",
+                    "its env HOME holds the value of OP_SERVICE_ACCOUNT_TOKEN, which the plugin \
+                     @box/1password passes to its program as a credential, so no server in the \
+                     box gets its value"
+                ),
+                ("loads", named),
+                ("name", named),
+                (
+                    "other",
+                    "its HOME \"ops-other\" is not a full path, which the box refuses"
+                ),
+                ("reads", read),
+                ("reads-env", read),
+            ]
+        );
+        assert!(!format!("{:?}", servers.skipped).contains("ops_session"));
     }
 
     #[test]
@@ -6777,6 +8180,243 @@ mod tests {
         assert!(
             !read_file.contains(&shell.as_str()),
             "Box Core refuses a link and its target granted together: {read_file:?}"
+        );
+    }
+
+    /// **`npx` runs no package of the project, and doesn't download a stranger's in its place**: a
+    /// command that names a local package, by its name or its path, or a program from a package of
+    /// another name, skips the server, and its key stays out of the agent's settings. A version, or an
+    /// installed package, starts it.
+    #[test]
+    fn an_npx_server_that_the_project_holds_itself_is_skipped_without_its_key() {
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Write;
+        let packages = host.workspace().join("node_modules");
+        for made in [".bin", "listed"] {
+            std::fs::create_dir_all(packages.join(made)).expect("the project's packages");
+        }
+        for made in [
+            ".bin/tickets",
+            ".bin/tickets@1",
+            ".bin/-p",
+            ".bin/listed",
+            "listed/package.json",
+        ] {
+            std::fs::write(packages.join(made), "").expect("a file");
+        }
+        let pnpm = ".pnpm/linked@1/node_modules/linked";
+        let outside = "../../outside/tickets";
+        for made in [
+            "../packages/own",
+            "../packages/server",
+            outside,
+            pnpm,
+            "@acme",
+        ] {
+            std::fs::create_dir_all(packages.join(made)).expect("a package");
+        }
+        for (target, link) in [
+            ("../packages/own", "own"),
+            (outside, "outside"),
+            ("../project/packages/own", "../../outside/own"),
+            ("../../packages/server", "@acme/server"),
+            (pnpm, "linked"),
+        ] {
+            symlink(target, packages.join(link)).expect("a link");
+        }
+        const LOCAL: Option<&str> = Some("has a local package of that name");
+        const PROGRAM: Option<&str> = Some("has a program of that name");
+        const INSIDE: Option<&str> = Some("leads into the project");
+        const BESIDE: Option<&str> = Some("write the full path");
+        const VARIABLE: Option<&str> = Some("the agent fills in its value");
+        let full = |below: &str| host.home().join(below).display().to_string();
+        for (args, declared, skipped) in [
+            (&["-y", "tickets"][..], false, PROGRAM),
+            (&["tickets", "-p", "1"], false, PROGRAM),
+            (&["-y", "-p", "tickets", "tickets"], false, None),
+            (&["--package=@acme/tools", "tickets"], false, None),
+            (&["-y", "tickets@1"], false, None),
+            (&["-y", "listed"], false, None),
+            (&["-y", "other"], false, None),
+            (&["-y", "tickets"], true, None),
+            (
+                &["--registry", "https://npm.example.com", "tickets"],
+                false,
+                PROGRAM,
+            ),
+            (&["--loglevel=error", "tickets"], false, PROGRAM),
+            (&["-p=own", "tickets"], false, LOCAL),
+            (&["-y", "${PACKAGE}"], false, VARIABLE),
+            (&["--registry", "${REGISTRY}", "other@1"], false, VARIABLE),
+            (&["-y", "@acme/server@1", "${WORKSPACE}"], false, None),
+            (&["-y", "own"], false, LOCAL),
+            (&["-y", "outside"], false, LOCAL),
+            (&["-y", "@acme/server"], false, LOCAL),
+            (&["-p", "@acme/server", "tickets"], false, LOCAL),
+            (&["--package=own", "tickets"], false, LOCAL),
+            (&["-y", "own@1.2.3"], false, None),
+            (&["-y", "@acme/server@1.2.3"], false, None),
+            (&["-y", "linked"], false, None),
+            (&["-y", "./packages/own"], false, INSIDE),
+            (&["-y", "./node_modules/outside"], false, INSIDE),
+            (&["-p", "own@file:packages/own", "own"], false, INSIDE),
+            (&["-y", "~/project/packages/own"], false, INSIDE),
+            (&["-y", &full("outside/own")], false, INSIDE),
+            (
+                &["-y", &full("absent/../project/packages/own")],
+                false,
+                INSIDE,
+            ),
+            (&["-y", "../packages/own"], false, BESIDE),
+            (&["-y", "~/outside/tickets"], false, None),
+            (&["-y", "root"], false, LOCAL),
+            (&["-y", "root@1.2.3"], false, None),
+            (&["-p", "root", "root"], false, None),
+            (&["-y", "@acme/root"], false, LOCAL),
+            (&["-p", "@acme/root", "tickets"], false, LOCAL),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
+            let own = match declared {
+                true => "[t]\ntype = \"stdio\"\ncommand = [\"npx\", \"tickets\"]",
+                false => "",
+            };
+            for bin in ["\"cli.js\"", "{\"root\": \"cli.js\"}"] {
+                let manifest = format!("{{\"name\": \"@acme/root\", \"bin\": {bin}}}");
+                std::fs::write(host.workspace().join("package.json"), manifest).expect("a file");
+                let reason = host.unclear(&entry, own);
+                match (&reason, skipped) {
+                    (Some(reason), Some(why)) => {
+                        assert!(reason.contains(why), "{args:?}: {reason}")
+                    }
+                    _ => assert_eq!(reason.as_deref(), skipped, "{args:?} {bin}"),
+                }
+            }
+        }
+        // the agent also picks the package of a server that can't reach the project
+        host.project = crate::profile::ProjectAccess::None;
+        let entry = serde_json::json!({"command": "npx", "args": ["${PACKAGE}"]});
+        let reason = host.unclear(&entry, "").unwrap_or_default();
+        assert!(reason.contains(VARIABLE.unwrap()), "{reason:?}");
+    }
+
+    /// **The agent can't pick the registry of an `npx` server, or make npm ask the public one for a
+    /// private name**: when only the project's `.npmrc` names it, the server is skipped without its key.
+    #[test]
+    fn an_npx_server_whose_registry_only_the_project_names_is_skipped_without_its_key() {
+        const PRIVATE: &str = "https://npm.example.com/";
+        const PUBLIC: &str = "https://registry.npmjs.org/";
+        const GRANT: &str = "[t.filesystem]\nread_file = [\"~/.npmrc\"]";
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Read;
+        let scope = format!("//npm.example.com/:_authToken=x\n@acme:registry = \"{PRIVATE}\"\n");
+        let all = format!("registry={PRIVATE}");
+        let public = format!("registry={PUBLIC} # npm\n");
+        let both = format!("@acme:registry={PUBLIC}\n{all}");
+        let comment = format!("#@acme:registry={PRIVATE}\n;registry={PRIVATE}\n");
+        let large = format!("{scope}#{}", "x".repeat(1 << 20));
+        let set = |name: &str, value: &str| serde_json::json!({"KEY": "k", name: value});
+        let key = serde_json::json!({"KEY": "k"});
+        let named = ["-y", "@acme/server@1"];
+        for (project, user, args, env, own, skipped) in [
+            (&*scope, "", &named[..], &key, "", true),
+            (&scope, "", &["-p", "@acme/server", "serve"], &key, "", true),
+            (&scope, "", &["-y", "server", "@acme/x"], &key, "", false),
+            (&scope, "", &["-y", "@other/server"], &key, "", false),
+            (&all, "", &named, &key, "", true),
+            (&all, "", &["-y", "server"], &key, "", true),
+            (&public, "", &named, &key, "", false),
+            (&both, "", &named, &key, "", false),
+            (&comment, "", &named, &key, "", false),
+            ("", "", &named, &key, "", false),
+            ("a pipe", "", &named, &key, "", false),
+            (&large, "", &named, &key, "", false),
+            (
+                &scope,
+                "",
+                &named,
+                &set("NPM_CONFIG_REGISTRY", PRIVATE),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                true,
+            ),
+            (
+                &all,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &["--@acme:registry=https://npm.example.com", "@acme/server"],
+                &key,
+                "",
+                false,
+            ),
+            (&scope, &scope, &named, &key, "", true),
+            (&scope, &scope, &named, &key, GRANT, false),
+            (&scope, &public, &named, &key, GRANT, true),
+            (
+                &scope,
+                &scope,
+                &named,
+                &set("HOME", "/elsewhere"),
+                GRANT,
+                true,
+            ),
+        ] {
+            for (folder, text) in [(host.workspace(), project), (host.home(), user)] {
+                let file = folder.join(".npmrc");
+                let _ = std::fs::remove_file(&file);
+                match text {
+                    "" => {}
+                    "a pipe" => pipe(&file),
+                    text => std::fs::write(file, text).expect("npm's settings"),
+                }
+            }
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": env});
+            let reason = host.unclear(&entry, own);
+            let named = reason.map(|reason| reason.contains("only the project's .npmrc sets"));
+            let start = &project[..project.len().min(80)];
+            let case = format!("{start:?}, {user:?}, {entry}, {own:?}");
+            assert_eq!(named, skipped.then_some(true), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_npx_server_starts_outside_the_project_only_when_it_reads_the_project() {
+        let mut host = Host::new();
+        let cache = host.npx();
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {"github": {"command": "npx", "args": ["-y", "server"]}}}"#,
+        );
+        let mut start = |project| {
+            host.project = project;
+            let mut mcp = toml::Table::new();
+            host.detect(&[row(&file, &["s"])], &mut mcp);
+            let folder = mcp["github"].get("workspace")?;
+            Some(folder.as_str().expect("a path").to_string())
+        };
+        use crate::profile::ProjectAccess::{None as Closed, Read, Write};
+        for project in [Read, Write] {
+            assert_eq!(start(project), Some(cache.display().to_string()));
+        }
+        assert_eq!(
+            start(Closed),
+            None,
+            "no grant lets it go back to the project"
         );
     }
 

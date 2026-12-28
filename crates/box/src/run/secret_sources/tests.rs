@@ -93,9 +93,10 @@ impl SecretSources {
 impl RouteSecrets {
     /// The secrets of a record that declares no source, after its two reads.
     pub(crate) fn none() -> Self {
-        let (_, telemetry) = SecretSources::check(&record(""), &[], std::io::sink())
-            .expect("no declaration, no refusal")
-            .fetch_telemetry(std::io::sink());
+        let (_, telemetry) =
+            SecretSources::check(&record(""), &AwsHelpers::default(), &[], std::io::sink())
+                .expect("no declaration, no refusal")
+                .fetch_telemetry(std::io::sink());
         let (_, routes) = telemetry
             .expect("no secret, no failed read")
             .fetch_routes(std::io::sink());
@@ -109,7 +110,6 @@ fn no_tables() -> ProcessTables {
         tables: Vec::new(),
         policy: None,
         declares_stdio_mcp: false,
-        aws_tables: Vec::new(),
         source_paths: Vec::new(),
     }
 }
@@ -122,6 +122,7 @@ fn checked(text: &str, tables: &ProcessTables) -> (Result<SecretSources, String>
     let sources = SecretSources::checked(
         &entries,
         DeclaredSources::for_tests(&entries),
+        &AwsHelpers::default(),
         tables,
         &[],
         &mut lines,
@@ -223,8 +224,8 @@ fn record(text: &str) -> Record {
 #[test]
 fn a_configuration_with_no_declaration_reads_through_the_local_sources() {
     let mut lines = Vec::new();
-    let sources =
-        SecretSources::check(&record(""), &[], &mut lines).expect("no declaration, no refusal");
+    let sources = SecretSources::check(&record(""), &AwsHelpers::default(), &[], &mut lines)
+        .expect("no declaration, no refusal");
     assert_eq!(
         format!("{:?}", sources.backend()),
         format!("{:?}", Backend::local())
@@ -365,7 +366,8 @@ fn the_check_of_a_record_gives_the_sources_that_read_each_of_its_secrets() {
         &program.table("op", Path::new(SHELL)),
     );
     let mut lines = Vec::new();
-    let sources = SecretSources::check(&record, &[], &mut lines).expect("the program is checked");
+    let sources = SecretSources::check(&record, &AwsHelpers::default(), &[], &mut lines)
+        .expect("the program is checked");
     assert_eq!(
         String::from_utf8(lines).expect("the lines are UTF-8"),
         "strands-box: note[B0203]: [secret-source.op]: reads each op:// secret with /bin/sh, which runs \
@@ -760,7 +762,6 @@ fn agent_writes(folder: &Path) -> ProcessTables {
         }],
         policy: None,
         declares_stdio_mcp: false,
-        aws_tables: Vec::new(),
         source_paths: Vec::new(),
     }
 }
@@ -897,7 +898,6 @@ fn agent_beside(body: &str, entries: &BTreeMap<String, SecretSourceEntry>) -> Pr
         }],
         policy: None,
         declares_stdio_mcp: false,
-        aws_tables: Vec::new(),
         source_paths: crate::record::config::secret_source::protected_paths(entries),
     }
 }

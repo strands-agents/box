@@ -840,72 +840,402 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
     }
 }
 
-/// **No process of a box can write a `PATH` folder where a `credential_process` helper is found**:
-/// the box stops before the helper runs, for a route and for a telemetry target, unless
-/// `deny_write` keeps that folder, and then the Shell can't write there under a policy that permits
-/// every write.
+/// **No process of a box can write a script that the program of a secret source runs**, or the
+/// interpreter in the `#!` line of one, also where `deny_write` keeps it, where it is missing, and where a
+/// longer text names it: the box stops before the program starts.
 #[test]
-fn a_write_grant_over_the_search_path_of_an_aws_helper_is_refused() {
+fn a_write_grant_over_a_script_of_a_secret_source_is_refused() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    const ROUTE: &str = "[egress.c]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\n\
-         secret.ref = \"aws://\"\n";
-    const TARGET: &str = "[telemetry.c]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
-         log_group = \"box\"\nlog_stream = \"e2e\"\nsecret.ref = \"aws://\"\n";
-    let request = |name: &str, config: &str| {
-        let helper = StandInProgram::new(
-            "echo '{\"Version\":1,\"AccessKeyId\":\"K\",\"SecretAccessKey\":\"s\"}'",
+    for name in [
+        "source-script-kept",
+        "source-script-missing",
+        "source-script-in-text",
+        "source-folder-of-option",
+        "source-interpreter",
+    ] {
+        let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+        let folder = program
+            .directory
+            .path()
+            .canonicalize()
+            .expect("a real path");
+        let kept = folder.join("bin");
+        std::fs::create_dir(&kept).expect("a folder for the script");
+        let script = kept.join("vault.sh");
+        std::fs::rename(folder.join("vault-stand-in"), &script).expect("the script");
+        let outside = fixture::short_temporary_home();
+        let named = if name == "source-interpreter" {
+            let named = outside.path().join("vault");
+            std::fs::write(&named, format!("#!{}\n", script.display())).expect("a script");
+            named
+        } else {
+            script.clone()
+        };
+        if name == "source-script-missing" {
+            std::fs::remove_file(&script).expect("no script");
+        }
+        let route = declared_route("api.example.test", "op://Personal/GitHub/token");
+        let line = format!("exec '{}' \"$1\"", named.display());
+        let (arguments, place) = match name {
+            "source-script-in-text" => (format!("\"-c\", {line:?}, \"--\""), &script),
+            "source-folder-of-option" => (format!("\"-I{}\"", kept.display()), &kept),
+            _ => (format!("{:?}", named.display().to_string()), &script),
+        };
+        let config = declared_source("/bin/sh", &route).replace("\"read\"", &arguments);
+        let mut request = with_vault(name, &permit_egress_to("api.example.test", 443), &config)
+            .agent_read(&[&folder])
+            .agent_write(&[&folder]);
+        if name == "source-script-kept" {
+            request = request.agent_list("deny_write", &[&kept.display().to_string()]);
+        }
+        let (box_, output) = request.attempt();
+        let expected = format!(
+            "this write grant can change {}, and the `command` of [secret-source.op] uses it outside \
+             every sandbox",
+            place.display()
         );
-        let request =
-            Request::with_config(name, &permit_egress_to("api.example.test", 443), config);
-        // the helper is on the search path, and the write grant is on the folder above
-        let folder = request.workspace().join("tools");
-        let bin = folder.join("bin");
+        assert_refused(&box_, &output, &[&expected]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("deny_write"), "{name}: {stderr}");
+        assert_eq!(
+            program.runs(),
+            Vec::<String>::new(),
+            "{name}: the script runs"
+        );
+    }
+}
+
+/// A route that signs with the identity `secret` names.
+fn signed_route(secret: &str) -> String {
+    format!(
+        "[egress.c]\ndestinations = [\"sts.us-east-1.amazonaws.com\"]\nsecret.ref = \"{secret}\"\n"
+    )
+}
+
+/// The shell text of a `credential_process` helper that signs as `key`.
+fn helper_that_signs_as(key: &str) -> String {
+    format!("echo '{{\"Version\":1,\"AccessKeyId\":\"{key}\",\"SecretAccessKey\":\"s\"}}'")
+}
+
+/// A box beside an AWS configuration of its own, whose agent can write `tools`, the folder above the
+/// `PATH` folder `bin` that holds `aws-helper`.
+struct BesideHelper {
+    request: Request,
+    tools: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    /// The program behind `aws-helper` in `bin`, which signs as `PLANTED`.
+    helper: StandInProgram,
+    /// The folder of the AWS configuration file.
+    aws: tempfile::TempDir,
+}
+
+impl BesideHelper {
+    /// `profiles` is the AWS configuration, with `{tools}` where the folder belongs.
+    fn new(name: &str, policy: &str, config: &str, profiles: &str) -> Self {
+        let helper = StandInProgram::new(&helper_that_signs_as("PLANTED"));
+        let request = Request::with_config(name, policy, config);
+        let tools = request.workspace().join("tools");
+        let bin = tools.join("bin");
         std::fs::create_dir_all(&bin).expect("a folder of PATH");
         std::fs::copy(helper.path(), bin.join("aws-helper")).expect("name the helper");
-        let aws = tempfile::tempdir().expect("a folder for the AWS configuration");
+        let aws = fixture::short_temporary_home();
         let file = aws.path().join("config");
-        std::fs::write(&file, "[default]\ncredential_process = aws-helper\n").unwrap();
+        let profiles = profiles.replace("{tools}", &tools.display().to_string());
+        std::fs::write(&file, profiles).expect("the AWS configuration");
         let request = request
-            .agent_read(&[&folder])
-            .agent_write(&[&folder])
-            .env("PATH", &format!("{}:/usr/bin:/bin", bin.display()))
+            .agent_read(&[&tools])
+            .agent_write(&[&tools])
             .env("AWS_CONFIG_FILE", &file.display().to_string())
             .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("AWS_REGION", "us-east-1");
-        (request, bin, helper, aws)
-    };
-    for (name, config, table) in [
-        ("aws-path-route", ROUTE, "[egress."),
-        ("aws-path-target", TARGET, "[telemetry."),
-    ] {
-        let (request, bin, helper, _aws) = request(name, config);
-        let (box_, output) = request.attempt();
-        let named = format!("{}, which is on the search path", bin.display());
-        assert_refused(
-            &box_,
-            &output,
-            &[&named, "credential_process", table, "even if", "deny_write"],
-        );
-        assert_eq!(helper.runs().len(), 0, "{name}: the helper must not start");
+        Self {
+            request,
+            tools,
+            bin,
+            helper,
+            aws,
+        }
     }
-    let (request, bin, helper, _aws) = request("aws-path-kept", ROUTE);
-    let box_ = request
-        .agent_list("deny_write", &[&bin.display().to_string()])
-        .expect();
-    let (inside, beside) = (bin.join("another"), bin.with_file_name("beside"));
-    let output = box_.bash(&format!(
-        "zsh -lc 'printf new > {}'; zsh -lc 'printf new > {}'",
-        inside.display(),
-        beside.display()
-    ));
-    assert!(
-        !helper.runs().is_empty(),
-        "the kept helper runs: {output:?}"
+
+    /// Put `bin` first on the `PATH` of `box run`.
+    fn on_the_search_path(mut self) -> Self {
+        let path = format!("{}:/usr/bin:/bin", self.bin.display());
+        self.request = self.request.env("PATH", &path);
+        self
+    }
+}
+
+/// **A `credential_process` helper comes from the first `PATH` folder that no process of the box can
+/// change**, for each request and in the next run: Box passes over a folder under a write grant, one
+/// that `deny_write` keeps, and one that is missing at the start. Under a policy that permits every
+/// write, the Shell can't change the folder that is left, make the missing one, or change a file in the
+/// helper's arguments.
+#[test]
+fn an_aws_helper_comes_from_a_path_folder_that_no_process_can_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = permit_egress_to("api.example.test", 443);
+    for (name, kept) in [("aws-path", false), ("aws-path-kept", true)] {
+        let upstream = RecordingUpstream::start();
+        let profiles = "[default]\ncredential_process = aws-helper exec dev ~/argument ~/folder\n";
+        let it = BesideHelper::new(name, &policy, &signed_route_to(&upstream), profiles);
+        std::fs::write(it.bin.join("dev"), "").expect("a program with the name of an argument");
+        let home = it.request.operator_home().to_path_buf();
+        std::fs::write(home.join("argument"), "").expect("a file in the arguments");
+        std::fs::create_dir(home.join("folder")).expect("a folder in the arguments");
+        let programs = home.join("programs");
+        std::fs::create_dir(&programs).expect("the operator's programs");
+        let own = StandInProgram::new(&helper_that_signs_as("OPERATOR"));
+        std::fs::copy(own.path(), programs.join("aws-helper")).expect("the operator's helper");
+        let roots = it.aws.path().join("roots.pem");
+        std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+        let path = format!(
+            "{}:{home}/missing:{home}/caf\u{e9}:{}:/usr/bin:/bin",
+            it.bin.display(),
+            programs.display(),
+            home = home.display()
+        );
+        let mut request = it
+            .request
+            .env("PATH", &path)
+            .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"));
+        if kept {
+            request = request.agent_list("deny_write", &[&it.bin.display().to_string()]);
+        }
+        let box_ = request.expect();
+        // outside every grant, in the other Unicode form of the name, which a Mac's disk finds too
+        let planted = format!("{}/cafe\u{301}", home.display());
+        let output = box_.bash(&format!(
+            "zsh -lc 'mkdir {planted}; cp {bin}/aws-helper {planted}/; chmod 755 {planted}/aws-helper; \
+             mkdir {home}/missing; cp {bin}/aws-helper {home}/missing/; \
+             chmod 755 {home}/missing/aws-helper; \
+             printf new > {programs}/another; printf new > {programs}/aws-helper; \
+             printf new > {home}/argument; printf new > {home}/folder/new; \
+             printf new > {bin}/another; \
+             printf new > {home}/beside'; echo READY; \
+             zsh -lc 'curl -sS https://api.example.test/'",
+            bin = it.bin.display(),
+            programs = programs.display(),
+            home = home.display()
+        ));
+        assert_ran(&output);
+        let mode =
+            std::fs::metadata(format!("{planted}/aws-helper")).map(|it| it.permissions().mode());
+        assert!(mode.is_ok_and(|mode| mode & 0o111 != 0), "{output:?}");
+        // the Shell doesn't know this folder in its other spelling
+        std::fs::remove_dir_all(&planted).expect("remove the folder");
+        let next = box_.bash("echo READY; zsh -lc 'curl -sS https://api.example.test/'");
+        assert_ran(&next);
+        let signed = upstream.authorizations();
+        assert!(
+            signed.len() == 2 && signed.iter().all(|by| by.contains("Credential=OPERATOR/")),
+            "{name}: {signed:?} {output:?} {next:?}"
+        );
+        assert_eq!(it.helper.runs().len(), 0, "{name}: the planted helper runs");
+        assert!(!own.runs().is_empty());
+        assert!(!home.join("missing").exists(), "{output:?}");
+        assert!(!programs.join("another").exists(), "{output:?}");
+        let argument = std::fs::read_to_string(home.join("argument"));
+        assert_eq!(argument.expect("the file"), "", "{output:?}");
+        assert!(!home.join("folder/new").exists(), "{output:?}");
+        // the helper never looks in a folder under a write grant
+        assert!(it.bin.join("another").exists(), "{output:?}");
+        assert!(home.join("beside").exists(), "{output:?}");
+    }
+}
+
+/// **A helper that only a writable `PATH` folder holds stops the box**, with the folder and the grant in
+/// the message.
+#[test]
+fn an_aws_helper_in_a_writable_path_folder_alone_stops_the_box() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = permit_egress_to("api.example.test", 443);
+    let profiles = "[default]\ncredential_process = aws-helper\n";
+    let it = BesideHelper::new("aws-path-route", &policy, &signed_route("aws://"), profiles)
+        .on_the_search_path();
+    let (box_, output) = it.request.attempt();
+    let named = format!(
+        "names \"aws-helper\", which only {} holds",
+        it.bin.display()
     );
-    assert!(!inside.exists() && beside.exists(), "{output:?}");
+    let grant = format!(
+        "because the `write` entry \"{}\" of [agent]",
+        it.tools.display()
+    );
+    assert_refused(&box_, &output, &["[egress.", &named, &grant]);
+    assert_eq!(it.helper.runs().len(), 0, "the helper starts");
+}
+
+/// **No process of a box can write a file that a `credential_process` line names**, for the default
+/// profile and for one that `source_profile` leads to, also where `deny_write` keeps the file, through a
+/// second hard link, and through the interpreter in its `#!` line, or the shell that reads the line: the
+/// box stops before the helper runs.
+#[test]
+fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    const DEFAULT: &str = "[default]\ncredential_process = {tools}/bin/aws-helper --json\n";
+    const LINKED: &str = "[profile dev]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+         source_profile = base\n[profile base]\ncredential_process = {tools}/bin/aws-helper\n";
+    const OWN: &str = "[default]\ncredential_process = ~/programs/own\n";
+    const FOLDER: &str = "[default]\ncredential_process = ~/programs/own {tools}\n";
+    const BINARY: &str = "[default]\ncredential_process = /usr/bin/true\n";
+    let shell = std::fs::canonicalize("/bin/sh").expect("a shell");
+    let shell = shell.display().to_string();
+    let policy = permit_egress_to("api.example.test", 443);
+    for (name, secret, profiles, expected) in [
+        ("aws-file-source", "aws://dev", LINKED, "profile \"base\""),
+        ("aws-file-kept", "aws://", DEFAULT, "profile \"default\""),
+        ("aws-file-hard-link", "aws://", OWN, "contains a hard link"),
+        ("aws-file-folder", "aws://", FOLDER, "/tools, and the"),
+        (
+            "aws-file-interpreter",
+            "aws://",
+            OWN,
+            "/tools/bin/aws-helper",
+        ),
+        ("aws-file-shell", "aws://", BINARY, &shell),
+    ] {
+        let mut it = BesideHelper::new(name, &policy, &signed_route(secret), profiles);
+        let programs = it.request.operator_home().join("programs");
+        std::fs::create_dir(&programs).expect("the operator's programs");
+        let (own, helper) = (programs.join("own"), it.bin.join("aws-helper"));
+        match name {
+            "aws-file-kept" => {
+                let kept = it.bin.display().to_string();
+                it.request = it.request.agent_list("deny_write", &[&kept]);
+            }
+            "aws-file-hard-link" => {
+                std::fs::copy(&helper, &own).expect("the operator's helper");
+                std::fs::hard_link(&own, it.tools.join("second")).expect("a second name");
+            }
+            "aws-file-interpreter" => {
+                let script = format!("#!{}\n", helper.display());
+                std::fs::write(&own, script).expect("the operator's helper");
+            }
+            "aws-file-shell" => {
+                for list in ["read_file", "write_file"] {
+                    it.request = it.request.agent_list(list, &["/bin/sh"]);
+                }
+            }
+            _ => {}
+        }
+        let (box_, output) = it.request.attempt();
+        assert_refused(&box_, &output, &[expected]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("deny_write"), "{name}: {stderr}");
+        assert_eq!(it.helper.runs().len(), 0, "{name}: the helper starts");
+    }
+}
+
+/// **A helper gets the system's folders when `PATH` leaves it none**, without one where a process of the
+/// box can write a program.
+#[test]
+fn an_aws_helper_gets_a_folder_of_the_system_only_where_no_process_can_write() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = permit_egress_to("api.example.test", 443);
+    // one folder on a Linux host where `/bin` is a link
+    let one = std::fs::canonicalize("/bin").ok() == std::fs::canonicalize("/usr/bin").ok();
+    for (name, path, expected) in [
+        ("aws-system", "/missing", "/usr/bin:/bin"),
+        (
+            "aws-system-written",
+            "/usr/bin",
+            if one { "" } else { "/bin" },
+        ),
+    ] {
+        let upstream = RecordingUpstream::start();
+        let profiles = "[default]\ncredential_process = ~/programs/own\n";
+        let it = BesideHelper::new(name, &policy, &signed_route_to(&upstream), profiles);
+        let programs = it.request.operator_home().join("programs");
+        std::fs::create_dir(&programs).expect("the operator's programs");
+        let seen = programs.join("seen");
+        let own = StandInProgram::new(&format!(
+            "echo \"$PATH\" > '{}'; {}",
+            seen.display(),
+            helper_that_signs_as("OPERATOR")
+        ));
+        std::fs::copy(own.path(), programs.join("own")).expect("the operator's helper");
+        let roots = it.aws.path().join("roots.pem");
+        std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+        let mut request = it
+            .request
+            .env("PATH", path)
+            .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"));
+        if name == "aws-system-written" {
+            for list in ["read_file", "write_file"] {
+                request = request.agent_list(list, &["/usr/bin/true"]);
+            }
+        }
+        let box_ = request.expect();
+        assert_ran(&box_.bash("echo READY; zsh -lc 'curl -sS https://api.example.test/'"));
+        let seen = std::fs::read_to_string(&seen).expect("the helper ran");
+        assert_eq!(seen, format!("{expected}\n"), "{name}");
+    }
+}
+
+/// A route whose requests `upstream` gets, signed with the bare `aws://` identity.
+fn signed_route_to(upstream: &RecordingUpstream) -> String {
+    format!(
+        "[egress.c]\ndestinations = [\"api.example.test\"]\n[[egress.c.backends]]\n\
+         url = \"https://localhost:{}\"\nauth.ref = \"aws://\"\nauth.aws.service = \"sts\"\n\
+         auth.aws.region = \"us-east-1\"\n",
+        upstream.port
+    )
+}
+
+/// **A box whose AWS profile names no helper can write a `PATH` folder, and runs no helper that the
+/// profile gains later**: after the agent makes the AWS configuration name a helper from that folder,
+/// the next request still signs with the keys that the profile held at the start.
+#[test]
+fn a_helper_that_an_aws_profile_gains_during_the_run_does_not_start() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let it = BesideHelper::new(
+        "aws-late-helper",
+        &permit_egress_to("api.example.test", 443),
+        &signed_route_to(&upstream),
+        "[default]\naws_access_key_id = STATIC\naws_secret_access_key = s\n",
+    )
+    .on_the_search_path();
+    let roots = it.aws.path().join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let changed = it.tools.join("aws");
+    std::fs::create_dir(&changed).expect("a folder for the AWS configuration");
+    let file = changed.join("config");
+    std::fs::copy(it.aws.path().join("config"), &file).expect("the AWS configuration");
+    let box_ = it
+        .request
+        .env("AWS_CONFIG_FILE", &file.display().to_string())
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .expect();
+    let output = box_.bash(&format!(
+        "zsh -lc 'curl -sS https://api.example.test/first'; \
+         printf '[default]\\ncredential_process = aws-helper\\n' > {} && echo READY; \
+         zsh -lc 'curl -sS https://api.example.test/second; printf new > {}'",
+        file.display(),
+        it.bin.join("another").display()
+    ));
+    assert_ran(&output);
+    assert!(it.bin.join("another").exists(), "{output:?}");
+    let signed = upstream.authorizations();
+    assert!(
+        signed.len() == 2 && signed.iter().all(|by| by.contains("Credential=STATIC/")),
+        "each request is signed with the keys that the profile held: {signed:?} {output:?}"
+    );
+    assert_eq!(it.helper.runs().len(), 0, "the helper must not start");
 }
 
 /// The body of a configuration whose `op://` source runs `program` for one route and protects
