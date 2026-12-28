@@ -1511,8 +1511,8 @@ pub(crate) fn entries(layers: &[Layer]) -> Result<BTreeMap<String, String>, Stri
 }
 
 /// Each enrichment entry of `layers`, in the order of `plugins`, as `(entry, the plugin that
-/// declares it)`.
-pub fn enrichment_entries(layers: &[Layer]) -> Vec<(String, String)> {
+/// declares it, each subject that Box asks its helper about)`.
+pub fn enrichment_entries(layers: &[Layer]) -> Vec<(String, String, Vec<String>)> {
     layers
         .iter()
         .filter(|layer| layer.plugin)
@@ -1522,10 +1522,23 @@ pub fn enrichment_entries(layers: &[Layer]) -> Vec<(String, String)> {
                 .get(ENRICHMENT)
                 .and_then(toml::Value::as_table)
                 .into_iter()
-                .flat_map(toml::Table::keys)
-                .map(|entry| (entry.clone(), layer.name.clone()))
+                .flatten()
+                .map(|(entry, table)| (entry.clone(), layer.name.clone(), subjects(table)))
         })
         .collect()
+}
+
+/// The subjects of the `[enrichment.<entry>]` table `table`, which names one or a list of them.
+fn subjects(table: &toml::Value) -> Vec<String> {
+    match table.get("subject") {
+        Some(toml::Value::String(subject)) => vec![subject.clone()],
+        Some(toml::Value::Array(subjects)) => subjects
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Refuse a reference in a scheme of `declared` that the pack `pack` writes in `table`. The scheme
@@ -2638,7 +2651,11 @@ mod tests {
         );
         assert_eq!(
             enrichment_entries(&layers),
-            [("dns".to_string(), "@box/blocklist".to_string())]
+            [(
+                "dns".to_string(),
+                "@box/blocklist".to_string(),
+                vec!["host".to_string()]
+            )]
         );
         shelf.enrichment("blocklist", DNS_HEADER, BLOCKLIST_BODY);
         let layers = shelf
@@ -2702,6 +2719,15 @@ mod tests {
             layers[0].table[ENRICHMENT]["pii"]["subject"],
             toml::Value::Array(vec!["body".into(), "response".into()]),
             "both subjects reach Box Core's table as the list it reads"
+        );
+        assert_eq!(
+            enrichment_entries(&layers),
+            [(
+                "pii".to_string(),
+                "@box/classifier".to_string(),
+                vec!["body".to_string(), "response".to_string()]
+            )],
+            "the entry names each subject that Box asks its helper about"
         );
         for subject in ["[\"host\", \"body\"]", "[\"body\", \"body\"]", "[]"] {
             shelf.enrichment("classifier", &header(subject), BLOCKLIST_BODY);

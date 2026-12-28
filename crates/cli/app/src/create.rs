@@ -1237,8 +1237,9 @@ pub struct CreatedProfile {
     /// The plugin that declares each `[secret-source.<scheme>]`, by scheme, with no plugin for a
     /// source of the profile.
     pub(crate) sources: BTreeMap<String, Option<String>>,
-    /// Each enrichment entry, with the plugin that declares it.
-    pub(crate) enrichment: Vec<(String, String)>,
+    /// Each enrichment entry, with the plugin that declares it and each subject that Box asks its
+    /// helper about.
+    pub(crate) enrichment: Vec<(String, String, Vec<String>)>,
     /// The policy starter the profile starts from.
     pub(crate) policy: Option<PolicyStarter>,
     /// The `policy.dw` that `write` copies into the profile folder.

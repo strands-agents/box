@@ -443,7 +443,7 @@ pub(crate) fn compile_run(
         .collect();
     let helpers = plugin::enrichment_entries(&layers)
         .into_iter()
-        .map(|(entry, plugin)| {
+        .map(|(entry, plugin, _)| {
             let program = resolved
                 .enrichment
                 .get(&entry)
