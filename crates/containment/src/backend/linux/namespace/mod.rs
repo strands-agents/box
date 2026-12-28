@@ -1545,6 +1545,66 @@ mod tests {
         );
     }
 
+    /// The filter refuses the two calls that replace a mount namespace's root or detach a mount,
+    /// which the kernel itself would accept in a nested user and mount namespace.
+    #[test]
+    fn the_filters_refuse_replacing_a_root_or_detaching_a_mount() {
+        fn probe(absent: &std::ffi::CStr) -> i32 {
+            // A nested user and mount namespace holds the capability the kernel checks first,
+            // so a call the filter passes reaches the path lookup and reports the absent name.
+            // SAFETY: the forked child changes only its own namespaces.
+            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+                return 30;
+            }
+            let mut refused = 0;
+            for (bit, number) in [(1, libc::SYS_pivot_root), (2, libc::SYS_umount2)] {
+                // SAFETY: the live C string names an absent path, so neither call changes a mount.
+                let result = unsafe {
+                    if number == libc::SYS_pivot_root {
+                        libc::syscall(number, absent.as_ptr(), absent.as_ptr())
+                    } else {
+                        libc::syscall(number, absent.as_ptr(), 0)
+                    }
+                };
+                match (result, std::io::Error::last_os_error().raw_os_error()) {
+                    (-1, Some(libc::ENOENT)) => {}
+                    (-1, Some(libc::EPERM)) => refused |= bit,
+                    _ => return 31,
+                }
+            }
+            refused
+        }
+
+        let temporary = tempfile::tempdir().expect("create the fixture directory");
+        let absent = std::ffi::CString::new(
+            temporary
+                .path()
+                .join("absent")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .expect("the path holds no NUL");
+        let outcomes = "0 = the kernel received both calls, 1 = pivot_root was refused, \
+                        2 = umount2 was refused, 3 = both were refused, 31 = an unexpected \
+                        result, 40 = filter installation failed";
+
+        let unfiltered = in_child(|| probe(&absent));
+        if unfiltered == 30 {
+            println!("skipping: this host refuses a nested user and mount namespace");
+            return;
+        }
+        assert_eq!(unfiltered, 0, "the unfiltered control: {outcomes}");
+
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        assert_eq!(
+            in_filtered_child(&filters, || probe(&absent)),
+            3,
+            "{outcomes}"
+        );
+    }
+
     #[test]
     fn the_event_loop_timer_call_is_permitted_under_the_filters() {
         let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)

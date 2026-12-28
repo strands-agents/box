@@ -1,7 +1,7 @@
 use crate::support::*;
 
 #[test]
-fn homebrew_git_reads_the_opt_links_and_rewrites_github_ssh_remotes() {
+fn homebrew_git_reads_the_cellar_and_opt_links_of_its_prefix() {
     let host = FakeHost::new();
     let trees = Trees::new();
     let brew = trees.homebrew();
@@ -20,36 +20,14 @@ fn homebrew_git_reads_the_opt_links_and_rewrites_github_ssh_remotes() {
             text(&host.developer()),
             text(&brew.join("Cellar")),
             text(&brew.join("opt")),
-            scratch.clone(),
+            scratch,
         ],
         "{git}"
     );
-    let env: toml::Table = toml::from_str(&format!(
-        r#"
-PATH = "/usr/bin:/bin:{bin}"
-TMPDIR = "{scratch}"
-GIT_CONFIG_NOSYSTEM = "1"
-GIT_CONFIG_GLOBAL = "/dev/null"
-GIT_CONFIG_COUNT = "2"
-GIT_CONFIG_KEY_0 = "url.https://github.com/.insteadOf"
-GIT_CONFIG_VALUE_0 = "git@github.com:"
-GIT_CONFIG_KEY_1 = "url.https://github.com/.insteadOf"
-GIT_CONFIG_VALUE_1 = "ssh://git@github.com/"
-GIT_AUTHOR_NAME = "Box Workload"
-GIT_AUTHOR_EMAIL = "workload@example.invalid"
-GIT_COMMITTER_NAME = "Box Workload"
-GIT_COMMITTER_EMAIL = "workload@example.invalid"
-GIT_EDITOR = "/usr/bin/true"
-GIT_SEQUENCE_EDITOR = "/usr/bin/true"
-"#,
-        bin = text(&brew.join("bin")),
-    ))
-    .expect("an env table");
-    assert_eq!(git["env"].as_table(), Some(&env), "{git}");
 }
 
 #[test]
-fn homebrew_git_with_homebrew_prefix_unset_reads_its_keg_and_the_default_prefix() {
+fn homebrew_git_with_homebrew_prefix_unset_reads_its_keg_and_not_its_whole_prefix() {
     let host = FakeHost::new();
     let trees = Trees::new();
     let brew = trees.homebrew();
@@ -59,21 +37,14 @@ fn homebrew_git_with_homebrew_prefix_unset_reads_its_keg_and_the_default_prefix(
         .generate()
         .expect("a configuration");
     let git = tool(&generated, "git");
-    let default = Path::new("/opt/homebrew");
-    let mut expected = vec![
-        text(&host.project()),
-        text(&brew.join("Cellar/git/2.56.0_1/libexec/git-core")),
-        text(&host.developer()),
-    ];
-    expected.extend(
-        ["Cellar", "opt"]
-            .iter()
-            .map(|folder| default.join(folder))
-            .filter(|folder| folder.exists())
-            .map(|folder| text(&folder)),
+    let read = strings(&git["filesystem"]["read"]);
+    assert!(
+        read.contains(&text(&brew.join("Cellar/git/2.56.0_1/libexec/git-core"))),
+        "{git}"
     );
-    expected.push(text(&run_folder(&generated).join("tool-tmp/git")));
-    assert_eq!(strings(&git["filesystem"]["read"]), expected, "{git}");
+    for folder in ["Cellar", "opt"] {
+        assert!(!read.contains(&text(&brew.join(folder))), "{git}");
+    }
 }
 
 #[test]

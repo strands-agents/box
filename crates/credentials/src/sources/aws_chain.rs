@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use zeroize::Zeroizing;
 
+use super::credential_process::profile_provider;
 use crate::{AwsSessionCredentials, CredentialError, Result};
 
 /// When the cached credentials stop being valid. `None` is a credential the SDK gave no expiry for.
@@ -35,9 +36,8 @@ const CLOCK_JUMP_TOLERANCE: Duration = Duration::from_secs(2);
 /// How long a caller waits for the worker before the resolve is a hard error.
 const CALLER_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How long one resolve may run on the worker before it is a hard error, shorter than
-/// [`CALLER_DEADLINE`] so the worker thread recovers. A `credential_process` helper the AWS SDK
-/// does not time out cannot wedge the chain for the life of the box past this bound.
+/// How long one resolve, and one `credential_process` helper in it, may run on the worker before it
+/// is a hard error, shorter than [`CALLER_DEADLINE`] so the worker thread recovers.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ===================================================================================================
@@ -217,7 +217,7 @@ impl SdkChainProvider {
     /// The process-wide provider, started on first use.
     pub(in crate::sources) fn shared() -> &'static SdkChainProvider {
         static PROVIDER: OnceLock<SdkChainProvider> = OnceLock::new();
-        PROVIDER.get_or_init(|| SdkChainProvider::spawn(Box::new(real_setup)))
+        PROVIDER.get_or_init(|| SdkChainProvider::spawn(Box::new(|| real_setup(RESOLVE_TIMEOUT))))
     }
 
     /// Resolve `profile` (or the bare default chain when `None`), waiting up to [`CALLER_DEADLINE`]
@@ -318,8 +318,8 @@ fn worker(receiver: Receiver<Request>, setup: SetupFn) {
 
 /// Build the runtime, the shared HTTP client, and the region once, and return a closure that
 /// rebuilds the chain on each resolve. See the crate AGENTS.md for why the chain is rebuilt and why
-/// the client keeps no idle connection.
-fn real_setup() -> Result<ResolveFn> {
+/// the client keeps no idle connection. One resolve takes at most `timeout`.
+fn real_setup(timeout: Duration) -> Result<ResolveFn> {
     use aws_smithy_http_client::{Builder, tls};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -351,30 +351,47 @@ fn real_setup() -> Result<ResolveFn> {
     Ok(Box::new(move |profile: Option<&str>| {
         let http_client = http_client.clone();
         match profile {
-            // A bare `aws://` resolves the SDK default chain: env keys, then the default profile,
-            // then web identity, ECS, and IMDS. `without_region` carries the Tokio sleep
-            // implementation (rt-tokio); a fresh config re-reads the profile files each resolve; and
-            // `.region` pins the region so the rebuild never re-runs the region chain, which reaches
-            // instance metadata.
+            // A bare `aws://` resolves the providers of the SDK's `DefaultCredentialsChain`, in its
+            // order. Box builds the chain because that type takes no profile files. `without_region`
+            // carries the Tokio sleep implementation (rt-tokio); a fresh config re-reads the profile
+            // files each resolve; and `with_region` pins the region so the rebuild never re-runs the
+            // region chain, which reaches instance metadata.
             None => {
-                let region = region.clone();
-                resolve_once(&runtime, || {
-                    let config = aws_config::provider_config::ProviderConfig::without_region()
-                        .with_http_client(http_client.clone());
-                    aws_config::default_provider::credentials::DefaultCredentialsChain::builder()
-                        .region(region.clone())
-                        .configure(config)
-                        .build()
+                let config = aws_config::provider_config::ProviderConfig::without_region()
+                    .with_region(Some(region.clone()))
+                    .with_http_client(http_client.clone());
+                resolve_once(&runtime, timeout, || async move {
+                    let profiles = profile_provider(&config, None, timeout).await;
+                    let web_identity =
+                        aws_config::web_identity_token::WebIdentityTokenCredentialsProvider::builder()
+                            .configure(&config)
+                            .build();
+                    let container = aws_config::ecs::EcsCredentialsProvider::builder()
+                        .configure(&config)
+                        .build();
+                    let instance =
+                        aws_config::imds::credentials::ImdsCredentialsProvider::builder()
+                            .configure(&config)
+                            .build();
+                    aws_config::meta::credentials::CredentialsProviderChain::first_try(
+                        "Environment",
+                        aws_config::environment::EnvironmentVariableCredentialsProvider::new(),
+                    )
+                    .or_else("Profile", profiles)
+                    .or_else("WebIdentityToken", web_identity)
+                    .or_else("EcsContainer", container)
+                    .or_else("Ec2InstanceMetadata", instance)
                 })
             }
             // `aws://PROFILE` resolves only that profile through a `ProfileFileCredentialsProvider`:
             // static keys, `credential_process`, assume-role, or web identity. It never reads the
-            // ambient `AWS_*` keys or instance metadata, and a missing profile is a hard error, so a
-            // named route signs as the profile it names or refuses, and the audit's `Profile(_)` is
-            // true. The region is the profile's own (env first, then the named profile, then the
-            // shared fallback), so an assume-role or web-identity STS call for a GovCloud, China, or
-            // VPC-endpoint profile reaches the right endpoint. Both region providers read only env
-            // and files, so this never reaches IMDS.
+            // ambient `AWS_*` keys or instance metadata, unless the profile, or a source profile
+            // of its role, names one of them or the container endpoint as its `credential_source`,
+            // and a missing profile is a hard error, so a named route signs as the profile it names
+            // or refuses, and the audit's `Profile(_)` is true. The region is the profile's own (env
+            // first, then the named profile, then the shared fallback), so an assume-role or
+            // web-identity STS call for a GovCloud, China, or VPC-endpoint profile reaches the right
+            // endpoint. Both region providers read only env and files, so this never reaches IMDS.
             Some(profile) => {
                 let named_region = runtime
                     .block_on(
@@ -389,34 +406,32 @@ fn real_setup() -> Result<ResolveFn> {
                         .region(),
                     )
                     .unwrap_or_else(|| region.clone());
-                resolve_once(&runtime, || {
-                    let config = aws_config::provider_config::ProviderConfig::without_region()
-                        .with_region(Some(named_region))
-                        .with_http_client(http_client.clone());
-                    let provider = aws_config::profile::ProfileFileCredentialsProvider::builder()
-                        .configure(&config)
-                        .profile_name(profile)
-                        .build();
-                    async move { provider }
+                let config = aws_config::provider_config::ProviderConfig::without_region()
+                    .with_region(Some(named_region))
+                    .with_http_client(http_client.clone());
+                resolve_once(&runtime, timeout, || async move {
+                    profile_provider(&config, Some(profile), timeout).await
                 })
             }
         }
     }))
 }
 
-/// Build a provider with `build_provider` and resolve it once under [`RESOLVE_TIMEOUT`], mapping an
-/// unreachable, empty, or timed-out provider to [`CredentialError::KeystoreAccess`]. The timeout
-/// keeps a stuck `credential_process` helper (which the SDK does not time out) from wedging the
-/// worker past this bound; the worker thread is then free to serve the next request. The provider is
-/// generic over `ProvideCredentials`, so a bare `aws://` resolves a `DefaultCredentialsChain` and a
+/// Build a provider with `build_provider` and resolve it once under `timeout`, mapping an
+/// unreachable, empty, or timed-out provider to [`CredentialError::KeystoreAccess`]. The provider is
+/// generic over `ProvideCredentials`, so a bare `aws://` resolves a `CredentialsProviderChain` and a
 /// named `aws://PROFILE` resolves a profile-only `ProfileFileCredentialsProvider`.
-fn resolve_once<F, C, P>(runtime: &tokio::runtime::Runtime, build_provider: F) -> Result<Resolved>
+fn resolve_once<F, C, P>(
+    runtime: &tokio::runtime::Runtime,
+    timeout: Duration,
+    build_provider: F,
+) -> Result<Resolved>
 where
     F: FnOnce() -> C,
     C: std::future::Future<Output = P>,
     P: aws_credential_types::provider::ProvideCredentials,
 {
-    resolve_within(runtime, RESOLVE_TIMEOUT, async move {
+    resolve_within(runtime, timeout, async move {
         let provider = build_provider().await;
         provider.provide_credentials().await
     })
@@ -424,9 +439,8 @@ where
 
 /// Drive `resolve` on `runtime`, bounded by `timeout`. An elapsed timeout, or a provider error,
 /// maps to a hard [`CredentialError::KeystoreAccess`]. The timeout is what frees the single worker
-/// thread: the AWS SDK sets none on a `credential_process` helper, so without this a helper that
-/// never returns would wedge the chain for the life of the box. Split from [`resolve_once`] so a
-/// test drives the bound with a never-completing future, without the SDK or a real chain.
+/// thread from a request that never completes. Split from [`resolve_once`] so a test drives the
+/// bound with a never-completing future, without the SDK or a real chain.
 fn resolve_within(
     runtime: &tokio::runtime::Runtime,
     timeout: Duration,
@@ -441,8 +455,7 @@ fn resolve_within(
         .block_on(async { tokio::time::timeout(timeout, resolve).await })
         .map_err(|_elapsed| {
             CredentialError::KeystoreAccess(format!(
-                "AWS credential resolution did not complete within {}s (a credential_process \
-                 helper may be stuck)",
+                "AWS credential resolution did not complete within {}s",
                 timeout.as_secs().max(1)
             ))
         })?
@@ -1073,9 +1086,8 @@ mod tests {
         assert_eq!(resolved.access_key_id, "AKIA");
     }
 
-    /// The per-resolve timeout bounds the wait even when the resolve never completes. A
-    /// never-completing future stands in for a `credential_process` helper the SDK does not time
-    /// out; `resolve_within` must return a hard error near its timeout rather than block forever.
+    /// The per-resolve timeout bounds the wait even when the resolve never completes:
+    /// `resolve_within` must return a hard error near its timeout rather than block forever.
     /// Run on a worker thread so deleting the `tokio::time::timeout` wrapper hangs that thread and
     /// trips `recv_timeout` here, rather than wedging the whole test binary.
     #[test]
@@ -1182,7 +1194,7 @@ mod tests {
             }
         }
 
-        let mut resolve = real_setup().expect("the resolver builds");
+        let mut resolve = real_setup(RESOLVE_TIMEOUT).expect("the resolver builds");
 
         // The named profile's static key wins; the exported ENVKEY is never consulted.
         let named = resolve(Some("prod")).expect("the named profile resolves");
@@ -1199,5 +1211,561 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- `credential_process` helpers, resolved in a child that owns its environment and folder --
+
+    /// Marks the child that [`Scene::resolve`] starts, and holds the profile it resolves.
+    const CHILD_PROFILE: &str = "BOX_TEST_AWS_PROFILE";
+
+    /// Holds the seconds that the resolve can take. macOS checks each new script before its first run,
+    /// one at a time, so a test about anything but the timeout allows more than a real box does.
+    const CHILD_TIMEOUT: &str = "BOX_TEST_RESOLVE_TIMEOUT";
+
+    /// Holds the config text that the child writes after it asks for the files of the helper.
+    const CHILD_LATER_CONFIG: &str = "BOX_TEST_LATER_CONFIG";
+
+    /// Runs in the child of [`Scene::child`] alone, and prints what its reference resolved to.
+    #[test]
+    fn child_resolves_one_reference() {
+        let Ok(profile) = std::env::var(CHILD_PROFILE) else {
+            return;
+        };
+        let timeout = std::env::var(CHILD_TIMEOUT).expect("the scene sets a timeout");
+        let timeout = Duration::from_secs(timeout.parse().expect("a number of seconds"));
+        let reference = crate::Locator::parse_uri(&format!("aws://{profile}"));
+        let path = std::env::var_os("PATH").expect("the scene sets a PATH");
+        let folders: Vec<_> = std::env::split_paths(&path)
+            .filter(|folder| folder.is_absolute())
+            .collect();
+        println!(
+            "files: {};",
+            match crate::aws_helper_files(&reference.expect("a reference"), &folders, &[]) {
+                Ok(None) => "none".to_string(),
+                Ok(Some((profile, files))) => format!("{profile} {files:?}"),
+                Err(error) => format!("refused {error}"),
+            }
+        );
+        if let Ok(later) = std::env::var(CHILD_LATER_CONFIG) {
+            let file = std::env::var_os("AWS_CONFIG_FILE").expect("the scene sets a config file");
+            std::fs::write(file, later).expect("change the config file");
+        }
+        let mut resolve = real_setup(timeout).expect("the resolver builds");
+        match resolve(Some(profile.as_str()).filter(|name| !name.is_empty())) {
+            Ok((credentials, expiry)) => println!(
+                "result: resolved {} {} {:?};",
+                credentials.access_key_id,
+                credentials.session_token.unwrap_or_default(),
+                expiry.map(|at| at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()),
+            ),
+            Err(error) => println!("result: refused {error};"),
+        }
+    }
+
+    /// A home, a project where the box starts, and the operator's own programs.
+    struct Scene {
+        root: std::path::PathBuf,
+    }
+
+    impl Scene {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("box-aws-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for folder in ["home", "project", "tools"] {
+                std::fs::create_dir_all(root.join(folder)).expect("a scene folder");
+            }
+            let root = root.canonicalize().expect("the scene resolves");
+            Self { root }
+        }
+
+        /// Write an executable `/bin/sh` script at `path`.
+        fn script(&self, path: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = self.root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("the script's folder");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write the script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make the script executable");
+        }
+
+        /// A helper that signs as `key`, with its folder and `HELPER_NOTE` in the session token.
+        fn helper(&self, path: &str, key: &str) {
+            self.script(
+                path,
+                &format!(
+                    r#"printf '{{"Version":1,"AccessKeyId":"{key}","SecretAccessKey":"s","SessionToken":"%s|%s","Expiration":"2100-01-01T00:00:00Z"}}' "$(env pwd)" "$HELPER_NOTE""#
+                ),
+            );
+        }
+
+        /// What `profile` resolves to under `config`, from the project folder and `path`.
+        fn resolve(
+            &self,
+            config: &str,
+            profile: &str,
+            path: &str,
+            variables: &[(&str, &str)],
+        ) -> String {
+            Self::printed(&self.child(config, profile, path, variables), "result: ")
+        }
+
+        /// The files that `profile` names under `config`, then what it resolves to under `later`.
+        fn ask_then_resolve(&self, config: &str, later: &str, profile: &str) -> (String, String) {
+            let root = self.root.display();
+            let path = format!("{root}/tools:/usr/bin:/bin");
+            let printed = self.child(config, profile, &path, &[(CHILD_LATER_CONFIG, later)]);
+            let of = |label| Self::printed(&printed, label);
+            (of("files: "), of("result: "))
+        }
+
+        /// What the child printed after `label`.
+        fn printed(printed: &str, label: &str) -> String {
+            let (_, after) = printed
+                .split_once(label)
+                .unwrap_or_else(|| panic!("the child printed no {label}: {printed}"));
+            after.split(';').next().unwrap().to_string()
+        }
+
+        /// The output of a child that resolves `profile` under `config`.
+        fn child(
+            &self,
+            config: &str,
+            profile: &str,
+            path: &str,
+            variables: &[(&str, &str)],
+        ) -> String {
+            let file = self.root.join("aws-config");
+            std::fs::write(&file, config).expect("write the config file");
+            let typed = self.root.join("typed");
+            std::fs::write(&typed, "TYPED\n").expect("write what the operator types");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("sources::aws_chain::tests::child_resolves_one_reference")
+                .env_clear()
+                .envs([("HOME", self.root.join("home")), ("AWS_CONFIG_FILE", file)])
+                .env("AWS_SHARED_CREDENTIALS_FILE", self.root.join("absent"))
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_EC2_METADATA_DISABLED", "true")
+                .env("PATH", path)
+                .env(CHILD_PROFILE, profile)
+                .env(CHILD_TIMEOUT, "60")
+                .envs(variables.iter().copied())
+                .current_dir(self.root.join("project"))
+                .stdin(std::fs::File::open(&typed).expect("the input opens"))
+                .output()
+                .expect("the child runs");
+            assert!(output.status.success(), "the child failed: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    }
+
+    impl Drop for Scene {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The expiry that [`Scene::helper`] prints, in seconds since the epoch.
+    const HELPER_EXPIRY: &str = "Some(4102444800)";
+
+    /// A helper starts in `/` under `/bin/sh`, and a relative `PATH` entry finds no program of it,
+    /// spelled from the start folder or from `/`.
+    #[test]
+    fn a_helper_is_found_outside_the_folder_where_the_box_starts() {
+        let scene = Scene::new("start-folder");
+        let root = scene.root.display().to_string();
+        scene.helper("tools/helper", "TOOLS");
+        scene.helper("tools/sh", "ANOTHER_SHELL");
+        scene.helper("project/named/helper", "PROJECT");
+        let config = "[default]\ncredential_process = helper\n\
+                      [profile dev]\ncredential_process = helper\n";
+        let from_root = format!("{}/project/named", root.trim_start_matches('/'));
+        for (entry, profile) in [("named", "dev"), (&from_root, "")] {
+            let path = format!("{entry}:{root}/tools:/usr/bin:/bin");
+            assert_eq!(
+                scene.resolve(config, profile, &path, &[]),
+                format!("resolved TOOLS /| {HELPER_EXPIRY}"),
+                "PATH starts with {entry:?}, profile {profile:?}"
+            );
+        }
+    }
+
+    /// A helper starts by its full path, by `~`, and by a bare name on the operator's own `PATH`,
+    /// with the operator's variables.
+    #[test]
+    fn a_helper_keeps_the_operators_programs_and_variables() {
+        let scene = Scene::new("operator");
+        let root = scene.root.display();
+        scene.helper("home/bin/by-path", "PATHKEY");
+        scene.helper("tools/by-name", "NAMEKEY");
+        let config = format!(
+            "[profile full]\ncredential_process = {root}/home/bin/by-path --user dev\n\
+             [profile tilde]\ncredential_process = ~/bin/by-path\n\
+             [profile bare]\ncredential_process = by-name\n"
+        );
+        let path = format!("{root}/tools:/usr/bin:/bin");
+        for (profile, key) in [
+            ("full", "PATHKEY"),
+            ("tilde", "PATHKEY"),
+            ("bare", "NAMEKEY"),
+        ] {
+            assert_eq!(
+                scene.resolve(&config, profile, &path, &[("HELPER_NOTE", "kept")]),
+                format!("resolved {key} /|kept {HELPER_EXPIRY}"),
+                "profile {profile}"
+            );
+        }
+    }
+
+    /// A helper reads nothing from the stdin of Box, where the operator types to the agent.
+    #[test]
+    fn a_helper_gets_no_stdin() {
+        let scene = Scene::new("input");
+        let root = scene.root.display();
+        scene.helper("tools/helper", "KEY");
+        scene.script(
+            "tools/asks",
+            &format!("read -r HELPER_NOTE; export HELPER_NOTE; exec {root}/tools/helper"),
+        );
+        let config = format!("[profile dev]\ncredential_process = {root}/tools/asks\n");
+        assert_eq!(
+            scene.resolve(&config, "dev", "/usr/bin:/bin", &[]),
+            format!("resolved KEY /| {HELPER_EXPIRY}")
+        );
+    }
+
+    /// A profile that assumes a role gets its first credentials from the helper of its source,
+    /// which can be the profile itself, whatever other profiles are named. The helper fails, so no
+    /// request leaves the test.
+    #[test]
+    fn a_role_profile_reaches_the_helper_of_its_source() {
+        let scene = Scene::new("role");
+        let root = scene.root.display();
+        scene.script("tools/helper", "echo source helper ran >&2; exit 3");
+        let named_like_a_source: String = (0..2)
+            .map(|index| {
+                format!(
+                    "[profile strands-box-helper-{index}]\naws_access_key_id = OTHER\n\
+                     aws_secret_access_key = s\n"
+                )
+            })
+            .collect();
+        let config = format!(
+            "{named_like_a_source}[profile base]\ncredential_process = {root}/tools/helper\n\
+             [profile role]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = base\n\
+             [profile own]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = own\n\
+             credential_process = {root}/tools/helper\n"
+        );
+        for profile in ["role", "own"] {
+            let said = scene.resolve(&config, profile, "/usr/bin:/bin", &[]);
+            assert!(
+                said.starts_with("refused ") && said.contains("source helper ran"),
+                "profile {profile}: {said}"
+            );
+        }
+    }
+
+    /// A helper runs only where the SDK would pick it: after environment keys for a bare `aws://`,
+    /// before the static keys of its profile, and never beside a key that the SDK reads first.
+    #[test]
+    fn a_helper_runs_only_where_its_profile_picks_it() {
+        let scene = Scene::new("order");
+        let helper = format!("credential_process = {}/tools/helper", scene.root.display());
+        scene.script("tools/helper", "echo helper ran >&2; exit 3");
+        let keys = [
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+        ];
+        let resolve = |profile: &str, lines: &str| {
+            let config = format!("[default]\n{helper}\n[profile dev]\n{helper}\n{lines}\n");
+            scene.resolve(&config, profile, "/usr/bin:/bin", &keys)
+        };
+        for (profile, lines) in [("", ""), ("dev", "credential_source = Environment")] {
+            assert_eq!(
+                resolve(profile, lines),
+                "resolved ENVKEY  None",
+                "profile {profile:?}"
+            );
+        }
+        for key in [
+            "credential_source",
+            "web_identity_token_file",
+            "sso_account_id",
+            "sso_region",
+            "sso_role_name",
+            "sso_start_url",
+            "sso_session",
+            "login_session",
+        ] {
+            let said = resolve("dev", &format!("{key} = other"));
+            assert!(
+                said.starts_with("refused ") && !said.contains("helper ran"),
+                "{key}: {said}"
+            );
+        }
+        let both = resolve("dev", "aws_access_key_id = KEYS\naws_secret_access_key = s");
+        assert!(both.contains("helper ran"), "{both}");
+    }
+
+    /// The files of a helper are named for each profile that runs it, through each `source_profile`,
+    /// and for no other. The helper fails, so no request leaves the test.
+    #[test]
+    fn the_files_of_a_helper_are_named_for_each_profile_that_runs_it() {
+        let scene = Scene::new("files");
+        let root = scene.root.display();
+        scene.script("tools/helper", "echo helper ran >&2; exit 3");
+        let role = "role_arn = arn:aws:iam::123456789012:role/r";
+        let config = format!(
+            "[default]\ncredential_process = helper\n\
+             [profile full]\ncredential_process = {root}/tools/helper --user dev\n\
+             [profile first]\n{role}\nsource_profile = second\n\
+             [profile second]\n{role}\nsource_profile = full\n\
+             credential_process = {root}/tools/unused\n\
+             [profile own]\n{role}\nsource_profile = own\ncredential_process = helper\n\
+             [profile keys]\naws_access_key_id = KEYS\naws_secret_access_key = s\n\
+             [profile other]\nsso_session = other\ncredential_process = helper\n\
+             [profile loop]\n{role}\nsource_profile = pool\n\
+             [profile pool]\n{role}\nsource_profile = loop\n"
+        );
+        for (profile, runs) in [
+            ("", Some("default")),
+            ("full", Some("full")),
+            ("first", Some("full")),
+            ("own", Some("own")),
+            ("keys", None),
+            ("other", None),
+            ("loop", None),
+            ("absent", None),
+        ] {
+            let (files, resolved) = scene.ask_then_resolve(&config, &config, profile);
+            let named = runs.map(|runs| format!("{runs} [\"{root}/tools/helper\", \"/bin/sh\"]"));
+            assert_eq!(files, named.unwrap_or("none".into()), "{profile:?}");
+            assert_eq!(
+                resolved.contains("helper ran"),
+                runs.is_some(),
+                "{resolved}"
+            );
+        }
+        let unread = "[default]\ncredential_process = $(echo helper)\n";
+        let (files, _) = scene.ask_then_resolve(unread, unread, "");
+        assert!(
+            files.starts_with("refused ") && files.contains("full path of the script"),
+            "{files}"
+        );
+        // keys in the environment answer before the profile, and for no named profile
+        let keys = [("AWS_ACCESS_KEY_ID", "OWN"), ("AWS_SECRET_ACCESS_KEY", "s")];
+        let printed = scene.child(unread, "", "/usr/bin:/bin", &keys);
+        assert!(printed.contains("files: none;"), "{printed}");
+        assert!(printed.contains("result: resolved OWN "), "{printed}");
+        let named = "[profile dev]\ncredential_process = $(echo helper)\n";
+        let printed = scene.child(named, "dev", "/usr/bin:/bin", &keys);
+        assert!(printed.contains("files: refused "), "{printed}");
+    }
+
+    /// Once the files of a helper were asked for, a helper that the config gains or changes later does
+    /// not start.
+    #[test]
+    fn a_helper_that_the_config_gains_or_changes_later_does_not_start() {
+        let scene = Scene::new("later");
+        scene.helper("tools/helper", "KEPT");
+        scene.helper("tools/another", "CHANGED");
+        let keys = "aws_access_key_id = KEYS\naws_secret_access_key = s";
+        let config = |line: &str| format!("[profile dev]\n{line}\n");
+        let helper = config("credential_process = helper");
+        let another = config("credential_process = another");
+        for (at_the_start, later, key) in [
+            (&helper, &helper, Some("KEPT")),
+            (&helper, &another, None),
+            (&config(keys), &another, None),
+            (&config(keys), &config(keys), Some("KEYS")),
+        ] {
+            let (_, resolved) = scene.ask_then_resolve(at_the_start, later, "dev");
+            let expected = match key {
+                Some(key) => resolved.starts_with(&format!("resolved {key} ")),
+                None => resolved.contains("Start the box again"),
+            };
+            assert!(expected, "{at_the_start} then {later}: {resolved}");
+        }
+    }
+
+    /// A bare `aws://` with no profile asks a web identity, then the container endpoint, then the
+    /// instance metadata, as the SDK's default chain does.
+    #[test]
+    fn a_bare_reference_reaches_each_default_provider_in_order() {
+        let scene = Scene::new("defaults");
+        let host = metadata_host();
+        let instance = [
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+        ];
+        let container_uri = format!("{host}/container");
+        let container = [("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str())];
+        let token = format!("{}/absent-token", scene.root.display());
+        let web = [
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token.as_str()),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/r"),
+        ];
+        let resolve = |variables: &[&[(&str, &str)]]| {
+            scene.resolve("", "", "/usr/bin:/bin", &variables.concat())
+        };
+        assert_eq!(
+            resolve(&[&instance]),
+            format!("resolved INSTANCE T {HELPER_EXPIRY}")
+        );
+        assert_eq!(
+            resolve(&[&instance, &container]),
+            format!("resolved CONTAINER T {HELPER_EXPIRY}")
+        );
+        let said = resolve(&[&instance, &container, &web]);
+        assert!(
+            said.starts_with("refused ") && said.contains("No such file"),
+            "the web identity's absent token file ends the chain: {said}"
+        );
+    }
+
+    /// A named profile that holds only `credential_source` signs with that source while the others
+    /// answer too, and is refused without it.
+    #[test]
+    fn a_profile_with_one_credential_source_reads_only_that_source() {
+        let scene = Scene::new("one-source");
+        let host = metadata_host();
+        let keys: &[(&str, &str)] = &[
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+        ];
+        let instance: &[(&str, &str)] = &[
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+        ];
+        let container_uri = format!("{host}/container");
+        let container: &[(&str, &str)] =
+            &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str())];
+        let resolve = |source: &str, variables: &[&[(&str, &str)]]| {
+            let config = format!("[profile one]\ncredential_source = {source}\n");
+            scene.resolve(&config, "one", "/usr/bin:/bin", &variables.concat())
+        };
+        let every = [keys, instance, container];
+        assert_eq!(
+            resolve("Ec2InstanceMetadata", &every),
+            format!("resolved INSTANCE T {HELPER_EXPIRY}")
+        );
+        assert_eq!(
+            resolve("EcsContainer", &every),
+            format!("resolved CONTAINER T {HELPER_EXPIRY}")
+        );
+        assert_eq!(resolve("Environment", &every), "resolved ENVKEY  None");
+        for (source, others) in [
+            ("Ec2InstanceMetadata", [keys, container]),
+            ("EcsContainer", [keys, instance]),
+            ("Environment", [instance, container]),
+        ] {
+            let said = resolve(source, &others);
+            assert!(said.starts_with("refused "), "{source}: {said}");
+        }
+    }
+
+    /// A named profile with a web identity token is refused without the token's file, while the
+    /// environment keys, the container endpoint and the instance metadata all answer.
+    #[test]
+    fn a_profile_with_a_web_identity_token_reads_only_that_token() {
+        let scene = Scene::new("web-identity");
+        let host = metadata_host();
+        let container_uri = format!("{host}/container");
+        let others = [
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str()),
+        ];
+        let web = format!(
+            "[profile web]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+             web_identity_token_file = {}/absent-token\n",
+            scene.root.display()
+        );
+        let said = scene.resolve(&web, "web", "/usr/bin:/bin", &others);
+        assert!(
+            said.starts_with("refused ") && said.contains("No such file"),
+            "the absent token file ends the resolve: {said}"
+        );
+    }
+
+    /// A bare `aws://` whose profile assumes a role asks for it in the operator's region. This region
+    /// is no host name, so the SDK refuses it and no request leaves the test.
+    #[test]
+    fn a_bare_role_profile_uses_the_operators_region() {
+        let scene = Scene::new("region");
+        let config = "[default]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+                      source_profile = base\n\
+                      [profile base]\naws_access_key_id = BASE\naws_secret_access_key = s\n";
+        let said = scene.resolve(config, "", "/usr/bin:/bin", &[("AWS_REGION", "no host")]);
+        assert!(
+            said.starts_with("refused ") && said.contains("must be a valid host label"),
+            "{said}"
+        );
+    }
+
+    /// The address of a server that answers as the instance metadata, and as a container endpoint
+    /// at `/container`, until the test process ends.
+    fn metadata_host() -> String {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let address = listener.local_addr().expect("the port's address");
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("a connection");
+                let mut lines = BufReader::new(stream.try_clone().expect("a second handle"))
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .take_while(|line| !line.is_empty());
+                let request = lines.next().unwrap_or_default();
+                lines.for_each(drop);
+                let keys = |id: &str| {
+                    format!(
+                        r#"{{"Code":"Success","AccessKeyId":"{id}","SecretAccessKey":"s","Token":"T","Expiration":"2100-01-01T00:00:00Z"}}"#
+                    )
+                };
+                let body = match request.split(' ').nth(1).unwrap_or_default() {
+                    "/container" => keys("CONTAINER"),
+                    "/latest/api/token" => "token".to_string(),
+                    path if path.ends_with("/role") => keys("INSTANCE"),
+                    _ => "role".to_string(),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nx-aws-ec2-metadata-token-ttl-seconds: 21600\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// A helper that does not finish in time, or that prints too much, fails the resolve, so the
+    /// worker serves its next request. A slow helper runs on, so a long sign-in is not lost.
+    #[test]
+    fn a_slow_helper_fails_the_resolve_and_runs_on() {
+        let scene = Scene::new("slow");
+        let note = format!("{}/signed-in", scene.root.display());
+        let script = scene.root.join("tools/script").display().to_string();
+        let resolve = |commands: &str, timeout: &str| {
+            std::fs::write(&script, commands).expect("write the helper");
+            let config = format!("[profile dev]\ncredential_process = /bin/sh {script}\n");
+            let variables = [("HELPER_NOTE", note.as_str()), (CHILD_TIMEOUT, timeout)];
+            scene.resolve(&config, "dev", "/usr/bin:/bin", &variables)
+        };
+        let slow = resolve("sleep 3; echo done > \"$HELPER_NOTE\"", "1");
+        assert!(slow.contains("did not finish within 1s"), "{slow}");
+        assert!(!std::path::Path::new(&note).exists());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::path::Path::new(&note).exists() {
+            assert!(Instant::now() < deadline, "the helper did not run on");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let open = resolve("sleep 3 &", "1");
+        assert!(open.contains("left its stdout open"), "{open}");
+        let floods = resolve("exec yes", "60");
+        assert!(floods.contains("more than"), "{floods}");
     }
 }

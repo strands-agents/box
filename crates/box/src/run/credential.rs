@@ -878,8 +878,8 @@ mod tests {
             telemetry: BTreeMap::new(),
             secret_source: entries(&program.table("op", std::path::Path::new("/bin/sh"))),
         };
-        let checked =
-            SecretSources::check(&record, &[], std::io::sink()).expect("the program is checked");
+        let checked = SecretSources::check(&record, &Default::default(), &[], std::io::sink())
+            .expect("the program is checked");
         // A clone that a later step kept shares the one set of sources.
         let kept = checked.backend().clone();
         let (_, telemetry) = checked.fetch_telemetry(std::io::sink());

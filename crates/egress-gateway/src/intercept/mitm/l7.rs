@@ -19,7 +19,8 @@ use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Ups
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
-    McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
+    McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, compared_path,
+    mcp_denial_response, normalize_path,
 };
 use crate::proxy::websocket::{self, Handshake};
 
@@ -140,12 +141,14 @@ async fn run_l7_legs(
         correlation
     };
     // Canonicalize the request path ONCE, before it is judged (`workload_path`), matched for
-    // credentials (`target`), or forwarded (`reconstruct_target`) — so the box judges, matches, and
-    // forwards the SAME bytes the origin will resolve. Percent-decodes only unreserved octets (never
-    // `%2F`, which would change segment structure) and removes dot-segments, closing the "judge one
-    // spelling, forward another" gap where `/%61dmin` or `/x/../admin` dodges a path `forbid` yet the
-    // origin routes to `/admin`. The query is left untouched — a `UrlPath` credential can live there,
-    // and it is deliberately kept out of the judged path.
+    // credentials (`Target::compared`), or forwarded (`reconstruct_target`) — so the box judges,
+    // matches, and forwards one path. Percent-decodes only unreserved octets (never `%2F`, which
+    // would change segment structure) and removes dot-segments, closing the "judge one spelling,
+    // forward another" gap where `/%61dmin` or `/x/../admin` dodges a path `forbid` yet the origin
+    // routes to `/admin`. The server receives these bytes. The judge and the credential match read
+    // them through `compared_path`, so `/%40a` and `/@a` are one name there. The query is left
+    // untouched — a `UrlPath` credential can live there, and it is deliberately kept out of the
+    // judged path.
     req.target.path = match canonicalize_request_path(&req.target.path) {
         Ok(path) => path,
         Err(reason) => {
@@ -155,14 +158,14 @@ async fn run_l7_legs(
         }
     };
 
-    // The method, and the path as the workload sent it, captured BEFORE any credential mutation is
-    // applied.
+    // The method, and the path that rules and records read, captured BEFORE any credential mutation
+    // is applied.
     //
     // A `UrlPath` credential splices the secret into the path, so after the request edits
     // `req.target.path` *is* the secret. Every authorization and decision input below reads this
     // value instead, so an attempt or a durable record never carries credential material.
     let method = req.method.clone();
-    let workload_path = req.target.path.clone();
+    let workload_path = compared_path(&req.target.path);
     let refuse = |reason: &str, refusal: WorkloadResponse| {
         let request = (method.as_str(), workload_path.as_str());
         deny(
@@ -198,12 +201,14 @@ async fn run_l7_legs(
     // The one exception is the reserved loopback name, when it is mapped to loopback, not
     // re-routed, and every matching route names it exactly: that plaintext leg never leaves the
     // surrounding OS (docs/design/decisions.md#a-secret-rides-only-tls).
-    let destination = req.target.as_destination();
+    let compared = req.target.compared();
+    let destination = compared.as_destination();
+    let credentialed = state.controls.matches_any(&destination);
     let stays_on_host_loopback = state.is_mapped_host_loopback(&connect.host, backend)
         && state
             .controls
             .every_match_names_host(&destination, super::HOST_LOOPBACK_NAME);
-    if !intercepted && state.controls.matches_any(&destination) && !stays_on_host_loopback {
+    if !intercepted && credentialed && !stays_on_host_loopback {
         return Ok(refuse(
             "credential would attach on a plaintext request; refused — a secret must ride TLS",
             WorkloadResponse::refusal(403, b"credential not permitted on a plaintext request"),
@@ -215,11 +220,7 @@ async fn run_l7_legs(
     // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
     // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
     if let Some(streamed) = &streamed
-        && let Some(reason) = unstreamable(
-            mcp,
-            backend.is_some(),
-            state.controls.matches_any(&req.target.as_destination()),
-        )
+        && let Some(reason) = unstreamable(mcp, backend.is_some(), credentialed)
     {
         return Ok(WorkloadResponse::refusal(
             400,
@@ -230,7 +231,40 @@ async fn run_l7_legs(
             .as_bytes(),
         ));
     }
-    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
+    // Remote MCP door: if this destination is a configured MCP server, classify the JSON-RPC frame
+    // so the `mcp:call` gate can run alongside `http:request`. The `server` is config-assigned (the
+    // matched host's name), never read from the body, so an agent cannot borrow another server's
+    // identity. A frame the classifier refuses — unparseable, a batch, a client-sent response, or an
+    // act frame naming no item — is fail-closed here, before the request is authorized or forwarded.
+    // A protocol-floor frame (`ping`, `server/discover`) yields no target and stays a plain
+    // `http:request`.
+    let mcp_target: Option<(&str, McpTarget)> = match state.mcp_server_for(&connect.host) {
+        Some(server) => match McpTarget::of_http_request(&req.body) {
+            Ok(Some(target)) => Some((server, target)),
+            Ok(None) => None,
+            Err(error) => {
+                return Ok(refuse(
+                    &format!("MCP frame refused: {error}"),
+                    WorkloadResponse::refusal(403, b"MCP frame refused"),
+                ));
+            }
+        },
+        None => None,
+    };
+    let canonical_body = match &mcp_target {
+        Some((_, target)) if matches!(target.identity, McpTargetIdentity::Resource(_)) => {
+            canonicalize_mcp_frame(&req.body)
+        }
+        _ => None,
+    };
+    let forwarded_bytes = canonical_body.as_ref().map_or(req.body.len(), Vec::len);
+    let mut response_checks = match state.controls.prepare_http_request(
+        &mut req,
+        body_bytes(forwarded_bytes),
+        intercepted,
+        websocket,
+        |context| state.effect_interceptor.check_ambiguous_http_path(context),
+    ) {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -255,7 +289,7 @@ async fn run_l7_legs(
         && let Some(reason) = escapes_backend_prefix(&workload_path)
     {
         return Ok(refuse(
-            reason,
+            &reason,
             WorkloadResponse::refusal(403, b"request path is not a valid address"),
         ));
     }
@@ -275,26 +309,6 @@ async fn run_l7_legs(
     if let Some(dial) = backend {
         req.headers.set("Host", backend_host_header(dial));
     }
-    // Remote MCP door: if this destination is a configured MCP server, classify the JSON-RPC frame
-    // so the `mcp:call` gate can run alongside `http:request`. The `server` is config-assigned (the
-    // matched host's name), never read from the body, so an agent cannot borrow another server's
-    // identity. A frame the classifier refuses — unparseable, a batch, a client-sent response, or an
-    // act frame naming no item — is fail-closed here, before the request is authorized or forwarded.
-    // A protocol-floor frame (`ping`, `server/discover`) yields no target and stays a plain
-    // `http:request`.
-    let mcp_target: Option<(&str, McpTarget)> = match state.mcp_server_for(&connect.host) {
-        Some(server) => match McpTarget::of_http_request(&req.body) {
-            Ok(Some(target)) => Some((server, target)),
-            Ok(None) => None,
-            Err(error) => {
-                return Ok(refuse(
-                    &format!("MCP frame refused: {error}"),
-                    WorkloadResponse::refusal(403, b"MCP frame refused"),
-                ));
-            }
-        },
-        None => None,
-    };
     // The reply to an MCP frame is read by the policy: a tool call's into history, and a catalog
     // into the staged schema. Ask for it uncompressed; otherwise the workload could hide its own
     // reply from history, or fail a catalog's staging and leave a rule unenforced, by asking for a
@@ -320,20 +334,7 @@ async fn run_l7_legs(
         None
     };
 
-    // The serialized request carries the credential the request leg just attached, so the buffer is
-    // wiped on drop. This is the last copy on the byte path before the transport takes it (which is
-    // not `Zeroize`-aware, a known residual).
-    // Forward the CANONICAL frame, not the raw one. The local door rewrites a
-    // `resources/read` uri at ingress so it judges and forwards ONE identity; the remote door must do
-    // the same, or a respelling this classifier judged as one identity would be FETCHED as another by
-    // the upstream server. Only `resources/read` whose canonical form differs is rewritten; every
-    // other frame (and an unparseable body) forwards byte-identical.
-    let forwarded_body: Cow<[u8]> = match &mcp_target {
-        Some((_, target)) if matches!(target.identity, McpTargetIdentity::Resource(_)) => {
-            canonicalize_mcp_frame(&req.body).map_or(Cow::Borrowed(&req.body), Cow::Owned)
-        }
-        _ => Cow::Borrowed(&req.body),
-    };
+    let forwarded_body = canonical_body.map_or(Cow::Borrowed(req.body.as_slice()), Cow::Owned);
     // A re-routed request whose backend `auth` is `aws://` is SigV4-signed here, over the backend
     // host and the forwarded bytes — AFTER the `Host` rewrite and the phantom strip, so the signature
     // covers exactly what the backend receives
@@ -484,12 +485,8 @@ async fn run_l7_legs(
 
     let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
-        Err(_) => {
-            return Ok(WorkloadResponse::refusal(
-                403,
-                b"response blocked by egress control",
-            ));
-        }
+        // The request has been sent; the workload gets the rule that refused the response.
+        Err(refusal) => return Ok(WorkloadResponse::refusal(403, refusal.body())),
     };
     if controls.requires_empty_body {
         while let Some(frame) = body.frame().await {
@@ -925,55 +922,23 @@ fn mcp_endpoint(
 }
 
 /// Why a canonical path could resolve outside a backend path prefix, or `None` when it cannot.
-fn escapes_backend_prefix(path: &str) -> Option<&'static str> {
-    if path.contains(';') {
-        return Some(
-            "a re-routed path under a backend prefix may not carry `;`: the backend could strip a \
-             path parameter and escape the prefix",
-        );
-    }
-    if path.split('/').any(|segment| {
-        segment
-            .replace("%20", "")
-            .replace("%2B", "")
-            .replace('+', "")
-            .starts_with("..")
-    }) {
-        return Some(
-            "a re-routed path under a backend prefix may not carry a segment that starts with \
-             `..`: the backend could fold it to `..` and escape the prefix",
-        );
-    }
-    let bytes = path.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let octet = path
-                .get(index + 1..index + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            if octet.is_none_or(|octet| {
-                matches!(
-                    octet,
-                    b'/' | b'\\' | b'%' | b';' | b'?' | b'#' | 0x00..=0x1f | 0x7f | 0x80..=0xff
-                )
-            }) {
-                return Some(
-                    "a re-routed path under a backend prefix may not carry an encoded separator, \
-                     delimiter, percent sign, control, or non-ASCII octet: the backend could \
-                     decode it and escape the prefix",
-                );
-            }
-            index += 3;
-        } else {
-            index += 1;
-        }
-    }
-    None
+fn escapes_backend_prefix(path: &str) -> Option<String> {
+    let non_ascii = || {
+        path.split('%')
+            .skip(1)
+            .any(|escape| escape.as_bytes().first() >= Some(&b'8'))
+            .then_some("an encoded non-ASCII octet, which a server can decode to a separator")
+    };
+    let spelling = ambiguous_split(path).or_else(non_ascii)?;
+    Some(format!(
+        "a re-routed path under a backend prefix may not carry {spelling}: the backend could \
+         resolve it outside the prefix"
+    ))
 }
 
 pub(crate) fn judged_path(target: &str) -> String {
     let (path, _) = split_target(target);
-    canonicalize_request_path(&path).unwrap_or(path)
+    canonicalize_request_path(&path).map_or(path, |canonical| compared_path(&canonical))
 }
 
 /// Split an origin-form request target into `(path, query)`.
@@ -1422,6 +1387,24 @@ mod tests {
                         "{path:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The compared path is its own compared and canonical form, and servers split it where they
+    /// split the path that is sent.
+    #[test]
+    fn a_compared_path_is_stable_and_splits_as_the_forwarded_path_does() {
+        for spelling in crate::mcp::generated_spellings() {
+            if let Ok(forwarded) = super::canonicalize_request_path(&format!("/{spelling}")) {
+                let compared = compared_path(&forwarded);
+                assert_eq!(compared_path(&compared), compared, "{forwarded:?}");
+                assert_eq!(canonicalize_request_path(&compared), compared);
+                assert_eq!(
+                    escapes_backend_prefix(&compared),
+                    escapes_backend_prefix(&forwarded),
+                    "{forwarded:?}"
+                );
             }
         }
     }

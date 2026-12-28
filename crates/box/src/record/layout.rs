@@ -42,7 +42,7 @@ pub(crate) fn prepare_mount_inspection() -> std::io::Result<()> {
 /// by a path Box does not choose and the refusal is the only thing that bounds it.
 pub(crate) const BROKER_SOCKET_PATH_LIMIT: usize = 103;
 
-/// The workload's `PATH`, executed and never read.
+/// The workload's `PATH`, executed; macOS never reads its aliases, and Linux leaves them readable.
 const BIN_DIRECTORY: &str = "bin";
 
 /// Where the shim binds the socket the workload connects to.
@@ -3470,8 +3470,29 @@ const MAXIMUM_LINKS: usize = 40;
 /// What the absolute `path` resolves to, and each symbolic link on the way, spelled as the
 /// resolved folder that holds it and its own name; a name that is not there stays as written.
 pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
+    let (mut links, mut left) = (Vec::new(), Vec::new());
+    let resolved = resolve_noting(path, &mut links, &mut left)?;
+    Ok((resolved, links))
+}
+
+/// Where the absolute `path` leads, whether it is there or not, and each entry on the way that makes
+/// it lead elsewhere once replaced: each symbolic link, and each folder that a `..` leaves.
+pub(crate) fn end_and_way(path: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let (mut links, mut left) = (Vec::new(), Vec::new());
+    // A path that does not resolve, such as a link loop, keeps the entries up to there.
+    let end = resolve_noting(path, &mut links, &mut left).unwrap_or_else(|_| path.to_path_buf());
+    links.extend(left);
+    (resolved_to_its_deepest_existing_ancestor(&end), links)
+}
+
+/// Resolve the absolute `path`, adding each symbolic link on the way to `links` and each folder
+/// that a `..` leaves to `left`.
+fn resolve_noting(
+    path: &Path,
+    links: &mut Vec<PathBuf>,
+    left: &mut Vec<PathBuf>,
+) -> std::io::Result<PathBuf> {
     use std::path::Component;
-    let mut links = Vec::new();
     let mut resolved = PathBuf::from("/");
     // The names still to resolve, with the next one last.
     let mut pending: Vec<std::ffi::OsString> = Vec::new();
@@ -3487,6 +3508,7 @@ pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, V
     push(&mut pending, path);
     while let Some(name) = pending.pop() {
         if name == ".." {
+            left.push(resolved.clone());
             resolved.pop();
             continue;
         }
@@ -3520,7 +3542,7 @@ pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, V
         }
         push(&mut pending, &target);
     }
-    Ok((resolved, links))
+    Ok(resolved)
 }
 
 /// Whether `inner` is `outer` or beneath it, by spelling or by on-disk identity.
@@ -3543,6 +3565,17 @@ pub(crate) fn respelled_under(inner: &Path, outer: &Path) -> Option<PathBuf> {
     } else {
         outer.join(rest)
     })
+}
+
+/// `path` in one letter case on macOS, whose disks ignore letter case by default, so a missing path
+/// matches each spelling that can create it. An accented letter written as two characters differs.
+pub(crate) fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        // both ways, because `ſ` and `ﬁ` change only in the second
+        path.to_string_lossy().to_lowercase().to_uppercase().into()
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Whether `inner`, or an existing ancestor of it, has one of `identities`.
