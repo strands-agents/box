@@ -389,52 +389,45 @@ impl ShellKernel {
     /// Expand `parts` below `base`, a host folder's spelling that is empty or ends in `/`, reading
     /// each folder as `ls` does.
     ///
-    /// Past the Shell's timeout it stops with no match: the Shell checks that timeout after every
-    /// expansion, so it reports the timeout and runs no command on a partial answer.
+    /// It finishes one path before it starts the next, so the paths it holds do not multiply with
+    /// each part. Past the Shell's timeout it stops with no match: the Shell checks that timeout
+    /// after every expansion, so it reports the timeout and runs no command on a partial answer.
     async fn glob_host(&self, proc: &Process, base: String, parts: &[&str]) -> Vec<String> {
-        let mut paths = vec![base];
-        for (index, part) in parts.iter().enumerate() {
-            let last = index + 1 == parts.len();
-            let end = if last { "" } else { "/" };
-            let mut next = Vec::new();
-            for path in paths {
-                if proc.check_limits().is_some() {
-                    return Vec::new();
-                }
-                let folder = if path.is_empty() { "." } else { &path };
-                if matches!(*part, "" | "." | "..") {
-                    if self.stat(proc, folder).await.is_dir {
-                        next.push(format!("{path}{part}{end}"));
-                    }
-                } else if !part.contains(wildcard::CHARS) {
-                    next.push(format!("{path}{part}{end}"));
-                } else if let Ok(entries) = self.list_dir(proc, folder).await {
-                    for entry in entries {
-                        if !wildcard::matches(part, &entry.name) {
-                            continue;
-                        }
-                        let matched = format!("{path}{}", entry.name);
-                        if last || entry.is_dir || self.links_to_folder(proc, &matched).await {
-                            next.push(matched + end);
-                        }
-                    }
-                }
-            }
-            paths = next;
-        }
-        let mut matches = Vec::with_capacity(paths.len());
-        for path in paths {
+        let mut matches = Vec::new();
+        let mut pending = vec![(base, parts)];
+        while let Some((path, parts)) = pending.pop() {
             if proc.check_limits().is_some() {
                 return Vec::new();
             }
-            if let Some((resolved, permit)) = self
-                .admit_probe(proc, &path, Follow::Yes, metadata(Follow::Yes))
-                .await
-            {
-                let stat = self.stat_answer(proc, resolved, Follow::No).await;
-                permit.report_answer(&stat).await;
-                if stat.is_ok_and(|stat| stat.exists) {
+            let folder = if path.is_empty() { "." } else { &path };
+            let Some((part, below)) = parts.split_first() else {
+                if self.stat(proc, folder).await.exists {
                     matches.push(path);
+                }
+                continue;
+            };
+            let end = if below.is_empty() { "" } else { "/" };
+            if matches!(*part, "" | "." | "..") {
+                if self.stat(proc, folder).await.is_dir {
+                    pending.push((format!("{path}{part}{end}"), below));
+                }
+            } else if !part.contains(wildcard::CHARS) {
+                pending.push((format!("{path}{part}{end}"), below));
+            } else if let Ok(entries) = self.list_dir(proc, folder).await {
+                for entry in entries {
+                    if !wildcard::matches(part, &entry.name) {
+                        continue;
+                    }
+                    if proc.check_limits().is_some() {
+                        return Vec::new();
+                    }
+                    let matched = format!("{path}{}", entry.name);
+                    if below.is_empty()
+                        || entry.is_dir
+                        || self.links_to_folder(proc, &matched).await
+                    {
+                        pending.push((matched + end, below));
+                    }
                 }
             }
         }
@@ -821,7 +814,9 @@ impl Kernel for ShellKernel {
                 continue;
             };
             let names: Vec<&str> = below.split('/').collect();
+            // In-memory names give `[` no meaning, so a set here would match only a part of them.
             if names.len() <= parts.len()
+                && !parts[..names.len()].iter().any(|part| part.contains('['))
                 && names
                     .iter()
                     .zip(&parts)
