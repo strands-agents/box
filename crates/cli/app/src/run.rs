@@ -18,11 +18,14 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, remove_if_present};
-use crate::host::{Host, box_home_base, canonical, default_box_home, resolved, tilde};
+use crate::files::{create_real_directory, io_error, read_regular, remove_if_present};
+use crate::host::{
+    Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
+};
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
+use crate::npx;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
@@ -47,6 +50,27 @@ mod policy;
 mod startup;
 mod terminal;
 mod view;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Display {
+    Direct,
+    Banner,
+}
+
+/// The banner when all standard streams are terminals and the first of `flag`, `profile`, and
+/// `user` that is set enables it, or none is set.
+fn display(
+    terminal: bool,
+    flag: Option<bool>,
+    profile: Option<bool>,
+    user: Option<bool>,
+) -> Display {
+    if terminal && flag.or(profile).or(user).unwrap_or(true) {
+        Display::Banner
+    } else {
+        Display::Direct
+    }
+}
 
 pub(crate) const RUNS: &str = "r";
 
@@ -145,7 +169,7 @@ pub(crate) fn refuse_owned_name(box_home: &Path, name: &str) -> Result<(), Error
 
 /// Whether the profile file `owner` still declares `name`.
 fn still_owns(owner: &Path, name: &str) -> bool {
-    std::fs::read_to_string(owner).is_ok_and(|text| {
+    read_regular(owner).is_ok_and(|text| {
         Profile::parse(&text, owner, crate::VERSION)
             .map(|profile| profile.declared_name() == Some(name))
             .unwrap_or(true)
@@ -265,6 +289,23 @@ fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuse `path` in the storage or run folder of a box home, where agents and tools write.
+fn refuse_in_box_storage(path: &Path, host: &Host) -> Result<(), Error> {
+    let folder = host
+        .box_homes()
+        .iter()
+        .flat_map(|home| [home.join("storage"), runs_root(home)])
+        .map(|folder| resolved(&folder))
+        .find(|folder| crate::host::within(path, folder));
+    match folder {
+        Some(folder) => Err(Error::ProfileInBoxStorage {
+            path: path.to_path_buf(),
+            folder,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
 /// collection that the operator's `config.toml` lists.
 pub(crate) fn lookup(host: &Host) -> Result<Lookup, Error> {
@@ -302,6 +343,7 @@ pub(crate) struct CompiledRun {
 }
 
 pub(crate) struct RunSettings<'a> {
+    pub(crate) display: Display,
     pub(crate) observations: Option<&'a mut Observations>,
     /// `box`'s resources directory, which a run protects because later runs read it.
     pub(crate) resources: Option<&'a Path>,
@@ -375,6 +417,12 @@ pub(crate) fn compile_run(
             .resolve_layers(&layers, &packs_at, &mut sources, &inputs)?;
     if let Some(observations) = settings.observations {
         observations.resolved_packs(&layers, &launchers, &resolved.servers);
+    }
+    if matches!(settings.display, Display::Banner) {
+        resolved.agent.env.extend([
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+        ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
     let declared = plugin::sources(&layers)
@@ -465,6 +513,9 @@ pub struct Launcher {
     /// The installed package directory of the running `box`.
     install: Option<PathBuf>,
     scratch: PathBuf,
+    display: Display,
+    banner: Option<bool>,
+    terminal: bool,
 }
 
 /// One compiled run, ready to hand to the engine.
@@ -495,9 +546,8 @@ pub struct Launch {
     hooks: Vec<String>,
     project: Option<String>,
     mcp_names: Vec<String>,
+    display: Display,
     policy: policy::ProfilePolicy,
-    /// The keys the run takes from the agent's terminal.
-    key_bindings: crate::key_bindings::KeyBindings,
     _claim: Arc<RunClaim>,
 }
 
@@ -591,15 +641,40 @@ impl Launcher {
             },
             install: install_root(),
             scratch: std::env::temp_dir(),
+            display: Display::Direct,
+            banner: None,
+            terminal: false,
         }
     }
 
-    /// Check the whole of `~/.strands/box/config.toml` before a run.
-    fn check_config(&self) -> Result<crate::key_bindings::KeyBindings, Error> {
+    /// Show the banner when all standard streams are terminals, as `flag` says, or else as
+    /// `[banner] enabled` in the profile or in `~/.strands/box/config.toml` says. It is on when none
+    /// of them sets it.
+    pub fn banner(mut self, flag: Option<bool>) -> Self {
+        self.banner = flag;
+        self.terminal = terminal::attached();
+        self
+    }
+
+    /// The banner choice of the flags, or `None` when no flag sets it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn banner_flag(&self) -> Option<bool> {
+        self.banner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at_terminal(mut self) -> Self {
+        self.terminal = true;
+        self
+    }
+
+    /// The display of a run of `profile`, after the whole of `~/.strands/box/config.toml` is checked.
+    fn display_for(&self, profile: &Profile) -> Result<Display, Error> {
         let lookup = lookup(&self.host)?;
         Menu::load(&lookup)?;
         crate::policy_starter::PolicyMenu::check_config(&lookup)?;
-        crate::key_bindings::KeyBindings::load(&lookup)
+        let user = crate::starter::banner_enabled(&lookup)?;
+        Ok(display(self.terminal, self.banner, profile.banner(), user))
     }
 
     /// Protect no resources directory, for a host whose home is a stand-in: Box Core's policy
@@ -687,7 +762,7 @@ impl Launcher {
             path: PathBuf::from(argument),
             source,
         };
-        let file = std::fs::canonicalize(argument).map_err(unreadable)?;
+        let file = canonicalize(Path::new(argument)).map_err(unreadable)?;
         let text = std::fs::read_to_string(&file).map_err(unreadable)?;
         observe(text.as_bytes());
         let profile = Profile::parse(&text, &file, crate::VERSION)?;
@@ -719,9 +794,11 @@ impl Launcher {
             }
         }
         refuse_in_workspace(&file, workspace)?;
+        refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
             refuse_in_workspace(&policy, workspace)?;
+            refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
         let policy = profile.load_policies()?;
@@ -1089,8 +1166,10 @@ impl Launcher {
             }
         })?;
         let name = name.as_str();
-        let key_bindings = self.check_config()?;
-        let launcher = self.clone();
+        let launcher = Self {
+            display: self.display_for(&profile)?,
+            ..self.clone()
+        };
         let starting = startup::Startup::start("Resolving profile and tools");
         let phase = |label: &str| {
             if let Some(starting) = &starting {
@@ -1126,6 +1205,7 @@ impl Launcher {
                 &extra,
                 &process_env,
                 RunSettings {
+                    display: launcher.display,
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
@@ -1254,8 +1334,8 @@ impl Launcher {
                 hooks,
                 project,
                 mcp_names: resolved.mcp.keys().cloned().collect(),
+                display: launcher.display,
                 policy: refresh,
-                key_bindings: key_bindings.clone(),
                 _claim: Arc::new(RunClaim(claim)),
             })
         })();
@@ -1305,7 +1385,7 @@ pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Erro
     {
         create_real_directory(directory, home)?;
     }
-    Ok(())
+    npx::write_script_shell(&storage.launcher_caches, home)
 }
 
 /// Bring each link row of a tool's `[[storage.files]]` up to date with its source: make a missing
@@ -1450,11 +1530,16 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
         .map(|(path, reason)| (tilde(home, path), format!("not copied: {reason}")))
         .collect();
     let mut parts = Vec::new();
-    let record = if storage.files.iter().any(|file| file.sync) {
+    let record = if storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty() {
         storage_sync::load(&storage.root)?
     } else {
         storage_sync::Record::default()
     };
+    links.extend(
+        storage_sync::left_copies(storage, &record, home)
+            .into_iter()
+            .map(|(path, reason)| (path, format!("not copied: {reason}"))),
+    );
     for file in &storage.files {
         if file.sync && std::fs::symlink_metadata(&file.target).is_ok() {
             let update = storage_sync::update(
@@ -1466,8 +1551,7 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
             )?;
             links.extend(
                 update
-                    .skipped
-                    .iter()
+                    .newly_skipped(storage)
                     .map(|(path, why)| (tilde(home, path), format!("not copied: {why}"))),
             );
             copies.push((
@@ -1491,10 +1575,20 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
                 }
                 "already in storage".to_string()
             }
-            State::Absent if file.edit.as_ref().is_some_and(|edit| !edit.set.is_empty()) => {
-                "absent on this host, so it will hold only what it sets".to_string()
+            State::Absent => {
+                let left_out = storage.skipped.iter().any(|(path, _)| *path == file.source);
+                let host = if left_out {
+                    "left out of the copy"
+                } else {
+                    "absent on this host"
+                };
+                match &file.edit {
+                    Some(edit) if !edit.set.is_empty() => {
+                        format!("{host}, so it will hold only what it sets")
+                    }
+                    _ => host.to_string(),
+                }
             }
-            State::Absent => "absent on this host".to_string(),
             State::WillCopy(plan) => {
                 if let Some(kept) = &plan.kept {
                     for (what, paths) in [
@@ -1816,6 +1910,7 @@ impl Launcher {
             &extra,
             &process_env,
             RunSettings {
+                display: Display::Direct,
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
@@ -2708,6 +2803,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn show_names_a_left_copy_when_the_only_synced_row_is_off() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let home = directory.path().canonicalize().expect("canonical");
+        let root = home.join(".strands/box/storage/agent/default");
+        std::fs::create_dir_all(root.join("config/notes")).expect("a folder");
+        std::fs::write(root.join("config/notes/a.md"), "kept").expect("a copy");
+        std::fs::write(
+            root.join(storage_sync::RECORD),
+            r#"{"version":1,"rows":{"config/notes":{"a.md":{"sha256":"0","size":4}}}}"#,
+        )
+        .expect("a record");
+        let storage = Storage {
+            root: root.clone(),
+            turned_off: vec![crate::lang::TurnedOff {
+                source: home.join("notes"),
+                target: root.join("config/notes"),
+                relative: "config/notes".into(),
+                turn_on: None,
+            }],
+            ..Storage::default()
+        };
+
+        let lines = describe_copies(&storage, &home).expect("the copies");
+
+        assert_eq!(
+            lines.links,
+            [(
+                "~/notes".to_string(),
+                "not copied: this profile no longer copies it, and the copy an earlier run made \
+                 stays in the box: delete ~/.strands/box/storage/agent/default/config/notes to \
+                 take it out"
+                    .to_string()
+            )]
+        );
+    }
+
+    #[test]
     fn operator_packs_come_from_the_box_home() {
         let mut host = Host::current();
         host.box_home = PathBuf::from("/t/home");
@@ -2803,7 +2935,27 @@ mod tests {
     }
 
     #[test]
-    fn a_run_keeps_the_terminal_variables_the_profile_sets() {
+    fn the_flag_then_the_profile_then_the_operator_decide_the_banner() {
+        use Display::{Banner, Direct};
+        for (flag, profile, user, expected) in [
+            (None, None, None, Banner),
+            (None, None, Some(false), Direct),
+            (None, Some(true), Some(false), Banner),
+            (None, Some(false), Some(true), Direct),
+            (Some(true), Some(false), Some(false), Banner),
+            (Some(false), Some(true), Some(true), Direct),
+        ] {
+            assert_eq!(
+                display(true, flag, profile, user),
+                expected,
+                "{flag:?} {profile:?} {user:?}"
+            );
+            assert_eq!(display(false, flag, profile, user), Direct);
+        }
+    }
+
+    #[test]
+    fn banner_configuration_advertises_its_terminal_without_changing_policy() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap().join("home");
         let workspace = home.join("project");
@@ -2837,35 +2989,43 @@ mod tests {
             crate::VERSION,
         )
         .unwrap();
-        let compiled = compile_run(
-            Loaded {
-                profile: &profile,
-                name: "test",
-                policy: None,
-                trusted: &[],
-                by_path: false,
-            },
-            &host,
-            &workspace,
-            &instance,
-            &[],
-            &|_| None,
-            RunSettings {
-                observations: None,
-                resources: None,
-                install: None,
-            },
-        )
-        .unwrap()
-        .compiled;
-        let config: toml::Value = toml::from_str(&compiled.box_toml).unwrap();
-        for (key, value) in [
-            ("TERM", "xterm-ghostty"),
-            ("COLORTERM", "host-color"),
-            ("KEEP", "profile-value"),
+        let make = |display| {
+            compile_run(
+                Loaded {
+                    profile: &profile,
+                    name: "test",
+                    policy: None,
+                    trusted: &[],
+                    by_path: false,
+                },
+                &host,
+                &workspace,
+                &instance,
+                &[],
+                &|_| None,
+                RunSettings {
+                    display,
+                    observations: None,
+                    resources: None,
+                    install: None,
+                },
+            )
+            .unwrap()
+            .compiled
+        };
+        let direct = make(Display::Direct);
+        let banner = make(Display::Banner);
+        let mut direct_config: toml::Value = toml::from_str(&direct.box_toml).unwrap();
+        let banner_config: toml::Value = toml::from_str(&banner.box_toml).unwrap();
+        for (key, direct, banner) in [
+            ("TERM", "xterm-ghostty", "xterm-256color"),
+            ("COLORTERM", "host-color", "truecolor"),
         ] {
-            assert_eq!(config["agent"]["env"][key].as_str(), Some(value), "{key}");
+            assert_eq!(direct_config["agent"]["env"][key].as_str(), Some(direct));
+            direct_config["agent"]["env"][key] = banner.into();
         }
+        assert_eq!(direct_config, banner_config);
+        assert_eq!(direct.policy, banner.policy);
     }
 
     /// A preview with one distinct row in each list, and `box_toml` as its `box.toml`.

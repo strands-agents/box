@@ -110,6 +110,7 @@ impl ProfilePolicy {
             &self.protected,
             &process_env,
             RunSettings {
+                display: self.launcher.display,
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
@@ -610,6 +611,8 @@ pub(super) mod tests {
         for id in [
             "box_home_write",
             "project_configuration_write",
+            "project_configuration_folder_move",
+            "project_configuration_folder_delete",
             "policy_off",
         ] {
             assert!(off.contains(&format!("@id(\"{id}\")")), "{id}: {off}");
@@ -653,8 +656,8 @@ pub(super) mod tests {
         );
     }
 
-    /// **A restore turns policy back on only when it is off**, so a failed activity view never
-    /// leaves policy off with no view left to show it or turn it back on.
+    /// **A restore turns policy back on only when it is off**, so a banner failure never leaves
+    /// policy off without a banner that says so.
     #[test]
     fn restore_turns_policy_back_on_only_when_it_is_off() {
         let scene = Scene::new();
@@ -762,7 +765,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_policy_edit_during_a_run_allows_a_policy_update() {
+    fn a_banner_edit_during_a_run_keeps_its_display_and_allows_a_policy_update() {
         let root = tempfile::Builder::new()
             .prefix("bx")
             .tempdir_in("/tmp")
@@ -779,8 +782,15 @@ pub(super) mod tests {
             .home(home)
             .environment(&[])
             .search_path("/usr/bin:/bin")
+            .banner(None)
+            .at_terminal()
             .prepare("test", &workspace, None)
             .unwrap();
+        std::fs::write(
+            folder.join("profile.toml"),
+            format!("{profile}[banner]\nenabled = false\n"),
+        )
+        .unwrap();
         std::fs::write(
             folder.join("policy.dw"),
             "@id(\"edited\") forbid (principal, action, resource);",

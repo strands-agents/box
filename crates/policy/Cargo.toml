@@ -28,7 +28,9 @@ async-trait = { version = "0.1", optional = true }
 # The policy engine (docs/design/decisions.md#the-engine-is-dogwood). Pinned to
 # EXACTLY 4.11.0 — a *security* pin: schema-directed context parsing differs across
 # 4.x minors, so the pin is part of the fail-closed contract, not a convenience floor.
-cedar-policy = "=4.11.0"
+cedar-policy = { version = "=4.11.0", features = ["partial-eval"] }
+# Inspect the residual Boolean expressions produced by the pinned partial evaluator.
+cedar-policy-core = "=4.11.0"
 # Generates typed Cedar action schemas from raw MCP tools/list responses.
 cedar-policy-mcp-schema-generator = "=0.6.1"
 # Parses raw MCP tools/list responses into the generator's server description.
@@ -39,9 +41,8 @@ chrono = { version = "0.4.42", default-features = false, features = ["std"] }
 iso8601 = "0.6.3"
 # The policy engine. The ONLY decision engine. 1.1.3 builds a Cedar extension value from its
 # `__extn` escape, which is how a typed MCP `datetime` or `duration` argument reaches a rule.
-# NOTE: `cedar-policy` above stays a DIRECT exact pin even though the Cedar authorizer is
-# gone — the schema and the request gate are Cedar types, and Dogwood's own constraint on
-# cedar is a caret range, so removing our pin would silently widen it.
+# Dogwood records authorization. The Cedar schema, request gate and read-only path check
+# use the same exact version rather than widening to Dogwood's caret range.
 dogwood-language = "=1.1.3"
 # The single-machine temporal engine. Its durable assembly appends each event before
 # evaluation and recovers monitor state from the box's private history file.

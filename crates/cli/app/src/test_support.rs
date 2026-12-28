@@ -403,6 +403,7 @@ mod trial {
                         .map(|(_, value)| value.clone())
                 },
                 RunSettings {
+                    display: crate::run::Display::Direct,
                     observations: None,
                     resources: None,
                     install: None,

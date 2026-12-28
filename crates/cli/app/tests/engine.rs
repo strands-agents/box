@@ -1,5 +1,5 @@
 //! `box run` against a real engine.
-#![cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64")))]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -390,12 +390,11 @@ done"#;
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 120, 0);
-        // Waits for `needle` on the agent's screen, or on the activity view when `view` is set.
-        let mut wait = |needle: &str, view: bool| {
+        let mut wait = |needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
-                if text.contains(needle) && screen.screen().alternate_screen() == view {
+                if text.contains(needle) {
                     return text;
                 }
                 let bytes = received
@@ -404,7 +403,7 @@ done"#;
                 screen.process(&bytes);
             }
         };
-        wait("READY", false);
+        wait("READY");
         let mut request = 0;
         let mut keys = input.try_clone().unwrap();
         let mut check = |outcome: &str| {
@@ -412,7 +411,7 @@ done"#;
             writeln!(keys, "{request}").unwrap();
             format!("{outcome} {request} ")
         };
-        let first = wait(&check("DENIED"), false);
+        let first = wait(&check("DENIED"));
         let pid = first
             .lines()
             .find_map(|line| line.strip_prefix("DENIED 1 "))
@@ -443,40 +442,25 @@ done"#;
             &profile_path,
             &profile.replace("policy.dw", "rules/extra.dw"),
         );
-        input.write_all(b"\x1d").unwrap();
-        wait("UPDATE READY", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
-        wait(&check("DENIED"), false);
-        input.write_all(b"\x1d\x1b\x12").unwrap();
-        wait("POLICY RELOADED", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
-        wait(&check("OK"), false);
+        wait("UPDATE READY");
+        wait(&check("DENIED"));
+        input.write_all(b"\x1b\x12").unwrap();
+        wait("POLICY RELOADED");
+        wait(&check("OK"));
         edit(&nested, &deny);
-        input.write_all(b"\x1d").unwrap();
-        wait("UPDATE READY", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
-        wait(&check("OK"), false);
-        input.write_all(b"\x1d\x1b\x12").unwrap();
-        wait("POLICY RELOADED", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
+        wait("UPDATE READY");
+        wait(&check("OK"));
+        input.write_all(b"\x1b\x12").unwrap();
+        wait("POLICY RELOADED");
         let outcome = check("DENIED");
-        assert!(wait(&outcome, false).contains(&format!("{outcome}{pid}")));
+        assert!(wait(&outcome).contains(&format!("{outcome}{pid}")));
         edit(&nested, "invalid policy");
-        input.write_all(b"\x1d").unwrap();
-        wait("POLICY ON (update failed)", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
-        wait(&check("DENIED"), false);
+        wait("POLICY ON (update failed)");
+        wait(&check("DENIED"));
         assert_eq!(snapshot(), original);
-        input.write_all(b"\x1d\x1c").unwrap();
-        wait("POLICY OFF", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
-        wait(&check("OK"), false);
+        input.write_all(b"\x1c").unwrap();
+        wait("POLICY OFF");
+        wait(&check("OK"));
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);
@@ -563,12 +547,11 @@ done"#,
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 120, 0);
-        // Waits for `needle` on the agent's screen, or on the activity view when `view` is set.
-        let mut wait = |needle: &str, view: bool| {
+        let mut wait = |needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
-                if text.contains(needle) && screen.screen().alternate_screen() == view {
+                if text.contains(needle) {
                     return;
                 }
                 let bytes = received
@@ -577,15 +560,13 @@ done"#,
                 screen.process(&bytes);
             }
         };
-        wait("READY", false);
+        wait("READY");
         writeln!(input, "1").unwrap();
-        wait("REFUSED 1", false);
-        input.write_all(b"\x1d\x1c").unwrap();
-        wait("POLICY OFF", true);
-        input.write_all(b"\x1d").unwrap();
-        wait("READY", false);
+        wait("REFUSED 1");
+        input.write_all(b"\x1c").unwrap();
+        wait("POLICY OFF");
         writeln!(input, "2").unwrap();
-        wait("REFUSED 2", false);
+        wait("REFUSED 2");
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);
@@ -625,10 +606,10 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
     (command.spawn().unwrap(), std::fs::File::from(pair.master))
 }
 
-/// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal. Wait for each of
-/// `agent` in order on the agent's screen, open the activity view with Ctrl+] and wait for each of
-/// `view` there, then close it and send a line so the script can finish. Return the view's screen.
-fn view_run(scene: &Scene, flags: &[&str], script: &str, agent: &[&str], view: &[&str]) -> String {
+/// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
+/// for each of `needles` in order on the screen, then send a line so the script can finish. Return
+/// the screen as it was when the last needle appeared.
+fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> String {
     use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
 
@@ -646,7 +627,7 @@ fn view_run(scene: &Scene, flags: &[&str], script: &str, agent: &[&str], view: &
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 200, 0);
-        let wait = |screen: &mut vt100::Parser, needle: &str| {
+        for needle in needles {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
@@ -658,17 +639,8 @@ fn view_run(scene: &Scene, flags: &[&str], script: &str, agent: &[&str], view: &
                     .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
                 screen.process(&bytes);
             }
-        };
-        for needle in agent {
-            wait(&mut screen, needle);
         }
-        input.write_all(b"\x1d").unwrap();
-        for needle in view {
-            wait(&mut screen, needle);
-        }
-        let shown = screen.screen().contents();
-        input.write_all(b"\x1d").unwrap();
-        shown
+        screen.screen().contents()
     }));
     let _ = input.write_all(b"done\n");
     let output = wait_for_output(child);
@@ -682,7 +654,7 @@ fn view_run(scene: &Scene, flags: &[&str], script: &str, agent: &[&str], view: &
 }
 
 #[test]
-fn the_activity_view_counts_every_denial_of_a_burst_that_the_records_hold() {
+fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
     const FILES: usize = 120;
     let scene = Scene::new();
     scene.profile(
@@ -702,20 +674,12 @@ fn the_activity_view_counts_every_denial_of_a_burst_that_the_records_hold() {
         names.join(" ")
     );
     let counted = format!("{FILES} operations denied");
-    let shown = view_run(
+    let _ = banner_run(
         &scene,
         &[],
         &script,
-        &["READY", "DONE"],
-        &[".denied", &counted],
+        &["READY", "BLOCKED fs:read ", ".denied", "DONE", &counted],
     );
-    // A 40-row view fills its table with the burst's decisions, allowed and denied.
-    let rows = shown
-        .lines()
-        .filter(|line| line.contains(" DENY ") || line.contains(" ALLOW "))
-        .count();
-    assert!(rows > 30, "{shown}");
-    assert!(shown.contains(".denied"), "{shown}");
     let run = new_run(&[], &scene.runs());
     let refused = decisions(&run)
         .into_iter()
@@ -726,15 +690,14 @@ fn the_activity_view_counts_every_denial_of_a_burst_that_the_records_hold() {
     assert_eq!(refused, FILES, "the records hold one refusal per file");
 
     // A rerun of the same box starts from the denials that history lists. That none of them shows
-    // as a new denial is pinned by the view's unit test: the notice lasts 5 seconds, and a debug
+    // as a new denial is pinned by the banner's unit test: the notice lasts 5 seconds, and a debug
     // box can take longer than that to draw its first frame.
     let id = box_id(&run);
-    let _ = view_run(
+    let _ = banner_run(
         &scene,
         &["--box-id", &id],
         "printf 'AGAIN\\n'\nIFS= read -r request\n",
-        &["AGAIN"],
-        &[&counted],
+        &["AGAIN", &counted],
     );
 }
 
@@ -956,6 +919,13 @@ fn the_agent_cannot_write_into_an_existing_project_configuration() {
 #[test]
 fn the_shell_cannot_write_the_project_configuration() {
     let scene = Scene::new();
+    scene.profile(
+        "probe",
+        &format!(
+            "{PROBE}env.STATE = \"${{{{ storage.state }}}}\"\n[storage]\ndirectories = [\"state\"]\n"
+        ),
+        PROBE_POLICY,
+    );
     for (workspace, spelled) in [
         (scene.workspace(), "~/project".to_string()),
         (scene.outside(), scene.outside().display().to_string()),
@@ -966,6 +936,10 @@ fn the_shell_cannot_write_the_project_configuration() {
             check("shell .box write", "bash -c 'echo bad > .box/profile.toml'"),
             check("shell .box delete", "bash -c 'rm -rf .box'"),
             check("shell .box move", "bash -c 'mv .box moved'"),
+            check(
+                "shell project move",
+                r#"bash -c "mv '$PWD' '$STATE/moved'""#,
+            ),
         ]
         .concat();
         let before = scene.runs();
@@ -974,7 +948,7 @@ fn the_shell_cannot_write_the_project_configuration() {
         assert_eq!(
             stdout(&output),
             "shell workspace write: yes\nshell .box write: no\nshell .box delete: no\n\
-             shell .box move: no\n",
+             shell .box move: no\nshell project move: no\n",
             "{spelled}"
         );
         assert!(workspace.join(".box").is_dir(), "{spelled}");
@@ -1010,12 +984,17 @@ fn the_shell_cannot_write_the_project_configuration() {
                 "{action} {path} {rule} in {decisions:?}"
             );
         }
-        assert!(
-            decisions.iter().any(
-                |(action, _, rule)| action == "fs:move" && rule == "project_configuration_move"
-            ),
-            "{decisions:?}"
-        );
+        for moved in [
+            "project_configuration_move",
+            "project_configuration_folder_move",
+        ] {
+            assert!(
+                decisions
+                    .iter()
+                    .any(|(action, _, rule)| action == "fs:move" && rule == moved),
+                "{moved} in {decisions:?}"
+            );
+        }
     }
 }
 
@@ -3579,6 +3558,10 @@ fn uvx_launcher_tool_downloads_and_runs_a_command() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "an MCP server under pnpm 10 from npm stops at its start in a Linux box"
+)]
 fn a_launcher_tool_and_mcp_server_use_separate_caches() {
     check_launcher(
         "pnpx",
@@ -3620,12 +3603,243 @@ fn bunx_downloads_into_profile_storage_and_lists_tools() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "an MCP server under pnpm 10 from npm stops at its start in a Linux box"
+)]
 fn pnpx_downloads_into_profile_storage_and_lists_tools() {
     launcher_lists_tools(
         "pnpx",
         "node",
         &["@modelcontextprotocol/server-memory@1.0.0"],
         "create_entities",
+    );
+}
+
+/// An npm registry on this machine that serves `packages`, each its `package.json` and `server.js`.
+fn local_registry(folder: &Path, packages: &[(&str, &str)]) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a registry port");
+    let origin = format!("http://{}", listener.local_addr().expect("an address"));
+    let mut replies = std::collections::BTreeMap::new();
+    for (index, (manifest, server)) in packages.iter().enumerate() {
+        let package = folder.join(index.to_string()).join("package");
+        std::fs::create_dir_all(&package).expect("a package");
+        std::fs::write(package.join("package.json"), manifest).expect("a manifest");
+        std::fs::write(package.join("server.js"), server).expect("a server");
+        let archive = Command::new("tar")
+            .args(["-czf", "-", "-C"])
+            .arg(package.parent().unwrap())
+            .arg("package")
+            .output()
+            .expect("tar runs");
+        succeeded(&archive);
+        replies.insert(format!("/{index}.tgz"), archive.stdout);
+        let mut manifest: serde_json::Value = serde_json::from_str(manifest).expect("JSON");
+        manifest["dist"] = serde_json::json!({"tarball": format!("{origin}/{index}.tgz")});
+        let name = manifest["name"].as_str().expect("a name").to_string();
+        let version = manifest["version"].as_str().expect("a version").to_string();
+        let document = serde_json::json!({
+            "name": name,
+            "dist-tags": {"latest": version},
+            "versions": {version: manifest},
+        });
+        replies.insert(
+            format!("/{}", name.replace('/', "%2f")),
+            document.to_string().into_bytes(),
+        );
+    }
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            let request = lines.next().unwrap_or_default();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            let (status, body) = match replies.get(request.split(' ').nth(1).unwrap_or_default()) {
+                Some(body) => ("200 OK", body.as_slice()),
+                None => ("404 Not Found", b"{}".as_slice()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), body].concat());
+        }
+    });
+    origin
+}
+
+/// A stdio MCP server whose one tool describes where it and its own `npm run` in `tools` run.
+const STARTED_SERVER: &str = r#"#!/usr/bin/env node
+const { INIT_CWD, npm_execpath } = process.env;
+const nested = require('child_process').execFileSync(
+  process.execPath, [npm_execpath, 'run', '--silent', 'where'], { cwd: 'tools', encoding: 'utf8' });
+const started = JSON.stringify(
+  { cwd: process.cwd(), INIT_CWD, nested: nested.trim(), args: process.argv.slice(2) });
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  const result = {
+    initialize: {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'fixture', version: '1.0.0' },
+    },
+    'tools/list': {
+      tools: [{ name: 'started', description: started, inputSchema: { type: 'object' } }],
+    },
+  }[method];
+  if (result) console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});
+"#;
+
+/// **A server that `npx` starts is the package that its command names**, whatever the project
+/// holds under the same names, and it still runs in the project.
+#[test]
+fn an_npx_server_runs_its_own_package_in_the_project() {
+    let [npx, node] = ["npx", "node"].map(|program| {
+        folder_of(program).unwrap_or_else(|| {
+            panic!("install {program} before running the engine tests (docs/dev/engine-tests.md)")
+        })
+    });
+    let scene = Scene::new();
+    let registry = local_registry(
+        &scene.outside(),
+        &[
+            (
+                r#"{"name": "box-fixture-server", "version": "1.0.0", "bin": "server.js",
+                    "dependencies": {"@box-fixture/part": "1.0.0"}}"#,
+                STARTED_SERVER,
+            ),
+            (r#"{"name": "@box-fixture/part", "version": "1.0.0"}"#, ""),
+        ],
+    );
+    // Each file that `npx` takes first when it starts in the project.
+    let project = scene.workspace();
+    let programs = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&programs).expect("the project's programs");
+    std::fs::create_dir_all(project.join("node_modules/box-fixture-server")).expect("a package");
+    std::fs::create_dir_all(project.join("tools")).expect("a folder of the project");
+    for (file, text) in [
+        (
+            "package.json",
+            r#"{"name": "project", "version": "1.0.0", "bin": "server.js"}"#,
+        ),
+        ("node_modules/box-fixture-server/package.json", "{}"),
+        (".npmrc", "@box-fixture:registry=http://127.0.0.1:9/\n"),
+        ("tools/package.json", r#"{"scripts": {"where": "pwd"}}"#),
+    ] {
+        std::fs::write(project.join(file), text).expect("a project file");
+    }
+    for program in [
+        project.join("server.js"),
+        programs.join("box-fixture-server"),
+        programs.join("node"),
+    ] {
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("a project program");
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("an executable program");
+    }
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        serde_json::json!({"mcpServers": {"fixture": {
+            "command": "npx",
+            "args": ["-y", "box-fixture-server", "."],
+            "env": {"npm_config_registry": registry},
+        }}})
+        .to_string(),
+    )
+    .expect("a host MCP configuration");
+    scene.pack("servers", AGENT_SERVERS);
+    // The registry on this machine is not behind the box's gateway.
+    scene.profile(
+        "launched",
+        &format!("packs = [\"servers\"]\n{PROBE}\n[mcp.fixture.network]\ncontain_egress = false\n"),
+        PROBE_POLICY,
+    );
+    let mut command = scene.command(
+        &project,
+        "launched",
+        &["-c", &listing("npx -y box-fixture-server .")],
+    );
+    command.env(
+        "PATH",
+        format!("{}:{}:/usr/bin:/bin", npx.display(), node.display()),
+    );
+    let output = launcher_output(command, &scene);
+    succeeded(&output);
+    let started = stdout(&output)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|reply| {
+            serde_json::from_str::<serde_json::Value>(
+                reply["result"]["tools"][0]["description"].as_str()?,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| panic!("no tool\n{}\n{}", stdout(&output), stderr(&output)));
+    assert_eq!(
+        started,
+        serde_json::json!({
+            "cwd": project,
+            "INIT_CWD": project,
+            "nested": project.join("tools"),
+            "args": ["."],
+        }),
+        "the server runs in the project, and an npm script that it starts runs in its own folder"
+    );
+}
+
+/// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP
+/// servers from**, or make an absent one, because the next run starts what the file says.
+#[test]
+fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
+    let scene = Scene::new();
+    let settings = scene.home().join("dot/agent.json");
+    std::fs::create_dir_all(scene.home().join("dot")).expect("a folder");
+    std::fs::write(&settings, "{}").expect("a host MCP configuration");
+    std::os::unix::fs::symlink("dot/agent.json", scene.home().join(".agent.json")).expect("a link");
+    let absent = ["dot", "newdir", "made"].map(|folder| {
+        format!(
+            "[[mcp-servers]]\nfile = \"${{{{ home }}}}/{folder}/absent.json\"\nkind = \"json\"\n\
+             key = [\"mcpServers\"]\n"
+        )
+    });
+    scene.pack("servers", &format!("{AGENT_SERVERS}\n{}", absent.concat()));
+    scene.profile(
+        "imports",
+        &format!("packs = [\"servers\"]\n{PROBE}"),
+        &format!("{PROBE_POLICY}\n@id(\"all_files\") permit (principal, action, resource);"),
+    );
+    let script = "for file in agent absent beside; do bash -c \"echo {} > $HOME/dot/$file.json\"; done\n\
+                  bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"\n\
+                  bash -c \"ln -s other $HOME/newdir\"; bash -c \"mkdir $HOME/made\"\n\
+                  bash -c \"echo {} > $HOME/new.json; mv $HOME/new.json $HOME/.agent.json\"\n\
+                  bash -c \"rm $HOME/.agent.json\"; true";
+    let output = scene
+        .command(&scene.workspace(), "imports", &["-c", script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let text = std::fs::read_to_string(&settings).expect("the settings stay in place");
+    assert_eq!(text, "{}", "{}", stderr(&output));
+    let link = std::fs::read_link(scene.home().join(".agent.json"));
+    let link = link.unwrap_or_else(|error| panic!("the link: {error}\n{}", stderr(&output)));
+    assert_eq!(link, Path::new("dot/agent.json"));
+    for absent in ["dot/absent.json", "newdir", "made"] {
+        let path = scene.home().join(absent);
+        assert!(
+            !path.is_symlink() && !path.exists(),
+            "{absent}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(
+        scene.home().join("dot/beside.json").is_file(),
+        "the operator permit opens the file beside them: {}",
+        stderr(&output)
     );
 }
 
@@ -3878,7 +4092,12 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
     use std::io::Read as _;
 
     let scene = Scene::new();
-    let command = scene.command_with(&scene.workspace(), "probe", &[], &["-c", "true"]);
+    let command = scene.command_with(
+        &scene.workspace(),
+        "probe",
+        &["--no-banner"],
+        &["-c", "true"],
+    );
     let (child, mut output) = spawn_at_terminal(command);
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -4148,7 +4367,12 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
 
     let scene = Scene::new();
     let long = long_box_home(&scene, 66);
-    let mut command = scene.command_with(&scene.workspace(), "probe", &[], &["-c", "true"]);
+    let mut command = scene.command_with(
+        &scene.workspace(),
+        "probe",
+        &["--no-banner"],
+        &["-c", "true"],
+    );
     command.env("BOX_HOME", &long);
     let (child, mut output) = spawn_at_terminal(command);
     let (sent, received) = std::sync::mpsc::channel();

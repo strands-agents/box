@@ -13,7 +13,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Pick the agent's policy](starters.md#pick-the-agents-policy), or
   [write custom rules](policies.md#write-custom-rules)
 - [Give your team one standard setup](starters.md#build-a-team-starter)
-- See what the box denied: [in the activity view](cli.md#the-activity-view) while it runs, or
+- See what the box denied: [in the banner](cli.md#the-activity-banner) while it runs, or
   [with `box runs history`](cli.md#box-runs-history) afterward
 - [Fix an error](troubleshooting.md)
 - [Find out what a box doesn't protect you from](limitations.md)
@@ -54,7 +54,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Plugin reference](plugins-reference.md): every key a plugin can hold, and the rules for plugins.
 - [Starter reference](starters-reference.md): every key a starter and a policy starter can hold.
 - [Box config reference](config.md): the `config.toml` tables that set the starter and policy
-  menus, and the key that opens the activity view, for every profile.
+  menus, and the banner, for every profile.
 - [Policy reference](policies-reference.md): how `box` joins a run's policy, and each rule it
   writes.
 - [Usage telemetry](../../CLI_TELEMETRY.md): what `box` sends about your runs, and how to turn it off.
@@ -113,6 +113,18 @@ fixes keeps them in a README, linked here.
 - [`@box/uv`](../../resources/packs/uv/README.md)
 - [`@box/uvx`](../../resources/packs/uvx/README.md)
 - [`@box/yarn`](../../resources/packs/yarn/README.md)
+
+**Files a tool keeps from the agent**
+
+Each of these comes with its tool pack, so a profile doesn't list it. The tool pack's README names
+the files.
+
+- `@box/cargo-denials`: with `@box/cargo`
+- `@box/gh-denials`: with `@box/gh`
+- `@box/git-denials`: with `@box/git`, and so with `@box/gh` and `@box/go`
+- `@box/go-denials`: with `@box/go`
+- `@box/node-denials`: with `@box/node`, and so with `@box/npm`, `@box/npx`, `@box/pnpm`, `@box/pnpx`, `@box/yarn`, and `@box/bunx`
+- `@box/uv-denials`: with `@box/uv` and `@box/uvx`
 
 **MCP servers**
 

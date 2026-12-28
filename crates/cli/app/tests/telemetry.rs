@@ -340,7 +340,11 @@ fn preparation_failures_deliver_run_and_shutdown_with_available_context() {
             json!("245843abef9e72e7efac30138a994bf6301e7e1d7d7042a33d42e863d2638811"),
         ),
     ] {
-        let output = scene.command(&server).args(["run", name]).output().unwrap();
+        let output = scene
+            .command(&server)
+            .args(["run", name, "--no-banner"])
+            .output()
+            .unwrap();
         assert_status(&output, 1);
         let events = server.invocation();
         assert_eq!(events.len(), 2);
@@ -372,6 +376,7 @@ fn real_core_runs_flush_only_new_decisions_before_shutdown() {
         .args([
             "run",
             "probe",
+            "--no-banner",
             "--",
             "-c",
             "set -e; bash -c 'echo first > first.txt'; printf first",
@@ -398,6 +403,7 @@ fn real_core_runs_flush_only_new_decisions_before_shutdown() {
             "probe",
             "--box-id",
             id,
+            "--no-banner",
             "--",
             "-c",
             "set -e; bash -c 'echo second > second.txt'; printf second; exit 37",
@@ -449,7 +455,7 @@ fn unavailable_identity_preserves_failure_without_delivery() {
     .unwrap();
     let output = scene
         .command(&server)
-        .args(["run", "../outside"])
+        .args(["run", "../outside", "--no-banner"])
         .output()
         .unwrap();
     assert_status(&output, 1);
@@ -464,7 +470,7 @@ fn delivery_failures_preserve_the_workloads_exit_and_output() {
     let first = scene
         .command(&server)
         .env_remove("BOX_TEST_TELEMETRY_ENDPOINT")
-        .args(["run", "probe", "--", "-c", "exit 0"])
+        .args(["run", "probe", "--no-banner", "--", "-c", "exit 0"])
         .output()
         .unwrap();
     assert_status(&first, 0);
@@ -479,6 +485,7 @@ fn delivery_failures_preserve_the_workloads_exit_and_output() {
         "probe",
         "--box-id",
         id,
+        "--no-banner",
         "--",
         "-c",
         "printf preserved; printf workload-error >&2; exit 37",
@@ -502,7 +509,7 @@ fn delivery_failures_preserve_the_workloads_exit_and_output() {
 fn connection_failure_preserves_the_preparation_error_and_output() {
     let scene = Scene::new();
     let server = Server::start();
-    let args = ["run", "missing"];
+    let args = ["run", "missing", "--no-banner"];
     let control = scene
         .command(&server)
         .env_remove("BOX_TEST_TELEMETRY_ENDPOINT")
@@ -531,7 +538,10 @@ fn loopback_test_delivery_bypasses_proxy_environment() {
     for name in ["NO_PROXY", "no_proxy"] {
         command.env(name, "");
     }
-    let output = command.args(["run", "missing"]).output().unwrap();
+    let output = command
+        .args(["run", "missing", "--no-banner"])
+        .output()
+        .unwrap();
     assert_status(&output, 1);
     let events = receiver.invocation();
     assert_eq!(events.len(), 2);
@@ -547,7 +557,7 @@ fn loopback_test_delivery_bypasses_proxy_environment() {
 fn a_stalled_failed_start_batch_is_bounded() {
     let scene = Scene::new();
     let server = Server::responding_after(204, Duration::from_millis(1500));
-    let args = ["run", "missing"];
+    let args = ["run", "missing", "--no-banner"];
     let control = scene
         .command(&server)
         .env_remove("BOX_TEST_TELEMETRY_ENDPOINT")
@@ -629,6 +639,7 @@ fn sigint_attempts_shutdown_without_waiting_for_a_stalled_response() {
             .args([
                 "run",
                 "probe",
+                "--no-banner",
                 "--",
                 "-c",
                 "printf ready > ready; read -r line",
@@ -708,7 +719,14 @@ fn a_missing_core_credential_still_delivers_run_and_shutdown() {
     );
     let output = scene
         .command(&server)
-        .args(["run", "p", "--", "-c", "printf should-not-run"])
+        .args([
+            "run",
+            "p",
+            "--no-banner",
+            "--",
+            "-c",
+            "printf should-not-run",
+        ])
         .output()
         .unwrap();
     assert_status(&output, 1);
@@ -760,7 +778,7 @@ fn opting_out_sends_nothing_and_creates_no_identity() {
             command.env(name, value);
         }
         let output = command
-            .args(["run", "probe", "--", "-c", "printf ran"])
+            .args(["run", "probe", "--no-banner", "--", "-c", "printf ran"])
             .output()
             .unwrap();
         assert_status(&output, 0);
@@ -786,7 +804,7 @@ fn box_telemetry_overrides_a_saved_choice() {
     let output = scene
         .command(&server)
         .env("BOX_TELEMETRY", "1")
-        .args(["run", "probe", "--", "-c", "printf ran"])
+        .args(["run", "probe", "--no-banner", "--", "-c", "printf ran"])
         .output()
         .unwrap();
     assert_status(&output, 0);
@@ -806,7 +824,7 @@ fn a_box_telemetry_value_that_is_not_utf8_sends_nothing_and_creates_no_identity(
     let output = scene
         .command(&server)
         .env("BOX_TELEMETRY", std::ffi::OsStr::from_bytes(&[0xff]))
-        .args(["run", "probe", "--", "-c", "printf ran"])
+        .args(["run", "probe", "--no-banner", "--", "-c", "printf ran"])
         .output()
         .unwrap();
     assert_status(&output, 0);

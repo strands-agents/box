@@ -137,6 +137,13 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
     // as a run judges it.
     let remote_mcp = remote_mcp_entries(remote_mcp);
     validate_egress_and_remote(&file.egress, &remote_mcp, &file.declared_sources()?)?;
+    // Discovery sends a credential to `host.box.internal` over plain HTTP, so the port it names is
+    // judged as a run judges it too.
+    validate_host_loopback_secrets(
+        &file.egress,
+        &remote_mcp,
+        agent_ingress(file.agent.as_ref()),
+    )?;
     let mut servers = Vec::new();
     for (name, remote) in remote_mcp {
         // A re-routed server is reachable only through the backend, and that re-route — with its
@@ -159,9 +166,25 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
         let Some(destination) = remote.destinations.first() else {
             continue;
         };
+        let keyed = remote.secret.is_some() || !remote.credential.is_empty();
+        let url = remote_mcp_url(destination, keyed);
+        // Refused here, by name, so the run stops before a stdio server starts or a secret is
+        // read; the discovery client refuses the same URL again.
+        if keyed && url.starts_with("http://") && !names_host_loopback(host_of(destination)) {
+            return Err(ConfigError::Mcp {
+                name,
+                reason: format!(
+                    "destination {destination:?} is reached over plain HTTP, and generate-schema \
+                     sends a credential only over HTTPS, or over plain HTTP to `{loopback}`; \
+                     write a server on this machine as \"{loopback}:<port>\"",
+                    loopback = egress::HOST_LOOPBACK_NAME
+                ),
+            }
+            .into());
+        }
         servers.push(RemoteMcpServer {
             name,
-            url: remote_mcp_url(destination),
+            url,
             credentials: remote
                 .secret
                 .into_iter()
@@ -267,8 +290,11 @@ fn remote_mcp_entries(servers: Vec<mcp::HttpMcp>) -> BTreeMap<String, EgressEntr
 
 /// Derive the Streamable-HTTP endpoint from an egress destination: `scheme://host[:port]/mcp`.
 /// No port or port 443 is HTTPS; port 80 or any other explicit port is plain HTTP, which is how a
-/// local fixture on a custom port is reached. `/mcp` is the de-facto endpoint for these servers.
-fn remote_mcp_url(destination: &str) -> String {
+/// local fixture on a custom port is reached. A server with a credential (`keyed`) on a host that
+/// is not loopback is HTTPS on every port, as `box run` carries a credential only over TLS there;
+/// on a loopback host it keeps plain HTTP, and discovery sends the credential only to
+/// `host.box.internal`. `/mcp` is the de-facto endpoint for these servers.
+pub(crate) fn remote_mcp_url(destination: &str, keyed: bool) -> String {
     let after_scheme = destination
         .split_once("://")
         .map_or(destination, |(_, rest)| rest);
@@ -278,11 +304,30 @@ fn remote_mcp_url(destination: &str) -> String {
         .strip_prefix(host)
         .and_then(|rest| rest.strip_prefix(':'))
         .and_then(|port| port.parse::<u16>().ok());
+    let tls = keyed && !loopback_host(host);
     match port {
         None | Some(443) => format!("https://{host}/mcp"),
+        Some(other) if tls => format!("https://{host}:{other}/mcp"),
         Some(80) => format!("http://{host}/mcp"),
         Some(other) => format!("http://{host}:{other}/mcp"),
     }
+}
+
+/// Whether `host` names this machine's loopback: a loopback address, `localhost`, or
+/// `host.box.internal`, in any letter case and with or without a trailing dot.
+fn loopback_host(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+        || name.eq_ignore_ascii_case("localhost")
+        || names_host_loopback(host)
+}
+
+/// Whether `host` is `host.box.internal`, in any letter case and with or without a trailing dot.
+fn names_host_loopback(host: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case(egress::HOST_LOOPBACK_NAME)
 }
 
 /// One loaded authority source and the filesystem identity that supplied its bytes.
@@ -427,17 +472,29 @@ impl RunContract {
 
     /// Read the selected configuration and settle the agent's workspace against `invocation`.
     pub(crate) fn read(path: &Path, invocation: &Path) -> Result<Self, BoxError> {
+        Self::read_placed(path, invocation, |box_dir| {
+            crate::record::layout::create_box_directory_if_absent(box_dir)?;
+            Ok(box_dir.to_path_buf())
+        })
+    }
+
+    /// As [`read`](Self::read), with the box in the directory that `place` gives for the declared
+    /// `box_dir`.
+    pub(crate) fn read_placed(
+        path: &Path,
+        invocation: &Path,
+        place: impl FnOnce(&Path) -> Result<PathBuf, BoxError>,
+    ) -> Result<Self, BoxError> {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
         let file = ConfigFile::parse(&text, source.path())?;
         let grammars = grammar::tool_grammars(&file.tool)?;
-        let box_directory = file.box_dir.clone();
-        if !box_directory.is_absolute() {
+        if !file.box_dir.is_absolute() {
             return Err(ConfigError::Contract {
-                reason: format!("`box_dir` must be absolute: {}", box_directory.display()),
+                reason: format!("`box_dir` must be absolute: {}", file.box_dir.display()),
             }
             .into());
         }
-        crate::record::layout::create_box_directory_if_absent(&box_directory)?;
+        let box_directory = place(&file.box_dir)?;
         let workspace = file
             .agent
             .as_ref()
@@ -545,6 +602,20 @@ impl RunContract {
             }
         }
         Ok(())
+    }
+
+    /// The request behind `policy generate-schema`, whose policy can be absent or unfinished,
+    /// because the schema helps to write it.
+    pub(crate) fn into_schema_request(
+        mut self,
+        root: &crate::record::layout::BoxRoot,
+    ) -> Result<ConfigureRequest, BoxError> {
+        let policy = self.file.policy_path(self.source.path());
+        self.file.policy = None;
+        let mut request = self.into_request(root)?;
+        // so no server can write the policy's place
+        request.record.policy = policy;
+        Ok(request)
     }
 
     pub(crate) fn into_request(
@@ -1474,6 +1545,31 @@ impl Record {
         )
     }
 
+    /// Each `aws://` reference of a route, a backend, or a telemetry target of this record, with its
+    /// table.
+    pub(crate) fn aws_references(&self) -> Vec<(String, String)> {
+        let routes = [("egress", &self.egress), ("mcp", &self.remote_mcp)];
+        let routes = routes.into_iter().flat_map(|(kind, entries)| {
+            entries.iter().flat_map(move |(name, entry)| {
+                let table = format!("[{kind}.{name}]");
+                entry
+                    .secrets()
+                    .map(move |it| (table.clone(), &it.reference))
+            })
+        });
+        let targets = self.telemetry.iter().filter_map(|(name, target)| {
+            let secret = target.secret.as_ref()?;
+            Some((format!("[telemetry.{name}]"), &secret.reference))
+        });
+        routes
+            .chain(targets)
+            .map(|(table, reference)| (table, reference.trim().to_string()))
+            .filter(|(_, reference)| {
+                secret_source::routed_scheme(reference).is_ok_and(|scheme| scheme == AWS_SCHEME)
+            })
+            .collect()
+    }
+
     /// Whether this record declares a stdio MCP server.
     pub(crate) fn declares_stdio_mcp(&self) -> bool {
         !self.mcp.is_empty()
@@ -2074,6 +2170,82 @@ fn validate_tool_label(label: &str) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
 
+    /// **A remote MCP URL with no credential keeps the scheme it had, and one with a credential is
+    /// HTTPS off this machine**: with no key, no port or port 443 is HTTPS and any other port plain
+    /// HTTP, on every host; with a key, a host that is not loopback is HTTPS on every port, and a
+    /// loopback host keeps plain HTTP, which discovery sends a key over only to `host.box.internal`.
+    #[test]
+    fn a_remote_mcp_url_is_https_for_a_key_off_this_machine_and_keeps_its_scheme_without_one() {
+        for (destination, keyless, keyed) in [
+            (
+                "mcp.example.com",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/mcp",
+            ),
+            (
+                "mcp.example.com:443",
+                "https://mcp.example.com/mcp",
+                "https://mcp.example.com/mcp",
+            ),
+            (
+                "mcp.example.com:80",
+                "http://mcp.example.com/mcp",
+                "https://mcp.example.com:80/mcp",
+            ),
+            (
+                "mcp.example.com:8443",
+                "http://mcp.example.com:8443/mcp",
+                "https://mcp.example.com:8443/mcp",
+            ),
+            (
+                "10.0.0.5:8080",
+                "http://10.0.0.5:8080/mcp",
+                "https://10.0.0.5:8080/mcp",
+            ),
+            (
+                "127.0.0.1.example.com:8080",
+                "http://127.0.0.1.example.com:8080/mcp",
+                "https://127.0.0.1.example.com:8080/mcp",
+            ),
+            (
+                "127.0.0.1:8080",
+                "http://127.0.0.1:8080/mcp",
+                "http://127.0.0.1:8080/mcp",
+            ),
+            (
+                "127.9.9.9:8080",
+                "http://127.9.9.9:8080/mcp",
+                "http://127.9.9.9:8080/mcp",
+            ),
+            (
+                "localhost:8080",
+                "http://localhost:8080/mcp",
+                "http://localhost:8080/mcp",
+            ),
+            (
+                "LocalHost.:8080",
+                "http://LocalHost.:8080/mcp",
+                "http://LocalHost.:8080/mcp",
+            ),
+            (
+                "host.box.internal:4259",
+                "http://host.box.internal:4259/mcp",
+                "http://host.box.internal:4259/mcp",
+            ),
+        ] {
+            assert_eq!(
+                remote_mcp_url(destination, false),
+                keyless,
+                "{destination} with no key"
+            );
+            assert_eq!(
+                remote_mcp_url(destination, true),
+                keyed,
+                "{destination} with a key"
+            );
+        }
+    }
+
     #[test]
     fn absolute_mcp_commands_require_their_own_record_version() {
         let config = ConfigFile::parse(
@@ -2289,6 +2461,7 @@ mod tests {
         for (destination, reason) in [
             ("bücher.example", "punycode (xn--)"),
             ("*.example.com", "may not be a wildcard"),
+            ("mcp.example.com/%40team", "write \"mcp.example.com/@team\""),
         ] {
             let error = remote_mcp_refusal(&format!(
                 "[mcp.tools]\ntype = \"http\"\ndestinations = [{destination:?}]\n"
@@ -4821,6 +4994,34 @@ env = {}
                 ..
             })
         ));
+    }
+
+    /// An `aws://` secret counts wherever a configuration names one, and no other scheme does.
+    #[test]
+    fn a_configuration_signs_with_aws_wherever_it_names_an_aws_secret() {
+        const ROUTE: &str = "[egress.r]\ndestinations = [\"sts.amazonaws.com\"]\n";
+        const SERVER: &str = "[mcp.r]\ntype = \"http\"\ndestinations = [\"api.example.com\"]\n";
+        const BACKEND: &str = ".r.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth.ref = \"aws://\"\nauth.aws.service = \"sts\"\nauth.aws.region = \"us-east-1\"\n";
+        const TARGET: &str = "[telemetry.t]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
+             log_group = \"g\"\nlog_stream = \"s\"\n";
+        let signs = |body: &str| -> Vec<String> {
+            let references = pinned_record(body).aws_references().into_iter();
+            references.map(|(table, _)| table).collect()
+        };
+        for (body, table) in [
+            (format!("{ROUTE}secret.ref = \"aws://\"\n"), "[egress.r]"),
+            (format!("{ROUTE}[[egress{BACKEND}"), "[egress.r]"),
+            (format!("{SERVER}[[mcp{BACKEND}"), "[mcp.r]"),
+            (
+                format!("{TARGET}secret.ref = \" aws://dev\"\n"),
+                "[telemetry.t]",
+            ),
+        ] {
+            assert_eq!(signs(&body), [table], "{body}");
+        }
+        let other = format!("{ROUTE}secret.ref = \"credsd://dev\"\n");
+        assert_eq!(signs(&other), [""; 0]);
     }
 
     /// **The process tables of a configuration are `[agent]`, each `[tool.<name>]`, and each

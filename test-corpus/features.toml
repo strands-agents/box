@@ -109,6 +109,7 @@ id = "claude-subagents"
 row = "Subagents"
 harness = "claude"
 with = "claude,bedrock"
+options = ["claude.import-agents=true"]
 needs = ["claude"]
 host = "claude"
 args = ["-p", "x", "--output-format", "stream-json", "--verbose"]

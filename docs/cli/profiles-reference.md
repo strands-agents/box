@@ -27,6 +27,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[project] access` | How much of your project the agent, its tools, and its MCP servers reach. See [Project access](#project-access). |
 | `[filesystem] deny_write` | Folders that no process in the box can change, such as `${{ workspace }}/.venv`. `box` adds each one to the agent, each tool, and each MCP server that can write it. See [Protect a folder the agent runs from](profiles.md#protect-a-folder-the-agent-runs-from). |
 | `[filesystem] deny` | Paths that no process in the box can reach, such as a folder of keys. `box` adds each one to the agent, each tool, and each MCP server, and refuses the box's shell and Python a read or change there. `[filesystem]` holds no other key but a `when` for the whole table. See [Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process). |
+| `[banner] enabled` | `false` turns off the activity banner for this profile, and `true` turns it on. [`[banner]`](config.md#banner) says which setting wins. See [The activity banner](cli.md#the-activity-banner). |
 | `[limits]` | Limits of the box's shell, and on Linux the process, memory, and CPU caps of everything in the box. See [Limits](#limits). |
 | `[experimental-features]` | See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
 | `[agent]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, [`[storage]`](packs-reference.md#storage) | Additions to what the packs say, such as a second project folder in `[agent.filesystem]` or your own credential in `[egress.bedrock.secret]`. They merge over the packs, as [Merge order](#merge-order) states. |
@@ -529,7 +530,7 @@ destinations = ["cdn.example.com"]
   it was imported, keys included, and the `no automatic MCP declaration` line for the server says
   so. One case differs: an entry whose `env` sets a variable that a [secret source](plugins.md)
   passes to its program as a credential, or holds your value of one, loses its `env` too. It keeps
-  its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. The same name alone is not enough. So keep the entry's program name and arguments the same
+  its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. An entry, local or remote, loses each other setting that holds your value of one, such as `headers` or `cwd`, and an entry whose `url` holds it isn't imported. [Limitations](limitations.md#mcp-servers-in-the-box) lists the forms of the value that `box` finds. The same name alone is not enough. So keep the entry's program name and arguments the same
   as your table's, and after you change them, update the entry and follow the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 - `destinations` adds hosts that the agent can reach for that server, and the server keeps its own

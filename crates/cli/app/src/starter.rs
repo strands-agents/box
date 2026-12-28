@@ -294,19 +294,14 @@ fn read_config(path: &Path, kind: Kind) -> Result<Option<toml::Table>, Error> {
     };
     let known: &[&str] = match kind {
         Kind::Shipped => &["starters", "policy-starters", "tools"],
-        Kind::Operator => &["starters", "policy-starters", crate::key_bindings::TABLE],
+        Kind::Operator => &["starters", "policy-starters", lang::BANNER],
     };
     if let Some(key) = table.keys().find(|key| !known.contains(&key.as_str())) {
-        let holds = match known
+        let holds = known
             .iter()
             .map(|key| format!("`[{key}]`"))
             .collect::<Vec<_>>()
-            .as_slice()
-        {
-            [only] => only.clone(),
-            [first @ .., last] => format!("{}, and {last}", first.join(", ")),
-            [] => String::new(),
-        };
+            .join(" and ");
         return Err(Error::Config {
             path: path.to_path_buf(),
             reason: format!("`config.toml` holds the unknown key `{key}`; it holds {holds}"),
@@ -337,6 +332,16 @@ pub(crate) fn string_list(value: &toml::Value) -> Option<Vec<String>> {
         .iter()
         .map(|item| item.as_str().map(str::to_string))
         .collect()
+}
+
+/// The operator's `[banner] enabled` in the `config.toml` in the box home of `lookup`, or `None`
+/// when the file or the key is absent.
+pub(crate) fn banner_enabled(lookup: &Lookup) -> Result<Option<bool>, Error> {
+    let path = lookup.config_file();
+    let Some(table) = read_config(&path, Kind::Operator)? else {
+        return Ok(None);
+    };
+    lang::banner_enabled(&table).map_err(|reason| Error::Config { path, reason })
 }
 
 /// The tools `box profile create` adds when `--tools` names none, by full pack name: the
@@ -1825,7 +1830,11 @@ pub(crate) fn answer_warnings(
     request: &Request<'_>,
     mut terminal: Option<&mut Terminal<'_>>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let declarations = merged(packs, request, None)?.declarations;
+    let packs = packs
+        .iter()
+        .map(|entry| full(request, entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let declarations = merged(&packs, request, None)?.declarations;
     let mut options = Vec::new();
     for (name, declaration) in &declarations {
         if declaration.warnings().is_empty()

@@ -12,7 +12,7 @@ use crate::mcp;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
-use crate::storage_files::{Refusals, StorageFile};
+use crate::storage_files::{LINK_STRAIGHT, Refusals, StorageFile};
 
 /// The opening of a placeholder.
 pub(crate) const OPEN: &str = "${{";
@@ -32,6 +32,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     "options",
     "storage",
     "policies",
+    BANNER,
     PLUGINS,
     MCP_SERVERS,
 ];
@@ -90,6 +91,9 @@ pub const PROFILE_FILESYSTEM: &str = "filesystem";
 
 /// The lists of a profile's `[filesystem]`.
 const PROFILE_LISTS: &[&str] = &["deny", "deny_write"];
+
+/// The table, in a profile and in `~/.strands/box/config.toml`, that turns the activity banner on or off.
+pub const BANNER: &str = "banner";
 
 /// The key of the `[agent] command` element that marks where `agent-args` goes.
 const SLOT: &str = "slot";
@@ -1211,6 +1215,34 @@ fn check_profile_filesystem(table: &toml::Table) -> Result<(), Refusal> {
     ))
 }
 
+/// The `enabled` of the `[banner]` table in `table`, or `None` when it sets none. Refuses a
+/// `[banner]` that holds another key, or an `enabled` that is not `true` or `false`.
+pub(crate) fn read_banner(table: &toml::Table) -> Result<Option<bool>, Refusal> {
+    let Some(banner) = table.get(BANNER) else {
+        return Ok(None);
+    };
+    if !banner.is_table() {
+        return Err(Refusal::at(
+            format!("`[{BANNER}]` is a table with `enabled`, `true` or `false`"),
+            &[BANNER],
+        ));
+    }
+    refuse_unknown_keys(table, &[BANNER], &["enabled"])?;
+    match banner.get("enabled") {
+        None => Ok(None),
+        Some(toml::Value::Boolean(enabled)) => Ok(Some(*enabled)),
+        Some(_) => Err(Refusal::at(
+            format!("`{BANNER}.enabled` is `true` or `false`"),
+            &[BANNER, "enabled"],
+        )),
+    }
+}
+
+/// The `[banner] enabled` of a file such as `~/.strands/box/config.toml`, or the reason it is refused.
+pub fn banner_enabled(table: &toml::Table) -> Result<Option<bool>, String> {
+    read_banner(table).map_err(|refusal| refusal.reason)
+}
+
 /// Move each `[tool.<name>.grammar]` of `layer`, and the `grammar.toml` beside a tool pack, out of
 /// its table into `layer.grammars`.
 fn take_grammars(layer: &mut Layer, tool_pack: bool) -> Result<(), Error> {
@@ -1289,6 +1321,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             FILE_ATTRIBUTES,
             LIMITS,
             PROJECT,
+            BANNER,
         ]
     } else {
         &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS]
@@ -1382,6 +1415,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
                 EXPERIMENTAL_FEATURES,
                 PROJECT,
                 PROFILE_FILESYSTEM,
+                BANNER,
                 "storage",
                 "policies",
                 PROFILE_HEADER,
@@ -4071,8 +4105,12 @@ pub struct Storage {
     pub launcher_caches: Vec<PathBuf>,
     /// Each copy row of `[[storage.files]]`: the agent's, then each tool's.
     pub files: Vec<StorageFile>,
-    /// Each host import omitted because its environment-derived root is unsafe.
+    /// Each host import omitted because its environment-derived root is unsafe, and each optional
+    /// source that a copy reads as absent.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
+    /// whose target no other row copies to.
+    pub turned_off: Vec<TurnedOff>,
     /// Each link that a `mode = "link"` or `"link-children"` row of a tool's `[[storage.files]]`
     /// puts in its storage.
     pub links: Vec<StorageLink>,
@@ -4082,6 +4120,21 @@ pub struct Storage {
     /// to read.
     pub hook_scripts: Vec<PathBuf>,
     pub refusals: Refusals,
+}
+
+/// One `sync = true` row of `[[storage.files]]` that its `when` turns off, whose earlier copy
+/// stays in storage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnedOff {
+    /// The host path that the row copies when it is on.
+    pub source: PathBuf,
+    /// Where the copy is in storage.
+    pub target: PathBuf,
+    /// The target relative to the storage root, which the record of copies names.
+    pub relative: String,
+    /// The option that turns the row on again, as `[options]` writes it, when its `when` names
+    /// an input.
+    pub turn_on: Option<String>,
 }
 
 /// One `[[storage.hooks]]` row, resolved.
@@ -4250,6 +4303,10 @@ struct Resolver<'a, S> {
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Each optional copy source that a copy reads as absent, with the reason.
+    left_out: Vec<(PathBuf, String)>,
+    /// Each turned-off row that [`Storage::turned_off`] holds.
+    turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
     entries: Vec<(String, String, PathBuf)>,
     /// The process and list of the filesystem list that the walk is in.
@@ -4380,6 +4437,8 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        left_out: Vec::new(),
+        turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
         grants: Vec::new(),
@@ -4453,7 +4512,12 @@ pub(crate) fn expand(
         tool_states: resolver.states.clone(),
         launcher_caches: Vec::new(),
         files,
-        skipped: resolver.skipped.into_values().collect(),
+        skipped: resolver
+            .skipped
+            .into_values()
+            .chain(resolver.left_out)
+            .collect(),
+        turned_off: resolver.turned_off,
         links,
         hooks,
         hook_scripts: Vec::new(),
@@ -4572,9 +4636,9 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Each link that the resolution of `path` goes through, as the real folder that holds it and the
-/// path it leads to. A part of `path` that does not exist ends the list.
-fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+/// Each link that the resolution of `path` goes through, as its name in the real folder that holds it
+/// and the path it leads to. A part of `path` that does not exist ends the list.
+pub(crate) fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
     let mut remaining = path.to_path_buf();
     let mut current = PathBuf::new();
@@ -4594,9 +4658,9 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
                 let next = current.join(name);
                 match std::fs::read_link(&next) {
                     Ok(target) => {
-                        remaining = target.join(rest);
                         let holder = canonical(&current).unwrap_or_else(|| current.clone());
-                        found.push((holder, current.join(target)));
+                        found.push((holder.join(name), current.join(&target)));
+                        remaining = target.join(rest);
                         continue;
                     }
                     Err(_) if std::fs::symlink_metadata(&next).is_err() => break,
@@ -4609,13 +4673,15 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-/// Whether `path`, as written or through its links, lies in `root` or in the real `root`.
+/// Whether `path`, as written or real, or a link on the way to it, lies in `root` or in the real
+/// `root`.
 pub(crate) fn lies_under(path: &Path, root: &Path) -> bool {
-    let real = resolved(path);
     let real_root = resolved(root);
-    [root, real_root.as_path()]
+    let links = links(path).into_iter().map(|(link, _)| link);
+    [path.to_path_buf(), resolved(path)]
         .into_iter()
-        .any(|root| within(path, root) || within(&real, root))
+        .chain(links)
+        .any(|path| within(&path, root) || within(&path, &real_root))
 }
 
 fn is_one_name(name: &str) -> bool {
@@ -4804,8 +4870,8 @@ impl<S: Sources> Resolver<'_, S> {
             .map(|(root, _)| resolved(root))
             .collect();
         for (at, written, path) in &self.entries {
-            for (holder, target) in links(path) {
-                if let Some(root) = roots.iter().find(|root| holder.starts_with(root)) {
+            for (link, target) in links(path) {
+                if let Some(root) = roots.iter().find(|root| link.starts_with(root)) {
                     return Err(format!(
                         "`{at}` = {written:?} resolves through a link to {}, inside {}, which \
                          the box can write; name a path with no link in it",
@@ -5420,6 +5486,7 @@ impl<S: Sources> Resolver<'_, S> {
     ) -> Result<Vec<StorageFile>, String> {
         let mut files: Vec<StorageFile> = Vec::new();
         let mut gates: Vec<Option<String>> = Vec::new();
+        let mut stale: Vec<TurnedOff> = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let at = match tool {
                 None => format!("storage.files[{index}]"),
@@ -5482,6 +5549,22 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(when) = row.get("when")
                 && !self.when(when, &format!("{at} when"))?
             {
+                // A synced copy that an earlier run made stays in storage when its row turns
+                // off. The copy step gets the row and checks it against its record of copies.
+                if tool.is_none()
+                    && row.get("sync") == Some(&toml::Value::Boolean(true))
+                    && let Some(source) = row.get("source").and_then(toml::Value::as_str)
+                    && let Some(relative) = row.get("target").and_then(toml::Value::as_str)
+                    && let Ok((target, relative)) = self.target_in(relative, &at, None)
+                    && let Ok(source) = self.substitute(source, &format!("{at} source"), true)
+                {
+                    stale.push(TurnedOff {
+                        source: crate::host::expand_home(self.inputs.home, Path::new(&source)),
+                        target,
+                        relative,
+                        turn_on: self.turn_on(when),
+                    });
+                }
                 continue;
             }
             let optional = match row.get("optional") {
@@ -5503,16 +5586,34 @@ impl<S: Sources> Resolver<'_, S> {
             let relative = string_field(row, "target", &at)?
                 .ok_or_else(|| format!("`{at}` needs `target`"))?;
             let (target, relative) = self.target_in(&relative, &at, tool)?;
-            if let Some(reason) = &refused {
-                if !optional {
-                    return Err(format!("`{at} source`: {reason}"));
-                }
-            } else {
+            if refused.is_none() {
                 refusals
                     .check(&source)
                     .map_err(|reason| format!("`{at} source`: {reason}"))?;
             }
+            // The copy reads such a source as absent, so the row's `set` values still apply. A source
+            // that is absent now gets no line, and the copy checks each step again when it reads it.
+            let left_out = match &refused {
+                None if canonical(&source).is_some() => {
+                    refusals.check_way(&source, LINK_STRAIGHT).err()
+                }
+                _ => None,
+            };
+            if let Some(reason) = &refused
+                && !optional
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             let edit = self.edit(row, &at)?;
+            // Only `sync` and `fill` read the source again once a copy is in storage.
+            let once = !sync && edit.as_ref().is_none_or(|edit| !edit.fill);
+            let in_storage = std::fs::symlink_metadata(&target).is_ok();
+            if let Some(reason) = &left_out
+                && !optional
+                && !(once && in_storage)
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             if sync && edit.is_some() {
                 return Err(format!(
                     "`{at} sync = true` works only on a row without `kind`, `keep`, `set`, or \
@@ -5565,6 +5666,15 @@ impl<S: Sources> Resolver<'_, S> {
                 self.skipped
                     .insert(target.clone(), (source.clone(), reason));
             }
+            if let Some(reason) = left_out {
+                let stored = in_storage || edit.as_ref().is_some_and(|edit| !edit.set.is_empty());
+                let reason = if once && stored {
+                    format!("{reason}, then delete the copy in storage to take a fresh one")
+                } else {
+                    reason
+                };
+                self.left_out.push((source.clone(), reason));
+            }
             files.push(StorageFile {
                 source,
                 target,
@@ -5576,7 +5686,37 @@ impl<S: Sources> Resolver<'_, S> {
                 exclude,
             });
         }
+        // Another row that copies to the same target, such as the row with the opposite `when`,
+        // keeps it current.
+        for row in stale {
+            if !files.iter().any(|file| file.target == row.target)
+                && !self
+                    .turned_off
+                    .iter()
+                    .any(|other| other.target == row.target)
+            {
+                self.turned_off.push(row);
+            }
+        }
         Ok(files)
+    }
+
+    /// The option that makes a `{ variable, equals }` `when` on an input hold, as `[options]`
+    /// writes it, such as `claude.import-agents = true`, or `None` when no option does.
+    fn turn_on(&self, when: &toml::Value) -> Option<String> {
+        let input = when.get("variable")?.as_str()?.strip_prefix("inputs.")?;
+        let equals = when.get("equals")?.as_str()?;
+        let bool = self
+            .declarations
+            .get(input)
+            .is_some_and(|declaration| declaration.kind == "bool");
+        if bool {
+            // A `bool` input takes only these two, so no option makes another value hold.
+            matches!(equals, "true" | "false").then(|| format!("{input} = {equals}"))
+        } else {
+            let value = toml::Value::String(equals.to_string());
+            Some(format!("{input} = {value}"))
+        }
     }
 
     /// Resolve an import path, retaining a refusal of its environment-derived root.
@@ -5758,7 +5898,8 @@ impl<S: Sources> Resolver<'_, S> {
     }
 
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies
-    /// where a box can write or in a path that a secret source protects.
+    /// where a box can write, is reached through such a place, or lies in a path that a secret
+    /// source protects.
     fn mcp_sources(
         &mut self,
         rows: &[toml::Value],
@@ -5832,12 +5973,20 @@ impl<S: Sources> Resolver<'_, S> {
             for (place, key) in written.keys.iter().enumerate() {
                 keys.push(self.text(key, &format!("{at} key[{place}]"), false)?);
             }
-            let refused = refused.or_else(|| {
-                refusals
-                    .reach(&file)
-                    .or_else(|| refusals.protects(&file))
-                    .map(|reason| format!("{reason}; box reads no MCP configuration from there"))
-            });
+            let refused = refused
+                .or_else(|| {
+                    refusals
+                        .reach(&file)
+                        .or_else(|| refusals.protects(&file))
+                        .map(|reason| {
+                            format!("{reason}; box reads no MCP configuration from there")
+                        })
+                })
+                .or_else(|| {
+                    let straight = "box reads no MCP configuration through there; to have it \
+                                    read, link straight to a place outside it";
+                    refusals.check_way(&file, straight).err()
+                });
             sources.push(mcp::Source {
                 target,
                 active,

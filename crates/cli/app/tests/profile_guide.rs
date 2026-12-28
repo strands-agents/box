@@ -39,7 +39,7 @@ fn show_displays_saved_settings_without_allowing_a_run_over_the_launcher() {
     let workspace = Path::new(env!("CARGO_BIN_EXE_box")).parent().unwrap();
     let mut commands: Vec<&[&str]> = vec![&["profile", "show", "--full", "test"]];
     if cfg!(any(target_os = "macos", target_os = "linux")) {
-        commands.push(&["run", "test"]);
+        commands.push(&["run", "test", "--no-banner"]);
     }
     for arguments in commands {
         let result = Command::new(env!("CARGO_BIN_EXE_box"))
@@ -84,7 +84,7 @@ fn show_and_run_leave_an_old_copy_in_a_profile_folder_unchanged() {
         for arguments in [
             &["profile", "show", "test"][..],
             &["profile", "show", "--full", "test"],
-            &["run", "test"],
+            &["run", "test", "--no-banner"],
         ] {
             let result = command(&home, arguments);
             let stderr = String::from_utf8(result.stderr).unwrap();
