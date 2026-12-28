@@ -2007,6 +2007,17 @@ mod tests {
     use crate::run::caller::CallerToken;
     use crate::run::credential::ProvisionedVariable;
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    mod namespace_launcher {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/namespace_launcher.rs"
+        ));
+    }
+
     /// **Each named trust path is judged where it sits and where it resolves.** A link is judged at
     /// its own place and at its target, each entry of a `SSL_CERT_DIR` directory is judged, and a
     /// relative name resolves against the working directory.
@@ -2055,7 +2066,7 @@ mod tests {
     ))]
     #[tokio::test]
     async fn setup_reporting_preserves_late_failures_in_buffered_and_streaming_execution() {
-        if !the_host_can_build_a_view() {
+        if !namespace_launcher::namespace_launcher_is_usable() {
             return;
         }
         use crate::run::contain::supervise::LeafBox;
@@ -2122,7 +2133,7 @@ mod tests {
     ))]
     #[tokio::test]
     async fn setup_reporting_preserves_successful_buffered_and_streaming_execution() {
-        if !the_host_can_build_a_view() {
+        if !namespace_launcher::namespace_launcher_is_usable() {
             return;
         }
         use crate::run::contain::supervise::LeafBox;
@@ -2190,57 +2201,6 @@ mod tests {
         .unwrap();
         assert_eq!(parts.child.wait().await.unwrap().code(), Some(5));
         assert_eq!(output, b"STREAM_OK");
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    fn the_host_can_build_a_view() -> bool {
-        // SAFETY: the child uses syscalls only and calls `_exit`.
-        let child = unsafe { libc::fork() };
-        if child < 0 {
-            return true;
-        }
-        if child == 0 {
-            // SAFETY: syscall-only child.
-            unsafe {
-                let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-                if libc::unshare(namespaces) != 0 {
-                    libc::_exit(10);
-                }
-                let inner = libc::fork();
-                if inner < 0 {
-                    libc::_exit(12);
-                }
-                if inner == 0 {
-                    if libc::mount(
-                        c"proc".as_ptr(),
-                        c"/proc".as_ptr(),
-                        c"proc".as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    ) != 0
-                    {
-                        libc::_exit(11);
-                    }
-                    libc::_exit(0);
-                }
-                let mut inner_status = 0;
-                libc::waitpid(inner, &mut inner_status, 0);
-                let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-                libc::_exit(if mounted { 0 } else { 11 });
-            }
-        }
-
-        let mut status = 0;
-        // SAFETY: wait for this process's child.
-        unsafe { libc::waitpid(child, &mut status, 0) };
-        let usable = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-        if !usable {
-            eprintln!("skipping: this host cannot build a namespace mount view");
-        }
-        usable
     }
 
     /// One operator home holding a box root, a project, and the trees the specs below name.
@@ -6218,13 +6178,6 @@ write = ["/Users/example/box-demo/aws-tmp"]
         use super::*;
         use crate::run::contain::supervise::{CapturedLeaf, LeafBox};
         use std::os::unix::fs::PermissionsExt as _;
-
-        mod namespace_launcher {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/namespace_launcher.rs"
-            ));
-        }
 
         fn launcher_is_usable() -> bool {
             let helper = crate::run::installation::executable()
