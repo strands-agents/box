@@ -120,7 +120,6 @@ fn no_tables() -> ProcessTables {
         policy: None,
         declares_stdio_mcp: false,
         source_paths: Vec::new(),
-        protected: Default::default(),
     }
 }
 
@@ -227,7 +226,6 @@ fn record(text: &str) -> Record {
         contained_mcp: BTreeMap::new(),
         telemetry: tables.telemetry,
         secret_source: Default::default(),
-        protected: Default::default(),
     }
 }
 
@@ -773,7 +771,6 @@ fn agent_writes(folder: &Path) -> ProcessTables {
         policy: None,
         declares_stdio_mcp: false,
         source_paths: Vec::new(),
-        protected: Default::default(),
     }
 }
 
@@ -910,7 +907,6 @@ fn agent_beside(body: &str, entries: &BTreeMap<String, SecretSourceEntry>) -> Pr
         policy: None,
         declares_stdio_mcp: false,
         source_paths: crate::record::config::secret_source::protected_paths(entries),
-        protected: Default::default(),
     }
 }
 

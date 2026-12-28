@@ -1454,7 +1454,6 @@ mod tests {
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
-            protected: Default::default(),
         }
     }
 
@@ -3702,7 +3701,6 @@ while :; do :; done"#
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
-            protected: Default::default(),
         }
     }
 
