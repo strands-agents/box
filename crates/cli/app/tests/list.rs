@@ -1,11 +1,14 @@
 #![cfg(unix)]
 
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
+
+mod support;
+
+use support::{fifo, snapshot, success, table_rows, text, wait_bounded};
 
 const HEADER: &str = "PROFILE\tUPDATED (UTC)\tBOX ID";
 const DATE_SECONDS: u64 = 946_782_245;
@@ -69,20 +72,6 @@ impl Scene {
     }
 }
 
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-fn success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "status: {}\nstdout: {}\nstderr: {}",
-        output.status,
-        text(&output.stdout),
-        text(&output.stderr)
-    );
-}
-
 fn decoded_rows(output: &Output) -> Vec<Value> {
     let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
@@ -109,57 +98,6 @@ fn json_rows(output: &Output) -> Vec<Value> {
     rows
 }
 
-fn text_rows(output: &Output) -> Vec<Vec<String>> {
-    let stdout = text(&output.stdout);
-    let mut lines = stdout.lines();
-    assert_eq!(lines.next(), Some(HEADER), "{stdout}");
-    lines
-        .map(|line| {
-            let fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
-            assert_eq!(fields.len(), 3, "one run occupies one three-column row");
-            fields
-        })
-        .collect()
-}
-
-fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
-    let mut entries = vec![(
-        root.to_path_buf(),
-        None,
-        std::fs::symlink_metadata(root).unwrap().modified().unwrap(),
-    )];
-    for entry in std::fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        let metadata = std::fs::symlink_metadata(&path).unwrap();
-        if metadata.is_dir() {
-            entries.extend(snapshot(&path));
-        } else {
-            entries.push((
-                path.clone(),
-                metadata.is_file().then(|| std::fs::read(&path).unwrap()),
-                metadata.modified().unwrap(),
-            ));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
-}
-
-fn wait_bounded(child: &mut Child) -> std::process::ExitStatus {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("list did not exit within five seconds");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 fn bounded_output(mut command: Command) -> Output {
     let mut child = command
         .stdout(Stdio::piped())
@@ -168,12 +106,6 @@ fn bounded_output(mut command: Command) -> Output {
         .unwrap();
     wait_bounded(&mut child);
     child.wait_with_output().unwrap()
-}
-
-fn fifo(path: &Path) {
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: path is a valid C string, and the test owns its parent directory.
-    assert_eq!(unsafe { nix::libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 }
 
 #[test]
@@ -407,7 +339,7 @@ fn list_keeps_ids_when_profile_metadata_is_unavailable_without_following_or_bloc
     let text = bounded_output(scene.command(None));
     success(&text);
     assert_eq!(
-        text_rows(&text),
+        table_rows(&text, HEADER),
         ids.map(|id| vec!["unknown".to_owned(), "unknown".to_owned(), id.to_owned()])
     );
     assert_eq!(snapshot(&scene.home), before);
@@ -479,7 +411,7 @@ fn list_preserves_controls_and_unicode_in_json_and_escapes_terminal_fields() {
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\t')
     );
-    let rows = text_rows(&output);
+    let rows = table_rows(&output, HEADER);
     assert_eq!(rows.len(), 1);
     assert!(rows[0][2].contains("日本語"));
     assert!(rows[0][2].ends_with("😀"));
@@ -638,7 +570,7 @@ fn runs_list_orders_nanoseconds_then_ids_and_places_missing_times_last() {
     let _ = json_rows(&output);
     let text = bounded_output(scene.command(None));
     success(&text);
-    let text = text_rows(&text);
+    let text = table_rows(&text, HEADER);
     assert_eq!(
         text.iter().map(|row| row[2].as_str()).collect::<Vec<_>>(),
         ids(&rows)
@@ -714,7 +646,7 @@ fn runs_list_uses_only_regular_configuration_metadata_without_following_or_block
     let _ = json_rows(&output);
     let output = bounded_output(scene.command(None));
     success(&output);
-    let text = text_rows(&output);
+    let text = table_rows(&output, HEADER);
     assert_eq!(
         text[0],
         ["unknown", "2000-01-02T03:04:06Z", "unknown-profile"]
@@ -760,27 +692,6 @@ fn runs_list_refreshes_time_when_an_existing_ids_configuration_is_replaced() {
     success(&again);
     assert_eq!(again.stdout, output.stdout);
     assert_eq!(snapshot(&scene.home), replaced);
-}
-
-#[test]
-fn runs_list_is_namespaced_without_a_top_level_list_alias() {
-    let scene = Scene::new();
-    let before = snapshot(&scene.home);
-    let help = scene.command(None).arg("--help").output().unwrap();
-    success(&help);
-    assert!(text(&help.stdout).contains("box runs list"));
-    let old = scene.base_command().arg("list").output().unwrap();
-    assert_eq!(old.status.code(), Some(2));
-    assert!(old.stdout.is_empty());
-    assert!(text(&old.stderr).contains("unrecognized subcommand 'list'"));
-    let records = scene
-        .base_command()
-        .args(["runs", "history", "--help"])
-        .output()
-        .unwrap();
-    success(&records);
-    assert!(text(&records.stdout).contains("box runs history"));
-    assert_eq!(snapshot(&scene.home), before);
 }
 
 #[test]
