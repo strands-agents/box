@@ -513,7 +513,16 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - an MCP tool whose rule can never validate;
 - an [HTTP path that servers split in more than one way](#forbid-one-url-path-on-a-host), where a
   credential route names a path or a backend adds a path prefix;
+- a change by Strands Shell or Monty to a path the agent's own sandbox can't write;
 - the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
+
+**The Shell and Monty change only what the agent can write.** In a trial, a write, delete, move, or
+link through Strands Shell or Monty must land inside the agent's `write` or `write_file` grants,
+outside its `deny` and `deny_write` entries, the same reach its own sandbox has. Anything else is
+refused and recorded, whatever the policy says, so a trial can't rewrite a file that a later run
+trusts, such as its `policy.dw` or your shell startup files. A box with no `[agent]` table lets them
+change nothing. A task that needs to change another folder fails at that step: grant the folder to
+the agent and run the trial again. An enforcing run leaves these changes to the policy.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later
 rule that depends on it, such as "allow `git push` only after `npm test` passed", sees what actually
@@ -528,8 +537,9 @@ is met by a trial's test run. To start enforcing with no trial behind it, run th
 you enforce.
 
 **The policy protects nothing during a trial.** On the Shell and Monty path the policy is the only
-thing between the workload and your home directory, credential files, and cloud metadata. The egress
-gateway attaches each bound credential to a request the policy would deny. Box prints this on stderr
+thing between the workload and what it reads in your home directory, your credential files, and
+cloud metadata. The egress gateway attaches each bound credential to a request the policy would
+deny. Box prints this on stderr
 at startup. Run trials only where that's acceptable, such as a disposable VM or a host with no
 credentials you care about.
 

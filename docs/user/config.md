@@ -157,7 +157,7 @@ Also forbid `fs:move` on enclosing directories that could relocate these protect
 
 Within the [hosted filesystem roots](#hosted-filesystem-roots), a `permit` on `fs:read` with no path condition covers reads of another box's `box_dir`, configuration, and policy by Strands Shell and Monty, and a `permit` on `fs:write` with no path condition covers changes to files there.
 A `forbid` overrides matching permits. Adding a narrower permit leaves any broader permit active.
-A native `filesystem.deny` entry does not restrict these requests through the box's trusted process.
+A native `filesystem.deny` entry does not restrict these requests through the box's trusted process, except that in [log-only mode](policy.md#log-only-mode) Strands Shell and Monty can't change a path outside the `[agent]` `write` grants or at its `deny` and `deny_write` entries.
 
 ## `file-attributes`
 

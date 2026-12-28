@@ -171,6 +171,7 @@ impl BrokerHost {
         commands: Arc<crate::run::commands::ConfiguredCommands>,
         installation: Arc<crate::run::installation::TrustedInstallation>,
         hosted_mount_roots: &[PathBuf],
+        agent_reach: Option<&crate::record::config::filesystem::DirectReach>,
     ) -> Result<Self, BoxError> {
         let host_programs = commands
             .bare_names(record, &crate::run::contain::executable::host_search_path())
@@ -179,24 +180,29 @@ impl BrokerHost {
             crate::run::contain::boundary::places_of(commands.aws_helpers().folders().to_vec());
         // The agent's workspace is the interpreters' working directory, and its `HOME` is what every
         // participant reads, so one directory has one name on both sides of the socket.
-        let reach = Arc::new(
-            Reach::over_box(
-                home,
-                layout.operator_home(),
-                Some(workspace),
-                layout.root(),
-                protected_sources,
-                hosted_mount_roots,
-            )
-            .map_err(|source| ShellError::Serve { source })?
-            .with_commands(commands)
-            .with_installation(installation)
-            .with_upstream_trust(crate::run::contain::boundary::upstream_trust())
-            .with_search_path(&crate::run::contain::boundary::search_path(
-                &record.process_tables(),
-            ))
-            .with_search_path(&helper_path),
-        );
+        let reach = Reach::over_box(
+            home,
+            layout.operator_home(),
+            Some(workspace),
+            layout.root(),
+            protected_sources,
+            hosted_mount_roots,
+        )
+        .map_err(|source| ShellError::Serve { source })?
+        .with_commands(commands)
+        .with_installation(installation)
+        .with_upstream_trust(crate::run::contain::boundary::upstream_trust())
+        .with_search_path(&crate::run::contain::boundary::search_path(
+            &record.process_tables(),
+        ))
+        .with_search_path(&helper_path);
+        // A log-only run lets policy denials through, so the agent's own write reach bounds what
+        // the Shell and Monty change; an enforcing run leaves that to policy.
+        let reach = Arc::new(if record.enforcement.is_log_only() {
+            reach.with_log_only_writes(agent_reach)
+        } else {
+            reach
+        });
         // The declared MCP servers, from the same record.
         let declared_mcp = Arc::new(record.mcp.clone());
         let spawn_credentials = record.tool_credential_paths();
