@@ -169,23 +169,17 @@ a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
 ## The agent writes to your terminal
 
-When the agent puts text on your clipboard (OSC 52), `box` passes it to your terminal and prints
-nothing about it. The text can hold a command, so read a copied command before you paste it into a
-shell.
-
-With the activity banner off, your terminal also decides whether the agent can read your clipboard.
-Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
-set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
-
-## The agent can replace your clipboard
-
-A program in a terminal can write to your clipboard, and agents use that for their own copy commands.
-So the agent can put a command there that runs when you paste it into a shell. The banner says
-**CLIPBOARD CHANGED** for each write, but it can't tell whether you asked for the copy, and it doesn't
-show the text. It also says so when your terminal refuses the write.
+When the agent puts text on your clipboard (OSC 52), `box` passes it to your terminal. Agents use this
+for their own copy commands. But the text can hold a command, so read a copied command before you paste
+it into a shell. The activity banner says **CLIPBOARD CHANGED** for each write. It can't tell whether
+you asked for the copy, and it doesn't show the text. It also says so when your terminal refuses the
+write.
 
 With the banner on, `box` drops a write that holds control characters other than a tab or a new line,
-and the agent can't read your clipboard. With the banner off, both pass, and nothing tells you.
+and the agent can't read your clipboard. With the banner off, both pass, nothing tells you about a
+write, and your terminal decides whether the agent can read your clipboard. Many terminals refuse or
+ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask: a clipboard
+read sends what you last copied, such as a password, to the agent.
 
 ## File times on macOS
 
