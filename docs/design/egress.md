@@ -240,7 +240,7 @@ question adds no buffering, and a request no body entry reads streams as before.
 the body whole or not at all: a body over the table's `max-body-bytes`, a body that streams unread
 past the gateway's limit, and a body whose request names a content coding read unanswered, with
 `large` or `encoded` as how. Sending part of a body would let a workload hide data past the cut.
-The body is the workload's own bytes: no credential edit changes it. The question carries the body
+The body is the one the gateway forwards: the workload's own bytes, or the canonical frame of an MCP message the gateway rewrote, so the helper judges what leaves. No credential edit changes a body. The question carries the body
 alone, never the host, method, path, query, or a header, so the helper learns no more than policy
 needs it to classify. The screen is the host
 decision's, on `http:request`, so a request whose host a rule exempts is never asked about. Box
@@ -291,6 +291,13 @@ Instead, when the gateway may label a host's responses, it asks the upstream for
 `Accept-Encoding: identity`, as it already does for MCP replies. A server that encodes anyway reads
 `encoded`. Whether an unanswered response counts as sensitive is a rule the operator writes, as for
 a host.
+
+A range of a body is not its content either, and a helper that judged a fragment would label a
+whole body it never saw. So, as a credential route already does, the gateway removes the range
+fields from each `GET` or `HEAD` to a host whose responses it may label, and a response that is
+still partial, by `Content-Range`, `multipart/byteranges`, or a `206`, reads unanswered with
+`partial`. A ranged request with another method keeps its fields, and its partial reply reads the
+same.
 
 A reload may not change which response entries a `when temporal` clause reads, because that decides
 which responses the gateway holds.

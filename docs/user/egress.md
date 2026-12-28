@@ -915,6 +915,10 @@ with these differences:
 - **Box asks for the response unencoded.** When it may label a host's responses, Box sends that
   host `Accept-Encoding: identity`. A response with a `Content-Encoding` other than `identity`
   reads `answered: false` with `encoded`, and Box streams it on without waiting.
+- **Box asks for the whole response.** When it may label a host's responses, Box removes the
+  `Range`, `If-Range`, `Request-Range`, and `x-ms-range` fields from each `GET` or `HEAD` it sends
+  that host. A response that is still a range of a larger body, such as a `206`, reads
+  `answered: false` with `partial`, because its bytes are not the whole content.
 - **`skip-hosts` keeps a host's traffic unheld.** Name the model's host in the table's
   `skip-hosts`, so Box neither holds its responses nor asks about its bodies. A request body to
   that host reads `answered: false` with `skipped`. A response from a host that every response
@@ -928,7 +932,9 @@ with these differences:
   did not answer, as sensitive; leave it out to let such responses pass.
 - **The helper sees the response as the workload would.** Box asks after it removes credential
   values from the response, so the helper never sees a secret the gateway injected.
-- **A response entry rides `http:request::response` alone.** A WebSocket reply carries none.
+- **A response entry rides `http:request::response` alone.** A WebSocket reply carries none, so
+  data the workload receives in WebSocket frames is never asked about. Forbid `websocket:connect`
+  unless the agent needs it.
 
 History records what each response table answered on the `http:request` outcome, with
 `answered` and a Bool for each label. Telemetry exports decisions, not outcomes, so it carries no
