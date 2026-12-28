@@ -2700,7 +2700,19 @@ mod tests {
         let shelf = Shelf::new();
         let nine: Vec<String> = (0..9).map(|n| format!("\"l{n}\"")).collect();
         let nine = format!("[{}]", nine.join(", "));
-        for (key, value, core_key) in [
+        // A body table's own keys are judged on a body table, so Box Core is the one that refuses them.
+        let body_rows = [
+            ("max_body_bytes", "0", Some("max-body-bytes")),
+            ("max_body_bytes", "16777217", Some("max-body-bytes")),
+            (
+                "skip_hosts",
+                "[\"a.example\", \"A.Example\"]",
+                Some("skip-hosts"),
+            ),
+            ("skip_hosts", "[\"https://a.example/\"]", Some("skip-hosts")),
+        ]
+        .map(|(key, value, core_key)| (key, value, core_key, "body"));
+        let host_rows = [
             ("entry", "\"Dns\"", None),
             ("subject", "[\"host\", \"body\"]", Some("subject")),
             ("subject", "[\"body\", \"body\"]", Some("subject")),
@@ -2717,8 +2729,14 @@ mod tests {
                 Some("skip-hosts"),
             ),
             ("skip_hosts", "[\"https://a.example/\"]", Some("skip-hosts")),
-        ] {
+        ]
+        .map(|(key, value, core_key)| (key, value, core_key, "host"));
+        for (key, value, core_key, subject) in host_rows.into_iter().chain(body_rows) {
             let mut header: toml::Table = toml::from_str(DNS_HEADER).expect("TOML");
+            header.insert(
+                "subject".to_string(),
+                toml::Value::String(subject.to_string()),
+            );
             header.insert(
                 key.to_string(),
                 toml::from_str::<toml::Table>(&format!("v = {value}")).expect("TOML")["v"].clone(),
@@ -2727,7 +2745,9 @@ mod tests {
             shelf.enrichment("blocklist", &text, BLOCKLIST_BODY);
             let layers = shelf
                 .layers("plugins = [\"@box/blocklist\"]")
-                .unwrap_or_else(|error| panic!("{key} = {value} reaches Box Core: {error}"));
+                .unwrap_or_else(|error| {
+                    panic!("{key} = {value} on a {subject} table reaches Box Core: {error}")
+                });
             let entries = layers[0].table[ENRICHMENT].as_table().expect("a table");
             match core_key {
                 None => assert_eq!(
@@ -2737,7 +2757,7 @@ mod tests {
                 ),
                 Some(core_key) => assert_eq!(
                     entries["dns"][core_key], header[key],
-                    "{key} = {value} reaches Box Core's table as written"
+                    "{key} = {value} on a {subject} table reaches Box Core's table as written"
                 ),
             }
         }
