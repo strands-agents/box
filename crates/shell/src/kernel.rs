@@ -21,6 +21,7 @@ use crate::fallback::{self, Commands, ScriptRunner};
 use crate::host::{self, Mounts};
 use crate::program::{HostPrograms, HostSpawner};
 use crate::resolve;
+use crate::wildcard;
 use crate::writes::{Ordered, Writer, Writes};
 use crate::{Network, memory};
 
@@ -384,6 +385,78 @@ impl ShellKernel {
             None => ".".to_string(),
         }
     }
+
+    /// Expand `parts` below `base`, a host folder's spelling that is empty or ends in `/`, reading
+    /// each folder as `ls` does.
+    ///
+    /// Past the Shell's timeout it stops with no match: the Shell checks that timeout after every
+    /// expansion, so it reports the timeout and runs no command on a partial answer.
+    async fn glob_host(&self, proc: &Process, base: String, parts: &[&str]) -> Vec<String> {
+        let mut paths = vec![base];
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            let end = if last { "" } else { "/" };
+            let mut next = Vec::new();
+            for path in paths {
+                if proc.check_limits().is_some() {
+                    return Vec::new();
+                }
+                let folder = if path.is_empty() { "." } else { &path };
+                if matches!(*part, "" | "." | "..") {
+                    if self.stat(proc, folder).await.is_dir {
+                        next.push(format!("{path}{part}{end}"));
+                    }
+                } else if !part.contains(wildcard::CHARS) {
+                    next.push(format!("{path}{part}{end}"));
+                } else if let Ok(entries) = self.list_dir(proc, folder).await {
+                    for entry in entries {
+                        if !wildcard::matches(part, &entry.name) {
+                            continue;
+                        }
+                        let matched = format!("{path}{}", entry.name);
+                        if last || entry.is_dir || self.links_to_folder(proc, &matched).await {
+                            next.push(matched + end);
+                        }
+                    }
+                }
+            }
+            paths = next;
+        }
+        let mut matches = Vec::with_capacity(paths.len());
+        for path in paths {
+            if proc.check_limits().is_some() {
+                return Vec::new();
+            }
+            if let Some((resolved, permit)) = self
+                .admit_probe(proc, &path, Follow::Yes, metadata(Follow::Yes))
+                .await
+            {
+                let stat = self.stat_answer(proc, resolved, Follow::No).await;
+                permit.report_answer(&stat).await;
+                if stat.is_ok_and(|stat| stat.exists) {
+                    matches.push(path);
+                }
+            }
+        }
+        matches.sort();
+        matches
+    }
+
+    /// Whether `path`, an entry that is not itself a directory, is a link to one inside its mount.
+    async fn links_to_folder(&self, proc: &Process, path: &str) -> bool {
+        let Some((located, permit)) = self
+            .admit_probe(proc, path, Follow::Yes, FsOperation::Locate)
+            .await
+        else {
+            return false;
+        };
+        let folder = self
+            .stat_answer(proc, located, Follow::Yes)
+            .await
+            .is_ok_and(|stat| stat.is_dir);
+        permit.report_probe(folder).await;
+        folder
+    }
 }
 
 /// The metadata-read operation matching a symlink disposition.
@@ -707,19 +780,28 @@ impl Kernel for ShellKernel {
     /// Every directory the expansion reads is decided, from the literal prefix down to each
     /// match's parent, and then each match; a refused directory drops every match below it.
     async fn glob(&self, proc: &Process, pattern: &str) -> Vec<String> {
-        let prefix = Self::glob_parent(
-            pattern
-                .find(['*', '?', '['])
-                .map_or(pattern, |index| &pattern[..=index]),
-        );
+        let wildcard = pattern.find(wildcard::CHARS).unwrap_or(pattern.len());
+        let (base, rest) = pattern.split_at(pattern[..wildcard].rfind('/').map_or(0, |at| at + 1));
+        let mut parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+        if rest.ends_with('/') {
+            parts.push("");
+        }
+        let prefix = Self::glob_parent(&pattern[..wildcard]);
+        let mounts = &self.backend.mounts;
+        let Ok(top) = self.resolve(proc, &prefix, Follow::Yes).await else {
+            return Vec::new();
+        };
+        if mounts.serves(&top.path) {
+            return self.glob_host(proc, base.to_string(), &parts).await;
+        }
         let Some((_, permit)) = self
             .admit_probe(proc, &prefix, Follow::Yes, FsOperation::Enumerate)
             .await
         else {
             return Vec::new();
         };
-        let mounts = &self.backend.mounts;
-        let candidates: Vec<String> = self
+        // Each path matched so far, and the parts still to match below it in a host folder.
+        let mut candidates: Vec<(String, &[&str])> = self
             .backend
             .memory
             .glob(proc, pattern)
@@ -727,14 +809,32 @@ impl Kernel for ShellKernel {
             .into_iter()
             .filter(|candidate| {
                 strands_shell::vfs::absolute(&proc.cwd, candidate)
-                    .is_ok_and(|abs| !mounts.serves(&abs) || mounts.is_mount_point(&abs))
+                    .is_ok_and(|abs| !mounts.serves(&abs))
             })
+            .map(|candidate| (candidate, &[][..]))
             .collect();
+        for (_, visible) in mounts.binds() {
+            let Some(below) = visible
+                .strip_prefix(top.path.trim_end_matches('/'))
+                .and_then(|below| below.strip_prefix('/'))
+            else {
+                continue;
+            };
+            let names: Vec<&str> = below.split('/').collect();
+            if names.len() <= parts.len()
+                && names
+                    .iter()
+                    .zip(&parts)
+                    .all(|(name, part)| wildcard::matches(part, name))
+            {
+                candidates.push((format!("{base}{below}"), &parts[names.len()..]));
+            }
+        }
         permit.report_probe(!candidates.is_empty()).await;
 
         let mut matches = Vec::with_capacity(candidates.len());
         let mut enumerated: Vec<(String, bool)> = vec![(prefix.clone(), true)];
-        for candidate in candidates {
+        for (candidate, below) in candidates {
             let mut walked = Vec::new();
             let mut directory = Self::glob_parent(&candidate);
             while directory != prefix && directory != "/" && directory != "." {
@@ -768,6 +868,10 @@ impl Kernel for ShellKernel {
             if !allowed {
                 continue;
             }
+            if !below.is_empty() {
+                matches.extend(self.glob_host(proc, format!("{candidate}/"), below).await);
+                continue;
+            }
             if let Some((_, permit)) = self
                 .admit_probe(proc, &candidate, Follow::Yes, metadata(Follow::Yes))
                 .await
@@ -776,6 +880,8 @@ impl Kernel for ShellKernel {
                 matches.push(candidate);
             }
         }
+        matches.sort();
+        matches.dedup();
         matches
     }
 
