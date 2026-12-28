@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::fixtures::link;
 use crate::report::NAME_COLUMN;
-use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, resolution, script};
+use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, pack, resolution, script};
 use crate::{Error, FakeHost};
 
 fn codex(host: &FakeHost) -> Trial {
@@ -1290,7 +1291,7 @@ fn profile_create_asks_for_the_policy_after_the_starter_and_without_a_terminal_n
         "box profile create claude needs an answer to \"Which policy should the agent start \
          with?\"\n  --policy open     Open\n  --policy scoped   Scoped\n  --policy locked   Locked"
     );
-    let mut input = "\n\n\n\n\n".as_bytes();
+    let mut input = "\n\n\n\n\n\n".as_bytes();
     let mut output = Vec::new();
     let answered = host
         .profile()
@@ -1309,9 +1310,10 @@ fn profile_create_asks_for_the_policy_after_the_starter_and_without_a_terminal_n
     assert!(output.ends_with("> [1] "), "{output}");
     let created = answered.create().expect("created");
     assert!(
-        created
-            .text()
-            .contains("claude.import-mcp = \"false\"\nclaude.import-hooks = \"false\"\n"),
+        created.text().contains(
+            "claude.import-mcp = \"false\"\nclaude.import-agents = \"false\"\n\
+                 claude.import-hooks = \"false\"\n"
+        ),
         "{}",
         created.text()
     );
@@ -1872,6 +1874,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
         .option("bedrock.sign-in", "aws")
         .option("claude.import-mcp", "false")
         .option("claude.import-hooks", "false")
+        .option("claude.import-agents", "false")
         .tools(Vec::<String>::new())
         .policy("open")
         .create()
@@ -1887,7 +1890,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
         .replace("bedrock.region = \"us-west-2\"\n", "");
     assert_ne!(default_region, original.text());
     crate::test_support::write(&original.path(), &default_region);
-    let (unchanged, _) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n");
+    let (unchanged, _) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n\n");
     assert_eq!(
         unchanged.unwrap().text(),
         default_region,
@@ -1896,7 +1899,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
     let credential = default_region
         + "\n[egress.private]\ndestinations = [\"private.example.com\"]\nsecret.ref = \"env://AWS_REGION\"\n";
     crate::test_support::write(&original.path(), &credential);
-    let (result, output) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n");
+    let (result, output) = edit(host.profile().edit("work").unwrap(), "\n\n\n\n\n\n\n");
     let error = result.unwrap_err();
     assert!(error.to_string().contains("reads AWS_REGION"), "{error}");
     assert!(
@@ -1904,7 +1907,7 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
         "a custom credential is refused before detection or prompts"
     );
     crate::test_support::write(&original.path(), original.text());
-    let (edited, _) = edit(host.profile(), "1\nwork\n2\n\n\n2\n");
+    let (edited, _) = edit(host.profile(), "1\nwork\n2\n\n\n\n2\n");
     let edited = edited.unwrap();
     assert_eq!(edited.profile().packs(), ["@box/claude", "@box/anthropic"]);
     assert!(!edited.text().contains("bedrock"));
@@ -1940,13 +1943,13 @@ fn editing_a_provider_replaces_its_packs_and_options_without_overwriting_policy_
             ),
         ] {
             crate::test_support::write(&original.path(), &text);
-            let (edited, _) = edit(host.profile(), "1\nwork\n\n\n\n\n\n\n");
+            let (edited, _) = edit(host.profile(), "1\nwork\n\n\n\n\n\n\n\n");
             assert_eq!(
                 edited.unwrap().text(),
                 text,
                 "custom packs keep their inherited choices"
             );
-            let (result, _) = edit(host.profile(), "1\nwork\n2\n\n\n2\n");
+            let (result, _) = edit(host.profile(), "1\nwork\n2\n\n\n\n2\n");
             let error = result.unwrap_err();
             assert!(
                 error.to_string().contains("comes from a custom pack"),
@@ -2735,6 +2738,50 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
     host.launcher()
         .prepare("claude", &host.home().join("other"), None)
         .expect("a profile in this workspace's own .box is protected by it");
+}
+
+/// **The policy closes each file that `box` imports MCP servers from**, each link on the way, and each
+/// missing folder above it, because the next run starts what the file says. A file of the project is
+/// not read, so it stays open.
+#[test]
+fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
+    let host = FakeHost::new();
+    std::fs::write(host.home().join("real.json"), "{}").expect("a settings file");
+    link("../real.json", &host.home().join("dot/second.json"));
+    link("dot/second.json", &host.home().join("first.json"));
+    std::fs::write(host.project().join(".mcp.json"), "{}").expect("a project's settings");
+    let rows = ["home }}/first", "home }}/new/absent", "workspace }}/.mcp"].map(|file| {
+        format!("[[mcp-servers]]\nfile = \"${{{{ {file}.json\"\nkind = \"json\"\nkey = [\"mcpServers\"]\n")
+    });
+    pack(&host, "servers", &rows.concat());
+    let named = host.home().join(".strands/box/profiles/imports");
+    std::fs::create_dir_all(&named).expect("a profile folder");
+    let text = "packs = [\"servers\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n";
+    std::fs::write(named.join("profile.toml"), text).expect("a named profile");
+    let preview = host.launcher().preview("imports", &host.project());
+    let policy = preview.expect("a preview").policy;
+    let files = [
+        "first.json",
+        "dot/second.json",
+        "real.json",
+        "new/absent.json",
+        "new",
+    ];
+    for (ids, paths) in [
+        (&["file_write", "file_delete", "file_move"][..], &files[..]),
+        (&["folder_move", "folder_delete"], &["dot", "new"]),
+    ] {
+        for id in ids {
+            let id = format!("@id(\"settings_{id}\")");
+            let rule = policy.lines().find(|rule| rule.starts_with(&id));
+            let named: Vec<&str> = rule
+                .expect("a forbid")
+                .split('"')
+                .filter_map(|part| part.strip_prefix("~/"))
+                .collect();
+            assert_eq!(named, paths, "{id}");
+        }
+    }
 }
 
 /// **`${{ profile.file }}` names the profile's own file**: the file a path named, whatever its

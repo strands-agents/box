@@ -385,12 +385,13 @@ fn real_setup(timeout: Duration) -> Result<ResolveFn> {
             }
             // `aws://PROFILE` resolves only that profile through a `ProfileFileCredentialsProvider`:
             // static keys, `credential_process`, assume-role, or web identity. It never reads the
-            // ambient `AWS_*` keys or instance metadata, and a missing profile is a hard error, so a
-            // named route signs as the profile it names or refuses, and the audit's `Profile(_)` is
-            // true. The region is the profile's own (env first, then the named profile, then the
-            // shared fallback), so an assume-role or web-identity STS call for a GovCloud, China, or
-            // VPC-endpoint profile reaches the right endpoint. Both region providers read only env
-            // and files, so this never reaches IMDS.
+            // ambient `AWS_*` keys or instance metadata, unless the profile, or a source profile
+            // of its role, names one of them or the container endpoint as its `credential_source`,
+            // and a missing profile is a hard error, so a named route signs as the profile it names
+            // or refuses, and the audit's `Profile(_)` is true. The region is the profile's own (env
+            // first, then the named profile, then the shared fallback), so an assume-role or
+            // web-identity STS call for a GovCloud, China, or VPC-endpoint profile reaches the right
+            // endpoint. Both region providers read only env and files, so this never reaches IMDS.
             Some(profile) => {
                 let named_region = runtime
                     .block_on(
@@ -1221,7 +1222,10 @@ mod tests {
     /// one at a time, so a test about anything but the timeout allows more than a real box does.
     const CHILD_TIMEOUT: &str = "BOX_TEST_RESOLVE_TIMEOUT";
 
-    /// Runs in the child of [`Scene::resolve`] alone, and prints what its reference resolved to.
+    /// Holds the config text that the child writes after it asks for the files of the helper.
+    const CHILD_LATER_CONFIG: &str = "BOX_TEST_LATER_CONFIG";
+
+    /// Runs in the child of [`Scene::child`] alone, and prints what its reference resolved to.
     #[test]
     fn child_resolves_one_reference() {
         let Ok(profile) = std::env::var(CHILD_PROFILE) else {
@@ -1229,6 +1233,23 @@ mod tests {
         };
         let timeout = std::env::var(CHILD_TIMEOUT).expect("the scene sets a timeout");
         let timeout = Duration::from_secs(timeout.parse().expect("a number of seconds"));
+        let reference = crate::Locator::parse_uri(&format!("aws://{profile}"));
+        let path = std::env::var_os("PATH").expect("the scene sets a PATH");
+        let folders: Vec<_> = std::env::split_paths(&path)
+            .filter(|folder| folder.is_absolute())
+            .collect();
+        println!(
+            "files: {};",
+            match crate::aws_helper_files(&reference.expect("a reference"), &folders, &[]) {
+                Ok(None) => "none".to_string(),
+                Ok(Some((profile, files))) => format!("{profile} {files:?}"),
+                Err(error) => format!("refused {error}"),
+            }
+        );
+        if let Ok(later) = std::env::var(CHILD_LATER_CONFIG) {
+            let file = std::env::var_os("AWS_CONFIG_FILE").expect("the scene sets a config file");
+            std::fs::write(file, later).expect("change the config file");
+        }
         let mut resolve = real_setup(timeout).expect("the resolver builds");
         match resolve(Some(profile.as_str()).filter(|name| !name.is_empty())) {
             Ok((credentials, expiry)) => println!(
@@ -1285,6 +1306,34 @@ mod tests {
             path: &str,
             variables: &[(&str, &str)],
         ) -> String {
+            Self::printed(&self.child(config, profile, path, variables), "result: ")
+        }
+
+        /// The files that `profile` names under `config`, then what it resolves to under `later`.
+        fn ask_then_resolve(&self, config: &str, later: &str, profile: &str) -> (String, String) {
+            let root = self.root.display();
+            let path = format!("{root}/tools:/usr/bin:/bin");
+            let printed = self.child(config, profile, &path, &[(CHILD_LATER_CONFIG, later)]);
+            let of = |label| Self::printed(&printed, label);
+            (of("files: "), of("result: "))
+        }
+
+        /// What the child printed after `label`.
+        fn printed(printed: &str, label: &str) -> String {
+            let (_, after) = printed
+                .split_once(label)
+                .unwrap_or_else(|| panic!("the child printed no {label}: {printed}"));
+            after.split(';').next().unwrap().to_string()
+        }
+
+        /// The output of a child that resolves `profile` under `config`.
+        fn child(
+            &self,
+            config: &str,
+            profile: &str,
+            path: &str,
+            variables: &[(&str, &str)],
+        ) -> String {
             let file = self.root.join("aws-config");
             std::fs::write(&file, config).expect("write the config file");
             let typed = self.root.join("typed");
@@ -1305,11 +1354,8 @@ mod tests {
                 .stdin(std::fs::File::open(&typed).expect("the input opens"))
                 .output()
                 .expect("the child runs");
-            let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-            let (_, result) = printed
-                .split_once("result: ")
-                .unwrap_or_else(|| panic!("the child printed no result: {output:?}"));
-            result.split(';').next().unwrap().to_string()
+            assert!(output.status.success(), "the child failed: {output:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
         }
     }
 
@@ -1369,11 +1415,6 @@ mod tests {
                 "profile {profile}"
             );
         }
-        assert_eq!(
-            scene.resolve(&config, "full", "", &[]),
-            format!("resolved PATHKEY /| {HELPER_EXPIRY}"),
-            "a helper finds the system's programs with no usable PATH"
-        );
     }
 
     /// A helper reads nothing from the stdin of Box, where the operator types to the agent.
@@ -1466,6 +1507,87 @@ mod tests {
         assert!(both.contains("helper ran"), "{both}");
     }
 
+    /// The files of a helper are named for each profile that runs it, through each `source_profile`,
+    /// and for no other. The helper fails, so no request leaves the test.
+    #[test]
+    fn the_files_of_a_helper_are_named_for_each_profile_that_runs_it() {
+        let scene = Scene::new("files");
+        let root = scene.root.display();
+        scene.script("tools/helper", "echo helper ran >&2; exit 3");
+        let role = "role_arn = arn:aws:iam::123456789012:role/r";
+        let config = format!(
+            "[default]\ncredential_process = helper\n\
+             [profile full]\ncredential_process = {root}/tools/helper --user dev\n\
+             [profile first]\n{role}\nsource_profile = second\n\
+             [profile second]\n{role}\nsource_profile = full\n\
+             credential_process = {root}/tools/unused\n\
+             [profile own]\n{role}\nsource_profile = own\ncredential_process = helper\n\
+             [profile keys]\naws_access_key_id = KEYS\naws_secret_access_key = s\n\
+             [profile other]\nsso_session = other\ncredential_process = helper\n\
+             [profile loop]\n{role}\nsource_profile = pool\n\
+             [profile pool]\n{role}\nsource_profile = loop\n"
+        );
+        for (profile, runs) in [
+            ("", Some("default")),
+            ("full", Some("full")),
+            ("first", Some("full")),
+            ("own", Some("own")),
+            ("keys", None),
+            ("other", None),
+            ("loop", None),
+            ("absent", None),
+        ] {
+            let (files, resolved) = scene.ask_then_resolve(&config, &config, profile);
+            let named = runs.map(|runs| format!("{runs} [\"{root}/tools/helper\", \"/bin/sh\"]"));
+            assert_eq!(files, named.unwrap_or("none".into()), "{profile:?}");
+            assert_eq!(
+                resolved.contains("helper ran"),
+                runs.is_some(),
+                "{resolved}"
+            );
+        }
+        let unread = "[default]\ncredential_process = $(echo helper)\n";
+        let (files, _) = scene.ask_then_resolve(unread, unread, "");
+        assert!(
+            files.starts_with("refused ") && files.contains("full path of the script"),
+            "{files}"
+        );
+        // keys in the environment answer before the profile, and for no named profile
+        let keys = [("AWS_ACCESS_KEY_ID", "OWN"), ("AWS_SECRET_ACCESS_KEY", "s")];
+        let printed = scene.child(unread, "", "/usr/bin:/bin", &keys);
+        assert!(printed.contains("files: none;"), "{printed}");
+        assert!(printed.contains("result: resolved OWN "), "{printed}");
+        let named = "[profile dev]\ncredential_process = $(echo helper)\n";
+        let printed = scene.child(named, "dev", "/usr/bin:/bin", &keys);
+        assert!(printed.contains("files: refused "), "{printed}");
+    }
+
+    /// Once the files of a helper were asked for, a helper that the config gains or changes later does
+    /// not start.
+    #[test]
+    fn a_helper_that_the_config_gains_or_changes_later_does_not_start() {
+        let scene = Scene::new("later");
+        scene.helper("tools/helper", "KEPT");
+        scene.helper("tools/another", "CHANGED");
+        let keys = "aws_access_key_id = KEYS\naws_secret_access_key = s";
+        let config = |line: &str| format!("[profile dev]\n{line}\n");
+        let helper = config("credential_process = helper");
+        let another = config("credential_process = another");
+        for (at_the_start, later, key) in [
+            (&helper, &helper, Some("KEPT")),
+            (&helper, &another, None),
+            (&config(keys), &another, None),
+            (&config(keys), &config(keys), Some("KEYS")),
+        ] {
+            let (_, resolved) = scene.ask_then_resolve(at_the_start, later, "dev");
+            let expected = match key {
+                Some(key) => resolved.starts_with(&format!("resolved {key} ")),
+                None => resolved.contains("Start the box again"),
+            };
+            assert!(expected, "{at_the_start} then {later}: {resolved}");
+        }
+    }
+
     /// A bare `aws://` with no profile asks a web identity, then the container endpoint, then the
     /// instance metadata, as the SDK's default chain does.
     #[test]
@@ -1498,6 +1620,73 @@ mod tests {
         assert!(
             said.starts_with("refused ") && said.contains("No such file"),
             "the web identity's absent token file ends the chain: {said}"
+        );
+    }
+
+    /// A named profile that holds only `credential_source` signs with that source while the others
+    /// answer too, and is refused without it.
+    #[test]
+    fn a_profile_with_one_credential_source_reads_only_that_source() {
+        let scene = Scene::new("one-source");
+        let host = metadata_host();
+        let keys: &[(&str, &str)] = &[
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+        ];
+        let instance: &[(&str, &str)] = &[
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+        ];
+        let container_uri = format!("{host}/container");
+        let container: &[(&str, &str)] =
+            &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str())];
+        let resolve = |source: &str, variables: &[&[(&str, &str)]]| {
+            let config = format!("[profile one]\ncredential_source = {source}\n");
+            scene.resolve(&config, "one", "/usr/bin:/bin", &variables.concat())
+        };
+        let every = [keys, instance, container];
+        assert_eq!(
+            resolve("Ec2InstanceMetadata", &every),
+            format!("resolved INSTANCE T {HELPER_EXPIRY}")
+        );
+        assert_eq!(
+            resolve("EcsContainer", &every),
+            format!("resolved CONTAINER T {HELPER_EXPIRY}")
+        );
+        assert_eq!(resolve("Environment", &every), "resolved ENVKEY  None");
+        for (source, others) in [
+            ("Ec2InstanceMetadata", [keys, container]),
+            ("EcsContainer", [keys, instance]),
+            ("Environment", [instance, container]),
+        ] {
+            let said = resolve(source, &others);
+            assert!(said.starts_with("refused "), "{source}: {said}");
+        }
+    }
+
+    /// A named profile with a web identity token is refused without the token's file, while the
+    /// environment keys, the container endpoint and the instance metadata all answer.
+    #[test]
+    fn a_profile_with_a_web_identity_token_reads_only_that_token() {
+        let scene = Scene::new("web-identity");
+        let host = metadata_host();
+        let container_uri = format!("{host}/container");
+        let others = [
+            ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", host.as_str()),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", container_uri.as_str()),
+        ];
+        let web = format!(
+            "[profile web]\nrole_arn = arn:aws:iam::123456789012:role/r\n\
+             web_identity_token_file = {}/absent-token\n",
+            scene.root.display()
+        );
+        let said = scene.resolve(&web, "web", "/usr/bin:/bin", &others);
+        assert!(
+            said.starts_with("refused ") && said.contains("No such file"),
+            "the absent token file ends the resolve: {said}"
         );
     }
 
@@ -1559,8 +1748,10 @@ mod tests {
     fn a_slow_helper_fails_the_resolve_and_runs_on() {
         let scene = Scene::new("slow");
         let note = format!("{}/signed-in", scene.root.display());
-        let resolve = |command: &str, timeout: &str| {
-            let config = format!("[profile dev]\ncredential_process = {command}\n");
+        let script = scene.root.join("tools/script").display().to_string();
+        let resolve = |commands: &str, timeout: &str| {
+            std::fs::write(&script, commands).expect("write the helper");
+            let config = format!("[profile dev]\ncredential_process = /bin/sh {script}\n");
             let variables = [("HELPER_NOTE", note.as_str()), (CHILD_TIMEOUT, timeout)];
             scene.resolve(&config, "dev", "/usr/bin:/bin", &variables)
         };

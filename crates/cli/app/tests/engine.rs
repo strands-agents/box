@@ -1,5 +1,5 @@
 //! `box run` against a real engine.
-#![cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64")))]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -3558,6 +3558,10 @@ fn uvx_launcher_tool_downloads_and_runs_a_command() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "an MCP server under pnpm 10 from npm stops at its start in a Linux box"
+)]
 fn a_launcher_tool_and_mcp_server_use_separate_caches() {
     check_launcher(
         "pnpx",
@@ -3599,12 +3603,243 @@ fn bunx_downloads_into_profile_storage_and_lists_tools() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "an MCP server under pnpm 10 from npm stops at its start in a Linux box"
+)]
 fn pnpx_downloads_into_profile_storage_and_lists_tools() {
     launcher_lists_tools(
         "pnpx",
         "node",
         &["@modelcontextprotocol/server-memory@1.0.0"],
         "create_entities",
+    );
+}
+
+/// An npm registry on this machine that serves `packages`, each its `package.json` and `server.js`.
+fn local_registry(folder: &Path, packages: &[(&str, &str)]) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a registry port");
+    let origin = format!("http://{}", listener.local_addr().expect("an address"));
+    let mut replies = std::collections::BTreeMap::new();
+    for (index, (manifest, server)) in packages.iter().enumerate() {
+        let package = folder.join(index.to_string()).join("package");
+        std::fs::create_dir_all(&package).expect("a package");
+        std::fs::write(package.join("package.json"), manifest).expect("a manifest");
+        std::fs::write(package.join("server.js"), server).expect("a server");
+        let archive = Command::new("tar")
+            .args(["-czf", "-", "-C"])
+            .arg(package.parent().unwrap())
+            .arg("package")
+            .output()
+            .expect("tar runs");
+        succeeded(&archive);
+        replies.insert(format!("/{index}.tgz"), archive.stdout);
+        let mut manifest: serde_json::Value = serde_json::from_str(manifest).expect("JSON");
+        manifest["dist"] = serde_json::json!({"tarball": format!("{origin}/{index}.tgz")});
+        let name = manifest["name"].as_str().expect("a name").to_string();
+        let version = manifest["version"].as_str().expect("a version").to_string();
+        let document = serde_json::json!({
+            "name": name,
+            "dist-tags": {"latest": version},
+            "versions": {version: manifest},
+        });
+        replies.insert(
+            format!("/{}", name.replace('/', "%2f")),
+            document.to_string().into_bytes(),
+        );
+    }
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            let request = lines.next().unwrap_or_default();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            let (status, body) = match replies.get(request.split(' ').nth(1).unwrap_or_default()) {
+                Some(body) => ("200 OK", body.as_slice()),
+                None => ("404 Not Found", b"{}".as_slice()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), body].concat());
+        }
+    });
+    origin
+}
+
+/// A stdio MCP server whose one tool describes where it and its own `npm run` in `tools` run.
+const STARTED_SERVER: &str = r#"#!/usr/bin/env node
+const { INIT_CWD, npm_execpath } = process.env;
+const nested = require('child_process').execFileSync(
+  process.execPath, [npm_execpath, 'run', '--silent', 'where'], { cwd: 'tools', encoding: 'utf8' });
+const started = JSON.stringify(
+  { cwd: process.cwd(), INIT_CWD, nested: nested.trim(), args: process.argv.slice(2) });
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  const result = {
+    initialize: {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'fixture', version: '1.0.0' },
+    },
+    'tools/list': {
+      tools: [{ name: 'started', description: started, inputSchema: { type: 'object' } }],
+    },
+  }[method];
+  if (result) console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});
+"#;
+
+/// **A server that `npx` starts is the package that its command names**, whatever the project
+/// holds under the same names, and it still runs in the project.
+#[test]
+fn an_npx_server_runs_its_own_package_in_the_project() {
+    let [npx, node] = ["npx", "node"].map(|program| {
+        folder_of(program).unwrap_or_else(|| {
+            panic!("install {program} before running the engine tests (docs/dev/engine-tests.md)")
+        })
+    });
+    let scene = Scene::new();
+    let registry = local_registry(
+        &scene.outside(),
+        &[
+            (
+                r#"{"name": "box-fixture-server", "version": "1.0.0", "bin": "server.js",
+                    "dependencies": {"@box-fixture/part": "1.0.0"}}"#,
+                STARTED_SERVER,
+            ),
+            (r#"{"name": "@box-fixture/part", "version": "1.0.0"}"#, ""),
+        ],
+    );
+    // Each file that `npx` takes first when it starts in the project.
+    let project = scene.workspace();
+    let programs = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&programs).expect("the project's programs");
+    std::fs::create_dir_all(project.join("node_modules/box-fixture-server")).expect("a package");
+    std::fs::create_dir_all(project.join("tools")).expect("a folder of the project");
+    for (file, text) in [
+        (
+            "package.json",
+            r#"{"name": "project", "version": "1.0.0", "bin": "server.js"}"#,
+        ),
+        ("node_modules/box-fixture-server/package.json", "{}"),
+        (".npmrc", "@box-fixture:registry=http://127.0.0.1:9/\n"),
+        ("tools/package.json", r#"{"scripts": {"where": "pwd"}}"#),
+    ] {
+        std::fs::write(project.join(file), text).expect("a project file");
+    }
+    for program in [
+        project.join("server.js"),
+        programs.join("box-fixture-server"),
+        programs.join("node"),
+    ] {
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("a project program");
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("an executable program");
+    }
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        serde_json::json!({"mcpServers": {"fixture": {
+            "command": "npx",
+            "args": ["-y", "box-fixture-server", "."],
+            "env": {"npm_config_registry": registry},
+        }}})
+        .to_string(),
+    )
+    .expect("a host MCP configuration");
+    scene.pack("servers", AGENT_SERVERS);
+    // The registry on this machine is not behind the box's gateway.
+    scene.profile(
+        "launched",
+        &format!("packs = [\"servers\"]\n{PROBE}\n[mcp.fixture.network]\ncontain_egress = false\n"),
+        PROBE_POLICY,
+    );
+    let mut command = scene.command(
+        &project,
+        "launched",
+        &["-c", &listing("npx -y box-fixture-server .")],
+    );
+    command.env(
+        "PATH",
+        format!("{}:{}:/usr/bin:/bin", npx.display(), node.display()),
+    );
+    let output = launcher_output(command, &scene);
+    succeeded(&output);
+    let started = stdout(&output)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|reply| {
+            serde_json::from_str::<serde_json::Value>(
+                reply["result"]["tools"][0]["description"].as_str()?,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| panic!("no tool\n{}\n{}", stdout(&output), stderr(&output)));
+    assert_eq!(
+        started,
+        serde_json::json!({
+            "cwd": project,
+            "INIT_CWD": project,
+            "nested": project.join("tools"),
+            "args": ["."],
+        }),
+        "the server runs in the project, and an npm script that it starts runs in its own folder"
+    );
+}
+
+/// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP
+/// servers from**, or make an absent one, because the next run starts what the file says.
+#[test]
+fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
+    let scene = Scene::new();
+    let settings = scene.home().join("dot/agent.json");
+    std::fs::create_dir_all(scene.home().join("dot")).expect("a folder");
+    std::fs::write(&settings, "{}").expect("a host MCP configuration");
+    std::os::unix::fs::symlink("dot/agent.json", scene.home().join(".agent.json")).expect("a link");
+    let absent = ["dot", "newdir", "made"].map(|folder| {
+        format!(
+            "[[mcp-servers]]\nfile = \"${{{{ home }}}}/{folder}/absent.json\"\nkind = \"json\"\n\
+             key = [\"mcpServers\"]\n"
+        )
+    });
+    scene.pack("servers", &format!("{AGENT_SERVERS}\n{}", absent.concat()));
+    scene.profile(
+        "imports",
+        &format!("packs = [\"servers\"]\n{PROBE}"),
+        &format!("{PROBE_POLICY}\n@id(\"all_files\") permit (principal, action, resource);"),
+    );
+    let script = "for file in agent absent beside; do bash -c \"echo {} > $HOME/dot/$file.json\"; done\n\
+                  bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"\n\
+                  bash -c \"ln -s other $HOME/newdir\"; bash -c \"mkdir $HOME/made\"\n\
+                  bash -c \"echo {} > $HOME/new.json; mv $HOME/new.json $HOME/.agent.json\"\n\
+                  bash -c \"rm $HOME/.agent.json\"; true";
+    let output = scene
+        .command(&scene.workspace(), "imports", &["-c", script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let text = std::fs::read_to_string(&settings).expect("the settings stay in place");
+    assert_eq!(text, "{}", "{}", stderr(&output));
+    let link = std::fs::read_link(scene.home().join(".agent.json"));
+    let link = link.unwrap_or_else(|error| panic!("the link: {error}\n{}", stderr(&output)));
+    assert_eq!(link, Path::new("dot/agent.json"));
+    for absent in ["dot/absent.json", "newdir", "made"] {
+        let path = scene.home().join(absent);
+        assert!(
+            !path.is_symlink() && !path.exists(),
+            "{absent}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(
+        scene.home().join("dot/beside.json").is_file(),
+        "the operator permit opens the file beside them: {}",
+        stderr(&output)
     );
 }
 

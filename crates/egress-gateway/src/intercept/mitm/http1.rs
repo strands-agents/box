@@ -156,10 +156,16 @@ fn explicit_body_framing(headers: &HeaderMap) -> Result<Option<BodyFraming>> {
     })
 }
 
-/// The fields a `Connection` option never removes, because they describe the content or its length.
+/// The fields a `Connection` option never removes, because they describe the content, its length,
+/// or the range of it a reply holds.
 // RFC 9110 section 7.6.1 forbids a sender to nominate a field meant for every recipient, so keeping
 // one costs a conforming peer nothing.
-const NEVER_NOMINATED: [&str; 2] = ["content-encoding", "content-length"];
+const NEVER_NOMINATED: [&str; 4] = [
+    "content-encoding",
+    "content-length",
+    "content-range",
+    "content-type",
+];
 
 /// Parse the header names nominated by all `Connection` fields, less [`NEVER_NOMINATED`].
 fn connection_nominated_headers(headers: &HeaderMap) -> Result<Vec<String>> {
@@ -555,6 +561,27 @@ mod tests {
     }
 
     #[test]
+    fn a_request_keeps_its_content_type_and_content_range_when_connection_names_them() {
+        let head = b"PUT /x HTTP/1.1\r\nHost: h\r\nConnection: close, Content-Type, content-range, X-Hop\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-1/2\r\nX-Hop: 1\r\nContent-Length: 2\r\n\r\n";
+        let parsed = block_on(read_request(
+            head,
+            Full::new(Bytes::from_static(b"ok")),
+            1024,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.headers.iter().collect::<Vec<_>>(),
+            [
+                ("Host", "h"),
+                ("Content-Type", "text/plain"),
+                ("Content-Range", "bytes 0-1/2"),
+                ("Content-Length", "2")
+            ]
+        );
+    }
+
+    #[test]
     fn nonempty_chunked_trailers_are_rejected() {
         let body = Full::new(Bytes::from_static(b"ok")).with_trailers(async {
             let mut trailers = hyper::HeaderMap::new();
@@ -837,6 +864,41 @@ mod tests {
         }
         let reply = reply.body(Full::new(Bytes::new())).unwrap();
         read_response_head(reply, None).unwrap().0.headers
+    }
+
+    #[test]
+    fn a_reply_keeps_its_content_range_and_content_type_when_connection_names_them() {
+        for connection in [
+            &[("Connection", "close, Content-Range, Content-Type")][..],
+            &[
+                ("Connection", "Content-Range"),
+                ("Connection", "Content-Type"),
+            ],
+            &[("Connection", "CONTENT-RANGE, content-type, X-Hop")],
+        ] {
+            let mut headers = connection.to_vec();
+            headers.extend([
+                ("Content-Range", "bytes 0-9/40"),
+                ("Content-Type", "multipart/byteranges; boundary=part"),
+                ("Content-Length", "0"),
+                ("X-Hop", "1"),
+            ]);
+            let head = checked_reply_head(&headers);
+            assert_eq!(
+                head.get("content-range"),
+                Some("bytes 0-9/40"),
+                "{connection:?}"
+            );
+            assert_eq!(
+                head.get("content-type"),
+                Some("multipart/byteranges; boundary=part"),
+                "{connection:?}"
+            );
+            assert!(head.get("connection").is_none(), "{connection:?}");
+            if connection.iter().any(|(_, value)| value.contains("X-Hop")) {
+                assert!(head.get("x-hop").is_none(), "{connection:?}");
+            }
+        }
     }
 
     #[test]

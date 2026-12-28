@@ -2,7 +2,7 @@
 
 use std::net::Ipv6Addr;
 
-use fluent_uri::pct_enc::{EStr, encoder::Path};
+use fluent_uri::pct_enc::{EStr, Encoder, encoder::Path};
 use fluent_uri::{ParseErrorKind, UriRef};
 use serde_json::Value;
 
@@ -403,6 +403,33 @@ pub(crate) fn normalize_path(path: &str) -> Result<String, String> {
         return Err("a path that is not RFC 3986 is refused: it holds a `?` or `#`".to_string());
     }
     Ok(parsed.normalize().path().as_str().to_string())
+}
+
+/// The spelling of a canonical path that rules and credential routes compare, in which no escape stands for a character that a path also holds as it is.
+pub(crate) fn compared_path(path: &str) -> String {
+    let mut parts = path.split('%');
+    let mut compared = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let plain = match part.as_bytes() {
+            [high, low, ..] => hex_value(*high)
+                .zip(hex_value(*low))
+                .map(|(high, low)| char::from(high * 16 + low))
+                // servers split at both, so each keeps its two spellings
+                .filter(|plain| Path::TABLE.allows(*plain) && !matches!(plain, '/' | ';')),
+            _ => None,
+        };
+        match plain {
+            Some(plain) => {
+                compared.push(plain);
+                compared.push_str(&part[2..]);
+            }
+            None => {
+                compared.push('%');
+                compared.push_str(part);
+            }
+        }
+    }
+    compared
 }
 
 /// What in a canonical path servers split in more than one way, or `None` when they agree on its segments.
