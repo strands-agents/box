@@ -257,9 +257,7 @@ them, and no record carries a body. `.how` says how Box got the answer:
 | `down` | The helper stopped answering or was not running: it exited or wrote a line Box cannot read, it could not be started, or Box was still starting it again. |
 | `busy` | 64 questions to the helper were already waiting, or the bodies waiting to be written to it already held 32 MiB. |
 | `large` | The body is over the table's `max-body-bytes` or the gateway's read limit, so Box sent none of it. |
-| `encoded` | The request or response names a `Content-Encoding`, so Box sent none of its body. |
-| `partial` | The response is a range of a larger body, such as a `206`, so Box sent none of it. |
-| `streamed` | The response is an event stream (`text/event-stream`), so Box streamed it on without holding it, and sent none of it. |
+| `encoded` | The request names a `Content-Encoding`, so Box sent none of its body. |
 
 `.latency_ms` is the time the question took, and appears only when Box asked the helper.
 
