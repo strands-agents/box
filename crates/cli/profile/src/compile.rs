@@ -1601,137 +1601,104 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
         )?;
     }
     for (scheme, source) in &profile.secret_source {
-        let command = with_flag_values(
-            strings_in(source.get("command"))
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        );
-        let interpreters = command
-            .first()
-            .map(|program| source_interpreters(Path::new(program)))
-            .transpose()
-            .map_err(|reason| Error::Profile {
-                path: PathBuf::from(crate::plugin::command_name(
-                    scheme,
-                    profile.source_owners.get(scheme),
-                )),
-                line: None,
-                reason: format!("its program {reason}; a secret source runs outside every sandbox"),
-            })?
-            .unwrap_or_default();
-        let files =
-            command
-                .into_iter()
-                .enumerate()
-                .map(|(index, file)| {
-                    let what = if index == 0 {
-                        "its program"
-                    } else {
-                        "its file"
-                    };
-                    (what, expand_home(run.home, Path::new(&file)), None)
-                })
-                .chain(
-                    interpreters
-                        .into_iter()
-                        .map(|interpreter| ("its interpreter", interpreter, None)),
-                )
-                .chain(completed_by(&profile, scheme, source).into_iter().map(
-                    |(file, reference)| {
-                        let file = expand_home(run.home, Path::new(&file));
-                        ("its file", file, Some(reference))
-                    },
-                ))
-                .filter(|(_, file, _)| file.is_absolute());
-        for (what, file, reference) in files {
-            let refused = |reason: String| Error::Profile {
-                path: PathBuf::from(crate::plugin::command_name(
-                    scheme,
-                    profile.source_owners.get(scheme),
-                )),
-                line: None,
-                reason,
-            };
-            if let Some(root) = writable_root(&file, &profile, run) {
-                return Err(refused(format!(
-                    "{what} {}{} lies in {root}, which a box can write; a secret source runs \
-                     outside every sandbox",
-                    file.display(),
-                    crate::error::completed(reference.as_deref())
-                )));
-            }
-            let Some(real) = crate::host::canonical(&file) else {
-                continue;
-            };
-            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(|reason| {
-                refused(match &reference {
-                    Some(reference) => {
-                        format!("{reason}; the reference {reference} completes that path")
-                    }
-                    None => reason,
-                })
-            })?;
-        }
+        let owner = crate::plugin::command_name(scheme, profile.source_owners.get(scheme));
+        refuse_outside_program(
+            &owner,
+            "a secret source",
+            strings_in(source.get("command")),
+            &completed_by(&profile, scheme, source),
+            &profile,
+            run,
+            &grants,
+        )?;
     }
     for (entry, table) in &profile.enrichment {
-        let name = || {
-            PathBuf::from(match profile.enrichment_owners.get(entry) {
-                Some(plugin) => format!("[run] command of the plugin {plugin}"),
-                None => format!("[{}.{entry}] command", crate::plugin::ENRICHMENT),
-            })
+        let owner = match profile.enrichment_owners.get(entry) {
+            Some(plugin) => format!("[run] command of the plugin {plugin}"),
+            None => format!("[{}.{entry}] command", crate::plugin::ENRICHMENT),
         };
-        let refused = |reason: String| Error::Profile {
-            path: name(),
-            line: None,
-            reason,
-        };
-        let command = with_flag_values(
-            strings_in(table.get("command"))
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        );
-        let interpreters = command
-            .first()
-            .map(|program| source_interpreters(Path::new(program)))
-            .transpose()
-            .map_err(|reason| {
-                refused(format!(
-                    "its program {reason}; an enrichment helper runs outside every sandbox"
-                ))
-            })?
-            .unwrap_or_default();
-        let files = command
-            .into_iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let what = if index == 0 {
-                    "its program"
-                } else {
-                    "its file"
-                };
-                (what, expand_home(run.home, Path::new(&file)))
-            })
-            .chain(
-                interpreters
-                    .into_iter()
-                    .map(|interpreter| ("its interpreter", interpreter)),
-            )
-            .filter(|(_, file)| file.is_absolute());
-        for (what, file) in files {
-            if let Some(root) = writable_root(&file, &profile, run) {
-                return Err(refused(format!(
-                    "{what} {} lies in {root}, which a box can write; an enrichment helper runs \
-                     outside every sandbox",
-                    file.display()
-                )));
-            }
-            let Some(real) = crate::host::canonical(&file) else {
-                continue;
+        refuse_outside_program(
+            &owner,
+            "an enrichment helper",
+            strings_in(table.get("command")),
+            &[],
+            &profile,
+            run,
+            &grants,
+        )?;
+    }
+    Ok(())
+}
+
+/// Refuse the program of `command`, which `noun` runs outside every sandbox, its interpreter, or a
+/// file that the command or a reference of `completed` names, in a place that a box can write or
+/// behind a link that `grants` reach, naming `owner` in the refusal.
+fn refuse_outside_program(
+    owner: &str,
+    noun: &str,
+    command: Vec<&str>,
+    completed: &[(String, String)],
+    profile: &Resolved,
+    run: &Run<'_>,
+    grants: &[PathBuf],
+) -> Result<(), Error> {
+    let refused = |reason: String| Error::Profile {
+        path: PathBuf::from(owner),
+        line: None,
+        reason,
+    };
+    let command = with_flag_values(command.into_iter().map(str::to_string).collect());
+    let interpreters = command
+        .first()
+        .map(|program| source_interpreters(Path::new(program)))
+        .transpose()
+        .map_err(|reason| {
+            refused(format!(
+                "its program {reason}; {noun} runs outside every sandbox"
+            ))
+        })?
+        .unwrap_or_default();
+    let files = command
+        .into_iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let what = if index == 0 {
+                "its program"
+            } else {
+                "its file"
             };
-            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(refused)?;
+            (what, expand_home(run.home, Path::new(&file)), None)
+        })
+        .chain(
+            interpreters
+                .into_iter()
+                .map(|interpreter| ("its interpreter", interpreter, None)),
+        )
+        .chain(completed.iter().map(|(file, reference)| {
+            let file = expand_home(run.home, Path::new(file));
+            ("its file", file, Some(reference.as_str()))
+        }))
+        .filter(|(_, file, _)| file.is_absolute());
+    for (what, file, reference) in files {
+        if let Some(root) = writable_root(&file, profile, run) {
+            return Err(refused(format!(
+                "{what} {}{} lies in {root}, which a box can write; {noun} runs outside every \
+                 sandbox",
+                file.display(),
+                crate::error::completed(reference)
+            )));
         }
+        let Some(real) = crate::host::canonical(&file) else {
+            continue;
+        };
+        crate::mcp::check_links(&file, &real, what, run.home, grants).map_err(|reason| {
+            refused(match reference {
+                Some(reference) => {
+                    format!("{reason}; the reference {reference} completes that path")
+                }
+                None => reason,
+            })
+        })?;
     }
     Ok(())
 }
