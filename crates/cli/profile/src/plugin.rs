@@ -24,9 +24,6 @@ pub const SECRET_SOURCE: &str = "secret-source";
 /// connects to, or each body it sends or receives.
 pub const ENRICHMENT: &str = "enrichment";
 
-/// The longest body a body plugin's helper can read; Box Core refuses a larger `max-body-bytes`.
-const MAXIMUM_BODY_BYTES: i64 = 16 * 1024 * 1024;
-
 /// The table of a plugin that names its program and how Box Core reads the program's output.
 const RUN: &str = "run";
 
@@ -74,9 +71,6 @@ const RUN_KEYS: &[&str] = &["command", "output"];
 
 /// The keys of an enrichment plugin's `[run]`, which Box Core's table holds under the same names.
 const ENRICHMENT_RUN_KEYS: &[&str] = &["command", "timeout", "start-timeout", "max-age"];
-
-/// The most labels one enrichment plugin declares, as Box Core allows.
-const MAXIMUM_LABELS: usize = 8;
 
 /// The contract between Box Core and the program of an enrichment plugin.
 const ENRICHMENT_PROTOCOL: &str = "box.enrichment.v1";
@@ -349,27 +343,11 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
     check_protect(table)
 }
 
-/// Whether `host` is a DNS name of letters, digits, `-`, and `.`, as Box Core requires of a
-/// `skip-hosts` entry.
-fn is_host_name(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
-        })
-}
-
-/// Refuse the `[plugin]` header of an enrichment plugin whose `entry` is not a lowercase name,
-/// whose `subject` is not `host`, `body`, `response`, or a list of the body subjects, whose
-/// `max_body_bytes` is not from 1 to 16777216 or whose `skip_hosts` is not a list of distinct
-/// names on a body subject, whose `output` is not `labels`, whose `labels` are not one to eight unique
-/// lowercase names, whose `min_confidence` is not HIGH, MEDIUM, or LOW, or that names a `scheme`.
+/// Refuse the `[plugin]` header of an enrichment plugin that names a `scheme`, or whose `entry`,
+/// `subject`, `max_body_bytes`, `skip_hosts`, `output`, `labels`, or `min_confidence` is not of
+/// the form that the translation writes as Box Core's `[enrichment.<entry>]` table, which Box Core
+/// then checks as it checks its own: the form of the entry and of each label and host, the count
+/// of labels, the subjects named together, and the bounds of a body.
 fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
     if header.contains_key("scheme") {
         return Err(Refusal::at(
@@ -380,20 +358,12 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
             &[HEADER, "scheme"],
         ));
     }
-    let is_label = |name: &str| {
-        name.len() <= 32
-            && name.starts_with(|first: char| first.is_ascii_lowercase())
-            && name
-                .chars()
-                .all(|character| matches!(character, 'a'..='z' | '0'..='9' | '_'))
-    };
     match header.get("entry") {
-        Some(toml::Value::String(entry)) if is_label(entry) => {}
+        Some(toml::Value::String(_)) => {}
         Some(_) => {
             return Err(Refusal::at(
                 format!(
-                    "`[{HEADER}] entry` is a name of lowercase letters, digits, and `_` that \
-                     starts with a letter, such as \"dns\": rules read it as \
+                    "`[{HEADER}] entry` is a string, such as \"dns\": rules read it as \
                      `context.input.enrichment.<entry>`"
                 ),
                 &[HEADER, "entry"],
@@ -409,19 +379,11 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
             ));
         }
     }
-    let bodies = |subjects: &[toml::Value]| -> bool {
-        !subjects.is_empty()
-            && subjects.iter().enumerate().all(|(index, subject)| {
-                matches!(subject.as_str(), Some("body" | "response"))
-                    && !subjects[..index].contains(subject)
-            })
-    };
-    let body = match header.get("subject") {
-        Some(toml::Value::String(subject)) if subject == "host" => false,
-        Some(toml::Value::String(subject)) if matches!(subject.as_str(), "body" | "response") => {
-            true
-        }
-        Some(toml::Value::Array(subjects)) if bodies(subjects) => true,
+    let is_subject =
+        |subject: &toml::Value| matches!(subject.as_str(), Some("host" | "body" | "response"));
+    match header.get("subject") {
+        Some(subject) if is_subject(subject) => {}
+        Some(toml::Value::Array(subjects)) if subjects.iter().all(is_subject) => {}
         _ => {
             return Err(Refusal::at(
                 format!(
@@ -434,60 +396,31 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
                 &[HEADER, "subject"],
             ));
         }
-    };
-    match header.get("max_body_bytes") {
-        None => {}
-        Some(toml::Value::Integer(bytes)) if body && (1..=MAXIMUM_BODY_BYTES).contains(bytes) => {}
-        Some(_) if !body => {
-            return Err(Refusal::at(
-                format!(
-                    "`[{HEADER}] max_body_bytes` belongs to a plugin whose `subject` is \"body\" \
-                     or \"response\""
-                ),
-                &[HEADER, "max_body_bytes"],
-            ));
-        }
-        Some(_) => {
-            return Err(Refusal::at(
-                format!(
-                    "`[{HEADER}] max_body_bytes` is a whole number of bytes from 1 to \
-                     {MAXIMUM_BODY_BYTES}, such as 65536"
-                ),
-                &[HEADER, "max_body_bytes"],
-            ));
-        }
     }
-    match header.get("skip_hosts") {
-        None => {}
-        Some(_) if !body => {
-            return Err(Refusal::at(
-                format!(
-                    "`[{HEADER}] skip_hosts` belongs to a plugin whose `subject` is \"body\" or \
-                     \"response\""
-                ),
-                &[HEADER, "skip_hosts"],
-            ));
-        }
-        Some(toml::Value::Array(hosts))
-            if hosts.iter().enumerate().all(|(index, host)| {
-                host.as_str().is_some_and(|name| {
-                    is_host_name(name)
-                        && !hosts[..index].iter().any(|earlier| {
-                            earlier
-                                .as_str()
-                                .is_some_and(|earlier| earlier.eq_ignore_ascii_case(name))
-                        })
-                })
-            }) => {}
-        Some(_) => {
-            return Err(Refusal::at(
-                format!(
-                    "`[{HEADER}] skip_hosts` is a list of distinct host names whose bodies the \
-                     program is never asked about, such as [\"model.example.com\"]"
-                ),
-                &[HEADER, "skip_hosts"],
-            ));
-        }
+    if !matches!(
+        header.get("max_body_bytes"),
+        None | Some(toml::Value::Integer(0..))
+    ) {
+        return Err(Refusal::at(
+            format!("`[{HEADER}] max_body_bytes` is a whole number of bytes, such as 65536"),
+            &[HEADER, "max_body_bytes"],
+        ));
+    }
+    let strings = |key: &str| {
+        header.get(key).is_none_or(|value| {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(toml::Value::is_str))
+        })
+    };
+    if !strings("skip_hosts") {
+        return Err(Refusal::at(
+            format!(
+                "`[{HEADER}] skip_hosts` is a list of the host names whose bodies the program is \
+                 never asked about, such as [\"model.example.com\"]"
+            ),
+            &[HEADER, "skip_hosts"],
+        ));
     }
     if header.get("output").and_then(toml::Value::as_str) != Some("labels") {
         return Err(Refusal::at(
@@ -498,38 +431,13 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
             &[HEADER, "output"],
         ));
     }
-    let labels: Option<Vec<&str>> = header
-        .get("labels")
-        .and_then(toml::Value::as_array)
-        .and_then(|labels| labels.iter().map(toml::Value::as_str).collect());
-    let at = [HEADER, "labels"];
-    let Some(labels) = labels.filter(|labels| (1..=MAXIMUM_LABELS).contains(&labels.len())) else {
+    if !header.contains_key("labels") || !strings("labels") {
         return Err(Refusal::at(
             format!(
-                "`[{HEADER}] labels` is a list of one to {MAXIMUM_LABELS} labels that the program \
-                 can answer with, such as [\"malware\"]"
+                "`[{HEADER}] labels` is a list of the labels that the program can answer with, \
+                 such as [\"malware\"]"
             ),
-            &at,
-        ));
-    };
-    if let Some(label) = labels.iter().find(|label| !is_label(label)) {
-        return Err(Refusal::at(
-            format!(
-                "`[{HEADER}] labels` holds {label:?}; a label is at most 32 lowercase letters, \
-                 digits, and `_`, and starts with a letter"
-            ),
-            &at,
-        ));
-    }
-    if let Some(label) = labels
-        .iter()
-        .enumerate()
-        .find(|(index, label)| labels[..*index].contains(label))
-        .map(|(_, label)| label)
-    {
-        return Err(Refusal::at(
-            format!("`[{HEADER}] labels` holds {label:?} twice"),
-            &at,
+            &[HEADER, "labels"],
         ));
     }
     match header.get("min_confidence") {
@@ -1037,6 +945,18 @@ pub(crate) fn shown(reason: String, owners: &BTreeMap<String, String>) -> String
     }
     out.push_str(rest);
     out
+}
+
+/// `reason`, a refusal of Box Core, with each `[enrichment.<entry>]` that it names followed by the
+/// plugin of `profile` that declares the entry, because the plugin's file holds no such table.
+pub fn enrichment_shown(reason: &str, profile: &crate::profile::Resolved) -> String {
+    profile
+        .enrichment_owners
+        .iter()
+        .fold(reason.to_string(), |reason, (entry, plugin)| {
+            let table = format!("`[{ENRICHMENT}.{entry}]`");
+            reason.replace(&table, &format!("{table} (the plugin {plugin})"))
+        })
 }
 
 /// Whether `reason`, as `shown` writes it, starts with a key of the `command` of the source of
@@ -2699,7 +2619,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_can_label_request_and_response_bodies_and_names_each_subject_once() {
+    fn a_plugin_can_label_request_and_response_bodies() {
         let shelf = Shelf::new();
         let header = |subject: &str| {
             format!(
@@ -2729,7 +2649,7 @@ mod tests {
             )],
             "the entry names each subject that Box asks its helper about"
         );
-        for subject in ["[\"host\", \"body\"]", "[\"body\", \"body\"]", "[]"] {
+        for subject in ["[\"body\", \"file\"]", "[\"body\", 1]", "\"file\""] {
             shelf.enrichment("classifier", &header(subject), BLOCKLIST_BODY);
             let refusal = shelf.refusal("plugins = [\"@box/classifier\"]");
             assert!(
@@ -2740,7 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_plugins_skip_hosts_reach_box_core_and_a_host_plugin_names_none() {
+    fn a_body_plugins_skip_hosts_reach_box_core_in_its_spelling() {
         let shelf = Shelf::new();
         let header = |subject: &str, hosts: &str| {
             format!(
@@ -2763,36 +2683,63 @@ mod tests {
             "the hosts reach Box Core's table in Core's spelling"
         );
         assert!(pii.get("skip_hosts").is_none());
-        for (subject, hosts, wanted) in [
-            (
-                "\"host\"",
-                "[\"model.example.com\"]",
-                "`[plugin] skip_hosts` belongs to a plugin whose `subject` is \"body\"",
-            ),
-            (
-                "\"body\"",
-                "[\"a.example\", \"a.example\"]",
-                "`[plugin] skip_hosts` is a list of distinct host names",
-            ),
-            (
-                "\"body\"",
-                "\"a.example\"",
-                "`[plugin] skip_hosts` is a list of distinct host names",
-            ),
-            (
-                "\"body\"",
-                "[\"a.example\", \"A.Example\"]",
-                "`[plugin] skip_hosts` is a list of distinct host names",
-            ),
-            (
-                "\"body\"",
-                "[\"https://a.example/\"]",
-                "`[plugin] skip_hosts` is a list of distinct host names",
-            ),
-        ] {
-            shelf.enrichment("classifier", &header(subject, hosts), BLOCKLIST_BODY);
+        for hosts in ["\"a.example\"", "[\"a.example\", 1]"] {
+            shelf.enrichment("classifier", &header("\"body\"", hosts), BLOCKLIST_BODY);
             let refusal = shelf.refusal("plugins = [\"@box/classifier\"]");
-            assert!(refusal.contains(wanted), "{subject} {hosts}: {refusal}");
+            assert!(
+                refusal.contains("`[plugin] skip_hosts` is a list of the host names"),
+                "{hosts}: {refusal}"
+            );
+        }
+    }
+
+    /// The CLI checks only the form of a header value, and Box Core judges what it may hold, so
+    /// each value that Box Core refuses reaches its table as written.
+    #[test]
+    fn a_header_value_that_box_core_judges_reaches_its_table_as_written() {
+        let shelf = Shelf::new();
+        let nine: Vec<String> = (0..9).map(|n| format!("\"l{n}\"")).collect();
+        let nine = format!("[{}]", nine.join(", "));
+        for (key, value, core_key) in [
+            ("entry", "\"Dns\"", None),
+            ("subject", "[\"host\", \"body\"]", Some("subject")),
+            ("subject", "[\"body\", \"body\"]", Some("subject")),
+            ("subject", "[]", Some("subject")),
+            ("labels", "[]", Some("labels")),
+            ("labels", nine.as_str(), Some("labels")),
+            ("labels", "[\"Malware\"]", Some("labels")),
+            ("labels", "[\"dga\", \"dga\"]", Some("labels")),
+            ("max_body_bytes", "0", Some("max-body-bytes")),
+            ("max_body_bytes", "16777217", Some("max-body-bytes")),
+            (
+                "skip_hosts",
+                "[\"a.example\", \"A.Example\"]",
+                Some("skip-hosts"),
+            ),
+            ("skip_hosts", "[\"https://a.example/\"]", Some("skip-hosts")),
+        ] {
+            let mut header: toml::Table = toml::from_str(DNS_HEADER).expect("TOML");
+            header.insert(
+                key.to_string(),
+                toml::from_str::<toml::Table>(&format!("v = {value}")).expect("TOML")["v"].clone(),
+            );
+            let text = toml::to_string(&header).expect("TOML");
+            shelf.enrichment("blocklist", &text, BLOCKLIST_BODY);
+            let layers = shelf
+                .layers("plugins = [\"@box/blocklist\"]")
+                .unwrap_or_else(|error| panic!("{key} = {value} reaches Box Core: {error}"));
+            let entries = layers[0].table[ENRICHMENT].as_table().expect("a table");
+            match core_key {
+                None => assert_eq!(
+                    entries.keys().collect::<Vec<_>>(),
+                    ["Dns"],
+                    "the entry names Box Core's table"
+                ),
+                Some(core_key) => assert_eq!(
+                    entries["dns"][core_key], header[key],
+                    "{key} = {value} reaches Box Core's table as written"
+                ),
+            }
         }
     }
 
@@ -2807,16 +2754,8 @@ mod tests {
         for (header, wanted) in [
             (labels.to_string(), "needs `entry`"),
             (
-                format!("entry = \"Dns\"\n{labels}"),
-                "`[plugin] entry` is a name",
-            ),
-            (
-                format!("entry = \"9dns\"\n{labels}"),
-                "`[plugin] entry` is a name",
-            ),
-            (
-                format!("entry = \"dns-x\"\n{labels}"),
-                "`[plugin] entry` is a name",
+                format!("entry = 5\n{labels}"),
+                "`[plugin] entry` is a string",
             ),
             (
                 "entry = \"dns\"\noutput = \"labels\"\nlabels = [\"malware\"]\n".to_string(),
@@ -2828,57 +2767,34 @@ mod tests {
                 "needs `subject`: \"host\"",
             ),
             (
-                format!("{DNS_HEADER}max_body_bytes = 4096\n"),
-                "`[plugin] max_body_bytes` belongs to a plugin whose `subject` is \"body\"",
-            ),
-            (
-                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
-                 max_body_bytes = 0\n"
-                    .to_string(),
-                "`[plugin] max_body_bytes` is a whole number of bytes from 1 to 16777216",
-            ),
-            (
-                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
-                 max_body_bytes = 16777217\n"
-                    .to_string(),
-                "`[plugin] max_body_bytes` is a whole number of bytes from 1 to 16777216",
-            ),
-            (
                 "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
                  max_body_bytes = \"64k\"\n"
                     .to_string(),
-                "`[plugin] max_body_bytes` is a whole number of bytes from 1 to 16777216",
+                "`[plugin] max_body_bytes` is a whole number of bytes",
+            ),
+            (
+                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
+                 max_body_bytes = -1\n"
+                    .to_string(),
+                "`[plugin] max_body_bytes` is a whole number of bytes",
             ),
             (
                 "entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n".to_string(),
                 "needs `output = \"labels\"`",
             ),
             (
-                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = []\n"
-                    .to_string(),
-                "one to 8 labels",
+                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n".to_string(),
+                "`[plugin] labels` is a list of the labels",
             ),
             (
-                format!(
-                    "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [{}]\n",
-                    (0..9)
-                        .map(|n| format!("\"l{n}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                "one to 8 labels",
+                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = \"dga\"\n"
+                    .to_string(),
+                "`[plugin] labels` is a list of the labels",
             ),
             (
-                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n\
-                 labels = [\"Malware\"]\n"
+                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [1]\n"
                     .to_string(),
-                "holds \"Malware\"; a label is",
-            ),
-            (
-                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n\
-                 labels = [\"dga\", \"dga\"]\n"
-                    .to_string(),
-                "holds \"dga\" twice",
+                "`[plugin] labels` is a list of the labels",
             ),
             (
                 format!("{DNS_HEADER}min_confidence = \"medium\"\n"),

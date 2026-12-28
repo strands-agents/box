@@ -1999,7 +1999,8 @@ impl Launcher {
 }
 
 /// Write the `box.toml` and `policy.dw` of `compiled` into `directory`, each as a new file, check
-/// the policy, and return the path of `box.toml` and the text of each warning.
+/// them with Box Core, naming the plugin of each enrichment entry that it refuses, and return the
+/// path of `box.toml` and the text of each warning.
 fn write_and_check(
     directory: &Path,
     compiled: &Compiled,
@@ -2021,6 +2022,12 @@ fn write_and_check(
         config: &config,
         profile: &resolved.policy,
         generated_ids: &compiled.generated_ids,
+    })
+    .map_err(|error| match error {
+        Error::PolicyCheck { reason } => Error::PolicyCheck {
+            reason: plugin::enrichment_shown(&reason, resolved),
+        },
+        error => error,
     })?;
     Ok((config, warnings))
 }

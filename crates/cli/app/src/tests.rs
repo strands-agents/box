@@ -3220,6 +3220,132 @@ fn with_names_an_enrichment_plugin_and_the_run_reads_its_table() {
     );
 }
 
+/// Box Core judges what an enrichment plugin's header may hold, as it judges its own
+/// `[enrichment.<entry>]` table, and its refusal names the plugin that declares the entry.
+#[test]
+fn box_core_refuses_an_enrichment_plugins_values_and_the_refusal_names_the_plugin() {
+    let host = FakeHost::new();
+    blocklist_plugin(&host);
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .with("blocklist")
+        .tools(Vec::<String>::new())
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let header = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+                  entry = \"dns\"\noutput = \"labels\"\n";
+    let body = "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+                [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n";
+    let preview = |values: &str| {
+        crate::test_support::write(
+            &host
+                .home()
+                .join(".strands/box/plugins/blocklist/plugin.toml"),
+            &format!("{header}{values}{body}"),
+        );
+        host.launcher().preview("claude", &host.project())
+    };
+    preview("subject = \"host\"\nlabels = [\"malware\"]\n")
+        .expect("a plugin that Box Core accepts");
+    let nine: Vec<String> = (0..9).map(|n| format!("\"l{n}\"")).collect();
+    let nine = format!("subject = \"host\"\nlabels = [{}]\n", nine.join(", "));
+    for (values, says) in [
+        (
+            "subject = \"host\"\nlabels = []\n",
+            "labels names 0 labels; name from 1 to 8",
+        ),
+        (nine.as_str(), "labels names 9 labels; name from 1 to 8"),
+        (
+            "subject = \"host\"\nlabels = [\"dga\", \"dga\"]\n",
+            "labels names \"dga\" more than once",
+        ),
+        (
+            "subject = [\"host\", \"body\"]\nlabels = [\"malware\"]\n",
+            "names its subjects empty, twice, or `host` with another",
+        ),
+        (
+            "subject = [\"body\", \"body\"]\nlabels = [\"malware\"]\n",
+            "names its subjects empty, twice, or `host` with another",
+        ),
+        (
+            "subject = []\nlabels = [\"malware\"]\n",
+            "names its subjects empty, twice, or `host` with another",
+        ),
+        (
+            "subject = \"host\"\nlabels = [\"malware\"]\nmax_body_bytes = 4096\n",
+            "names max-body-bytes, which only a table whose subject is `body`",
+        ),
+        (
+            "subject = \"body\"\nlabels = [\"malware\"]\nmax_body_bytes = 0\n",
+            "names max-body-bytes = 0; name from 1 to 16777216",
+        ),
+        (
+            "subject = \"body\"\nlabels = [\"malware\"]\nmax_body_bytes = 16777217\n",
+            "names max-body-bytes = 16777217; name from 1 to 16777216",
+        ),
+        (
+            "subject = \"host\"\nlabels = [\"malware\"]\nskip_hosts = [\"a.example\"]\n",
+            "names skip-hosts, which only a table whose subject is `body`",
+        ),
+        (
+            "subject = \"body\"\nlabels = [\"malware\"]\nskip_hosts = [\"https://a.example/\"]\n",
+            "names skip-hosts entry \"https://a.example/\", which is not a DNS name",
+        ),
+        (
+            "subject = \"body\"\nlabels = [\"malware\"]\n\
+             skip_hosts = [\"a.example\", \"A.Example\"]\n",
+            "names skip-hosts entry \"A.Example\", which is not a DNS name such as \
+             \"model.example.com\", or names it twice",
+        ),
+    ] {
+        match preview(values) {
+            Err(error @ Error::PolicyCheck { .. }) => {
+                let error = error.to_string();
+                assert!(
+                    error.contains("`[enrichment.dns]` (the plugin blocklist) ")
+                        && error.contains(says),
+                    "{values}: {error}"
+                );
+            }
+            other => panic!("{values}: a refusal of Box Core, not {other:?}"),
+        }
+    }
+    match preview("subject = \"host\"\nlabels = [\"Malware\"]\n") {
+        Err(error @ Error::PolicyCheck { .. }) => {
+            let error = error.to_string();
+            assert!(
+                error.contains("has a label \"Malware\" a rule cannot read as enrichment.dns."),
+                "Box Core names the entry of a label it refuses: {error}"
+            );
+        }
+        other => panic!("a label that Box Core refuses, not {other:?}"),
+    }
+    let renamed = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+                   entry = \"Dns\"\noutput = \"labels\"\nsubject = \"host\"\n\
+                   labels = [\"malware\"]\n";
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/plugins/blocklist/plugin.toml"),
+        &format!("{renamed}{body}"),
+    );
+    match host.launcher().preview("claude", &host.project()) {
+        Err(error @ Error::PolicyCheck { .. }) => {
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "`[enrichment.Dns]` (the plugin blocklist) is not a name a rule can read"
+                ),
+                "{error}"
+            );
+        }
+        other => panic!("an entry that Box Core refuses, not {other:?}"),
+    }
+}
+
 /// A `--with` entry that names neither a pack nor a plugin is refused as a missing pack.
 #[test]
 fn with_refuses_a_name_that_is_neither_a_pack_nor_a_plugin() {

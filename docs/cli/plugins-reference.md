@@ -170,7 +170,7 @@ Box asks a helper only about an entry that a rule of your policy reads. For each
 | `pass-secret-env` | An `[env]` entry that `[protect] env` names |
 | `deny` | `[protect] paths` |
 
-An enrichment plugin is written as one `[enrichment.<entry>]` table: its `[run]` keys keep their names, `min_confidence` is `min-confidence` in lowercase, `max_body_bytes` is `max-body-bytes`, `skip_hosts` is `skip-hosts`, each `[env]` entry is in `pass-env`, and `[protect] paths` is `reads`.
+An enrichment plugin is written as one `[enrichment.<entry>]` table: its `[run]` keys keep their names, `min_confidence` is `min-confidence` in lowercase, `max_body_bytes` is `max-body-bytes`, `skip_hosts` is `skip-hosts`, each `[env]` entry is in `pass-env`, and `[protect] paths` is `reads`. Box checks that table as it checks one of its own, such as each label and the bounds of `max-body-bytes`, when `box run` or `box profile show` reads the profile, and its message names the plugin after the table, such as ``Box Core cannot check the policy: `[enrichment.threat]` (the plugin blocklist) labels names 9 labels; name from 1 to 8, the labels a rule reads``.
 
 A secret-source plugin's paths all go to `deny`. A [source of your own](profiles-reference.md#what-a-profile-holds) in a profile can also hold `reads`, which Box protects the same way.
 
