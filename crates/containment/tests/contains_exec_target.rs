@@ -1356,9 +1356,10 @@ fn assert_contained_against_control(config_path: &Path, probes: &[(&str, String)
     }
 }
 
-/// A leaf reads the OS version and memory size Chromium needs, and another hardware name stays refused.
+/// The agent and a leaf read the memory size, only the leaf reads the OS version Chromium needs, and
+/// another hardware name stays refused in both.
 #[test]
-fn a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not() {
+fn both_boxes_read_the_memory_size_and_only_a_leaf_reads_the_os_version() {
     let (_leaf_fixtures, leaf) = probe_box_as(true);
     assert_contained_against_control(
         &leaf,
@@ -1372,8 +1373,9 @@ fn a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not() {
     assert_contained_against_control(
         &agent,
         &[
+            ("expect-ok", "sysctl:hw.memsize".to_string()),
             ("expect-deny", "sysctl:kern.osproductversion".to_string()),
-            ("expect-deny", "sysctl:hw.memsize".to_string()),
+            ("expect-deny", "sysctl:hw.model".to_string()),
         ],
     );
 }

@@ -51,9 +51,10 @@ wrote 18
 
 ## Python support
 
-A script imports `asyncio`, `base64`, `binascii`, `collections`, `copy`, `dataclasses`, `datetime`,
-`functools`, `itertools`, `json`, `math`, `os`, `pathlib`, `random`, `re`, `sys`, `time`, `typing`,
-and `unicodedata`. Any other module, including `subprocess`, `socket`, `urllib`, and every package
+A script imports `annotationlib`, `asyncio`, `base64`, `binascii`, `bisect`, `collections`,
+`colorsys`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `fnmatch`, `functools`, `hashlib`,
+`itertools`, `json`, `keyword`, `math`, `os`, `os.path`, `pathlib`, `posixpath`, `random`, `re`,
+`stat`, `statistics`, `sys`, `time`, `tomllib`, `typing`, and `unicodedata`. Any other module, including `subprocess`, `socket`, `urllib`, and every package
 from PyPI, raises `ModuleNotFoundError`.
 
 A name that Monty does not define, such as `input()`, `memoryview()`, or `__import__()`, raises
@@ -96,9 +97,18 @@ and a path under the operator's home starts with `~/`.
 | `Path.write_text()`, `Path.write_bytes()`, and `open()` in a mode that writes or appends | `fs:write` | `write_content` |
 | `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, `Path.is_symlink()` | `fs:read` | `read_metadata` |
 | `os.listdir()`, `Path.iterdir()` | `fs:read` | `enumerate` |
+| `os.scandir()`, `os.walk()`, `Path.walk()`, `Path.glob()`, `Path.rglob()` | `fs:read` | `enumerate` for each directory Box lists, and `read_metadata` for each entry |
 | `Path.mkdir()` | `fs:write` | `create_dir` |
 | `Path.unlink()`, `Path.rmdir()` | `fs:delete` | `remove_file`, `remove_dir` |
 | `Path.rename(destination)` | `fs:read` on the source, `fs:move` on each path, and `fs:delete` on a destination that exists | `read_content`, `rename`, and `remove_file` or `remove_dir` |
+
+Box walks a scan or glob one directory at a time, the way Strands Shell's `find` walks a tree, so
+a rule about a path inside the tree applies to it. A directory that policy refuses to list appears
+empty. An entry that Box refuses to describe is left out with no error. That includes an entry that
+policy refuses and a symbolic link. A refused root raises the refusal, as `os.listdir()` does:
+`os.scandir()` raises it, `os.walk()` passes it to `onerror`, and a glob yields nothing. Each
+listed directory and each described entry is one decision, and one script's scans make at most
+10,000 scan decisions in total. The scan that would make one more raises `RuntimeError`.
 
 Each read or write on a handle from `open()` is decided again. `os.stat()` returns the real size
 and file type, with `st_uid` and `st_gid` set to `0` and `st_nlink` set to `1`.

@@ -73,12 +73,14 @@
 ; below so a refused tree stays non-executable. Filled by the broad-exec branch in seatbelt.rs.
 {{LEAF_OVERLAY}}
 
-; Eight names and no more. Native Rust startup needs the page size, a runtime that sizes a
-; thread pool needs the processor count, and sysconf(_SC_ARG_MAX) reads kern.argmax. The other
+; Nine names and no more. Native Rust startup needs the page size, a runtime that sizes a
+; thread pool needs the processor count, and sysconf(_SC_ARG_MAX) reads kern.argmax. Bun sizes its
+; heap from hw.memsize, and the npm installer that OpenCode runs on Bun stops without it. The other
 ; five are what the uname interface reads. A runtime asks for these before it runs a line of the
 ; workload's own code. Each names a public property of the host, and none is a secret.
 (allow sysctl-read
     (sysctl-name "hw.machine")
+    (sysctl-name "hw.memsize")
     (sysctl-name "hw.ncpu")
     (sysctl-name "hw.pagesize_compat")
     (sysctl-name "kern.argmax")

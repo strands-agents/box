@@ -116,12 +116,14 @@
 (allow file-map-executable (literal "/dev/null"))
 (allow file-map-executable (subpath "{ROOT}/project"))
 
-; Eight names and no more. Native Rust startup needs the page size, a runtime that sizes a
-; thread pool needs the processor count, and sysconf(_SC_ARG_MAX) reads kern.argmax. The other
+; Nine names and no more. Native Rust startup needs the page size, a runtime that sizes a
+; thread pool needs the processor count, and sysconf(_SC_ARG_MAX) reads kern.argmax. Bun sizes its
+; heap from hw.memsize, and the npm installer that OpenCode runs on Bun stops without it. The other
 ; five are what the uname interface reads. A runtime asks for these before it runs a line of the
 ; workload's own code. Each names a public property of the host, and none is a secret.
 (allow sysctl-read
     (sysctl-name "hw.machine")
+    (sysctl-name "hw.memsize")
     (sysctl-name "hw.ncpu")
     (sysctl-name "hw.pagesize_compat")
     (sysctl-name "kern.argmax")
@@ -132,7 +134,7 @@
 
 (allow sysctl-read (sysctl-name-prefix "net."))
 (allow system-socket (socket-domain AF_ROUTE))
-(allow sysctl-read (sysctl-name "kern.osproductversion") (sysctl-name "hw.memsize"))
+(allow sysctl-read (sysctl-name "kern.osproductversion"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 ; TCP egress uses the composition-owned ports; Unix sockets use write roots or exact connect grants.
 (deny network*)
