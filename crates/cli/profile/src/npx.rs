@@ -65,6 +65,9 @@ if [ . -ef "$npm_config_cache" ]; then
         echo "box: npx found no $box_name outside your project, and the agent can change what is in it" >&2
         exit 126
     }
+    # npm leaves `[` and `{` bare, and a value of the agent stays one word; dash has no option B
+    set -f
+    (set +B) 2>/dev/null && set +B
     eval "set -- $box_words"
     cd "$BOX_NPX_PROJECT" || exit
     export INIT_CWD="$BOX_NPX_PROJECT"
@@ -488,10 +491,12 @@ mod tests {
         };
         let run =
             |folder: &Path, name: &str, args: &[&str]| run_with(folder, name, args, ("_", ""));
-        let started = format!("{0}\n{0}\n--port\na b\n$(x) *\n", project.display());
+        let started = "--port\na b\n$(x) *\n{a,b}\n[o]wn\n";
+        let started = format!("{0}\n{0}\n{started}", project.display());
         // npm 10 gives the name as it is, and later ones quote it
         for name in ["own", "\"own\"", "'own'"] {
-            let command = format!("{name} --port 'a b' '$(x) *'");
+            // npm puts no quotes around the last two
+            let command = format!("{name} --port 'a b' '$(x) *' {{a,b}} [o]wn");
             for args in [&["-c", &command][..], &["-c", "--", &command]] {
                 let ran = run(&cache, name, args);
                 assert_eq!(ran, (Some(0), started.clone()), "{args:?}");
