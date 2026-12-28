@@ -39,7 +39,11 @@ const STDERR_CAPTURE: usize = 8 * 1024;
 const STDERR_EXCERPT: usize = 512;
 
 /// The `PATH` every program receives.
-pub(super) const FIXED_PATH: &str = "/usr/bin:/bin";
+const FIXED_PATH: &str = "/usr/bin:/bin";
+
+/// Keeps Python from loading code out of the per-user package folder under `HOME`, which a workload can
+/// hold a write grant over.
+const NO_USER_PACKAGES: &str = "PYTHONNOUSERSITE";
 
 /// The directory every program starts in.
 const WORKING_DIRECTORY: &str = "/";
@@ -309,22 +313,25 @@ fn split_reference<'a>(
     }
 }
 
-/// The environment of a program: `HOME`, the fixed `PATH`, and each passed variable that is set.
+/// The environment of a program: `HOME`, the fixed `PATH` and [`NO_USER_PACKAGES`], and each passed
+/// variable that is set.
 fn compose(
     declaration: &SecretSourceCommand,
     operator: Vec<(OsString, OsString)>,
 ) -> Vec<ChildVariable> {
-    let mut composed = vec![ChildVariable {
-        name: "PATH".into(),
-        value: FIXED_PATH.into(),
-        secret: false,
-    }];
+    let mut composed: Vec<_> = [("PATH", FIXED_PATH), (NO_USER_PACKAGES, "1")]
+        .map(|(name, value)| ChildVariable {
+            name: name.into(),
+            value: value.into(),
+            secret: false,
+        })
+        .into();
     for (name, value) in operator {
         // No pass list names `HOME` or `PATH` away from the values the source gives them. A prefix
         // entry of `pass-secret-env` that matches `HOME` still hides its value in a failure.
         let passed = match name.to_str() {
             Some("HOME") => Some(declaration.passes_as_secret("HOME")),
-            Some("PATH") | None => None,
+            Some("PATH" | NO_USER_PACKAGES) | None => None,
             Some(text) if declaration.passes(text) => Some(declaration.passes_as_secret(text)),
             Some(_) => None,
         };

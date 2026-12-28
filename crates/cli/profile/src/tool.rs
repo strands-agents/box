@@ -39,6 +39,8 @@ pub struct Found {
     pub(crate) interpreter: Option<String>,
     /// The real `env` file that the `#!` line runs the interpreter through.
     pub(crate) env: Option<PathBuf>,
+    /// Each path that the `#!` lines of its program and its helpers name, as written.
+    pub(crate) line_paths: Vec<PathBuf>,
     /// The real file of each helper the host has.
     pub(crate) helpers: Vec<PathBuf>,
     /// The `PATH` name of each helper, which the box grants as a read-only link to its real file.
@@ -414,12 +416,10 @@ fn locate(
     let (spelling, identity) = find(&tool.program, sources, writable)?;
     let (spelling, identity) =
         past_apple_stub(tool, &spelling, sources, writable, os)?.unwrap_or((spelling, identity));
+    let mut line_paths = line_paths(&identity, writable)?;
     let interpreter = interpreter(&identity)?;
     let env = match &interpreter {
-        Some(Interpreter::Named(env, _)) => match writable.root(env) {
-            Some(what) => return Err(planted(env, what)),
-            None => Some(env.clone()),
-        },
+        Some(Interpreter::Named(env, _)) => Some(env.clone()),
         _ => None,
     };
     let mut helpers = Vec::new();
@@ -430,8 +430,9 @@ fn locate(
             absent.push(format!("helper {helper}"));
             continue;
         }
-        let (spelling, real) =
-            find(helper, sources, writable).map_err(|why| format!("its helper {helper}: {why}"))?;
+        let named = |why| format!("its helper {helper}: {why}");
+        let (spelling, real) = find(helper, sources, writable).map_err(named)?;
+        line_paths.extend(self::line_paths(&real, writable).map_err(named)?);
         // The name in its real folder: `/bin/cc` is `/usr/bin/cc` where `/bin` is a link.
         let name = spelling
             .parent()
@@ -453,6 +454,7 @@ fn locate(
             identity,
             interpreter: None,
             env,
+            line_paths,
             helpers,
             helper_names,
             bases: Vec::new(),
@@ -532,6 +534,21 @@ fn checked(spelling: &Path, writable: &Writable<'_>) -> Result<(PathBuf, PathBuf
         Refused::NotExecutable => format!("{} is not an executable file", spelling.display()),
     })?;
     Ok((checked.spelling, checked.real))
+}
+
+/// Each path that the `#!` line of `script` holds, or why box runs nothing from one of them.
+fn line_paths(script: &Path, writable: &Writable<'_>) -> Result<Vec<PathBuf>, String> {
+    program::line_paths(script)
+        .into_iter()
+        .map(|path| {
+            // the kernel reads a relative path from the tool's folder, in the workspace
+            let path = writable.workspace.join(path);
+            match writable.root(&path) {
+                Some(what) => Err(planted(&path, what)),
+                None => Ok(path),
+            }
+        })
+        .collect()
 }
 
 /// The tool interpreter of `identity`: a `program` name, or the real file of a `#!` path.
@@ -711,8 +728,8 @@ pub(crate) fn installation_reads(
     Ok(())
 }
 
-/// Skip each kept tool whose program, `env`, interpreter, or a helper lies under a write grant of the run,
-/// and each tool whose interpreter that skips.
+/// Skip each kept tool whose program, a helper, or a path that a `#!` line of them names lies under a
+/// write grant of the run, and each tool whose interpreter that skips.
 pub(crate) fn refuse_under_writes(resolved: &mut Resolved, tools: &mut Tools, home: &Path) {
     let expand = |entry: &String| crate::host::expand_home(home, Path::new(entry));
     let mut grants: Vec<PathBuf> = resolved
@@ -751,7 +768,7 @@ pub(crate) fn refuse_under_writes(resolved: &mut Resolved, tools: &mut Tools, ho
                     .into_iter()
                     .chain(&found.helpers)
                     .chain(&found.helper_names)
-                    .chain(&found.env)
+                    .chain(&found.line_paths)
                     .chain(
                         found
                             .interpreter

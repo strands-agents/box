@@ -1,6 +1,6 @@
 # The grants that the Playwright MCP server (@playwright/mcp) needs to drive Chromium in a box.
 # Tested with @playwright/mcp 0.0.86 and its Chromium revision 1255, started by npx, with Claude
-# Code, on Linux aarch64 (Amazon Linux 2023) and on macOS 27 arm64.
+# Code, on Linux aarch64 (Amazon Linux 2023) and on macOS 26.7 arm64.
 # A pack can't set a server's command, arguments, or variables, so the operator writes those in
 # the agent's MCP settings and in the profile's [mcp.playwright.env] (README.md). The profile also
 # grants the server's own HOME and TMPDIR folder, because that folder is one per profile and a
@@ -12,15 +12,27 @@ kind = "support"
 
 [mcp.playwright.filesystem]
 read = [
-  # The browsers that `install-browser` downloads on the host. Without them, Linux reports
+  # The browsers that `install-browser` downloads on the host, into a folder that holds only
+  # browsers (README.md, step 1). Playwright's own cache folder, `ms-playwright`, holds more than
+  # browsers, so the pack doesn't grant it. The folder is beside `~/.box-playwright` and not
+  # inside it, because each folder in there is one profile's own, and that profile's server
+  # writes it. Without the browsers, Linux reports
   # `Browser "chrome-for-testing" is not installed`, and on macOS the headless shell aborts with
-  # `icudtl.dat not found in bundle`. Read only, so the server can't change what it runs.
-  { path = "${{ home }}/.cache/ms-playwright", when = "linux" },
-  { path = "${{ home }}/Library/Caches/ms-playwright", when = "macos" },
+  # `icudtl.dat not found in bundle`. Read only, so the server can't change what it runs. Without
+  # the folder, `box` stops the run before Box Core sees the grant, and says how to fill it.
+  { path = "${{ home }}/.box-playwright-browsers", missing = 'Download the browsers into it on your machine with `PLAYWRIGHT_BROWSERS_PATH="$HOME/.box-playwright-browsers" npx -y @playwright/mcp@0.0.86 install-browser chromium` (put the version of your server entry in place of 0.0.86), then set PLAYWRIGHT_BROWSERS_PATH to this folder in the profile, and on macOS change the folder in PLAYWRIGHT_MCP_EXECUTABLE_PATH too. If the server runs outside the box, or the profile has no Playwright server, an empty folder is enough: `mkdir -p "$HOME/.box-playwright-browsers"`. The README of the pack has the steps.' },
   # Fontconfig's settings and the system fonts. Without them, Chromium draws text as blank space
   # on Linux. macOS needs no grant for its fonts.
   { path = "/etc/fonts", optional = true, when = "linux" },
   { path = "/usr/share/fonts", optional = true, when = "linux" },
+]
+# Playwright's own cache folder holds more than browsers, so the server gets none of it, also when
+# a `read` entry of the profile or a link reaches it. `optional`, because not every machine has
+# the folder, and because `box` itself stops a `read` entry or a link that reaches the folder
+# only when the entry is optional.
+deny = [
+  { path = "${{ home }}/.cache/ms-playwright", optional = true, when = "linux" },
+  { path = "${{ home }}/Library/Caches/ms-playwright", optional = true, when = "macos" },
 ]
 
 # On macOS, Chromium's parent process registers a rendezvous service, and its child processes
