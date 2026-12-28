@@ -441,8 +441,8 @@ fn a_box_with_no_entry_composes_the_shipped_schema() {
 #[cfg(feature = "egress-adapter")]
 mod adapter {
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use egress_gateway::{EffectAttempt, EffectInterceptor, EffectOutcome};
     use policy::{
@@ -1758,13 +1758,16 @@ when {{ context.input.host == "upload.example" }};
             content: policy::BodyContent<'_>,
         ) -> EnrichmentFacts {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            self.seen.lock().expect("the list is not poisoned").push(match content {
-                policy::BodyContent::Held(_) => "held",
-                policy::BodyContent::Partial => "partial",
-                policy::BodyContent::Encoded => "encoded",
-                policy::BodyContent::Streamed => "streamed",
-                _ => "unread",
-            });
+            self.seen
+                .lock()
+                .expect("the list is not poisoned")
+                .push(match content {
+                    policy::BodyContent::Held(_) => "held",
+                    policy::BodyContent::Partial => "partial",
+                    policy::BodyContent::Encoded => "encoded",
+                    policy::BodyContent::Streamed => "streamed",
+                    _ => "unread",
+                });
             pii(match content {
                 policy::BodyContent::Held(body) => EnrichmentAnswer::answered(
                     String::from_utf8_lossy(body)
