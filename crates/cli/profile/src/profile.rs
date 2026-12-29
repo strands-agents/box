@@ -93,9 +93,6 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
-    /// The variable that holds the port of the agent's own server, from a pack's `[own-server]`.
-    #[serde(skip)]
-    pub own_port_variable: Option<String>,
 }
 
 /// The experimental features a profile can select.

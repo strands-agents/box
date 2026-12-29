@@ -636,10 +636,10 @@ names `[agent]` and `[tool.<name>]`
 
 #### The agent's own server
 
-`lang::check_kind` takes `[own-server]` in an agent pack only, and `lang::own_port_variable` reads it
-([the key](../../cli/packs-reference.md#the-agents-own-server)). On Linux a run does nothing with it. On
-macOS `own_server::free_port` picks a port, Box Core opens it as `[agent] loopback_ports`, and the
-agent gets it in the variable that the pack names.
+A value of the agent's `env` names `run.port`
+([the name](../../cli/packs-reference.md#the-agents-own-server)). It stays in the text as
+`lang::PORT_TO_PICK` until `compile_run` picks the port. On macOS `own_server::free_port` picks it, and Box
+Core opens it as `[agent] loopback_ports`. On Linux it is 0.
 
 The port is a random one below the ports that macOS gives outgoing connections, so no connection takes
 it between the pick and Box Core's hold, and no other program can know it before the run. The run holds

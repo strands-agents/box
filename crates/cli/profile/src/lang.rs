@@ -35,11 +35,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
-    OWN_SERVER,
 ];
-
-/// The pack table for an agent that is a client of its own server.
-pub(crate) const OWN_SERVER: &str = "own-server";
 
 /// The profile table that names a profile `box run` loads from a path.
 pub(crate) const PROFILE_HEADER: &str = "profile";
@@ -71,7 +67,7 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry", OWN_SERVER];
+const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -145,6 +141,12 @@ const RUN: &str = "run";
 
 /// The placeholder for the folder that [`run_code`] names.
 const RUN_CODE: &str = "run.code";
+
+/// The placeholder for the port of the server that the agent starts for itself.
+const RUN_PORT: &str = "run.port";
+
+/// What stands for [`RUN_PORT`] in the agent's `env` until `box run` picks the port.
+pub const PORT_TO_PICK: &str = "${{ run.port }}";
 
 /// The keys of an agent pack's `[run]`.
 const AGENT_RUN_KEYS: &[&str] = &["command", "dependency", "file-watching", "when"];
@@ -1408,15 +1410,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &[
-                "pack",
-                EXTEND,
-                INCLUDE,
-                "inputs",
-                "storage",
-                MCP_SERVERS,
-                OWN_SERVER,
-            ],
+            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
         )
     } else {
         (
@@ -1452,13 +1446,6 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_project(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
-    }
-    if layer.shared && own_port_variable(&layer.table)?.is_some() && !is_agent_pack(&layer.table) {
-        let about = "belongs in an agent pack: it is about the agent's own server";
-        return Err(Refusal::at(
-            format!("`[{OWN_SERVER}]` {about}"),
-            &[OWN_SERVER],
-        ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
     if let Some(key) = layer
@@ -4283,8 +4270,6 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
-    /// The variable that a pack's `[own-server]` names.
-    pub(crate) own_port_variable: Option<String>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4436,7 +4421,6 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
-    let own_port_variable = own_port_variable(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4574,26 +4558,7 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
-        own_port_variable,
     })
-}
-
-/// The variable of the agent that holds the run's port on macOS, from a pack's `[own-server]`.
-fn own_port_variable(table: &toml::Table) -> Result<Option<String>, Refusal> {
-    const KEY: &str = "port-variable";
-    let Some(section) = table.get(OWN_SERVER) else {
-        return Ok(None);
-    };
-    refuse_unknown_keys(table, &[OWN_SERVER], &[KEY])?;
-    match section.get(KEY).and_then(toml::Value::as_str) {
-        Some(name) if mcp::is_variable(name) => Ok(Some(name.to_string())),
-        _ => Err(Refusal::at(
-            format!(
-                "`[{OWN_SERVER}]` needs `{KEY}`, the name of a variable, such as \"ACME_PORT\""
-            ),
-            &[OWN_SERVER],
-        )),
-    }
 }
 
 /// Each directory that `[storage] directories` names, by name: one folder for each in the agent's
@@ -6638,9 +6603,9 @@ impl<S: Sources> Resolver<'_, S> {
                 }
                 Piece::Text(literal) => out.push_str(&literal),
                 Piece::Name(name) => {
-                    if name == RUN_CODE && !at.starts_with("agent.env.") {
+                    if [RUN_CODE, RUN_PORT].contains(&&*name) && !at.starts_with("agent.env.") {
                         return Err(format!(
-                            "`{at}` names `{RUN_CODE}`, which is valid only in the agent's `env`"
+                            "`{at}` names `{name}`, which is valid only in the agent's `env`"
                         ));
                     }
                     let value = self
@@ -6684,6 +6649,7 @@ impl<S: Sources> Resolver<'_, S> {
             ("profile", "file") => path_text(self.inputs.profile_file),
             ("box", "") => path_text(self.inputs.box_dir),
             ("run", "code") => path_text(self.run_code.insert(run_code(self.inputs.box_dir))),
+            ("run", "port") => Ok(PORT_TO_PICK.into()),
             ("storage", directory) if !directory.is_empty() => {
                 let own = self
                     .tool
@@ -6716,7 +6682,7 @@ impl<S: Sources> Resolver<'_, S> {
             }
             _ => Err(format!(
                 "`{name}` is not a name; use workspace, workspace.dashed, home, pack, profile, profile.file, box, \
-                 {RUN_CODE}, storage.<dir>, inputs.<name>, root, tool.<name>.root, macos.developer_dir, \
+                 {RUN_CODE}, {RUN_PORT}, storage.<dir>, inputs.<name>, root, tool.<name>.root, macos.developer_dir, \
                  macos.sdk_root, or macos.toolchain"
             )),
         }

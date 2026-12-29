@@ -18,7 +18,6 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
-| `[own-server]` | Agent packs. | The variable that gives the agent the port of the server that it starts for itself. See [The agent's own server](#the-agents-own-server). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
@@ -73,20 +72,18 @@ also runs on macOS.
 
 Some agents are a client of their own server: the agent starts its own program a second time, as a
 server on a loopback port that the kernel picks. On Linux that works in a box as it is. On a Mac every
-program shares one loopback, so the box opens one port for the agent, and `[own-server]` tells `box`
-which variable the port goes in:
+program shares one loopback, so the box opens one port for the agent. Put `${{ run.port }}` in the
+variable that tells the agent its port:
 
 ```toml
-[own-server]
-port-variable = "ACME_PORT"
+[env]
+ACME_PORT = "${{ run.port }}"
 ```
 
-| Key | What it does |
-| --- | --- |
-| `port-variable` | The variable of the agent that holds the run's port on a Mac. On Linux `box` doesn't set it, and the server can take any port. An `env` that sets it too is an error. |
+Naming it opens the port. On Linux it is `0`, which asks for any free port, because a box has a loopback
+of its own there.
 
-Each run gets a free port of its own. The pack has to get it to the server: when the agent reads its
-port from a variable, name that one. Otherwise the pack can bring a small script that the agent's
+Each run gets a free port of its own. When the agent reads its port from no variable, the pack can bring a small script that the agent's
 runtime loads first and that puts the port where the agent looks for it.
 
 The agent keeps the rest: when its server starts and ends, and the password between the two. Each run

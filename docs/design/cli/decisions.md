@@ -1421,7 +1421,9 @@ alone: it picks one port for the run, and Box Core opens that port for the agent
 before the box starts, because a grant names it, and every process of a Mac shares one loopback. A box on
 Linux has a loopback of its own, where any port works.
 
-The agent gets the port in a variable that its pack names, and the pack gets it to the server. The
+The agent gets the port where its `env` names `${{ run.port }}`, as it gets
+[the folder for its code](#an-agent-runs-what-it-writes-only-in-a-folder-of-one-run), and that name is the
+whole switch. A pack whose agent reads no variable gets the port to the server itself. The
 server runs in the agent's sandbox with the agent's grants, so it gets no authority that the agent
 lacks. OpenCode always asks for port 0 and reads no variable, so its pack has Bun load a script of three
 lines that puts the port in its arguments.

@@ -18,26 +18,21 @@ program = "opencode"
 search = [{ env = "PATH" }]
 installation = ["npm"]
 
-# OpenCode is a client of a server that it starts itself, always on port 0. No setting changes the 0
-# (cli/src/services/standalone.ts), so own-port.js puts this port in its place.
-[own-server]
-port-variable = "BOX_OWN_PORT"
-
-# OpenCode keeps config, data (sessions, sqlite db, logs), cache (bin/, node_modules) and state in
-# the four XDG folders; even `--version` creates them.
+# OpenCode keeps config, data (sessions, sqlite db, logs) and state in these folders; even `--version`
+# creates them. Its cache is below.
 [storage]
-directories = ["home", "config", "data", "cache", "state", "tmp"]
-# What OpenCode writes here and then runs: Bun copies each native library that the program packs into
-# tmp and loads it, so without this the full-screen interface stops at start. OpenCode puts its own rg
-# in cache.
-runnable = ["cache", "tmp"]
+directories = ["home", "config", "data", "state", "tmp"]
 
 [env]
 XDG_CONFIG_HOME = "${{ storage.config }}"
 XDG_DATA_HOME = "${{ storage.data }}"
-XDG_CACHE_HOME = "${{ storage.cache }}"
 XDG_STATE_HOME = "${{ storage.state }}"
 TMPDIR = "${{ storage.tmp }}"
+# What OpenCode unpacks and then runs, new at each start. Bun copies each native library that the program
+# packs into its folder and loads it, or the full-screen interface stops at start. OpenCode puts its own
+# rg, which its grep and glob tools run, and each package from npm in its cache.
+BUN_TMPDIR = "${{ run.code }}"
+XDG_CACHE_HOME = "${{ run.code }}"
 HOME = "${{ storage.home }}"
 SHELL = "${{ box }}/bin/bash"
 PATH = "${{ tool.git.root }}:/usr/bin:/bin"
@@ -51,7 +46,10 @@ OPENCODE_FILEWATCHER_DISABLE = "1"
 OPENCODE_CONFIG = "${{ storage.config }}/opencode-box/opencode.json"
 # Undo's snapshots run git directly, and git stops on EPERM from a config file the box does not grant.
 GIT_CONFIG_NOSYSTEM = "1"
-# Bun loads this file before the program's own code. Bun does not document the variable.
+# OpenCode is a client of a server that it starts itself, always on port 0. No setting changes the 0
+# (cli/src/services/standalone.ts), so own-port.js puts this port in its place. Bun loads that file
+# before the program's own code, through a variable that it does not document.
+BOX_OWN_PORT = { value = "${{ run.port }}", when = "macos" }
 BUN_INSPECT_PRELOAD = { value = "${{ pack }}/own-port.js", when = "macos" }
 
 # Your organization's OpenCode settings, read as on your machine: the system configuration folder,

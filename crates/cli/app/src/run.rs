@@ -432,13 +432,11 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
-    // On Linux the box has a loopback of its own, where any port works.
-    #[cfg(not(target_os = "macos"))]
-    let own_port = None;
-    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
     let mut own_port = None;
-    #[cfg(target_os = "macos")]
-    if let Some(variable) = resolved.own_port_variable.clone() {
+    let mut env = resolved.agent.env.values_mut();
+    if env.any(|value| value.contains(lang::PORT_TO_PICK)) {
+        #[cfg(target_os = "macos")]
         let port = match settings.own_port {
             Some(port) => port,
             None => {
@@ -447,9 +445,14 @@ pub(crate) fn compile_run(
                 port
             }
         };
-        let agent = &mut resolved.agent;
-        agent.env.insert(variable, port.to_string());
-        agent.loopback_ports = vec![port];
+        // On Linux the box has a loopback of its own, where a server can ask for any free port.
+        #[cfg(not(target_os = "macos"))]
+        let port = 0;
+        for value in resolved.agent.env.values_mut() {
+            *value = value.replace(lang::PORT_TO_PICK, &port.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        resolved.agent.loopback_ports.push(port);
     }
     let declared = plugin::sources(&layers)
         .into_iter()

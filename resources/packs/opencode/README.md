@@ -45,8 +45,8 @@ Don't sign in with `opencode auth login` in the box: it saves the key where the 
 - `/editor` finds no editor, and Ctrl+Z doesn't suspend OpenCode.
 - OpenCode doesn't notice a settings file that changes while it runs. Start the box again after a
   change.
-- A formatter that needs Node.js doesn't run, and on a Mac OpenCode can't install a plugin or a formatter
-  from npm.
+- A formatter that needs Node.js doesn't run.
+- OpenCode's cache is new at each start, so OpenCode installs each plugin from npm again.
 - A commit that OpenCode makes in a git worktree of its own lands on the branch of your project.
 - An MCP server that runs on your machine doesn't start from your project's `opencode.json`, such as one
   on Node.js.

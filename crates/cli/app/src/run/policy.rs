@@ -412,7 +412,7 @@ pub(super) mod tests {
         fn own_server() -> Self {
             let pack = "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
                         [run]\ncommand = [\"/usr/bin/true\"]\n\
-                        [own-server]\nport-variable = \"ACME_PORT\"\n";
+                        [env]\nACME_PORT = \"${{ run.port }}\"\n";
             Self::named("packs = [\"served\"]\n", Some(pack))
         }
 

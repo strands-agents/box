@@ -267,6 +267,7 @@ written.
 | `profile.file` | The profile's own file: `~/.strands/box/profiles/<name>/profile.toml`, or the profile file you ran. |
 | `box` | The run's own box folder. The box's shell is in `${{ box }}/bin`. |
 | `run.code` | A new, empty folder of this run that the agent, and nothing else, can write and run from. Only in the agent's `env`, which is `[env]` in an agent pack and `[agent.env]` in a profile, and naming it there makes the folder. Anywhere else, it is an error. See [Let the agent run what it unpacks](packs-reference.md#let-the-agent-run-what-it-unpacks). |
+| `run.port` | On a Mac, a free loopback port of this run that only the agent can serve on, and that no other machine reaches. On Linux, `0`. Only in the agent's `env`, and naming it there opens the port. See [The agent's own server](packs-reference.md#the-agents-own-server). |
 | `storage.<dir>` | A storage directory that `[storage] directories` names. In a tool table, a directory of the tool's [own storage](packs-reference.md#give-a-tool-its-own-storage) comes first. |
 | `inputs.<name>` | The value of an [input](packs-reference.md#inputs). |
 | `root` | The folder that holds the real file of a program, after links. In a tool pack, it is the pack's own tool, the same as `tool.<name>.root`. In an `[agent]` table, it is the program that `[agent] command` runs. Anywhere else, it is an error. See [Root and its steps](packs-reference.md#root-and-its-steps). |

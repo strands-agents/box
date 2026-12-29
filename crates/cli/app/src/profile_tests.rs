@@ -3419,16 +3419,17 @@ fn only_the_agent_reaches_the_folder_for_its_code() {
 }
 
 #[test]
-fn run_code_is_refused_outside_the_agents_env() {
+fn a_name_of_the_run_is_refused_outside_the_agents_env() {
     let scene = Scene::new();
-    let name = "\"${{ run.code }}\"";
-    for more in [
-        format!("filesystem.read = [{name}]"),
-        format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = {name}"),
-    ] {
-        let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
-        let refused = reason.contains("valid only in the agent's `env`");
-        assert!(refused, "{more}: {reason}");
+    for name in ["run.code", "run.port"] {
+        for more in [
+            format!("filesystem.read = [\"${{{{ {name} }}}}\"]"),
+            format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = \"${{{{ {name} }}}}\""),
+        ] {
+            let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
+            let refused = format!("names `{name}`, which is valid only in the agent's `env`");
+            assert!(reason.contains(&refused), "{more}: {reason}");
+        }
     }
 }
 
@@ -16312,85 +16313,6 @@ fn an_agent_pack_declares_no_ingress() {
         .compile(&profile("packs = [\"@box/srv\"]"), None)
         .expect_err("an agent pack's ingress is refused");
     assert!(error.to_string().contains("ingress"), "{error}");
-}
-
-/// **Only an agent pack holds `[own-server]`**, which is about the agent's own program: a support pack,
-/// a tool pack, and a profile are refused. No `env` sets its variable too.
-#[test]
-fn only_an_agent_pack_holds_an_own_server() {
-    const OWN: &str = "\n[own-server]\nport-variable = \"ACME_PORT\"\n";
-    let scene = Scene::new();
-    let pack = |name: &str, rest: &str| {
-        scene.share_raw(
-            name,
-            &format!("[pack]\nname = \"@box/{name}\"\nversion = 1\n{rest}{OWN}"),
-        );
-    };
-    pack(
-        "srv",
-        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n",
-    );
-    let own = scene
-        .resolve(&profile("packs = [\"@box/srv\"]"))
-        .expect("an agent pack with its own server")
-        .own_port_variable;
-    assert_eq!(own.as_deref(), Some("ACME_PORT"));
-
-    pack("extra", "kind = \"support\"\n");
-    pack(
-        "t",
-        "kind = \"tool\"\n[inputs.t.path]\ntype = \"program\"\nprogram = \"t\"\n\
-         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.t.path }}\"]\n",
-    );
-    pack(
-        "twice",
-        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n[env]\nACME_PORT = \"8080\"\n",
-    );
-    let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
-    for (text, said) in [
-        (
-            "packs = [\"@box/twice\"]\n".to_string(),
-            "`[agent.env]` sets `ACME_PORT`",
-        ),
-        (
-            "packs = [\"@box/srv\"]\n[agent.env]\nACME_PORT = \"8080\"\n".to_string(),
-            "`[agent.env]` sets `ACME_PORT`",
-        ),
-        (
-            format!("packs = [\"@box/extra\"]\n{agent}"),
-            "`[own-server]` belongs in an agent pack",
-        ),
-        (
-            format!("packs = [\"@box/t\"]\n{agent}"),
-            "put `[own-server]` in another pack",
-        ),
-        (format!("{agent}{OWN}"), "`own-server`"),
-    ] {
-        let reason = scene.refusal(&text);
-        assert!(reason.contains(said), "{text}: {reason}");
-    }
-    for (table, said) in [
-        (
-            "[own-server]",
-            "needs `port-variable`, the name of a variable",
-        ),
-        ("[own-server]\nport-variable = 1", "needs `port-variable`"),
-        (
-            "[own-server]\nport-variable = \"1PORT\"",
-            "needs `port-variable`",
-        ),
-        ("[own-server]\nport = 1", "unknown"),
-    ] {
-        scene.share_raw(
-            "srv",
-            &format!(
-                "[pack]\nname = \"@box/srv\"\nversion = 1\nkind = \"agent\"\n\
-                 [run]\ncommand = [\"/usr/bin/true\"]\n{table}\n"
-            ),
-        );
-        let reason = scene.refusal("packs = [\"@box/srv\"]\n");
-        assert!(reason.contains(said), "{table}: {reason}");
-    }
 }
 
 /// **A profile's `[[agent.ingress]]` entries add to a pack's**, packs first, and an active profile
