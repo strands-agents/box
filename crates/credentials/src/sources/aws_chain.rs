@@ -483,7 +483,7 @@ fn resolve_within(
 }
 
 /// How the SDK refuses a profile with a sign-in, which this build leaves to the AWS CLI.
-const NO_SIGN_IN: &str = "This behavior requires following cargo feature(s) enabled";
+const NO_SIGN_IN: &str = "This behavior requires following cargo feature(s) enabled: ";
 
 /// The full `: `-joined message chain of `error`, so a wrapped cause is not lost.
 fn error_chain(error: &dyn std::error::Error) -> String {
@@ -495,14 +495,14 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = inner.source();
     }
     match message.split_once(NO_SIGN_IN) {
-        Some((before, _)) => format!(
+        Some((before, feature)) if !feature.starts_with("credentials-process") => format!(
             "{before}the profile signs in with SSO or `aws login`, and Box does not ask the AWS CLI for \
              its credentials, because the sign-in lacks a key, stands beside another source of \
              credentials or a `role_arn`, or is one that the CLI can read in another way: a section that is there \
              twice, a `[DEFAULT]` or `[plugins]` section, or a variable that names an AWS file by a path that holds a \
              `$` or starts with neither `/` nor `~/`"
         ),
-        None => message,
+        _ => message,
     }
 }
 
@@ -1634,7 +1634,7 @@ printf '{"Version":1,"AccessKeyId":"CLI","SecretAccessKey":"s","SessionToken":"%
                     "resolved CLI configure export-credentials --profile {name} --format process \
                      --no-cli-auto-prompt true AWS_CONFIG_FILE,AWS_EC2_METADATA_DISABLED,\
                      AWS_LOGIN_CACHE_DIRECTORY,AWS_REGION,AWS_SHARED_CREDENTIALS_FILE,BOTO_CONFIG,\
-                     HTTPS_PROXY None"
+                     HTTPS_PROXY,PYTHONNOUSERSITE None"
                 )
             );
         }

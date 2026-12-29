@@ -182,11 +182,12 @@ fn helper_line(profiles: &ProfileSet, profile: &Profile) -> Option<HelperLine> {
         return Some((profile.get("credential_process")?.to_string(), None));
     }
     let sign_in = sign_in(profiles, profile)?;
-    // a CLI that does not know `aws login` goes on to the keys of Boto and the machine's own role, and the
-    // SDK accepts no name with a character that a shell reads in another way
+    // a CLI that does not know `aws login` goes on to the keys of Boto and the machine's own role, one that
+    // the system's Python runs loads code from the home's `site-packages`, and the SDK accepts no name with a
+    // character that a shell reads in another way
     let line = format!(
-        "BOTO_CONFIG=/dev/null AWS_EC2_METADATA_DISABLED=true aws configure export-credentials \
-         --profile {} --format process --no-cli-auto-prompt",
+        "BOTO_CONFIG=/dev/null AWS_EC2_METADATA_DISABLED=true PYTHONNOUSERSITE=1 \
+         aws configure export-credentials --profile {} --format process --no-cli-auto-prompt",
         profile.name()
     );
     Some((line, Some(sign_in)))
