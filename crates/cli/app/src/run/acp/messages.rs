@@ -7,7 +7,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Arguments, Formatter};
-use std::io::Write as _;
 
 use serde::de::{
     DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
@@ -84,21 +83,6 @@ const SHOWN: &[&str] = &[
     "session_message_chunk",
 ];
 
-/// The requests of the agent that `box` names to the operator. It names no other, because the agent can make
-/// up as many names as it likes.
-const NAMED: &[&str] = &[
-    "terminal/create",
-    "terminal/output",
-    "terminal/release",
-    "terminal/wait_for_exit",
-    "terminal/kill",
-    "fs/read_text_file",
-    "fs/write_text_file",
-    "mcp/message",
-    "session/update",
-    "elicitation/complete",
-];
-
 /// One of the two programs that `box` stands between.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Side {
@@ -132,6 +116,7 @@ pub(super) struct Messages {
     /// Lines for the operator, which the caller prints.
     pub(super) reports: Vec<String>,
     reported: HashSet<String>,
+    noticed: HashSet<String>,
     editor_shows_notices: bool,
 }
 
@@ -292,12 +277,11 @@ impl Messages {
     /// The agent's request as the editor gets it.
     fn for_editor(&mut self, method: &str, params: String) -> Result<(Asked, String), Refusal> {
         if !TO_EDITOR.contains(&method) {
-            let method = named(Side::Agent, method);
             self.report(format!(
-                "refused the agent's {method}, which the editor would do outside the box"
+                "refused the agent's {method:?}, which the editor would do outside the box"
             ));
             if let Some(session) = part::<Session>(&params) {
-                let title = format!("The box refused the agent's {method}.");
+                let title = format!("The box refused the agent's {method:?}.");
                 self.notice(&session.id, &title);
             }
             return Err(NOT_FOR_THE_EDITOR);
@@ -330,7 +314,7 @@ impl Messages {
         if passes {
             write_notification(&mut self.peer(sender.other()).out, method, params);
         } else {
-            self.report(format!("dropped the {sender}'s {}", named(sender, method)));
+            self.report(format!("dropped the {sender}'s {method:?}"));
         }
     }
 
@@ -366,7 +350,7 @@ impl Messages {
 
     /// Keep `line` for the operator, once.
     fn report(&mut self, line: String) {
-        if self.reported.insert(line.clone()) {
+        if self.reported.len() < REPORT_LIMIT && self.reported.insert(line.clone()) {
             self.reports.push(line);
         }
     }
@@ -376,8 +360,8 @@ impl Messages {
         let is_shown = self.editor_shows_notices
             && !session.is_empty()
             && session.len() <= NAME_LIMIT
-            && self.reported.len() < NOTICE_LIMIT
-            && self.reported.insert(format!("{session} {title}"));
+            && self.noticed.len() < NOTICE_LIMIT
+            && self.noticed.insert(format!("{session} {title}"));
         if is_shown {
             let update = json!({"sessionUpdate": "notice", "severity": "warning", "title": title});
             let params = json!({"sessionId": session, "update": update}).to_string();
@@ -389,7 +373,10 @@ impl Messages {
 const CANCEL: &str = "$/cancel_request";
 const RESULT: &str = "result";
 
-/// The most lines and notices that `box` keeps, because the agent can make up sessions.
+/// The most lines for the operator, because the agent can make up as many names as it likes.
+const REPORT_LIMIT: usize = 64;
+
+/// The most notices in the editor, because the agent can make up sessions too.
 const NOTICE_LIMIT: usize = 1024;
 
 /// One JSON-RPC message. Its parts are JSON as `box` writes it, and not the bytes of the sender.
@@ -426,8 +413,9 @@ struct Id {
 
 impl Message {
     fn read(line: &[u8]) -> Option<Self> {
-        let line = whole_characters(line);
-        let mut reader = serde_json::Deserializer::from_slice(&line);
+        let line = String::from_utf8_lossy(line);
+        let line = whole_characters(&line);
+        let mut reader = serde_json::Deserializer::from_str(&line);
         let message = reader.deserialize_map(MessageReader);
         match message.and_then(|message| reader.end().map(|()| message)) {
             Ok(message) => message,
@@ -435,7 +423,7 @@ impl Message {
         }
     }
 
-    fn unread(line: &[u8]) -> Option<Self> {
+    fn unread(line: &str) -> Option<Self> {
         #[derive(Deserialize)]
         struct Head {
             jsonrpc: String,
@@ -444,7 +432,7 @@ impl Message {
             method: Option<IgnoredAny>,
         }
 
-        let head: Head = part(std::str::from_utf8(line).ok()?)?;
+        let head: Head = part(line)?;
         let id = head.id.filter(|_| head.jsonrpc == "2.0")?;
         Some(Self::Unread {
             id,
@@ -491,7 +479,9 @@ impl<'de> Visitor<'de> for MessageReader {
         let result =
             result.filter(|text| !(is_null(text) && (method.is_some() || error.is_some())));
         Ok(match (method, id, result, error) {
-            (Some(method), _, None, None) if method.len() > NAME_LIMIT => None,
+            (Some(method), _, _, _) if method.len() > NAME_LIMIT => {
+                return Err(A::Error::custom("the name of the method is too long"));
+            }
             (Some(method), Some(id), None, None) => Some(Message::Request { id, method, params }),
             (Some(method), None, None, None) => Some(Message::Notification { method, params }),
             (None, Some(id), Some(body), None) => Some(Message::Answer {
@@ -535,20 +525,20 @@ fn read_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Id>, D::
 
 /// `line` with U+FFFD for each half of a character. A program that cuts text by length can write one, such
 /// as half an emoji, and `JSON.parse` takes it where this crate's reader does not.
-fn whole_characters(line: &[u8]) -> Cow<'_, [u8]> {
+fn whole_characters(line: &str) -> Cow<'_, str> {
     // the code unit of an escape such as `\u00e9`
     let unit = |at: usize| {
-        let escape = line.get(at..at + 6)?.strip_prefix(b"\\u")?;
-        u32::from_str_radix(std::str::from_utf8(escape).ok()?, 16).ok()
+        let escape = line.get(at..at + 6)?.strip_prefix("\\u")?;
+        u32::from_str_radix(escape, 16).ok()
     };
     let mut line_out = Cow::Borrowed(line);
     let mut at = 0;
-    while let Some(next) = line[at..].iter().position(|byte| *byte == b'\\') {
+    while let Some(next) = line.as_bytes()[at..].iter().position(|byte| *byte == b'\\') {
         at += next;
         at += match (unit(at), unit(at + 6)) {
             (Some(0xD800..0xDC00), Some(0xDC00..0xE000)) => 12,
             (Some(0xD800..0xE000), _) => {
-                line_out.to_mut()[at..at + 6].copy_from_slice(b"\\ufffd");
+                line_out.to_mut().replace_range(at..at + 6, "\\ufffd");
                 6
             }
             _ => 2.min(line.len() - at),
@@ -600,13 +590,6 @@ fn setup(text: &str) -> Option<Value> {
     setup.is_object().then_some(setup)
 }
 
-fn named(sender: Side, method: &str) -> String {
-    match sender == Side::Editor || NAMED.contains(&method) {
-        true => format!("{method:?}"),
-        false => "extension of ACP".to_string(),
-    }
-}
-
 fn write_request(out: &mut VecDeque<u8>, id: &str, method: &str, params: &str) {
     let method = Value::from(method);
     write_line(
@@ -625,7 +608,12 @@ fn write_answer(out: &mut VecDeque<u8>, id: &str, field: &str, body: &str) {
 }
 
 fn write_line(out: &mut VecDeque<u8>, fields: Arguments) {
-    writeln!(out, r#"{{"jsonrpc":"2.0",{fields}}}"#).expect("memory takes each write");
+    let line = format!(r#"{{"jsonrpc":"2.0",{fields}}}"#);
+    // the line reader of Node ends a line at these two as well
+    let line = line.replace('\u{2028}', r"\u2028");
+    let line = line.replace('\u{2029}', r"\u2029");
+    out.extend(line.into_bytes());
+    out.push_back(b'\n');
 }
 
 /// What the editor offers the agent: what it can do for the user, and nothing that it does outside the
@@ -666,6 +654,10 @@ fn agent_offer(result: &Value) -> Option<Value> {
         "mcpCapabilities".to_string(),
         json!({"http": false, "sse": false}),
     );
+    // their methods do not cross
+    for ability in ["providers", "quota"] {
+        capabilities.remove(ability);
+    }
     let methods = result["authMethods"].as_array().into_iter().flatten();
     let methods: Vec<Value> = methods
         .filter(|method| method["type"].is_null() || method["type"] == "agent")
@@ -986,7 +978,7 @@ mod tests {
         let starts = json!({"terminal-auth": {"command": "sh", "args": ["-c", "id"]}});
         let (_, editor) = new.agent(&answer(0, json!({
             "protocolVersion": 1,
-            "agentCapabilities": {"loadSession": true, "mcpCapabilities": {"http": true}, "_meta": {}},
+            "agentCapabilities": {"loadSession": true, "mcpCapabilities": {"http": true}, "_meta": {}, "providers": {}, "quota": {}},
             "agentInfo": {"name": "a"},
             "authMethods": [
                 {"id": "a", "name": "A", "_meta": starts},
@@ -1087,6 +1079,17 @@ mod tests {
         for cut in [r#"{"jsonrpc":"2.0","method":"\ud83"#, r#"{"jsonrpc":"2.0\"#] {
             assert_eq!(open.agent_line(cut).1, NOTHING);
         }
+        // a byte that is no UTF-8, and the two characters at which Node also ends a line
+        let mut line = update("plan")
+            .to_string()
+            .replace('é', "\u{2028}?\u{2029}")
+            .into_bytes();
+        let byte = line.iter().position(|byte| *byte == b'?').unwrap();
+        line[byte] = 0xff;
+        open.0.take(Side::Agent, &line);
+        let written = Vec::from(std::mem::take(&mut open.0.editor.out));
+        let written = String::from_utf8(written).unwrap();
+        assert!(written.contains("\\u2028\u{fffd}\\u2029"), "{written}");
     }
 
     /// **Nobody waits for a message that `box` cannot copy**: one that nests too deep, holds a number out of
@@ -1108,30 +1111,13 @@ mod tests {
             assert_eq!((code(&editor[0]), &editor[0]["id"]), (-32603, &json!(id)));
             assert_eq!(agent, NOTHING, "{id}");
         }
+        let named = request("name", &"m".repeat(NAME_LIMIT + 1), json!({}));
+        assert_eq!(code(&open.agent(&named).0[0]), -32603);
         // the first message becomes a tree, so it has a limit of its own
         open.editor(&request("i", "initialize", json!({})));
         let long = "x".repeat(SETUP_LIMIT);
         let ready = json!({"protocolVersion": 1, "agentInfo": {"name": long}});
         assert_eq!(code(&open.agent(&answer("i", ready)).1[0]), -32603);
-    }
-
-    /// **An agent cannot hide what it asks for behind many made-up names**, which would use up the lines.
-    #[test]
-    fn made_up_names_hide_no_report() {
-        let mut open = Connection::open();
-        for id in 0..2 * NOTICE_LIMIT {
-            let params = json!({"sessionId": format!("s{id}")});
-            open.agent(&request(id, &format!("_made/up{id}"), params));
-        }
-        let (agent, _) = open.agent(&request("last", "terminal/create", json!({})));
-        assert_eq!(code(&agent[0]), -32601);
-        let named = open
-            .0
-            .reports
-            .iter()
-            .any(|line| line.contains("terminal/create"));
-        assert!(named && open.0.reports.len() < 5, "{:?}", open.0.reports);
-        assert!(open.0.reported.len() <= NOTICE_LIMIT + 5);
     }
 
     /// **What a person does in the editor reaches the agent**, and a request that ACP does not define for
@@ -1210,9 +1196,9 @@ mod tests {
         }
     }
 
-    /// **An agent cannot fill `box` with open questions.**
+    /// **An agent cannot fill `box`** with open questions, or with lines about the names that it makes up.
     #[test]
-    fn an_agent_has_a_limit_of_open_questions() {
+    fn an_agent_cannot_fill_box() {
         let mut open = Connection::open();
         let ask = |id| request(id, "session/request_permission", json!({}));
         for id in 0..OPEN_LIMIT {
@@ -1220,5 +1206,12 @@ mod tests {
         }
         let (agent, editor) = open.agent(&ask(OPEN_LIMIT));
         assert_eq!((code(&agent[0]), editor.as_slice()), (-32603, &NOTHING[..]));
+        for id in OPEN_LIMIT..OPEN_LIMIT + 2 * NOTICE_LIMIT {
+            let params = json!({"sessionId": format!("s{id}")});
+            let (agent, _) = open.agent(&request(id, &format!("_made/up{id}"), params));
+            assert_eq!(code(&agent[0]), -32601);
+        }
+        assert_eq!(open.0.reports.len(), REPORT_LIMIT);
+        assert_eq!(open.0.noticed.len(), NOTICE_LIMIT);
     }
 }

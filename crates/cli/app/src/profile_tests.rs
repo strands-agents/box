@@ -16308,6 +16308,8 @@ fn an_agent_pack_or_a_profile_holds_acp() {
         let reason = scene.refusal(&format!("packs = [\"@box/{name}\"]\n{agent}"));
         assert!(reason.contains(said), "{reason}");
     }
+    let (_, line, reason) = scene.located(&format!("{agent}[acp]\nargumnt = \"acp\"\n"));
+    assert_eq!(line, Some(4), "{reason}");
 }
 
 /// **A profile's `[[agent.ingress]]` entries add to a pack's**, packs first, and an active profile

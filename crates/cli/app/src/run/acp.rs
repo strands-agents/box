@@ -56,31 +56,36 @@ pub(super) fn is_for_editor(
         Some(Acp::Always) => return Ok(true),
         Some(Acp::Never) => return Ok(false),
         Some(Acp::With(argument)) => {
-            if command.contains(argument) {
+            let is_given = arguments.contains(argument);
+            if command.contains(argument)
+                || first_word(arguments) == Some(argument)
+                || is_given && is_option(argument)
+            {
                 return Ok(true);
             }
-            if let Some(at) = arguments.iter().position(|word| word == argument) {
+            if is_given {
                 // after another word it can also be a part of a prompt
-                return match is_option(argument)
-                    || arguments[..at].iter().all(|word| is_option(word))
-                {
-                    true => Ok(true),
-                    false => Err(Error::AcpNotFirst {
-                        argument: argument.clone(),
-                    }),
-                };
+                return Err(Error::AcpNotFirst {
+                    argument: argument.clone(),
+                });
             }
         }
         None => {}
     }
     // also with a table, which can hold the wrong argument
-    match names_acp(command, arguments) {
-        Some(word) => Err(Error::UndeclaredAcp {
-            argument: word.clone(),
-            profile: profile.to_path_buf(),
-        }),
-        None => Ok(false),
-    }
+    let Some(word) = names_acp(command, arguments) else {
+        return Ok(false);
+    };
+    let table = match word == "acp" || is_option(word) {
+        true => format!("[acp]\nargument = {word:?}"),
+        // a program speaks it in each run, and its path can be longer than a line of the error
+        false => "[acp]".to_string(),
+    };
+    Err(Error::UndeclaredAcp {
+        word: word.clone(),
+        table,
+        profile: profile.to_path_buf(),
+    })
 }
 
 /// Programs that run what one of their next words names.
@@ -92,8 +97,8 @@ const RUNNERS: &[&str] = &[
 /// Words of a runner that come before that name, as in `npm exec`.
 const RUNS: &[&str] = &["dlx", "exec", "run", "tool", "x"];
 
-/// The word that makes the agent speak ACP, as far as names tell. A folder tells nothing, because a project
-/// or an installation can lie in one named `acp`.
+/// The word that makes the agent speak ACP, as far as names tell. The folders of a path count only in what a
+/// runner starts, because a project, an installation or a profile can also lie in one named `x-acp`.
 fn names_acp<'a>(command: &'a [String], arguments: &'a [String]) -> Option<&'a String> {
     let program = command.first()?;
     let name = program.rsplit('/').next().unwrap_or(program);
@@ -115,9 +120,14 @@ fn names_acp<'a>(command: &'a [String], arguments: &'a [String]) -> Option<&'a S
     };
     let mut words = command.iter().chain(arguments);
     words.find(turns_on).or_else(|| {
-        let mut words = command.iter().chain(arguments.first());
+        let mut words = command.iter().chain(first_word(arguments));
         words.find(|word| *word == "acp")
     })
+}
+
+/// The first of `arguments` that is no option.
+fn first_word(arguments: &[String]) -> Option<&String> {
+    arguments.iter().find(|word| !is_option(word))
 }
 
 fn is_option(word: &str) -> bool {
@@ -200,8 +210,8 @@ struct Ends {
 }
 
 impl Ends {
-    /// Make both ends of the agent's pipes nonblocking. On Linux the agent can open its own pipes again,
-    /// and take or fill what `poll` saw a moment before.
+    /// Make both ends of the agent's pipes nonblocking. The last read finds the pipe empty, and on Linux the
+    /// agent can open its own pipes again, and take or fill what `poll` saw a moment before.
     fn never_wait_for_the_agent(&self) -> io::Result<()> {
         let on: libc::c_int = 1;
         for end in self.to_agent.iter().chain([&self.from_agent]) {
@@ -262,15 +272,15 @@ fn pump(ends: &mut Ends) -> Result<(), &'static str> {
             ends.from_editor = None;
         }
         if agent_wrote || ended {
-            // after the end only what the pipe holds now: a program that outlives the agent can write on
-            let mut left = if ended { held(&ends.from_agent) } else { 1 };
-            while left > 0
-                && let Moved::Bytes(count) =
-                    read_lines(&ends.from_agent, &mut from_agent, |line| {
-                        messages.take(Side::Agent, line);
-                    })?
-            {
-                left = left.saturating_sub(count);
+            // after the end what the pipe still holds, and no more: a program that outlives the agent can write on
+            let reads = if ended { WAITING / CHUNK } else { 1 };
+            for _ in 0..reads {
+                let moved = read_lines(&ends.from_agent, &mut from_agent, |line| {
+                    messages.take(Side::Agent, line);
+                })?;
+                if !matches!(moved, Moved::Bytes(_)) {
+                    break;
+                }
             }
         }
         if ended {
@@ -341,14 +351,6 @@ fn read_lines(
         }
     }
     Ok(moved)
-}
-
-/// How many bytes `pipe` holds.
-fn held(pipe: &OwnedFd) -> usize {
-    let mut count: libc::c_int = 0;
-    // SAFETY: FIONREAD writes one int through a live pointer.
-    unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut count) };
-    usize::try_from(count).unwrap_or(0)
 }
 
 /// Whether nobody reads what `box` writes to `end`.
@@ -644,40 +646,42 @@ mod tests {
     }
 
     /// **A command that names ACP does not start without the table**, also with one that holds another
-    /// argument, and the error's own table gives it the relay.
+    /// argument. The table that `box` prints gives it the relay, also where a path is longer than a line.
     #[test]
     fn a_command_that_names_acp_needs_the_table() {
+        const LONG: &str = "/home/user/a-long-folder-for-the-agents-of-an-editor/node_modules/@scope/agent-acp/dist/index.js";
         for (command, arguments, named) in [
-            (&["agent"][..], &["acp"][..], "acp"),
+            (&["agent"][..], &["--print-logs", "acp"][..], "acp"),
             (&["agent", "acp"], &[], "acp"),
             (&["agent"], &["x", "--acp=true"], "--acp=true"),
             (&["agent"], &["--mode=acp"], "--mode=acp"),
             (&["/x/agent-ACP"], &["x"], "/x/agent-ACP"),
             (&["npx", "-y"], &["@x/agent-acp@0.1"], "@x/agent-acp@0.1"),
             (&["npm", "exec", "@x/agent-acp"], &[], "@x/agent-acp"),
-            (
-                &["/usr/bin/node", "/x/agent-acp/dist/index.js"],
-                &[],
-                "/x/agent-acp/dist/index.js",
-            ),
+            (&["/usr/bin/node", LONG], &[], LONG),
             (&["sh", "-lc", "exec agent --acp"], &[], "exec agent --acp"),
         ] {
             for acp in [None, Some(&Acp::With("serve".to_string()))] {
                 let refused = decide(acp, command, arguments).expect_err(named);
-                let table = format!("\n\n[acp]\nargument = {named:?}\n\nIf");
-                assert!(refused.contains(&table), "{refused}");
+                assert!(refused.contains(&format!("{named:?}")), "{refused}");
+                let printed = crate::Report::new(false, false).wrap(&refused, 12);
+                let table = printed.split("\n\n").nth(1).expect("a table");
+                let table: toml::Table = toml::from_str(table).expect(table);
+                let argument = table["acp"].get("argument").and_then(toml::Value::as_str);
+                let table = argument.map_or(Acp::Always, |word| Acp::With(word.to_string()));
+                assert_eq!(decide(Some(&table), command, arguments), Ok(true));
             }
-            let table = Acp::With(named.to_string());
-            assert_eq!(decide(Some(&table), command, arguments), Ok(true));
         }
     }
 
-    /// **A script goes on as before**: a prompt, or a path with a folder named `acp`, names no agent.
+    /// **A script goes on as before**: a prompt of more words, or a path with a folder named `x-acp` that no
+    /// runner starts, names no agent.
     #[test]
     fn a_word_about_acp_refuses_no_script() {
         for (command, arguments) in [
-            (&["claude"][..], &["-p", "acp"][..]),
+            (&["claude"][..], &["-p", "explain acp"][..]),
             (&["claude"], &["--add-dir=../acp"]),
+            (&["claude", "--append", "/x/profiles/my-acp/box.md"], &[]),
             (&["/src/acp/bin/agent"], &["x"]),
             (
                 &["node", "/x/pi/cli.js", "--extension", "/src/acp/box.ts"],

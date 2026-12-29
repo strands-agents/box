@@ -28,15 +28,17 @@ pub enum Error {
 
     /// The run can be a start by an editor, and no `[acp]` says so.
     #[error(
-        "the agent's command holds {argument:?}, so this can be a start by an editor over ACP, and `[acp]` does \
-         not say so. The editor would then act outside the box for the agent, because box would not stand \
-         between them. If an editor starts this run, write in {}:\n\n[acp]\nargument = {argument:?}\n\nIf the agent \
-         does not speak ACP, write `argument = false` there",
+        "the agent's command holds {word:?}, so this can be a start by an editor over ACP, and `[acp]` does not say \
+         so. The editor would then act outside the box for the agent, because box would not stand between them. If an \
+         editor starts this run, write in {}:\n\n{table}\n\nIf the agent does not speak ACP, or the word is a \
+         prompt, write `argument = false` in that table",
         profile.display()
     )]
     UndeclaredAcp {
         /// The word of the command.
-        argument: String,
+        word: String,
+        /// The `[acp]` that says so, as TOML.
+        table: String,
         /// The profile's file.
         profile: PathBuf,
     },

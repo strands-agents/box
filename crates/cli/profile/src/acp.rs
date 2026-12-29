@@ -1,6 +1,6 @@
 //! `[acp]`: the agent answers an editor over the Agent Client Protocol (ACP) on its stdin and stdout.
 
-use crate::lang::Refusal;
+use crate::lang::{Refusal, refuse_unknown_keys};
 
 /// The table of an agent pack or a profile whose agent speaks ACP.
 pub const TABLE: &str = "acp";
@@ -26,12 +26,7 @@ impl Acp {
         let toml::Value::Table(section) = section else {
             return Err(Refusal::at(format!("`[{TABLE}]` is a table"), &[TABLE]));
         };
-        if let Some(key) = section.keys().find(|key| *key != KEY) {
-            return Err(Refusal::at(
-                crate::locate::unknown_key(&format!("`[{TABLE}]`"), key, &[KEY]),
-                &[TABLE, key],
-            ));
-        }
+        refuse_unknown_keys(table, &[TABLE], &[KEY])?;
         match section.get(KEY) {
             None => Ok(Some(Self::Always)),
             Some(toml::Value::Boolean(false)) => Ok(Some(Self::Never)),

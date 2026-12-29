@@ -1455,8 +1455,8 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
     }
-    if layer.shared && crate::acp::Acp::of(&layer.table)?.is_some() && !is_agent_pack(&layer.table)
-    {
+    let acp = crate::acp::Acp::of(&layer.table)?;
+    if layer.shared && acp.is_some() && !is_agent_pack(&layer.table) {
         return Err(Refusal::at(
             format!(
                 "`[{}]` belongs in an agent pack: it is about how the agent talks to an editor",
@@ -1809,7 +1809,11 @@ fn refuse_two_agents(layers: &[Layer]) -> Result<(), String> {
 }
 
 /// Refuse a key of the table at `at` in `table` that is not one of `known`.
-fn refuse_unknown_keys(table: &toml::Table, at: &[&str], known: &[&str]) -> Result<(), Refusal> {
+pub(crate) fn refuse_unknown_keys(
+    table: &toml::Table,
+    at: &[&str],
+    known: &[&str],
+) -> Result<(), Refusal> {
     refuse_unknown_keys_except(table, at, known, &[])
 }
 

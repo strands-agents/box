@@ -92,17 +92,25 @@ An agent pack can hold the table. For an agent without one, write it in your pro
 | Extensions of the protocol that only one editor and one agent know (`_meta`) | Left out. |
 
 The first time that `box` refuses what an agent asks of the editor, or leaves out a server, it says so on
-stderr, which most editors keep in a log. When the editor is gone, `box` ends the run. At a terminal, `box`
-doesn't stand between the two, because a person reads what the agent writes. What the box doesn't control is in
+stderr, which most editors keep in a log. It prints at most 64 different lines there. When the editor is gone,
+`box` ends the run. At a terminal, `box` doesn't stand between the two, because a person reads what the agent
+writes. What the box doesn't control is in
 [An editor shows what the agent writes](limitations.md#an-editor-shows-what-the-agent-writes).
 
 In the editor's settings, add an agent whose command is `box` and whose arguments start the profile, such as
 `run my-agent -- acp`.
 
 `box` refuses a run with no terminal whose command names ACP when the table does not say so, because the editor
-would then act for the agent with nothing in between. It looks for the word `acp` as the first argument, in the
-name of an option such as `--acp`, and in the name of the program, such as `npx @scope/agent-acp`. The error says
-what to write. A prompt, or the path of a file that the agent reads, changes nothing.
+would then act for the agent with nothing in between. The error says what to write. `box` looks for:
+
+- The word `acp` in the profile's command, or as the first argument that is not an option, as in
+  `-- --quiet acp`. So it also refuses `-- -p acp`, a prompt of that one word.
+- An option that names it, such as `--acp` or `--mode=acp`.
+- A name with `acp` in it, such as `agent-acp`: the program's own, or, for a program that starts another one,
+  such as `npx`, `node`, or `sh`, what it starts. The folders of that script and the text of `sh -c` count too.
+
+A longer prompt in quotes, or the path of a file that the agent reads, changes nothing. For an agent that never answers an
+editor, `argument = false` turns this check off.
 
 ## Limits
 
