@@ -587,7 +587,7 @@ fn canonical_file_leaf_replacement_with_a_link_refuses_startup() {
     );
 }
 
-fn enter_staged_root(root: &Path) {
+pub(super) fn enter_staged_root(root: &Path) {
     let root = path_to_c(root).unwrap();
     // SAFETY: this child owns the private view, and root is a live C string.
     assert_eq!(unsafe { libc::chroot(root.as_ptr()) }, 0);

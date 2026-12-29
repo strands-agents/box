@@ -5,7 +5,7 @@ name: CI
 #
 #   core    Box Core: everything under crates/ outside crates/cli/, and its test harnesses.
 #           Runs Core's unit tests and lint (rust-test-lint.yml), containment, and the CLI's
-#           Linux tests and macOS engine suite (cli-test.yml, suite `core`), because the CLI
+#           Linux tests and its engine suite (cli-test.yml, suite `core`), because the CLI
 #           builds on Core.
 #   cli     The box CLI: crates/cli/, resources/, the test-corpus files its tests read, its
 #           installer, and its scripts. Runs cli-test.yml (all). A CLI-only change skips Core's
@@ -76,9 +76,13 @@ jobs:
               - 'crates/cli/**/!(*.md)'
               - 'resources/**'
               - 'test-corpus/**'
-              # CLI incoming-mount integration tests use this Core publisher fixture.
+              # CLI incoming-mount integration tests use these Core fixtures.
+              - 'crates/box/tests/support/incoming_mounts.rs'
               - 'crates/box/tests/support/incoming_mounts_probe.py'
+              - 'crates/box/tests/support/mount_publisher.rs'
               - 'crates/box/tests/support/namespace_launcher.rs'
+              # crates/cli/app/src/resources.rs checks that it lists each pack and plugin.
+              - 'docs/cli/README.md'
               # crates/cli/app/src/profile_tests.rs reads it.
               - 'docs/cli/troubleshooting.md'
               # crates/cli/app/src/explain.rs builds it into `box explain`.
@@ -277,7 +281,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
