@@ -1,4 +1,4 @@
-//! The model providers of the operator's own settings: the host of each one gets a route with the
+//! The model providers of the operator's own settings: the address of each one gets a route with the
 //! provider's key, and the agent gets the provider with the variable of a stand-in.
 //!
 //! The key is one that the agent saved, or a variable. A text that can be a key keeps its provider out.
@@ -16,7 +16,7 @@ use crate::files::read_regular;
 use crate::host::tilde;
 use crate::lang::Layer;
 use crate::mcp::{self, Format};
-use crate::optional_routes::{Taken, place_of, served};
+use crate::optional_routes::{Taken, covers, place_of, served};
 use crate::plugin::SECRET_SOURCE;
 use crate::profile::Resolved;
 use crate::reference::{Credentials, Sources};
@@ -179,8 +179,6 @@ struct Split<'a, S> {
     logins: &'a SavedLogins,
     sources: &'a S,
     credentials: Credentials,
-    /// What each route and server has, with the routes of the providers that are in so far.
-    taken: Taken,
     routes: toml::Table,
 }
 
@@ -226,7 +224,6 @@ pub fn bring_in(
         logins,
         sources,
         credentials: Credentials::of(&declared, &resolved.source_owners),
-        taken: Taken::by(resolved.egress.values().chain(resolved.mcp.values())),
         routes: toml::Table::new(),
     };
     // two rows can write one table
@@ -308,10 +305,8 @@ impl<S: Sources> Split<'_, S> {
                 Some(_) => header.ok_or(NO_HEADER)?,
                 None => header.unwrap_or_default(),
             };
-            let place = address.map(|(url, host)| {
-                let path = url.splitn(4, '/').nth(3);
-                format!("{host}/{}", path.unwrap_or_default())
-            });
+            // what the agent asks for lies below the address
+            let place = address.map(|(_, destination)| format!("{destination}/"));
             // without an address, only a route of this provider goes to its host
             let is_its = |one: &String| shipped.iter().any(|(name, _)| *name == one);
             let routes = self.resolved.egress.iter().chain(&self.routes);
@@ -332,7 +327,7 @@ impl<S: Sources> Split<'_, S> {
         }
         let block = toml::Value::try_from(block);
         let block = block.map_err(|_| "it holds a value that box can't write")?;
-        let Some((url, host)) = address else {
+        let Some((url, destination)) = address else {
             return match is_served {
                 true => Ok((block, None)),
                 false => Err("it names a key of its own and no address".into()),
@@ -342,9 +337,16 @@ impl<S: Sources> Split<'_, S> {
             return Err("its url is http://, and box sends a key only over https://".into());
         }
         let reference = secrets.first().and_then(|secret| secret["ref"].as_str());
+        let host = destination.split('/').next().unwrap_or_default();
         let line = format!("({}) at {host}", reference.map_or("no key", place_of));
         if !is_served {
-            self.attach(name, host, secrets)?;
+            // a route with no key is a rule of the policy, which names a host alone
+            let destination = if secrets.is_empty() {
+                host
+            } else {
+                destination
+            };
+            self.attach(name, destination, secrets)?;
         }
         Ok((block, Some(line)))
     }
@@ -425,9 +427,14 @@ impl<S: Sources> Split<'_, S> {
             && self.credentials.passing(name).is_none()
     }
 
-    /// Give `host` a route that attaches `secrets`, or say why Box Core would refuse it.
-    fn attach(&mut self, name: &str, host: &str, mut secrets: Vec<Value>) -> Result<(), String> {
-        let mut route = json!({ "destinations": [host] });
+    /// Give `destination` a route that attaches `secrets`, or say why Box Core would refuse it.
+    fn attach(
+        &mut self,
+        name: &str,
+        destination: &str,
+        mut secrets: Vec<Value>,
+    ) -> Result<(), String> {
+        let mut route = json!({ "destinations": [destination] });
         let mut seen = BTreeSet::new();
         for secret in &mut secrets {
             let header = secret["header"].to_string().to_lowercase();
@@ -453,15 +460,18 @@ impl<S: Sources> Split<'_, S> {
             }
         }
         let route = toml::Value::try_from(route).expect("tables of text");
-        // two providers can have one host and the same keys
-        if self.routes.values().any(|one| *one == route) {
+        // of two providers with the same keys, the wider address counts for both
+        if self.routes.values().any(|one| covers(one, &route)) {
             return Ok(());
         }
         let name = format!("own-{name}");
-        if self.resolved.egress.contains_key(&name) || self.taken.shares(&route) {
+        let Resolved { egress, mcp, .. } = self.resolved;
+        let own = self.routes.values().filter(|one| !covers(&route, one));
+        let taken = Taken::by(egress.values().chain(mcp.values()).chain(own));
+        if egress.contains_key(&name) || taken.shares(&route) {
             return Err(TAKEN.into());
         }
-        self.taken.add(&route);
+        self.routes.retain(|_, one| !covers(&route, one));
         self.routes.insert(name, route);
         Ok(())
     }
@@ -503,7 +513,7 @@ fn is_a_key(field: &str) -> String {
     )
 }
 
-/// The destination of the address `url`, or why its provider stays out.
+/// The destination of the address `url`, with its path, or why its provider stays out.
 fn destination(url: &str) -> Result<String, String> {
     let destination = mcp::destination(url)?;
     let (host, port) = authority(&destination);
@@ -518,8 +528,22 @@ fn destination(url: &str) -> Result<String, String> {
     let end = host.rsplit('.').next().unwrap_or_default();
     let is_name = is_host_name(host) && !end.starts_with(|c: char| c.is_ascii_digit());
     let is_port = |port: &str| !port.starts_with('0') && port.parse::<NonZeroU16>().is_ok();
-    match (is_name || ip.is_some()) && port.is_none_or(is_port) && !url.contains(['?', '#']) {
-        true => Ok(destination),
-        false => Err("its url is not a host with an optional port and path".into()),
+    let path = url.splitn(4, '/').nth(3).filter(|path| !path.is_empty());
+    // `/v1/` in a route takes no request for `/v1`
+    let path = path.map(|path| path.strip_suffix('/').unwrap_or(path));
+    let is_plain = path.is_none_or(|path| path.split('/').all(is_plain_part));
+    let is_host = (is_name || ip.is_some()) && port.is_none_or(is_port);
+    match is_host && is_plain && !url.contains(['?', '#']) {
+        true => Ok(path.map_or(destination.clone(), |path| format!("{destination}/{path}"))),
+        false => {
+            Err("its url is not a host with an optional port and a plain path, such as /v1".into())
+        }
     }
+}
+
+/// Whether each server, and Box Core, reads `part` of a path in one way. Box Core takes a `*` for any text,
+/// and refuses a `..` with a `+` in it.
+fn is_plain_part(part: &str) -> bool {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-._~!$&'(),=:@".contains(c);
+    !part.is_empty() && part != "." && !part.starts_with("..") && part.chars().all(is_plain)
 }

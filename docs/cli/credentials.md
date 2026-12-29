@@ -78,9 +78,13 @@ box: optional routes: your provider work (WORK_KEY) at llm.example.com
 
 The key is the one that you saved in the agent for this provider, or else the variable that the settings
 name. The line says which. The agent gets a placeholder, and the box puts the real key in only on a request
-to the host and port beside the provider in your settings. So if a project's settings, or the agent, point
-the same provider at another address, that server gets the placeholder. A change to your settings comes in
-at the next `box run`.
+to the address beside the provider in your settings, with its port and its path. For
+`https://llm.example.com/v1`, `/v1/chat` gets the key, and `/v10` and `/admin` get the placeholder. So if a
+project's settings, or the agent, point the same provider at another address, that server gets the
+placeholder. A change to your settings comes in at the next `box run`.
+
+When the address has a path, the box also refuses each request to that host whose path servers can split in
+more than one way, such as one with `//` or `%2F` ([Destinations](../user/egress.md#destinations)).
 
 A provider that the agent knows works the same way when you give it only another address, such as a proxy in
 front of the Anthropic API. It takes the key that the provider has in the agent.
@@ -95,14 +99,18 @@ it can start with another model. These are the reasons to look for:
 - **Its address starts with `http://`.** The box sends a key only over `https://`. A provider with an
   `http://` address and no key comes in.
 - **It's a server on your machine**, such as `http://localhost:11434`.
-- **Something else has its host**: a route of your profile, an MCP server, or another of your providers with
-  another key. When a route there has the same key in the same header, the provider comes in and uses it.
+- **Its address has a path that servers can read in more than one way**, such as one with `//`, `..`, `;`,
+  `+`, or a `%`.
+- **Something else has its address**: a route of your profile or another of your providers with another key
+  for the same path, or an MCP server on the same host. A provider with no key needs the whole host. When a
+  route there has the same key in the same header, the provider comes in and uses it.
 
 A short key, such as `none`, works, but the box hides a key wherever a server's answer repeats it. An answer
 with that word in it then has `[REDACTED]` in its place.
 
 If the key is a part of the address itself, such as `https://llm.example.com/<key>/v1`, the agent does get
-it, because the address goes in as you wrote it.
+it, because the address goes in as you wrote it. The run's `box.toml` and `box profile show --full` hold it
+too.
 
 ## AWS credentials
 

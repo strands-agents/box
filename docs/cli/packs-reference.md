@@ -337,9 +337,9 @@ env-var-syntax = "{env:NAME}"
 ## `[[model-providers]]` in a pack
 
 A `[[model-providers]]` row says where the agent's settings on your machine hold the model providers that
-you added yourself, such as your company's gateway. For each one, `box run` adds a route to the host in your
-settings, with the key that you saved in the agent or that a variable holds. It writes the provider into the
-agent's settings in storage, where the agent finds the placeholder.
+you added yourself, such as your company's gateway. For each one, `box run` adds a route to the address in
+your settings, with the key that you saved in the agent or that a variable holds. It writes the provider into
+the agent's settings in storage, where the agent finds the placeholder.
 
 This row is for an agent whose `~/.my-agent/settings.json` holds
 `{ "models": { "work": { "url": "https://llm.example.com/v1", "apiKey": "{env:WORK_KEY}" } } }`:

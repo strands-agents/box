@@ -1147,7 +1147,11 @@ variable of a key, and models. A `[[model-providers]]` row in the agent's pack s
 these blocks and what each field is ([the keys](../../cli/packs-reference.md#model-providers-in-a-pack)), so
 `box` names no agent. `own_providers::bring_in` reads each block after the MCP import:
 
-1. The address gives the destination, a host and a port. `[egress.own-<name>]` names it alone.
+1. The address gives the destination: a host, a port, and the path with no `/` at its end.
+   `[egress.own-<name>]` names it alone, so the gateway puts the key in for `/v1/chat` and not for `/v10` or
+   `/v1/../admin`. Box Core then refuses each request to that host whose path servers split in more than one
+   way ([Destinations](../../user/egress.md#destinations)). The rules of the policy open the host, as for each
+   route. A provider with no key has only these rules, so its route names no path.
 2. The key is the first of these that is there, in the order of the agent: the login that the agent saved for
    a provider of that name, a variable that the block lists, then the variable in the text of its key. It
    becomes `saved-login://<name>` or `env://<NAME>` in that route, so Box Core reads it from a source that it
@@ -1179,10 +1183,10 @@ What keeps a key where the operator put it:
 | A key goes over plain HTTP, or to a server on the operator's machine. | `own_providers::destination` and the check of the scheme. Box Core carries a key only over TLS, except to `host.box.internal`, a name that the operator's own settings do not use. |
 | A message prints a key. | Each reason names a field, and never a text or a variable as the settings write it, because an operator can paste a key there. A parse error gives no text of the parser, which can quote a line of the file. |
 
-Box Core refuses a second route for a host, a second stand-in for a variable, and one secret twice on a route.
-Each of these would stop the run, so `own_providers` keeps the provider out and says why. A route or a server
-that has the host already wins, also an [optional route](#optional-routes) whose key the operator has. Two
-providers with one host and one key share the route.
+Box Core refuses a second route for an address, a second stand-in for a variable, and one secret twice on a
+route. Each of these would stop the run, so `own_providers` keeps the provider out and says why. A route or a
+server that has the address already wins, also an [optional route](#optional-routes) whose key the operator has. Two
+providers with the same keys share the route of the wider address, when one address lies in the other.
 
 A key that is a part of the address reaches the agent, because `box` cannot tell it from a path.
 

@@ -218,8 +218,8 @@ fn a_key_in_a_variable_reaches_the_agent_only_as_a_stand_in() {
     assert_eq!(agent, "{ \"in-box\": true, \"models\": {} }\n");
 }
 
-/// **A key goes only to the host and port beside it in the operator's own settings**: a project's
-/// settings add no route and change none, and settings that a box can write give no provider.
+/// **A key goes only to the address beside it in the operator's own settings**, with its port and path: a
+/// project's settings add no route and change none, and settings that a box can write give no provider.
 #[test]
 fn a_key_goes_only_to_the_host_beside_it_in_the_operators_own_settings() {
     let at = |url: &str| json!({"a": {"api": "bearer-api", "names": ["KEY"], "at": {"url": url}}});
@@ -227,7 +227,17 @@ fn a_key_goes_only_to_the_host_beside_it_in_the_operators_own_settings() {
     let project = own.scene.workspace().join(".mine");
     save(&project, at("https://planted.example"));
     let shown = own.shown();
-    assert_eq!(route(&shown, "own-a")[0], json!(["own.example:8443"]));
+    assert_eq!(route(&shown, "own-a")[0], json!(["own.example:8443/v1"]));
+    assert_eq!(lines(&shown), ["your provider a (KEY) at own.example:8443"]);
+    for (url, destination) in [
+        ("https://own.example/v1/", "own.example/v1"),
+        ("https://own.example/", "own.example"),
+        ("https://own.example/@team/V1", "own.example/@team/V1"),
+    ] {
+        own.save(at(url));
+        assert_eq!(route(&own.shown(), "own-a")[0], json!([destination]));
+    }
+    own.save(at("https://Own.example:8443/v1"));
     assert!(!shown.to_string().contains("planted.example"), "{shown}");
     let linked = own.scene.home().join("linked");
     std::os::unix::fs::symlink(&project, &linked).expect("a link into the project");
@@ -305,7 +315,7 @@ fn a_saved_key_goes_to_the_host_in_the_operators_own_settings() {
         ),
         (
             "own-acme",
-            "acme-proxy.example",
+            "acme-proxy.example/v1",
             ["saved-login://acme", "BOX_KEY_1", "Authorization"],
         ),
         (
@@ -460,7 +470,7 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
         )
     };
     let unknown = |field: &str| format!("box can't tell whether its `{field}` holds a key");
-    let elsewhere = "its url is not a host with an optional port and path";
+    let elsewhere = "its url is not a host with an optional port and a plain path, such as /v1";
     let here = "it is a server on this machine, which box does not bring in";
     let unset =
         "it names no variable with a key that box can use; set one, or save the key in the agent";
@@ -522,6 +532,14 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
         (keyed("https://own.example:08443"), elsewhere.into()),
         (keyed("https://own.example:65536"), elsewhere.into()),
         (keyed("https://own.example."), elsewhere.into()),
+        (keyed("https://own.example/v1/../admin"), elsewhere.into()),
+        (keyed("https://own.example/./v1"), elsewhere.into()),
+        (keyed("https://own.example/v1//"), elsewhere.into()),
+        (keyed("https://own.example//"), elsewhere.into()),
+        (keyed("https://own.example/v1%2Fadmin"), elsewhere.into()),
+        (keyed("https://own.example/v1;a"), elsewhere.into()),
+        (keyed("https://own.example/+../v1"), elsewhere.into()),
+        (keyed("https://own.example/*v1"), elsewhere.into()),
         (
             at(json!({"key": "{env:KEY}"})),
             "it names a key of its own and no address".into(),
@@ -585,28 +603,42 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
     assert_eq!(lines(&own.shown()), [said]);
 }
 
-/// **A host gets one key**: a second provider with the same host and key shares the route, and one with
-/// another key stays out, as one does whose host or variable another route or a server has. A provider with no
-/// key gets its host.
+/// **An address gets one key**: a second provider with the same address and key shares the route, and one with
+/// another key stays out, as one does whose address or variable another route or a server has. Two paths of one
+/// host each get their own key, and `/v1` is not `/v10`. Of two addresses with the same keys, one inside the
+/// other, the wider one gets the route. A provider with no key gets its host.
 #[test]
-fn a_host_gets_one_key() {
+fn an_address_gets_one_key() {
     let at = |api: &str, url: &str, key: &str| json!({"api": api, "at": {"url": url, "key": key}});
     let gateway = "https://gateway.example/v1";
+    let two = |url: &str, header: &str| {
+        let headers = json!({header: "{env:TEAM}"});
+        json!({"api": "bearer-api", "at": {"url": url, "key": "{env:KEY}", "headers": headers}})
+    };
     let own = Own::new(json!({
         "a": at("bearer-api", gateway, "{env:KEY}"),
         "b": at("header-api", gateway, "{env:TEAM}"),
         "c": at("bearer-api", "https://gateway.example:443/other", "{env:KEY}"),
         "d": at("bearer-api", gateway, "{env:TEAM}"),
-        "e": at("bearer-api", "https://gateway.example:80", "{env:KEY}"),
+        "e": at("bearer-api", "https://gateway.example:80/v1", "{env:KEY}"),
         "f": at("bearer-api", "https://route.example", "{env:KEY}"),
         "g": at("bearer-api", "https://server.example", "{env:KEY}"),
         "h": {"api": "bearer-api", "at": {"url": "http://203.0.113.7:8000/v1"}},
         "i": at("bearer-api", "https://query.example", "{env:KEY}"),
+        "j": at("header-api", "https://gateway.example/v10/", "{env:TEAM}"),
+        "k": at("bearer-api", "https://gateway.example/v1/below/", "{env:KEY}"),
+        "below": at("bearer-api", "https://wide.example/v1", "{env:KEY}"),
+        "wide": at("bearer-api", "https://wide.example/", "{env:KEY}"),
+        "two": two("https://two.example/v1", "X-Team"),
+        "two-below": two("https://two.example/v1/below", "X-Team"),
+        "two-other": two("https://two.example/v1", "X-Other"),
+        "l": at("bearer-api", "https://gateway.example", "{env:TEAM}"),
+        "m": at("bearer-api", "https://route.example/v2/", "{env:KEY}"),
         "named": at("bearer-api", "https://named.example", "{env:KEY}"),
         "settings": {"limit": 1},
     }));
     own.profile(
-        "[egress.other]\ndestinations = [\"route.example/v2\"]\n\
+        "[egress.other]\ndestinations = [\"route.example/v2/\"]\n\
          secret = { ref = \"env://KEY\", phantom_prefix = \"sk-\" }\n\
          [egress.query]\ndestinations = [\"query.example\"]\n\
          secret = { ref = \"env://KEY\", placement = \"query_param\", param = \"key\", phantom_prefix = \"sk-\" }\n\
@@ -628,14 +660,33 @@ fn a_host_gets_one_key() {
             out("g", taken),
             "your provider h (no key) at 203.0.113.7:8000".to_string(),
             out("i", taken),
+            "your provider j (TEAM) at gateway.example".to_string(),
+            "your provider k (KEY) at gateway.example".to_string(),
+            "your provider below (KEY) at wide.example".to_string(),
+            "your provider wide (KEY) at wide.example".to_string(),
+            "your provider two (KEY) at two.example".to_string(),
+            "your provider two-below (KEY) at two.example".to_string(),
+            out("two-other", taken),
+            out("l", taken),
+            "your provider m (KEY) at route.example".to_string(),
             out("named", taken),
         ]
     );
     let expected = json!([
-        ["gateway.example"],
+        ["gateway.example/v1"],
         [["env://KEY", "KEY", "Authorization", null]]
     ]);
     assert_eq!(route(&shown, "own-a"), expected);
+    let expected = json!([
+        ["gateway.example/v10"],
+        [["env://TEAM", "TEAM", "x-key", null]]
+    ]);
+    assert_eq!(route(&shown, "own-j"), expected);
+    // the wider one of two with the same keys
+    assert_eq!(route(&shown, "own-wide")[0], json!(["wide.example"]));
+    assert_eq!(route(&shown, "own-below")[0], json!(null));
+    assert_eq!(route(&shown, "own-two")[0], json!(["two.example/v1"]));
+    assert_eq!(route(&shown, "own-two-below")[0], json!(null));
     // one variable has one stand-in, so it keeps the start that the other route gives it
     let secret = &shown["box_toml"]["egress"]["own-a"]["secret"];
     assert_eq!(secret["phantom_prefix"], "sk-");

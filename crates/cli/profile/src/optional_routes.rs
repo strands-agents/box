@@ -259,6 +259,13 @@ pub(crate) fn served<'a>(
     stand_ins(route?).next().map(|(variable, _)| variable)
 }
 
+/// Whether `wide` sends the same keys as `narrow`, and to all that `narrow` names.
+pub(crate) fn covers(wide: &toml::Value, narrow: &toml::Value) -> bool {
+    let has_same = |key: &str| wide.get(key) == narrow.get(key);
+    let held = |one: &str| destinations(wide).any(|(wide, _)| holds(&wide, one));
+    has_same("secret") && has_same("credential") && destinations(narrow).all(|(one, _)| held(&one))
+}
+
 /// Each destination of `entry`, and whether Box Core matches it by its host alone, as it does for
 /// an MCP server and a re-route.
 fn destinations(entry: &toml::Value) -> impl Iterator<Item = (String, bool)> {

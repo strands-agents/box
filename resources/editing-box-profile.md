@@ -807,9 +807,10 @@ separately conditioned routes if authentication differs between systems.
 
 An agent pack's `[[model-providers]]` rows bring in the providers that the operator added to the agent's
 settings on the host, such as a company's gateway. Each one that comes in has an `[egress.own-<name>]` route
-to the host in those settings. Its key is the one that the agent saved for that name, or a variable that the
-settings name; a key as text keeps it out. To change one, tell the operator to edit the agent's settings on
-the host. `box profile show` prints an `optional` line for each provider, with the reason when it stays out.
+to the address in those settings, with its path. Its key is the one that the agent saved for that name, or a
+variable that the settings name; a key as text keeps it out. To change one, tell the operator to edit the
+agent's settings on the host. `box profile show` prints an `optional` line for each provider, with the reason
+when it stays out.
 
 | `[[model-providers]]` key | Meaning |
 | --- | --- |
