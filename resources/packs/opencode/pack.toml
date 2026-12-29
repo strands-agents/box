@@ -76,6 +76,9 @@ read = [
     # Bun lists the folder of own-port.js.
     "${{ pack }}",
     "${{ tool.git.root }}/git",
+    # iconv's tables. git converts a file name that is not ASCII, and without them undo restores nothing
+    # in a repository that holds one.
+    { path = "/usr/share/i18n", when = "macos" },
     # A distro's own rg is on the PATH above, and OpenCode runs it first.
     { path = "/usr/bin/rg", optional = true, when = "linux" },
     # The libraries that OpenCode's native parts load. Each distro keeps them in one of these folders,
