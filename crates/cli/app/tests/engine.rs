@@ -881,7 +881,8 @@ fn a_paused_run_ends_with_its_shell_and_by_a_kill() {
             let modes = tcgetattr(&run.input).unwrap().local_flags;
             let line_by_line = modes.contains(LocalFlags::ICANON);
             assert!(!line_by_line || kill == kills[1], "not the prompt's modes");
-            run.step("\n", "Done", false);
+            // the shell has the terminal, and its job is gone, whatever status the run ended with
+            run.step("\njobs %1 || echo no-$((40+2))\n", "no-42", false);
         }
     }
 }
