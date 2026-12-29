@@ -1334,9 +1334,9 @@ fn a_run_for_an_editor_ends_with_it_and_a_run_at_a_terminal_is_no_such_run() {
     let fifo = scene.workspace().join("fifo");
     let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status();
     assert!(made.expect("mkfifo runs").success());
-    // it holds both ends of the pipe that it reads, so it waits for ever
+    // it holds both ends of the pipe that it reads, so only its own limit, longer than the test's, ends it
     let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan"}}}'
-read -r x <>fifo"#;
+read -r -t 120 x <>fifo"#;
     let pair = nix::pty::openpty(None, None).unwrap();
     let mut run = scene
         .command(&scene.workspace(), "declared", &["-c", agent, "--acp"])
