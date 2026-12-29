@@ -8,6 +8,7 @@
 //! | When an address appears, until the port's server listens | the port on that address, or the box stops | no hold covers the new address yet |
 //! | Once the port's server listens on `127.0.0.1` | `0.0.0.0`, then the port on each address once more, or the box stops | a later bind of the port conflicts on every address, a new one too, so nothing is left to watch |
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::mpsc;
@@ -106,14 +107,11 @@ impl Watch {
     fn run(mut self, stop: &mpsc::Receiver<()>, breached: tokio::sync::oneshot::Sender<String>) {
         let routes = route_socket();
         let started = Instant::now();
-        while self.ports.iter().any(|port| port.wildcard.is_none()) {
+        while !self.ports.iter().all(Port::holds_wildcard) {
             if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 return;
             }
-            if let Err(reason) = self
-                .hold_addresses()
-                .and_then(|()| self.hold_served_wildcards())
-            {
+            if let Err(reason) = self.look() {
                 let _ = breached.send(reason);
                 break;
             }
@@ -128,26 +126,18 @@ impl Watch {
         let _ = stop.recv();
     }
 
-    /// Hold each port that has no wildcard yet on each address that no hold covers yet.
-    fn hold_addresses(&mut self) -> Result<(), String> {
+    /// Hold each port that has no wildcard yet on each address, and its wildcard once its server listens
+    /// on `127.0.0.1`: before that, the server's own bind would conflict with the wildcard.
+    fn look(&mut self) -> Result<(), String> {
         let addresses = list(self.addresses)?;
-        self.ports
-            .iter_mut()
-            .filter(|port| port.wildcard.is_none())
-            .try_for_each(|port| port.hold_each(&addresses))
-    }
-
-    /// Hold the wildcard of each port whose server now listens on `127.0.0.1`, then the port on each
-    /// address once more; before the server listens, its own bind would conflict with the wildcard.
-    fn hold_served_wildcards(&mut self) -> Result<(), String> {
-        for port in &mut self.ports {
-            if port.wildcard.is_some() || !listens_on_loopback(port.number) {
-                continue;
+        for port in self.ports.iter_mut().filter(|port| !port.holds_wildcard()) {
+            port.hold(&addresses)?;
+            if listens_on_loopback(port.number) {
+                port.hold(&[Ipv4Addr::UNSPECIFIED])?;
+                // The wildcard lets stand an earlier bind of the agent's on an address that appeared
+                // after the last look.
+                port.hold(&list(self.addresses)?)?;
             }
-            port.hold_wildcard()?;
-            // The wildcard lets stand an earlier bind of the agent's on an address that appeared
-            // after the last look.
-            port.hold_each(&list(self.addresses)?)?;
         }
         Ok(())
     }
@@ -160,21 +150,11 @@ fn list(addresses: Addresses) -> Result<Vec<Ipv4Addr>, String> {
 /// One own port, and the box's sockets on it.
 struct Port {
     number: u16,
-    /// The box's socket on each address beyond the loopback.
-    held: Vec<(Ipv4Addr, TcpSocket)>,
-    /// The box's socket on `0.0.0.0`, once the port's server listens.
-    wildcard: Option<TcpSocket>,
+    /// By address beyond the loopback, and `0.0.0.0` once the port's server listens.
+    held: BTreeMap<Ipv4Addr, TcpSocket>,
 }
 
 impl Port {
-    fn new(number: u16) -> Self {
-        Self {
-            number,
-            held: Vec::new(),
-            wildcard: None,
-        }
-    }
-
     /// The port held on each of `addresses`, or why it is in use.
     fn taken_at_start(number: u16, addresses: &[Ipv4Addr]) -> Result<Self, String> {
         // With no option this bind conflicts with every IPv4 socket on the port.
@@ -184,48 +164,41 @@ impl Port {
                  connection that closed on it waits in the kernel, for up to 30 seconds"
             )
         })?;
-        let mut port = Self::new(number);
-        port.hold_each(addresses)?;
+        let mut port = Self {
+            number,
+            held: BTreeMap::new(),
+        };
+        port.hold(addresses)?;
         Ok(port)
     }
 
-    /// Bind the port on each of `addresses` that no hold covers yet.
-    fn hold_each(&mut self, addresses: &[Ipv4Addr]) -> Result<(), String> {
+    fn holds_wildcard(&self) -> bool {
+        self.held.contains_key(&Ipv4Addr::UNSPECIFIED)
+    }
+
+    /// Bind the port on each of `addresses` that no hold covers yet, with `SO_REUSEADDR` only for and
+    /// beside the wildcard: with it, the same address alone conflicts, so the server's `127.0.0.1` and
+    /// the other holds stay.
+    fn hold(&mut self, addresses: &[Ipv4Addr]) -> Result<(), String> {
         for &address in addresses {
-            if self.held.iter().any(|(held, _)| *held == address) {
+            if self.held.contains_key(&address) {
                 continue;
             }
-            match self.bind(address) {
-                Ok(socket) => self.held.push((address, socket)),
+            let reuse = address.is_unspecified() || self.holds_wildcard();
+            match bound(address, self.number, reuse) {
+                Ok(socket) => _ = self.held.insert(address, socket),
                 // Gone since the list was read.
                 Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {}
-                Err(error) => return Err(self.unheld(address, &error)),
+                Err(error) => {
+                    return Err(format!(
+                        "holding {address}:{0} for the agent's own port {0}: {error}; without that \
+                         hold another machine could reach a program there",
+                        self.number
+                    ));
+                }
             }
         }
         Ok(())
-    }
-
-    fn hold_wildcard(&mut self) -> Result<(), String> {
-        let socket = self
-            .bind(Ipv4Addr::UNSPECIFIED)
-            .map_err(|error| self.unheld(Ipv4Addr::UNSPECIFIED, &error))?;
-        self.wildcard = Some(socket);
-        Ok(())
-    }
-
-    /// Bind the port on `address`, with `SO_REUSEADDR` only for and beside the wildcard: with it, the
-    /// same address alone conflicts, so the server's `127.0.0.1` and the other holds stay.
-    fn bind(&self, address: Ipv4Addr) -> std::io::Result<TcpSocket> {
-        let reuse = address.is_unspecified() || self.wildcard.is_some();
-        bound(address, self.number, reuse)
-    }
-
-    fn unheld(&self, address: Ipv4Addr, error: &std::io::Error) -> String {
-        format!(
-            "holding {address}:{0} for the agent's own port {0}: {error}; without that hold another \
-             machine could reach a program there",
-            self.number
-        )
     }
 }
 
@@ -381,7 +354,10 @@ mod macos_tests {
 
     fn watch(ports: &[u16], addresses: Addresses) -> Watch {
         Watch {
-            ports: ports.iter().copied().map(Port::new).collect(),
+            ports: ports
+                .iter()
+                .map(|&port| Port::taken_at_start(port, &[]).expect("the port is free"))
+                .collect(),
             addresses,
         }
     }
@@ -404,36 +380,18 @@ mod macos_tests {
             == Some(libc::EADDRINUSE)
     }
 
-    /// Each IPv4 address beyond `127.0.0.0/8` that `ifconfig` prints: a list apart from the
-    /// `getifaddrs` one that the box holds.
-    fn ifconfig_addresses() -> Vec<Ipv4Addr> {
-        let output = std::process::Command::new("/sbin/ifconfig")
-            .output()
-            .expect("ifconfig runs");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.trim_start().strip_prefix("inet "))
-            .map(|rest| {
-                let address = rest.split_whitespace().next().unwrap_or_default();
-                address.parse().expect("an IPv4 address")
-            })
-            .filter(|address: &Ipv4Addr| !address.is_loopback())
-            .collect()
-    }
-
-    /// **Before the agent starts, the box holds its port on every IPv4 address that `ifconfig` lists
-    /// beyond the loopback**, and `127.0.0.1` stays free for the agent's server.
+    /// **Before the agent starts, the box holds its port on every IPv4 address beyond the loopback**, and
+    /// `127.0.0.1` stays free for the agent's server. `macos_own_ports` compares the list with `ifconfig`.
     #[test]
     fn a_port_is_held_beyond_the_loopback_before_the_agent_starts() {
-        let listed = ifconfig_addresses();
-        if listed.is_empty() {
+        let addresses = addresses().expect("this Mac's addresses");
+        if addresses.is_empty() {
             println!("skipping: this Mac has no IPv4 address beyond the loopback");
             return;
         }
         let number = a_free_port();
-        let addresses = addresses().expect("this Mac's addresses");
         let _held = Port::taken_at_start(number, &addresses).expect("the port is free");
-        for &address in &listed {
+        for &address in &addresses {
             assert!(conflicts(address, number, true), "the box holds {address}");
         }
         taken(LOOPBACK, number).expect("the agent's server binds 127.0.0.1");
@@ -481,19 +439,7 @@ mod macos_tests {
         OwnPorts::hold_with(&[a_free_port()], gone).expect("the start goes on");
     }
 
-    /// **The wildcard waits for the agent's server**: before it listens, its bind of `127.0.0.1` with
-    /// no option still works, and once it listens the box holds `0.0.0.0`.
-    #[test]
-    fn the_wildcard_waits_for_the_agents_server() {
-        let port = a_free_port();
-        let mut watch = watch(&[port], no_address);
-        watch.hold_served_wildcards().expect("no server yet");
-        let _server = a_server(port);
-        watch.hold_served_wildcards().expect("the server listens");
-        assert!(conflicts(WILDCARD, port, true), "the box holds 0.0.0.0");
-    }
-
-    /// **Each port gets its wildcard by its own server**, and an address that appears then is held for
+    /// **The wildcard of each port waits for its own server**, and an address that appears then is held for
     /// the other port alone: a bind of the served one there would conflict with its server.
     #[test]
     fn a_new_address_is_held_for_the_ports_without_a_wildcard() {
@@ -509,10 +455,10 @@ mod macos_tests {
         let (waiting, served) = (a_free_port(), a_free_port());
         let mut watch = watch(&[waiting, served], appeared);
         let _server = a_server(served);
-        watch.hold_served_wildcards().expect("the one wildcard");
+        watch.look().expect("the one wildcard");
         assert!(conflicts(WILDCARD, served, true), "the box holds it");
         APPEARED.store(true, SeqCst);
-        watch.hold_addresses().expect("the address that appeared");
+        watch.look().expect("the address that appeared");
         assert!(conflicts(LOOPBACK, waiting, true), "the box holds it");
     }
 
@@ -547,16 +493,17 @@ mod macos_tests {
     /// `SO_REUSEADDR` and lets that bind stand, so the box looks at the addresses once more.
     #[test]
     fn an_address_bound_before_the_wildcard_fails_the_hold() {
-        // The server's own bind stands in for the agent's bind on the address that appeared.
+        static LISTED: AtomicBool = AtomicBool::new(false);
+        // The server's own bind stands in for the agent's bind on the address that appears after the
+        // first list.
         fn appeared() -> std::io::Result<Vec<Ipv4Addr>> {
-            Ok(vec![LOOPBACK])
+            let later = LISTED.swap(true, SeqCst);
+            Ok(later.then_some(LOOPBACK).into_iter().collect())
         }
         let port = a_free_port();
         let mut watch = watch(&[port], appeared);
         let _server = a_server(port);
-        let refused = watch
-            .hold_served_wildcards()
-            .expect_err("the bind there fails the hold");
+        let refused = watch.look().expect_err("the bind there fails the hold");
         assert!(
             refused.contains(&format!("holding 127.0.0.1:{port}")),
             "{refused}"
@@ -570,9 +517,7 @@ mod macos_tests {
         let mut watch = watch(&[port], no_address);
         let _server = a_server(port);
         let _other = bound(WILDCARD, port, true).expect("another program binds the wildcard");
-        let refused = watch
-            .hold_served_wildcards()
-            .expect_err("the box cannot hold 0.0.0.0");
+        let refused = watch.look().expect_err("the box cannot hold 0.0.0.0");
         assert!(
             refused.contains(&format!("holding 0.0.0.0:{port}")),
             "{refused}"

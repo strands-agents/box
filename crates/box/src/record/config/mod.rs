@@ -139,12 +139,7 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
     validate_egress_and_remote(&file.egress, &remote_mcp, &file.declared_sources()?)?;
     // Discovery sends a credential to `host.box.internal` over plain HTTP, so the port it names is
     // judged as a run judges it too.
-    validate_host_loopback_secrets(
-        &file.egress,
-        &remote_mcp,
-        agent_ingress(file.agent.as_ref()),
-        agent_loopback_ports(file.agent.as_ref()),
-    )?;
+    validate_host_loopback_secrets(&file.egress, &remote_mcp, file.agent.as_ref())?;
     let mut servers = Vec::new();
     for (name, remote) in remote_mcp {
         // A re-routed server is reachable only through the backend, and that re-route — with its
@@ -651,12 +646,7 @@ impl RunContract {
         let remote_mcp = remote_mcp_entries(http_mcp);
         let declared = self.file.declared_sources()?;
         validate_egress_and_remote(&egress, &remote_mcp, &declared)?;
-        validate_host_loopback_secrets(
-            &egress,
-            &remote_mcp,
-            agent_ingress(self.file.agent.as_ref()),
-            agent_loopback_ports(self.file.agent.as_ref()),
-        )?;
+        validate_host_loopback_secrets(&egress, &remote_mcp, self.file.agent.as_ref())?;
         let _ = routes_for_and_remote(&egress, &remote_mcp, &declared)?;
         let mut sources = vec![self.source];
         if let Some(source) = policy_source {
@@ -2107,12 +2097,7 @@ impl ConfigFile {
                 ),
             });
         }
-        validate_host_loopback_secrets(
-            &self.egress,
-            &BTreeMap::new(),
-            agent_ingress(self.agent.as_ref()),
-            agent_loopback_ports(self.agent.as_ref()),
-        )?;
+        validate_host_loopback_secrets(&self.egress, &BTreeMap::new(), self.agent.as_ref())?;
         validate_egress(&self.egress, &self.declared_sources()?)?;
         Ok(())
     }
@@ -2129,16 +2114,6 @@ impl ConfigFile {
                     .map(|(label, tool)| (format!("[tool.{label}]"), tool)),
             )
     }
-}
-
-/// The `[[agent.ingress]]` entries of `agent`, or none.
-fn agent_ingress(agent: Option<&ProcessSpec>) -> &[ingress::Ingress] {
-    agent.map_or(&[], |agent| agent.ingress.as_slice())
-}
-
-/// The `loopback_ports` of `agent`, or none.
-fn agent_loopback_ports(agent: Option<&ProcessSpec>) -> &[u16] {
-    agent.map_or(&[], |agent| agent.loopback_ports.as_slice())
 }
 
 /// Refuse a `[tool.<name>]` label that is not one plain component.

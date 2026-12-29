@@ -793,7 +793,6 @@ impl Contained {
         enum Completion {
             Workload(Result<ExitStatus, BoxError>),
             Hosted(BoxError),
-            Unheld(BoxError),
         }
         let unheld = async {
             match self.own_ports.as_mut() {
@@ -806,18 +805,14 @@ impl Contained {
                 Completion::Workload(status)
             }
             failure = self.hosted.stopped() => Completion::Hosted(failure),
-            failure = unheld => Completion::Unheld(failure),
-        };
-        match completion {
-            Completion::Workload(_) => {}
-            Completion::Hosted(_) => {
-                let _ = self.group.stop().await;
-            }
-            // No grace: a program on an address the box could not hold serves other machines.
-            Completion::Unheld(_) => {
+            failure = unheld => {
+                // No grace: a program on an address the box could not hold serves other machines.
                 let _ = self.group.terminate();
-                let _ = self.group.stop().await;
+                Completion::Hosted(failure)
             }
+        };
+        if matches!(completion, Completion::Hosted(_)) {
+            let _ = self.group.stop().await;
         }
         let termination_result = self.group.release().await;
         // A piped run never claimed the terminal, so there is nothing to give back.
@@ -849,7 +844,7 @@ impl Contained {
         let outcome = (|| {
             let status = match completion {
                 Completion::Workload(result) => result?,
-                Completion::Hosted(failure) | Completion::Unheld(failure) => return Err(failure),
+                Completion::Hosted(failure) => return Err(failure),
             };
             termination_result?;
             terminal_result?;
