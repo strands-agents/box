@@ -6013,6 +6013,31 @@ impl<S: Sources> Resolver<'_, S> {
             .collect()
     }
 
+    /// The host settings file `raw`, with the reason when `box` reads no `what` from it: it lies where a
+    /// box can write, is reached through such a place, or lies in a path that a secret source protects.
+    fn settings(
+        &mut self,
+        raw: &str,
+        at: &str,
+        what: &str,
+        refusals: &Refusals,
+    ) -> Result<(PathBuf, Option<String>), String> {
+        let (file, refused) = self.import_source(raw, at, refusals)?;
+        let refused = refused
+            .or_else(|| {
+                let reason = refusals.reach(&file).or_else(|| refusals.protects(&file))?;
+                Some(format!("{reason}; box reads no {what} from there"))
+            })
+            .or_else(|| {
+                let straight = format!(
+                    "box reads no {what} through there; to have it read, link straight to a place \
+                     outside it"
+                );
+                refusals.check_way(&file, &straight).err()
+            });
+        Ok((file, refused))
+    }
+
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies
     /// where a box can write, is reached through such a place, or lies in a path that a secret
     /// source protects.
@@ -6089,22 +6114,8 @@ impl<S: Sources> Resolver<'_, S> {
             }
             let mut files = Vec::new();
             for file in written.files.iter().filter(|_| active) {
-                let (file, refused) = self.import_source(file, &format!("{at} file"), refusals)?;
-                let refused = refused
-                    .or_else(|| {
-                        refusals
-                            .reach(&file)
-                            .or_else(|| refusals.protects(&file))
-                            .map(|reason| {
-                                format!("{reason}; box reads no MCP configuration from there")
-                            })
-                    })
-                    .or_else(|| {
-                        let straight = "box reads no MCP configuration through there; to have it \
-                                        read, link straight to a place outside it";
-                        refusals.check_way(&file, straight).err()
-                    });
-                files.push((file, refused));
+                let at = format!("{at} file");
+                files.push(self.settings(file, &at, "MCP configuration", refusals)?);
             }
             if !active {
                 files.push((PathBuf::new(), None));
