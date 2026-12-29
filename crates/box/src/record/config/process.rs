@@ -296,6 +296,14 @@ impl ProcessSpec {
         Ok(())
     }
 
+    /// Each port that leads to a server of the agent's, and what names it.
+    pub(super) fn agent_ports(&self) -> impl Iterator<Item = (u16, &'static str)> {
+        let own = self.loopback_ports.iter().copied();
+        let relayed = self.ingress.iter().flat_map(|entry| entry.ports());
+        own.map(|port| (port, "`[agent] loopback_ports`"))
+            .chain(relayed.map(|port| (port, "an `[[agent.ingress]]` entry")))
+    }
+
     /// Refuse a `loopback_ports` list outside `[agent]`, a port of 0 or one named twice, and a port
     /// that an `[[agent.ingress]]` entry relays or listens on.
     fn validate_loopback_ports(&self, table: &str) -> Result<(), ConfigError> {
@@ -320,13 +328,8 @@ impl ProcessSpec {
             if self.loopback_ports[..index].contains(port) {
                 return Err(refuse(format!("`loopback_ports` names port {port} twice")));
             }
-            let relayed = self.ingress.iter().any(|entry| {
-                entry.workload_port == *port
-                    || entry
-                        .listen_address()
-                        .is_some_and(|address| address.port() == *port)
-            });
-            if relayed {
+            let relays = |entry: &super::ingress::Ingress| entry.ports().any(|used| used == *port);
+            if self.ingress.iter().any(relays) {
                 return Err(refuse(format!(
                     "`loopback_ports` port {port} is also an `[[agent.ingress]]` port; a relay \
                      carries callers to an ingress port, and none may reach a loopback port"

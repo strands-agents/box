@@ -1697,9 +1697,9 @@ refuses the agent `SO_REUSEADDR` and `SO_REUSEPORT`
 ([the mechanism](macos-enforcement.md#the-agents-own-port-on-every-address)). The port is IPv4 alone,
 as every socket of a Linux box is, so the kernel refuses each IPv6 address and Box holds none.
 
-**Rejected.** Letting the agent bind any port: another machine reaches it. OpenCode's shared
-service port, a Unix socket, a socket that Box hands over, or a port granted after the start:
-OpenCode takes no socket, and a Seatbelt profile is fixed at the start. An IPv6 grant with Box's own
+**Rejected.** Letting the agent bind any port: another machine reaches it. A Unix socket, or a socket
+that Box hands over: a server that takes only a host and a port can use neither. A port granted after
+the start: a Seatbelt profile is fixed at the start. An IPv6 grant with Box's own
 hold on `[::1]`: a client of `localhost` then waits for its fallback, 8 seconds in Python. Holding
 `0.0.0.0` before the start and allowing `SO_REUSEADDR`: an IPv4 server that sets it then works, but
 for the whole run a program of the agent's can take the port on an address that appears before Box
