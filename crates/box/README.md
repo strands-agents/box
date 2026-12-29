@@ -49,8 +49,8 @@ stops a box by ending the `run` process and deletes one by removing the director
 descriptions. It writes `actions.cedarschema`, with the Box action schema, the actions of each tool
 grammar the configuration installs, and each generated server schema, and `events.dwschema`, with the event kinds available to temporal policy, into
 `--output-dir`. A configuration with zero declared servers receives both canonical files. It starts
-each `stdio` server outside containment, from the trusted process, which `run` never does. Runtime
-policy staging uses live server discovery.
+each `stdio` server in that server's own sandbox, as `run` does, but with no network and from a
+temporary box that it removes. Runtime policy staging uses live server discovery.
 
 Authority reaches a box through the exact configuration and policy sources that `run` loads. A
 relative policy path resolves beside the selected configuration. The policy governs **that box
@@ -74,8 +74,7 @@ the process working directory. Box canonicalizes it before use.
 **The operator home is not a workspace, and `run` refuses it.** A policy scoped to
 the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/config`, `~/.ssh`, and
 every harness's stored credentials, through an interpreter that runs outside containment. The
-refusal tells the operator to make a directory for the workspace and to work there, and
-`the_operator_home_is_not_a_project` pins it.
+refusal tells the operator to make a directory for the workspace and to work there.
 
 The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
 `[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
@@ -338,7 +337,8 @@ impact on builds that previously persisted each event.
 After successful startup, explicit shutdown first stops the workload, closes policy reload and discovery admission,
 and joins the broker, discovery, native monitoring, and gateway connection workers.
 Box then stops and joins the timer and performs the final history flush. Gateway shutdown
-interrupts client sockets while allowing the existing upstream outcome handling to finish.
+interrupts client sockets, and each upstream socket whose response head has arrived, while allowing
+the existing upstream outcome handling to finish.
 Cleanup after a startup error is best effort; it does not certify that every producer stopped.
 Shutdown can wait for an upstream request or callback to finish; it has no fixed completion deadline.
 
@@ -454,11 +454,13 @@ credentials, and the signed leg strips whatever it signed with before signing ag
 
 **Both `aws://` forms resolve through the AWS SDK.** `aws://PROFILE` resolves only the named
 profile: its static keys, `credential_process`, assume-role, or web identity. It never reads the
-ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than signing as
-the ambient identity. A bare `aws://` resolves the default chain under the host's ambient identity,
-with a warning ([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and
-`aws login` profiles are refused (the `sso` provider is compiled out), and the refusal names the
-missing provider.
+ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
+names one of them or the container endpoint as its `credential_source`, and a missing profile is
+refused rather than signing as the ambient identity. A bare `aws://` resolves the default chain
+under the host's ambient identity, with a warning
+([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and `aws login`
+profiles are refused (the `sso` provider is compiled out), and the refusal names the missing
+provider.
 
 Because either form reads `credential_process`, which the trusted process runs outside containment,
 an `aws://` route is a remote-code-execution path when the workload can write `~/.aws`; the shipped
@@ -627,7 +629,7 @@ that boundary honest:
 | The alias image has no serving role at all | The workload can exec the alias, so a `--serve` flag would let it start its own Shell with no policy. The role is gone rather than guarded |
 | The alias derives its socket from its own path | An argument would let the workload aim requests at a socket it controls |
 | The hosted Shell has no network of its own | It is not behind the proxy, so egress there would bypass the only governed route |
-| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. `a_snapshotted_bind_refuses_to_serve` pins that a bind which drifts from its snapshot refuses to serve |
+| The Shell's binds are **not** a floor | It gets one bind per reachable root, so the scope alone withholds nothing an operator keeps there. Policy decides every operation inside them, and deny-only floors sit beneath policy. |
 
 The floors are not the bind scope. The product-state floor refuses the box product directory and
 every authority source this run loaded, whatever a rule permits. The authority-source floor refuses mutations to the exact configuration and
@@ -852,7 +854,9 @@ The workload runs in its own process group with the terminal handed to it, so
 job control and Ctrl-C behave as they would outside the box. `SIGINT` is
 forwarded to that group; the group is terminated and the terminal restored when
 the run ends, however it ends. The exit code is the workload's, or `128 + signal`
-when it died from one. A containment setup failure is reported as its stage —
+when it died from one. A run whose agent exited with 0 exits with 1 when Box could
+not copy its [redirected input or output](../../docs/user/config.md#redirected-input-and-output).
+A containment setup failure is reported as its stage —
 config read, config validation, containment apply, target environment, or target
 exec — and is never confused with an authentic workload exit.
 

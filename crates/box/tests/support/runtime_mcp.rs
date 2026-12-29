@@ -1047,10 +1047,6 @@ while True:
         self.bin.join(executable)
     }
 
-    pub fn mcp_working_directory(&self) -> PathBuf {
-        self.root().join("private").join("mcp")
-    }
-
     /// The agent's `HOME`: a directory of the fixture's, declared through `[agent] env`.
     pub fn box_home(&self) -> PathBuf {
         self.home.path().join(AGENT_HOME)

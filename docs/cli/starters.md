@@ -102,8 +102,9 @@ policy = "@box/scoped"                                  # answers the policy que
 [starter.options]
 "claude.host" = "bedrock"
 "bedrock.region" = "us-east-1"
-"claude.import-mcp" = false       # @box/claude asks about both of these otherwise
+"claude.import-mcp" = false       # @box/claude asks about each of these otherwise
 "claude.import-hooks" = false
+"claude.import-agents" = false
 ```
 
 Then offer it in `~/.strands/box/config.toml`, with `[starters] add = ["acme-claude"]`. Making a profile
@@ -219,7 +220,9 @@ places = [{ env = "AWS_REGION" }]  # in the order the agent reads them; the firs
 
 When no choice matches, or two do, `box` asks as usual. A source never reads a variable that a pack
 uses as a credential, and skips a file that a box could write, such as one in your project or in
-`~/.strands/box`, because a box could plant a file there to pick a later profile's provider. It also skips a
+`~/.strands/box`, because a box could plant a file there to pick a later profile's provider. For the same
+reason, it skips a file of yours that it reaches through a link in your project, and the report says
+so. To have that file read, link straight to it. It also skips a
 file under a pack's `write` grant, but only when the grant is a plain path:
 [Keep settings files out of a write grant](packs.md#keep-settings-files-out-of-a-write-grant) covers
 the rest. The report never prints a value that nothing accepted, because a settings file can hold a

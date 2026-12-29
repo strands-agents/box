@@ -610,7 +610,8 @@ fn race(kind: Kind, link: bool) {
             REFUSED if report.contains("changed before apply") => "validation_refusal",
             REFUSED
                 if report.contains("No such file or directory")
-                    || report.contains("path does not exist") =>
+                    || report.contains("path does not exist")
+                    || report.contains("became a link while the path was looked up") =>
             {
                 "path_lookup_refusal"
             }

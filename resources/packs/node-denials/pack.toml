@@ -1,0 +1,45 @@
+# What the agent may not read or change while node, or a package manager that runs on it, is one
+# of its tools. @box/node extends this pack, and so each pack that extends @box/node gets these
+# entries too: @box/npm, @box/npx, @box/pnpm, @box/pnpx, @box/yarn, and @box/bunx.
+[pack]
+name = "@box/node-denials"
+version = 1
+kind = "support"
+
+[inputs.npm.userconfig]
+description = "npm's settings file for your user."
+from = "env:NPM_CONFIG_USERCONFIG"
+default = "${{ home }}/.npmrc"
+
+[inputs.xdg.config_home]
+description = "The folder that holds each program's settings folder: XDG_CONFIG_HOME, or ~/.config."
+from = "env:XDG_CONFIG_HOME"
+default = "${{ home }}/.config"
+
+[agent.filesystem]
+deny = [
+    # npm keeps a registry's login in this file as `_authToken`, and pnpm and bun read it too
+    # (https://docs.npmjs.com/cli/configuring-npm/npmrc, https://pnpm.io/npmrc,
+    # https://bun.sh/docs/pm/npmrc).
+    { path = "${{ inputs.npm.userconfig }}", optional = true },
+    # bun reads ~/.npmrc whatever npm's variable says, and this copy instead when XDG_CONFIG_HOME
+    # is set.
+    { path = "${{ home }}/.npmrc", optional = true },
+    { path = "${{ inputs.xdg.config_home }}/.npmrc", optional = true },
+    # pnpm's own login file, and `rc`, the name older versions used (https://pnpm.io/npmrc). pnpm
+    # keeps them under XDG_CONFIG_HOME on every system when it is set, and otherwise in ~/.config
+    # on Linux and ~/Library/Preferences on macOS.
+    { path = "${{ inputs.xdg.config_home }}/pnpm/auth.ini", optional = true },
+    { path = "${{ inputs.xdg.config_home }}/pnpm/rc", optional = true },
+    { path = "${{ home }}/Library/Preferences/pnpm/auth.ini", optional = true, when = "macos" },
+    { path = "${{ home }}/Library/Preferences/pnpm/rc", optional = true, when = "macos" },
+    # bun's settings file can hold a registry's token or password
+    # (https://bun.sh/docs/runtime/bunfig).
+    { path = "${{ home }}/.bunfig.toml", optional = true },
+    { path = "${{ inputs.xdg.config_home }}/.bunfig.toml", optional = true },
+    # Yarn reads a settings file in each folder above the project, which reaches this one, and
+    # the file can hold `npmAuthToken` (https://yarnpkg.com/configuration/yarnrc). Yarn 1 reads
+    # .yarnrc the same way.
+    { path = "${{ home }}/.yarnrc.yml", optional = true },
+    { path = "${{ home }}/.yarnrc", optional = true },
+]

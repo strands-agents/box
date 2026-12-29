@@ -360,7 +360,7 @@ fn a_plain_handshake_is_refused_with_403() {
     for authority in [direct.as_str(), HOST] {
         let mut plain = TcpStream::connect(("127.0.0.1", session.gateway.port().unwrap())).unwrap();
         let handshake = format!(
-            "GET http://{authority}/v1/realtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
+            "GET http://{authority}/v1%3Arealtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
              Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: {KEY}\r\n\r\n"
         );
@@ -372,7 +372,7 @@ fn a_plain_handshake_is_refused_with_403() {
     let denied = records.filter(|record| record.decision == AuditDecision::Deny);
     assert_eq!(
         denied.map(|record| record.path).collect::<Vec<_>>(),
-        ["/v1/realtime", "/v1/realtime"]
+        ["/v1:realtime", "/v1:realtime"]
     );
     assert!(session.decided().is_empty());
     assert_eq!(session.upstream.request_count(), 0);

@@ -2,6 +2,8 @@
 
 use zeroize::Zeroizing;
 
+use crate::mcp::compared_path;
+
 /// A case-insensitive, order-preserving multimap of HTTP headers.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct HeaderMap {
@@ -125,6 +127,15 @@ impl Target {
         }
     }
 
+    /// This target with its path spelled as rules and credential routes compare it.
+    pub(crate) fn compared(&self) -> ComparedTarget<'_> {
+        ComparedTarget {
+            host: &self.host,
+            port: self.port,
+            path: compared_path(&self.path),
+        }
+    }
+
     /// Reconstruct the request URL (`https://host[:port]/path[?query]`) for signing / forwarding.
     pub fn url(&self) -> String {
         let (scheme, show_port) = match self.port {
@@ -148,6 +159,23 @@ impl Target {
             url.push_str(&self.query);
         }
         url
+    }
+}
+
+/// A [`Target`] to match against a [`credentials::DestinationPattern`], never to forward or sign.
+pub(crate) struct ComparedTarget<'a> {
+    host: &'a str,
+    port: u16,
+    path: String,
+}
+
+impl ComparedTarget<'_> {
+    pub(crate) fn as_destination(&self) -> credentials::Destination<'_> {
+        credentials::Destination {
+            host: self.host,
+            port: self.port,
+            path: &self.path,
+        }
     }
 }
 

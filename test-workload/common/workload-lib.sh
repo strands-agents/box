@@ -28,8 +28,6 @@ case "$(uname -s)" in Darwin) WL_PLATFORM=macos ;; *) WL_PLATFORM=linux ;; esac
 WL_PLATFORM="${WL_PLATFORM_OVERRIDE:-${INDET_PLATFORM:-$WL_PLATFORM}}"
 export WL_PLATFORM
 
-wl_log() { echo "[workload $(date -u +%H:%M:%SZ)] $*"; }
-
 # first_existing <path>... — echo the first path that exists, else nothing.
 wl_first() { for p in "$@"; do [ -e "$p" ] && { echo "$p"; return 0; }; done; return 1; }
 
