@@ -629,7 +629,7 @@ names `[agent]` and `[tool.<name>]`
 
 #### The agent's own server
 
-`lang::check_kind` takes `[own-server]` in an agent pack only, and `OwnServer::of` reads it
+`lang::check_kind` takes `[own-server]` in an agent pack only, and `lang::own_port_variable` reads it
 ([the key](../../cli/packs-reference.md#the-agents-own-server)). On Linux a run does nothing with it. On
 macOS `own_server::free_port` picks a port, Box Core opens it as `[agent] loopback_ports`, and the
 agent gets it in the variable that the pack names.

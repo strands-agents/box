@@ -14,7 +14,6 @@ pub mod locate;
 pub mod mcp;
 pub mod mcp_config;
 pub mod npx;
-pub mod own_server;
 pub mod plugin;
 pub mod profile;
 mod program;

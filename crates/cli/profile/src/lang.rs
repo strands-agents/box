@@ -35,8 +35,11 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
-    crate::own_server::TABLE,
+    OWN_SERVER,
 ];
+
+/// The pack table for an agent that is a client of its own server.
+pub(crate) const OWN_SERVER: &str = "own-server";
 
 /// The profile table that names a profile `box run` loads from a path.
 pub(crate) const PROFILE_HEADER: &str = "profile";
@@ -68,14 +71,7 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &[
-    "agent",
-    "egress",
-    "mcp",
-    "tool",
-    "telemetry",
-    crate::own_server::TABLE,
-];
+const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry", OWN_SERVER];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1416,7 +1412,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
                 "inputs",
                 "storage",
                 MCP_SERVERS,
-                crate::own_server::TABLE,
+                OWN_SERVER,
             ],
         )
     } else {
@@ -1454,16 +1450,11 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
     }
-    if layer.shared
-        && crate::own_server::OwnServer::of(&layer.table)?.is_some()
-        && !is_agent_pack(&layer.table)
-    {
+    if layer.shared && own_port_variable(&layer.table)?.is_some() && !is_agent_pack(&layer.table) {
+        let about = "belongs in an agent pack: it is about the agent's own server";
         return Err(Refusal::at(
-            format!(
-                "`[{}]` belongs in an agent pack: it is about the agent's own server",
-                crate::own_server::TABLE
-            ),
-            &[crate::own_server::TABLE],
+            format!("`[{OWN_SERVER}]` {about}"),
+            &[OWN_SERVER],
         ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
@@ -4272,8 +4263,8 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
-    /// How the agent's own server learns its port, from a pack's `[own-server]`.
-    pub(crate) own_server: Option<crate::own_server::OwnServer>,
+    /// The variable that a pack's `[own-server]` names.
+    pub(crate) own_port_variable: Option<String>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4421,8 +4412,7 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
-    let own_server =
-        crate::own_server::OwnServer::of(&table).map_err(|refusal| refused(refusal.reason))?;
+    let own_port_variable = own_port_variable(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4553,8 +4543,26 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
-        own_server,
+        own_port_variable,
     })
+}
+
+/// The variable of the agent that holds the run's port on macOS, from a pack's `[own-server]`.
+fn own_port_variable(table: &toml::Table) -> Result<Option<String>, Refusal> {
+    const KEY: &str = "port-variable";
+    let Some(section) = table.get(OWN_SERVER) else {
+        return Ok(None);
+    };
+    refuse_unknown_keys(table, &[OWN_SERVER], &[KEY])?;
+    match section.get(KEY).and_then(toml::Value::as_str) {
+        Some(name) if mcp::is_variable(name) => Ok(Some(name.to_string())),
+        _ => Err(Refusal::at(
+            format!(
+                "`[{OWN_SERVER}]` needs `{KEY}`, the name of a variable, such as \"ACME_PORT\""
+            ),
+            &[OWN_SERVER],
+        )),
+    }
 }
 
 /// Each directory that `[storage] directories` names, by name: one folder for each in the agent's

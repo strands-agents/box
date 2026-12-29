@@ -436,7 +436,7 @@ pub(crate) fn compile_run(
     #[cfg(target_os = "macos")]
     let mut own_port = None;
     #[cfg(target_os = "macos")]
-    if let Some(own) = resolved.own_server.clone() {
+    if let Some(variable) = resolved.own_port_variable.clone() {
         let port = match settings.own_port {
             Some(port) => port,
             None => {
@@ -446,7 +446,7 @@ pub(crate) fn compile_run(
             }
         };
         let agent = &mut resolved.agent;
-        agent.env.insert(own.port_variable, port.to_string());
+        agent.env.insert(variable, port.to_string());
         agent.loopback_ports = vec![port];
     }
     let declared = plugin::sources(&layers)

@@ -15997,9 +15997,8 @@ fn only_an_agent_pack_holds_an_own_server() {
     let own = scene
         .resolve(&profile("packs = [\"@box/srv\"]"))
         .expect("an agent pack with its own server")
-        .own_server
-        .expect("its own server");
-    assert_eq!(own.port_variable, "ACME_PORT");
+        .own_port_variable;
+    assert_eq!(own.as_deref(), Some("ACME_PORT"));
 
     pack("extra", "kind = \"support\"\n");
     pack(
@@ -16033,6 +16032,28 @@ fn only_an_agent_pack_holds_an_own_server() {
     ] {
         let reason = scene.refusal(&text);
         assert!(reason.contains(said), "{text}: {reason}");
+    }
+    for (table, said) in [
+        (
+            "[own-server]",
+            "needs `port-variable`, the name of a variable",
+        ),
+        ("[own-server]\nport-variable = 1", "needs `port-variable`"),
+        (
+            "[own-server]\nport-variable = \"1PORT\"",
+            "needs `port-variable`",
+        ),
+        ("[own-server]\nport = 1", "unknown"),
+    ] {
+        scene.share_raw(
+            "srv",
+            &format!(
+                "[pack]\nname = \"@box/srv\"\nversion = 1\nkind = \"agent\"\n\
+                 [run]\ncommand = [\"/usr/bin/true\"]\n{table}\n"
+            ),
+        );
+        let reason = scene.refusal("packs = [\"@box/srv\"]\n");
+        assert!(reason.contains(said), "{table}: {reason}");
     }
 }
 
