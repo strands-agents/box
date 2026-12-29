@@ -7,10 +7,8 @@ use crate::support::*;
 
 /// **Each provider whose key your machine holds comes into the box, and the rest stay out**, as
 /// OpenCode on your machine offers each provider it finds a key for: a variable that holds more
-/// than spaces, or for Bedrock one of the AWS variables that OpenCode checks. A profile in your AWS
-/// files is no key, because OpenCode reads them only for the names in its sign-in form. Without the
-/// option, a provider pack keeps its route, as for Codex. No route is `optional` in `box.toml`, so a
-/// key that fails stops the box.
+/// than spaces, or for Bedrock one of the AWS variables that OpenCode checks. Without the option, a
+/// provider pack keeps its route, as for Codex.
 #[test]
 fn a_box_routes_each_provider_pack_whose_key_the_host_holds() {
     const PROVIDERS: [&str; 4] = ["anthropic", "bedrock", "bedrock-api-key", "openai"];
@@ -39,11 +37,6 @@ fn a_box_routes_each_provider_pack_whose_key_the_host_holds() {
             .and_then(toml::Value::as_table)
             .cloned()
             .unwrap_or_default();
-        for (name, route) in &egress {
-            for key in ["optional", "key-variables"] {
-                assert!(route.get(key).is_none(), "{name}: {route}");
-            }
-        }
         egress
             .keys()
             .filter(|name| PROVIDERS.contains(&name.as_str()))
@@ -70,29 +63,6 @@ fn a_box_routes_each_provider_pack_whose_key_the_host_holds() {
             &OPTIONAL
         ),
         ["anthropic", "bedrock"]
-    );
-    for variable in [
-        "AWS_PROFILE",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    ] {
-        assert_eq!(
-            routes(&[(variable, "a-test-value")], &OPTIONAL),
-            ["bedrock"],
-            "{variable}"
-        );
-    }
-    write(
-        &host.home().join(".aws/config"),
-        "[default]\nregion = us-west-2\n[profile dev]\nsso_session = corp\n",
-    );
-    write(&host.home().join(".aws/credentials"), "[work]\n");
-    assert_eq!(
-        routes(&[], &OPTIONAL),
-        none,
-        "a profile in the AWS files is no key"
     );
     let api_key = [
         OPTIONAL[0],

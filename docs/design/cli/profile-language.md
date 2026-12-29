@@ -1054,7 +1054,7 @@ key it finds, so a profile with the provider packs and `optional` on gets the pr
 on the host offers, except that Bedrock takes only the key of its one sign-in, and a box with no key
 gets no provider route.
 
-`box` decides, in `optional_routes::OwnKeys::names_key`, and Box Core gets no `optional`:
+`box` decides, in `optional_routes::names_key`, and Box Core gets no `optional`:
 
 - `env://<NAME>`: the host names the key when the variable holds more than whitespace, because Box
   Core takes a value of only whitespace as unset.

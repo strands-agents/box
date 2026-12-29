@@ -532,10 +532,9 @@ pub struct Launch {
     profile: PathBuf,
     config: PathBuf,
     skipped: Vec<(String, String)>,
-    optional_routes: Option<String>,
+    optional_routes: Vec<String>,
     journal: PathBuf,
     not_copied: Vec<(String, String)>,
-    gave_way: Option<String>,
     synced: Vec<String>,
     mcp_unstarted: Vec<(String, String)>,
     mcp_servers: Vec<(String, String, String)>,
@@ -1323,9 +1322,8 @@ impl Launcher {
                 config,
                 journal: compiled.journal,
                 skipped: resolved.tools.skipped,
-                optional_routes: resolved.optional_routes.line(),
+                optional_routes: resolved.optional_routes.lines(),
                 not_copied,
-                gave_way: resolved.optional_routes.gave_way_line(),
                 synced,
                 mcp_unstarted: compiled.unstarted,
                 mcp_servers: resolved.servers.detected_lines(home),
@@ -1821,12 +1819,8 @@ impl Preview {
         if !self.policies.is_empty() {
             lines.push(("policies", self.policies.join(", ")));
         }
-        if let Some(line) = self.optional_routes.line() {
-            lines.push(("optional", line));
-        }
-        if let Some(line) = self.optional_routes.gave_way_line() {
-            lines.push(("optional", line));
-        }
+        let optional = self.optional_routes.lines().into_iter();
+        lines.extend(optional.map(|line| ("optional", line)));
         lines.push(("storage", self.storage.display().to_string()));
         lines.push(("project", self.project_row().to_string()));
         lines
@@ -2465,19 +2459,9 @@ impl Launch {
         &self.skipped
     }
 
-    /// Which optional routes are in the box, and how many are not, for a profile that has any.
-    pub fn optional_routes(&self) -> Option<&str> {
-        self.optional_routes.as_deref()
-    }
-
     /// Each link or entry that a copy into storage left out, with the reason.
     pub fn not_copied(&self) -> &[(String, String)] {
         &self.not_copied
-    }
-
-    /// Which optional routes have a key and stay out of the box all the same.
-    pub fn gave_way(&self) -> Option<&str> {
-        self.gave_way.as_deref()
     }
 
     /// Each line about a copy that this run brought up to date with the host.
@@ -2618,10 +2602,7 @@ impl Launch {
         for (tool, why) in self.skipped() {
             eprintln!("box: skipped tool {tool}: {why}");
         }
-        if let Some(line) = self.optional_routes() {
-            eprintln!("box: optional routes: {line}");
-        }
-        if let Some(line) = self.gave_way() {
+        for line in &self.optional_routes {
             eprintln!("box: optional routes: {line}");
         }
         if let Some(line) = self.limits_dropped() {

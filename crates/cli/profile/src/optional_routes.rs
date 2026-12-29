@@ -12,76 +12,54 @@ pub const OPTIONAL: &str = "optional";
 /// that names its key itself, such as `aws://work`.
 pub(crate) const KEY_VARIABLES: &str = "key-variables";
 
-/// What an optional route tells `box` and not Box Core.
-pub(crate) struct OwnKeys {
-    variables: Vec<String>,
+/// Take `key-variables` out of the route `name`, or say why `box` refuses it.
+pub fn take_key_variables(name: &str, route: &mut toml::Table) -> Result<Vec<String>, String> {
+    let Some(names) = route.remove(KEY_VARIABLES) else {
+        return Ok(Vec::new());
+    };
+    if !route.contains_key(OPTIONAL) {
+        return Err(format!(
+            "`[egress.{name}] {KEY_VARIABLES}` needs `{OPTIONAL}`, because it says when the route is \
+             in the box"
+        ));
+    }
+    names
+        .as_array()
+        .filter(|names| !names.is_empty())
+        .and_then(|names| {
+            let names = names.iter();
+            names
+                .map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| {
+            format!(
+                "`[egress.{name}] {KEY_VARIABLES}` is a list of variable names, such as \
+                 [\"AWS_PROFILE\"]"
+            )
+        })
 }
 
-impl OwnKeys {
-    /// Take `key-variables` out of the route `name`, or say why `box` refuses it.
-    pub(crate) fn take(name: &str, route: &mut toml::Table) -> Result<Self, String> {
-        let Some(names) = route.remove(KEY_VARIABLES) else {
-            return Ok(Self {
-                variables: Vec::new(),
-            });
-        };
-        if !route.contains_key(OPTIONAL) {
-            return Err(format!(
-                "`[egress.{name}] {KEY_VARIABLES}` needs `{OPTIONAL}`, because it says when the \
-                 route is in the box"
-            ));
-        }
-        let variables = names
-            .as_array()
-            .filter(|names| !names.is_empty())
-            .and_then(|names| {
-                names
-                    .iter()
-                    .map(|name| name.as_str().map(str::to_string))
-                    .collect()
-            })
-            .ok_or_else(|| {
-                format!(
-                    "`[egress.{name}] {KEY_VARIABLES}` is a list of variable names, such as \
-                     [\"AWS_PROFILE\"]"
-                )
-            })?;
-        Ok(Self { variables })
-    }
-
-    /// Whether the host or the profile names the key of `route`. The host names it when it sets the
-    /// `env://` variable, and one of the `key-variables` when there are any. Each reference but
-    /// `aws://`, which takes the first credentials that it finds, names the key itself.
-    ///
-    /// Such a route is as any other: a key that Box Core cannot read stops the box, so that the
-    /// agent does not go on with another provider.
-    pub(crate) fn names_key(
-        &self,
-        route: &toml::Table,
-        variable: impl Fn(&str) -> Option<String>,
-    ) -> bool {
-        // Box Core takes a value of only spaces as unset
-        let set = |name: &str| variable(name).is_some_and(|value| !value.trim().is_empty());
-        let by_host = self.variables.is_empty() || self.variables.iter().any(|name| set(name));
-        match secret(route) {
-            None | Some("aws://") => by_host,
-            Some(reference) => reference
-                .strip_prefix("env://")
-                .is_none_or(|variable| by_host && set(variable)),
-        }
-    }
-}
-
-/// Whether the host or the profile names the key of the optional `route`, as a pack writes it.
+/// Whether the host or the profile names the key of `route`. The host names it when it sets the
+/// `env://` variable, and one of the `key_variables` when there are any. Each reference but `aws://`,
+/// which takes the first credentials that it finds, names the key itself.
+///
+/// Such a route is as any other: a key that Box Core cannot read stops the box, so that the agent
+/// does not go on with another provider.
 pub fn names_key(
-    name: &str,
-    route: &toml::Value,
+    route: &toml::Table,
+    key_variables: &[String],
     variable: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let Some(mut route) = route.as_table().cloned() else {
-        return false;
-    };
-    OwnKeys::take(name, &mut route).is_ok_and(|own| own.names_key(&route, variable))
+    // Box Core takes a value of only spaces as unset
+    let set = |name: &str| variable(name).is_some_and(|value| !value.trim().is_empty());
+    let by_host = key_variables.is_empty() || key_variables.iter().any(|name| set(name));
+    match secret(route) {
+        None | Some("aws://") => by_host,
+        Some(reference) => reference
+            .strip_prefix("env://")
+            .is_none_or(|variable| by_host && set(variable)),
+    }
 }
 
 /// The `secret.ref` of a route's table, also when it is written as `{ value, when }`.
@@ -163,28 +141,26 @@ impl OptionalRoutes {
             .collect();
     }
 
-    /// What a run says of the ones that gave way, or `None` when each key has its route.
-    pub fn gave_way_line(&self) -> Option<String> {
-        if self.gave_way.is_empty() {
-            return None;
+    /// What a run says of them: the ones in the box and how many have no key here, then the ones that
+    /// gave way.
+    pub fn lines(&self) -> Vec<String> {
+        let list = |routes: &[_]| routes.iter().map(shown).collect::<Vec<_>>().join(", ");
+        let mut lines = match (list(&self.kept), self.left_out) {
+            (kept, 0) if kept.is_empty() => Vec::new(),
+            (kept, out) if kept.is_empty() => {
+                vec![format!("none in the box; {out} without a key here")]
+            }
+            (kept, 0) => vec![kept],
+            (kept, out) => vec![format!("{kept}; {out} more without a key here")],
+        };
+        if !self.gave_way.is_empty() {
+            lines.push(format!(
+                "not in the box: {}, because another route or an MCP server has its host or its \
+                 variable",
+                list(&self.gave_way)
+            ));
         }
-        let gave_way = self.gave_way.iter();
-        let gave_way: Vec<String> = gave_way.map(shown).collect();
-        Some(format!(
-            "not in the box: {}, because another route or an MCP server has its host or its variable",
-            gave_way.join(", ")
-        ))
-    }
-
-    /// What a run says of them, or `None` for a profile with no optional route.
-    pub fn line(&self) -> Option<String> {
-        let kept = self.kept.iter().map(shown).collect::<Vec<_>>().join(", ");
-        Some(match (self.kept.is_empty(), self.left_out) {
-            (true, 0) => return None,
-            (true, out) => format!("none in the box; {out} without a key here"),
-            (false, 0) => kept,
-            (false, out) => format!("{kept}; {out} more without a key here"),
-        })
+        lines
     }
 }
 

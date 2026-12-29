@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
-use crate::optional_routes::{OPTIONAL, OptionalRoutes, OwnKeys};
+use crate::optional_routes::{OPTIONAL, OptionalRoutes, names_key, take_key_variables};
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
@@ -6244,12 +6244,12 @@ impl<S: Sources> Resolver<'_, S> {
                         let Some(route) = item.as_table_mut().filter(|_| !off.contains(key)) else {
                             continue;
                         };
-                        let own = OwnKeys::take(key, route)?;
+                        let key_variables = take_key_variables(key, route)?;
                         if !self.is_optional(key, route)? {
                             continue;
                         }
                         optional.push(key.clone());
-                        if !own.names_key(route, |name| self.sources.env(name)) {
+                        if !names_key(route, &key_variables, |name| self.sources.env(name)) {
                             off.push(key.clone());
                         }
                     }

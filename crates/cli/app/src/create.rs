@@ -11,7 +11,7 @@ use crate::profile::{PROFILE_FILE, Profile, Profiles, validate_name};
 use crate::reference::Sources;
 use crate::starter;
 use crate::tool::{Found, Tools};
-use strands_box_cli_profile::optional_routes::{OPTIONAL, names_key};
+use strands_box_cli_profile::optional_routes::{OPTIONAL, names_key, take_key_variables};
 
 /// What `box profile create` writes into a new profile.
 #[derive(Debug, Clone)]
@@ -446,10 +446,13 @@ impl Settings {
         egress.retain(|name, route| {
             let holds =
                 |key: &str| input_condition(route.get(key)?, &profile.table, &merged.declarations);
+            let named = |mut route: toml::Table| {
+                take_key_variables(name, &mut route)
+                    .is_ok_and(|own| names_key(&route, &own, |name| self.host.variable(name)))
+            };
             // A run leaves out an optional route with no key here, so no step asks for one
             holds("when") != Some(false)
-                && (holds(OPTIONAL) != Some(true)
-                    || names_key(name, route, |variable| self.host.variable(variable)))
+                && (holds(OPTIONAL) != Some(true) || route.as_table().cloned().is_some_and(named))
         });
         Ok(Draft {
             profile,

@@ -1396,9 +1396,9 @@ fn an_optional_route_gives_way_to_a_server_on_its_host_and_to_another_stand_in()
     let stays = |entry: &str| {
         let resolved = resolved(entry);
         let stays = resolved.egress.contains_key("optional");
-        let line = resolved.optional_routes.gave_way_line();
+        let mut lines = resolved.optional_routes.lines().into_iter();
         assert_eq!(
-            line.is_some_and(|line| line.starts_with("not in the box: optional (SET), because")),
+            lines.any(|line| line.starts_with("not in the box: optional (SET), because")),
             !stays,
             "a key that the host names and that stays out is said"
         );
@@ -1433,8 +1433,8 @@ fn an_optional_route_gives_way_to_a_server_on_its_host_and_to_another_stand_in()
     );
     assert!(!served.egress.contains_key("optional"));
     assert_eq!(
-        served.optional_routes.gave_way_line(),
-        None,
+        served.optional_routes.gave_way,
+        [],
         "the key has its host in the other route"
     );
     let half = scene
@@ -1446,7 +1446,7 @@ fn an_optional_route_gives_way_to_a_server_on_its_host_and_to_another_stand_in()
         ))
         .expect("a resolve");
     assert!(
-        half.optional_routes.gave_way_line().is_some(),
+        !half.optional_routes.gave_way.is_empty(),
         "the other route takes the key to `v1` and not to `v1beta`"
     );
 }
@@ -1457,61 +1457,24 @@ fn an_optional_route_gives_way_to_a_server_on_its_host_and_to_another_stand_in()
 #[test]
 fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destination() {
     let scene = Scene::new();
-    let route = |name: &str, host: &str, rest: &str| {
-        format!("[egress.{name}]\ndestinations = [\"{host}.example.com\"]\n{rest}\n")
-    };
-    let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
-    let resolved = |routes: &str| {
-        scene
-            .resolve(&profile(&format!("{agent}{routes}")))
-            .expect("a resolve")
-            .egress
-    };
-    let set = "optional = true\nsecret.ref = \"env://SET\"";
-    let egress = resolved(
-        &[
-            route("a", "one", set),
-            route("b", "one", set),
-            route("c", "two", set),
-            route(
-                "d",
-                "three",
-                "optional = true\nsecret.ref = \"env://EMPTY\"",
-            ),
-            route(
-                "e",
-                "four",
-                "optional = true\nsecret.ref = \"op://Vault/Item/key\"",
-            ),
-            route(
-                "f",
-                "five",
-                "optional = true\nkey-variables = [\"EMPTY\", \"UNSET\"]\nsecret.ref = \"aws://\"",
-            ),
-            route(
-                "g",
-                "six",
-                "optional = true\nkey-variables = [\"UNSET\", \"SET\"]\nsecret.ref = \"aws://\"",
-            ),
-            route(
-                "h",
-                "seven",
-                "optional = \"linux\"\nkey-variables = [\"UNSET\"]\nsecret.ref = \"aws://\"",
-            ),
-            route(
-                "i",
-                "eight",
-                "optional = true\nkey-variables = [\"UNSET\"]\nsecret.ref = \"aws://work\"",
-            ),
-            route(
-                "j",
-                "nine",
-                "optional = true\nsecret.ref = { value = \"env://UNSET\", when = \"macos\" }",
-            ),
-            route("z", "two", "secret.ref = \"env://UNSET\""),
-        ]
-        .concat(),
-    );
+    let agent = "[agent]\ncommand = [\"/bin/x\"]\n[egress]\n";
+    let routes = r#"
+        a = { destinations = ["one.example.com"], optional = true, secret.ref = "env://SET" }
+        b = { destinations = ["one.example.com"], optional = true, secret.ref = "env://SET" }
+        c = { destinations = ["two.example.com"], optional = true, secret.ref = "env://SET" }
+        d = { destinations = ["3.example.com"], optional = true, secret.ref = "env://EMPTY" }
+        e = { destinations = ["4.example.com"], optional = true, secret.ref = "op://Vault/Item/key" }
+        f = { destinations = ["5.example.com"], optional = true, key-variables = ["EMPTY", "UNSET"], secret.ref = "aws://" }
+        g = { destinations = ["6.example.com"], optional = true, key-variables = ["UNSET", "SET"], secret.ref = "aws://" }
+        h = { destinations = ["7.example.com"], optional = "linux", key-variables = ["UNSET"], secret.ref = "aws://" }
+        i = { destinations = ["8.example.com"], optional = true, key-variables = ["UNSET"], secret.ref = "aws://work" }
+        j = { destinations = ["9.example.com"], optional = true, secret.ref = { value = "env://UNSET", when = "macos" } }
+        z = { destinations = ["two.example.com"], secret.ref = "env://UNSET" }
+    "#;
+    let egress = scene
+        .resolve(&profile(&format!("{agent}{routes}")))
+        .expect("a resolve")
+        .egress;
     assert_eq!(
         egress.keys().collect::<Vec<_>>(),
         ["a", "e", "g", "h", "i", "z"],
@@ -1522,21 +1485,17 @@ fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destin
             assert!(route.get(key).is_none(), "{name}: {route}");
         }
     }
-    for (rest, why) in [
+    let list = "`[egress.a] key-variables` is a list of variable names";
+    for (keys, why) in [
         (
-            "key-variables = [\"SET\"]\nsecret.ref = \"aws://\"",
+            "key-variables = [\"SET\"]",
             "`[egress.a] key-variables` needs `optional`",
         ),
-        (
-            "optional = true\nkey-variables = []\nsecret.ref = \"aws://\"",
-            "`[egress.a] key-variables` is a list of variable names",
-        ),
-        (
-            "optional = true\nkey-variables = [1]\nsecret.ref = \"aws://\"",
-            "`[egress.a] key-variables` is a list of variable names",
-        ),
+        ("optional = true, key-variables = []", list),
+        ("optional = true, key-variables = [1]", list),
     ] {
-        let reason = scene.refusal(&format!("{agent}{}", route("a", "one", rest)));
+        let route = format!("a = {{ destinations = [\"a.example.com\"], {keys} }}");
+        let reason = scene.refusal(&format!("{agent}{route}"));
         assert!(reason.contains(why), "{reason}");
     }
 }
