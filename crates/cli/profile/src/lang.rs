@@ -35,6 +35,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    crate::acp::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -67,7 +68,14 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
+const NOT_IN_A_TOOL_PACK: &[&str] = &[
+    "agent",
+    "egress",
+    "mcp",
+    "tool",
+    "telemetry",
+    crate::acp::TABLE,
+];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1401,7 +1409,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                crate::acp::TABLE,
+            ],
         )
     } else {
         (
@@ -1421,6 +1437,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
                 PROFILE_HEADER,
                 PLUGINS,
                 SECRET_SOURCE,
+                crate::acp::TABLE,
             ],
         )
     };
@@ -1437,6 +1454,16 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_project(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
+    }
+    if layer.shared && crate::acp::Acp::of(&layer.table)?.is_some() && !is_agent_pack(&layer.table)
+    {
+        return Err(Refusal::at(
+            format!(
+                "`[{}]` belongs in an agent pack: it is about how the agent talks to an editor",
+                crate::acp::TABLE
+            ),
+            &[crate::acp::TABLE],
+        ));
     }
     let known: Vec<&str> = own.iter().chain(BOX_KEYS).copied().collect();
     if let Some(key) = layer
@@ -4245,6 +4272,7 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    pub(crate) acp: Option<crate::acp::Acp>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4394,6 +4422,7 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
+    let acp = crate::acp::Acp::of(&table).map_err(|refusal| refused(refusal.reason))?;
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4529,6 +4558,7 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
+        acp,
     })
 }
 

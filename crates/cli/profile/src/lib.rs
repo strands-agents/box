@@ -2,6 +2,7 @@
 //! compile `box.toml` and `policy.dw`.
 #![warn(unreachable_pub)]
 
+pub mod acp;
 pub mod compile;
 pub mod error;
 pub mod files;
