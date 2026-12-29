@@ -495,7 +495,7 @@ fn a_response_answer_reaches_history_and_a_fragment_reads_unanswered() {
         (statuses, seen(&output))
     };
 
-    let clean = Request::with_config("enrichment-response-clean", RESPONSE_POLICY, &table).expect();
+    let clean = Request::with_config("enrich-response-clean", RESPONSE_POLICY, &table).expect();
     let (replies, output) = statuses(
         &clean,
         serde_json::json!([get("clean"), get("after-secret"), get("after-unanswered")]),
@@ -506,8 +506,7 @@ fn a_response_answer_reaches_history_and_a_fragment_reads_unanswered() {
         "a clean response refuses nothing: {output}"
     );
 
-    let ranged =
-        Request::with_config("enrichment-response-ranged", RESPONSE_POLICY, &table).expect();
+    let ranged = Request::with_config("enrich-response-ranged", RESPONSE_POLICY, &table).expect();
     let mut read = get("ranged");
     read["headers"] = serde_json::json!({ "Range": "bytes=0-4" });
     let (replies, output) = statuses(
