@@ -133,12 +133,12 @@ fn a_profile_clean_without_a_terminal_asks_and_removes_nothing() {
 }
 
 #[test]
-fn a_profile_clean_reports_what_it_removed_before_a_failure() {
+fn a_profile_clean_goes_on_after_a_failure_and_reports_what_it_removed() {
     use std::os::unix::fs::PermissionsExt as _;
     let home = Home::new();
     home.saved(CLAUDE_A, "claude");
     home.saved(CLAUDE_B, "claude");
-    let stuck = home.runs().join(CLAUDE_B).join("box");
+    let stuck = home.runs().join(CLAUDE_A).join("box");
     std::fs::write(stuck.join("state"), "").expect("a file");
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).expect("read-only");
 

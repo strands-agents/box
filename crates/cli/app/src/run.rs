@@ -2273,7 +2273,10 @@ enum Hold {
 
 /// Remove the run folder `path` while `_held` holds its lock, so no box starts in it meanwhile.
 fn remove_held(path: &Path, _held: &Option<std::fs::File>) -> Result<bool, Error> {
-    remove_box_written(path)
+    for written in [lang::CODE, crate::tool::SCRATCH] {
+        remove_box_written(&path.join(written))?;
+    }
+    remove_if_present(path)
 }
 
 /// Take the lock that a box holds on its run folder for as long as it runs, or return `running`

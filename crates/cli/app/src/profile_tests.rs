@@ -3953,41 +3953,6 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
     assert!(launcher.runs().expect("the runs").is_empty());
 }
 
-/// **`box profile clean` removes each box beside one that it cannot remove, and reports that one.**
-#[cfg(target_os = "macos")]
-#[test]
-fn a_profile_clean_goes_on_after_a_box_that_stays() {
-    let root = tempfile::tempdir().expect("a temporary root");
-    let launcher = Launcher::from_host().home(root.path().join("home"));
-    let runs = launcher.runs_root();
-    let ids = ["b-0123456789abcdef", "b-fedcba9876543210"].map(String::from);
-    for id in &ids {
-        std::fs::create_dir_all(runs.join(id)).expect("a run");
-        std::fs::write(runs.join(id).join("file"), "").expect("a file");
-    }
-    let fixed = runs.join(&ids[0]).join("file");
-    let flag = |flag| {
-        let mut chflags = std::process::Command::new("/usr/bin/chflags");
-        assert!(
-            chflags
-                .arg(flag)
-                .arg(&fixed)
-                .status()
-                .expect("chflags")
-                .success()
-        );
-    };
-    flag("uchg");
-
-    let held = launcher.hold_boxes(&ids, "clean").expect("no box runs");
-    let mut removed = 0;
-    let error = held.remove(&mut removed).expect_err("a box that stays");
-    flag("nouchg");
-    assert!(error.to_string().contains(&ids[0]), "{error}");
-    assert_eq!(removed, 1);
-    assert!(!runs.join(&ids[1]).exists());
-}
-
 #[test]
 fn box_resources_overrides_the_directory_beside_the_cli() {
     let scene = Scene::new();
