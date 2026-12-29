@@ -3419,12 +3419,29 @@ fn only_the_agent_reaches_the_folder_for_its_code() {
 }
 
 #[test]
+fn an_agent_under_native_filesystem_policy_gets_no_folder_for_its_code() {
+    let scene = Scene::new();
+    let native = "[experimental-features]\nnative-filesystem-policy = true";
+    let compile = |agent: &str| {
+        let text = format!("{AGENT}\nenv.X = \"${{{{ run.code }}}}\"\n{agent}\n{native}");
+        scene.compile(&profile(&text), None)
+    };
+    let error = compile("").expect_err("a refusal").to_string();
+    assert!(
+        error.contains("native-filesystem-policy = false"),
+        "{error}"
+    );
+    compile("native-filesystem-policy = false").expect("a config");
+}
+
+#[test]
 fn run_code_is_refused_outside_the_agents_env() {
     let scene = Scene::new();
     let name = "\"${{ run.code }}\"";
     for more in [
         format!("filesystem.read = [{name}]"),
         format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = {name}"),
+        "env.X = { value = \"1\", when = { variable = \"run.code\", equals = \"\" } }".into(),
     ] {
         let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
         let refused = reason.contains("valid only in the agent's `env`");
@@ -3931,6 +3948,30 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
     held.remove(&mut removed).expect("the boxes are removed");
     assert_eq!(removed, 2);
     assert!(launcher.runs().expect("the runs").is_empty());
+}
+
+/// **`box profile clean` removes each box beside one that it cannot remove, and reports that one.**
+#[test]
+fn a_profile_clean_goes_on_after_a_box_that_stays() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().expect("a temporary root");
+    let launcher = Launcher::from_host().home(root.path().join("home"));
+    let runs = launcher.runs_root();
+    let ids = ["b-0123456789abcdef", "b-fedcba9876543210"].map(String::from);
+    let closed = runs.join(&ids[0]).join("box");
+    for id in &ids {
+        std::fs::create_dir_all(runs.join(id).join("box/state")).expect("a run");
+    }
+    let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+    mode(0).expect("a closed folder");
+
+    let held = launcher.hold_boxes(&ids, "clean").expect("no box runs");
+    let mut removed = 0;
+    let error = held.remove(&mut removed).expect_err("a box that stays");
+    mode(0o700).expect("an open folder");
+    assert!(error.to_string().contains(&ids[0]), "{error}");
+    assert_eq!(removed, 1);
+    assert!(!runs.join(&ids[1]).exists());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -152,8 +152,10 @@ fn unlock_at(directory: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
     fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
     let folder = open_at(directory, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
     for name in list_at(&folder, usize::MAX)?.unwrap_or_default() {
-        if metadata_at(&folder, &name)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            unlock_at(&folder, OsStr::new(&name))?;
+        let found = metadata_at(&folder, &name);
+        if found.is_ok_and(|found| found.st_mode & libc::S_IFMT == libc::S_IFDIR) {
+            // one that stays closed must not keep the ones beside it closed
+            let _ = unlock_at(&folder, &name);
         }
     }
     Ok(())
@@ -214,7 +216,7 @@ pub fn metadata_at(directory: &OwnedFd, name: impl AsRef<OsStr>) -> std::io::Res
 }
 
 /// The names in `directory`, other than `.` and `..`, or none when it holds over `limit`.
-pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<String>>> {
+pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<OsString>>> {
     let copy = directory.try_clone()?;
     let fd = std::os::fd::IntoRawFd::into_raw_fd(copy);
     // SAFETY: `fd` is an open descriptor that `fdopendir` takes ownership of.
@@ -236,7 +238,7 @@ pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<
         }
         // SAFETY: `readdir` returned a valid entry whose name is a C string.
         let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let name = name.to_string_lossy().into_owned();
+        let name = OsStr::from_bytes(name.to_bytes()).to_os_string();
         if name == "." || name == ".." {
             continue;
         }
@@ -470,6 +472,13 @@ mod tests {
         std::fs::create_dir(&outside).expect("a folder");
         symlink(&outside, left.join("a/link")).expect("a link");
         close(&outside, 0o500);
+        // macOS makes no such name
+        #[cfg(target_os = "linux")]
+        {
+            let raw = left.join(OsStr::from_bytes(b"\xff"));
+            std::fs::create_dir_all(raw.join("x")).expect("a name that is not UTF-8");
+            close(&raw, 0);
+        }
         close(&left.join("a/b"), 0);
         close(&left.join("a"), 0o500);
         close(&left, 0);

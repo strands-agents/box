@@ -697,9 +697,9 @@ policy can't tell the server from the agent. So `box` doesn't start such a serve
 `no permit to start MCP server <name>` with the fix: `native-filesystem-policy = false` in its
 `[mcp.<name>]` table.
 
-In the same way, the rules refuse the agent its own
-[`${{ run.code }}`](packs-reference.md#let-the-agent-run-what-it-unpacks) folder. For an agent
-whose `env` names it, set `native-filesystem-policy = false` in `[agent]`.
+An agent whose `env` names [`${{ run.code }}`](packs-reference.md#let-the-agent-run-what-it-unpacks)
+doesn't start with native filesystem policy, which would refuse it that folder. Set
+`native-filesystem-policy = false` in `[agent]`.
 
 The box refuses to start a run that turns it on when it cannot check, so a `box` without support
 never runs the profile unchecked. `box profile show --full` prints each process's setting, but it

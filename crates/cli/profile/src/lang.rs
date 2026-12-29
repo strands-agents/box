@@ -6597,14 +6597,13 @@ impl<S: Sources> Resolver<'_, S> {
                 }
                 Piece::Text(literal) => out.push_str(&literal),
                 Piece::Name(name) => {
-                    if name == RUN_CODE && !at.starts_with("agent.env.") {
-                        return Err(format!(
-                            "`{at}` names `{RUN_CODE}`, which is valid only in the agent's `env`"
-                        ));
-                    }
-                    let value = self
-                        .name(&name)
-                        .map_err(|reason| format!("`{at}`: {reason}"))?;
+                    let value = if name == RUN_CODE && at.starts_with("agent.env.") {
+                        let folder = self.run_code.insert(run_code(self.inputs.box_dir));
+                        utf8(folder).map_err(|error| error.to_string())
+                    } else {
+                        self.name(&name)
+                    };
+                    let value = value.map_err(|reason| format!("`{at}`: {reason}"))?;
                     if path
                         && index > 0
                         && (value.contains('/') || matches!(value.as_str(), "" | "." | ".."))
@@ -6642,7 +6641,8 @@ impl<S: Sources> Resolver<'_, S> {
             ("profile", "") => path_text(self.inputs.profile),
             ("profile", "file") => path_text(self.inputs.profile_file),
             ("box", "") => path_text(self.inputs.box_dir),
-            ("run", "code") => path_text(self.run_code.insert(run_code(self.inputs.box_dir))),
+            // every place but a value of the agent's `env`, which `substitute` fills
+            ("run", "code") => Err(format!("`{RUN_CODE}` is valid only in the agent's `env`")),
             ("storage", directory) if !directory.is_empty() => {
                 let own = self
                     .tool

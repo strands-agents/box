@@ -617,14 +617,17 @@ impl HeldBoxes {
         self.held.is_empty()
     }
 
-    /// Remove each held box. `removed` counts the removed folders, also when a removal fails.
+    /// Remove each held box, also after one that stays, and answer the first failure. `removed` counts
+    /// the removed folders.
     pub fn remove(self, removed: &mut usize) -> Result<(), Error> {
+        let mut result = Ok(());
         for (path, lock) in &self.held {
-            if remove_held(path, lock)? {
-                *removed += 1;
+            match remove_held(path, lock) {
+                Ok(gone) => *removed += usize::from(gone),
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        Ok(())
+        result
     }
 }
 

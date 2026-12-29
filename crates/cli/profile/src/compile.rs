@@ -187,6 +187,18 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .map(|directory| utf8(directory))
         .collect::<Result<_, _>>()?;
     let run_code = profile.storage.run_code.as_deref().map(utf8).transpose()?;
+    let native = profile.agent.native_filesystem_policy;
+    let native = native.or(profile.experimental_features.native_filesystem_policy);
+    if run_code.is_some() && native == Some(true) {
+        return Err(Error::Profile {
+            path: "[agent] env".into(),
+            line: None,
+            reason:
+                "native filesystem policy would refuse the agent its `${{ run.code }}` folder; \
+                     set `native-filesystem-policy = false` in `[agent]`"
+                    .into(),
+        });
+    }
     let filesystem = &mut profile.agent.filesystem;
     filesystem.read.extend(storage.iter().cloned());
     filesystem.write.extend(storage.iter().cloned());
