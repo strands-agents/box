@@ -43,6 +43,9 @@ opencode.ai:
 opencode.free-models = true
 ```
 
+With this option off, OpenCode still asks `models.opencode.ai` for its list of models at each start, as it
+does outside a box. The `scoped` and `locked` policies block that request, and OpenCode starts without it.
+
 ## What stays on your machine
 
 OpenCode in the box starts with its own defaults. Your settings, agents, commands, skills, MCP servers,
@@ -85,6 +88,14 @@ No model provider in this box has a key. OpenCode says `No provider selected` be
 opens "Connect an integration" when you send something, and `opencode run` stops with `No model is available for session`. Don't enter a key there:
 OpenCode saves it where the agent can read it. Quit, export the key in your terminal, such as
 `ANTHROPIC_API_KEY`, and start the box again.
+
+Until then, a `!` command doesn't run either, and its text stays in the prompt. Clear the prompt, and Ctrl+C
+quits.
+
+### `Standalone server exited before reporting readiness`
+
+On a Mac, `box` gives OpenCode's server its port in the variable `BOX_OWN_PORT`. If your profile sets that
+variable in `[agent.env]`, the server asks for a port that the box doesn't open. Remove the line.
 
 ### `opencode` isn't found
 
