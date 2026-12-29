@@ -30,7 +30,7 @@ fn is_gone(pid: libc::pid_t) -> bool {
 
 /// Start the probe in a sandbox that carries `mark`, as the leader of a process group of its own;
 /// answer it and the file that holds what it prints.
-fn launch(mark: &RunMark, work: &Path, arguments: &[&str]) -> (Child, PathBuf) {
+fn launch(mark: RunMark, work: &Path, arguments: &[&str]) -> (Child, PathBuf) {
     use std::os::unix::process::CommandExt as _;
 
     let probe = Path::new(env!("CARGO_BIN_EXE_containment-test-probe"))
@@ -93,7 +93,7 @@ fn left_programs(said: &Path, count: usize) -> Vec<libc::pid_t> {
 
 /// Run the probe in a sandbox that carries `mark`, leave one program for each way in `ways`, and kill
 /// the probe's process group; answer their PIDs and the file that they write.
-fn leave(mark: &RunMark, work: &Path, ways: &[&str]) -> (Vec<libc::pid_t>, PathBuf) {
+fn leave(mark: RunMark, work: &Path, ways: &[&str]) -> (Vec<libc::pid_t>, PathBuf) {
     let (mut leader, said) = launch(mark, work, &[&["--leave"], ways].concat());
     let group = libc::pid_t::try_from(leader.id()).expect("a PID");
     let status = leader.wait().expect("the leader ends");
@@ -115,8 +115,8 @@ fn each_program_that_left_the_group_ends_with_its_own_run() {
     );
     // Many of each, so that some are still on their way out at the next look: each counts once.
     let ways = ["setsid", "daemon", "spawn"].repeat(12);
-    let (of_first, _) = leave(&first, work.path(), &ways);
-    let (of_second, _) = leave(&second, work.path(), &["setsid"]);
+    let (of_first, _) = leave(first, work.path(), &ways);
+    let (of_second, _) = leave(second, work.path(), &["setsid"]);
     for pid in of_first.iter().chain(&of_second) {
         assert!(
             exists(*pid),
@@ -146,7 +146,7 @@ fn each_program_that_left_the_group_ends_with_its_own_run() {
 fn a_program_that_forks_forever_ends_with_its_run() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let mark = RunMark::draw().expect("a mark");
-    let (_, said) = leave(&mark, work.path(), &["hop"; 24]);
+    let (_, said) = leave(mark, work.path(), &["hop"; 24]);
     let ended = mark.end_processes(LIMIT).expect("every chain ends");
     assert!(!ended.is_empty(), "the chains ran when the run ended");
     let length = || std::fs::metadata(&said).expect("the chains' output").len();
@@ -161,7 +161,7 @@ fn a_program_that_forks_forever_ends_with_its_run() {
 fn a_process_that_the_box_kills_itself_is_not_counted() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let mark = RunMark::draw().expect("a mark");
-    let (mut leader, said) = launch(&mark, work.path(), &["--stay"]);
+    let (mut leader, said) = launch(mark, work.path(), &["--stay"]);
     left_programs(&said, 1);
     let ended = std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -181,7 +181,7 @@ fn a_process_that_the_box_kills_itself_is_not_counted() {
 fn a_program_that_is_left_at_the_limit_fails_the_run() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let mark = RunMark::draw().expect("a mark");
-    let (left, _) = leave(&mark, work.path(), &["setsid"]);
+    let (left, _) = leave(mark, work.path(), &["setsid"]);
     match mark.end_processes(Duration::ZERO) {
         Err(ContainmentError::ProcessesRemain { remaining }) => assert_eq!(
             remaining,
@@ -198,9 +198,9 @@ fn a_program_that_is_left_at_the_limit_fails_the_run() {
 fn a_box_that_finds_the_mark_on_itself_ends_nothing() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let mark = RunMark::draw().expect("a mark");
-    let (left, _) = leave(&mark, work.path(), &["setsid"]);
+    let (left, _) = leave(mark, work.path(), &["setsid"]);
     let shape = serde_json::to_string(&mark).expect("the mark");
-    let (mut inside, said) = launch(&mark, work.path(), &["--end", &shape]);
+    let (mut inside, said) = launch(mark, work.path(), &["--end", &shape]);
     inside.wait().expect("the probe ends");
     let said = std::fs::read_to_string(said).expect("the probe's output");
     assert!(

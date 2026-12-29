@@ -895,8 +895,10 @@ pub(crate) enum SuperviseError {
 
     /// Programs that the run started still run at its end, or the box could not look for them.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    #[error("ending the programs that this run started: {reason}")]
-    Outlived { reason: String },
+    #[error("ending the programs that this run started: {source}")]
+    Outlived {
+        source: containment::ContainmentError,
+    },
 
     /// Native filesystem policy could not be set up or kept running.
     #[cfg_attr(not(feature = "native-filesystem-policy"), allow(dead_code))]
@@ -1044,7 +1046,9 @@ mod tests {
         let cases: [(BoxError, Kind); 38] = [
             (
                 SuperviseError::Outlived {
-                    reason: "3 of the run's processes still run".into(),
+                    source: containment::ContainmentError::ProcessesRemain {
+                        remaining: "\"node\" (PID 84345)".into(),
+                    },
                 }
                 .into(),
                 Code::B1010.into(),

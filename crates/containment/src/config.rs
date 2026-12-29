@@ -246,13 +246,13 @@ impl ContainmentConfig {
     /// Carry `mark` in the process's macOS sandbox, so that [`RunMark::end_processes`] finds the
     /// process and each one it starts. Linux ignores this setting.
     #[must_use]
-    pub fn mark(mut self, mark: &RunMark) -> Self {
-        self.run_mark = Some(mark.clone());
+    pub fn mark(mut self, mark: RunMark) -> Self {
+        self.run_mark = Some(mark);
         self
     }
 
-    pub(crate) fn run_mark(&self) -> Option<&RunMark> {
-        self.run_mark.as_ref()
+    pub(crate) fn run_mark(&self) -> Option<RunMark> {
+        self.run_mark
     }
 
     /// Resolve one existing filesystem path before an authorization decision.

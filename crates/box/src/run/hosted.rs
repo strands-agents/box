@@ -483,7 +483,7 @@ pub(crate) struct McpLeafLauncher {
         all(target_os = "linux", feature = "native-filesystem-policy")
     ))]
     registration: Option<super::native_enforcement::Registration>,
-    attachment: Attachment,
+    pub(super) attachment: Attachment,
     layout: BoxRoot,
     record: Record,
     approved: Arc<ApprovedReach>,
@@ -1235,6 +1235,9 @@ impl HostedBox {
     /// would end the box first; [`shutdown`](Self::shutdown) does the rest.
     #[cfg(target_os = "macos")]
     pub(crate) fn end_programs(&mut self) -> Result<Outlived, BoxError> {
+        /// How long the broker has; its MCP servers get one second.
+        const BROKER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
+
         if let Some(discovery) = &self.discovery {
             discovery.close();
         }
@@ -1247,7 +1250,7 @@ impl HostedBox {
         {
             self.broker = None;
         }
-        self.end_outlived_programs()
+        end_outlived(self.attachment.run_mark, self.outlived_limit)
     }
 
     /// Stop every event producer before the final history flush.
@@ -1266,7 +1269,7 @@ impl HostedBox {
         // registry; before the gateway stops, because that waits for the requests still open.
         #[cfg(target_os = "macos")]
         let outlived = if served {
-            self.end_outlived_programs().map(Outlived::report)
+            end_outlived(self.attachment.run_mark, self.outlived_limit).map(Outlived::report)
         } else {
             Ok(())
         };
@@ -1298,25 +1301,23 @@ impl HostedBox {
         with_shutdown(outlived, with_shutdown(native, history))
     }
 
-    /// The check, for the moment that the agent runs as process `agent`, that the box finds the run's
-    /// mark on it; a miss ends the run at once, because the end of the run could find nothing.
+    /// `launched`, for the moment that the agent runs as process `agent`, after a check that the box finds
+    /// the run's mark on it; a miss ends the run at once, because the end of the run could find nothing.
     #[cfg(target_os = "macos")]
-    pub(crate) fn mark_check(&self, agent: u32) -> impl FnOnce() + Send + 'static {
-        let (mark, fatal) = (self.attachment.run_mark.clone(), self.fatal.clone());
+    pub(crate) fn with_mark_check(
+        &self,
+        agent: u32,
+        launched: impl FnOnce() + Send + 'static,
+    ) -> impl FnOnce() + Send + 'static {
+        let (mark, fatal) = (self.attachment.run_mark, self.fatal.clone());
         move || {
-            if let Err(error) = mark.require_on(agent)
+            if let Err(source) = mark.require_on(agent)
                 && let Some(fatal) = fatal.upgrade()
             {
-                let reason = error.to_string();
-                let _ = fatal.send(crate::error::SuperviseError::Outlived { reason }.into());
+                let _ = fatal.send(crate::error::SuperviseError::Outlived { source }.into());
             }
+            launched();
         }
-    }
-
-    /// End each program of this run that left its process group, wherever it moved.
-    #[cfg(target_os = "macos")]
-    fn end_outlived_programs(&self) -> Result<Outlived, BoxError> {
-        end_outlived(&self.attachment.run_mark, self.outlived_limit)
     }
 
     fn stop_native(&mut self) -> Result<(), BoxError> {
@@ -1365,10 +1366,6 @@ impl HostedBox {
     }
 }
 
-/// How long [`HostedBox::end_programs`] waits for the broker, whose MCP servers get one second.
-#[cfg(target_os = "macos")]
-const BROKER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// How long [`end_outlived`] has for the programs of one box.
 #[cfg(target_os = "macos")]
 pub(crate) const OUTLIVED_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1376,13 +1373,12 @@ pub(crate) const OUTLIVED_LIMIT: std::time::Duration = std::time::Duration::from
 /// End each program whose sandbox carries `mark`, once the process groups of its box are gone.
 #[cfg(target_os = "macos")]
 pub(crate) fn end_outlived(
-    mark: &containment::RunMark,
+    mark: containment::RunMark,
     limit: std::time::Duration,
 ) -> Result<Outlived, BoxError> {
-    mark.end_processes(limit).map(Outlived).map_err(|error| {
-        let reason = error.to_string();
-        crate::error::SuperviseError::Outlived { reason }.into()
-    })
+    mark.end_processes(limit)
+        .map(Outlived)
+        .map_err(|source| crate::error::SuperviseError::Outlived { source }.into())
 }
 
 /// How often each program name was among the programs that the end of a run had to end.
@@ -1400,25 +1396,24 @@ impl Outlived {
     }
 }
 
-/// How many program names one note states.
-#[cfg(target_os = "macos")]
-const OUTLIVED_NAMES: usize = 5;
-
 /// The note for the programs in `ended`: how many of each name the box had to end.
 #[cfg(target_os = "macos")]
 fn outlived_note(ended: &std::collections::BTreeMap<String, usize>) -> String {
+    /// How many program names one note states.
+    const NAMES: usize = 5;
+
     let total: usize = ended.values().sum();
     // The workload chooses the names, so each is quoted, with its control characters escaped.
     let mut names: Vec<String> = ended
         .iter()
-        .take(OUTLIVED_NAMES)
+        .take(NAMES)
         .map(|(name, count)| match count {
             1 => format!("{name:?}"),
             count => format!("{name:?} ({count})"),
         })
         .collect();
-    if ended.len() > OUTLIVED_NAMES {
-        names.push(format!("and {} more", ended.len() - OUTLIVED_NAMES));
+    if ended.len() > NAMES {
+        names.push(format!("and {} more", ended.len() - NAMES));
     }
     let (programs, them) = if total == 1 {
         ("program", "it")
@@ -2752,8 +2747,10 @@ when temporal {
         use std::io::BufRead as _;
 
         let mark = serde_json::to_string(&hosted.attachment.run_mark).expect("the mark");
+        let [first, second]: [u64; 2] = serde_json::from_str(&mark).expect("its bits");
         let profile = format!(
-            "(version 1)(allow default)(deny mach-lookup)(allow mach-lookup (global-name {mark}))"
+            "(version 1)(allow default)(deny mach-lookup)\
+             (allow mach-lookup (global-name \"strands-box-{first:016x}{second:016x}\"))"
         );
         let mut program = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", &profile, "/bin/sh", "-c", "echo ready; exec sleep 20"])

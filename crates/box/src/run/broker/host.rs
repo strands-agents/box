@@ -277,17 +277,14 @@ impl BrokerHost {
     #[cfg(target_os = "macos")]
     pub(crate) fn stop_within(&mut self, limit: Duration) -> bool {
         drop(self.shutdown.take());
+        let Some(thread) = &self.thread else {
+            return true;
+        };
         let deadline = std::time::Instant::now() + limit;
-        while let Some(thread) = &self.thread {
-            if thread.is_finished() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
+        while !thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
-        true
+        thread.is_finished()
     }
 }
 

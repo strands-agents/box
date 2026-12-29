@@ -593,7 +593,7 @@ impl Boundary {
         let mut containment = ContainmentConfig::new().set_network(network)?;
         #[cfg(target_os = "macos")]
         {
-            containment = containment.mark(&attachment.run_mark);
+            containment = containment.mark(attachment.run_mark);
         }
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity

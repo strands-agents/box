@@ -6,60 +6,30 @@
 //! | in any other sandbox | refused | refused | no |
 //! | in no sandbox, or in one that allows every name | allowed | allowed | no |
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use crate::error::ContainmentError;
-
-/// What a mark starts with; no `.` follows it, so no `mach.lookup` prefix reaches a mark.
-const MARK_PREFIX: &str = "strands-box-";
-
-/// How many hex digits follow the prefix.
-const MARK_DIGITS: usize = 32;
-
-/// A Mach name that every sandbox of one run may look up and that no program serves.
+/// The 128 bits in a Mach name that every sandbox of one run may look up and that no program serves.
 ///
 /// A process inherits its sandbox, and no profile of Box lets it leave, so the name tells which run started a process
 /// that left its process group. Linux ignores it: a box there ends with its process namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub struct RunMark(String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMark([u64; 2]);
 
 impl RunMark {
-    /// The mark `name`, or a refusal of any other shape.
-    fn new(name: String) -> Result<Self, ContainmentError> {
-        let drawn = name.strip_prefix(MARK_PREFIX).is_some_and(|digits| {
-            digits.len() == MARK_DIGITS
-                && digits
-                    .chars()
-                    .all(|digit| matches!(digit, '0'..='9' | 'a'..='f'))
-        });
-        if !drawn {
-            return Err(ContainmentError::ConfigValidation(format!(
-                "run mark {name:?} is refused: a mark is `{MARK_PREFIX}` and {MARK_DIGITS} hex digits"
-            )));
-        }
-        Ok(Self(name))
-    }
-
-    /// The Seatbelt filter that matches the mark.
-    pub(crate) fn seatbelt_filter(&self) -> String {
-        format!("(global-name \"{}\")", self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for RunMark {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    /// The name; no `.` follows its prefix, so no `mach.lookup` prefix reaches it.
+    pub(crate) fn name(self) -> String {
+        let [first, second] = self.0;
+        format!("strands-box-{first:016x}{second:016x}")
     }
 }
 
 #[cfg(target_os = "macos")]
 mod ending {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::time::{Duration, Instant};
 
-    use super::{MARK_DIGITS, MARK_PREFIX, RunMark};
+    use super::RunMark;
     use crate::error::ContainmentError;
 
     /// `SANDBOX_FILTER_GLOBAL_NAME`: the argument after the filter type is a Mach service name.
@@ -125,33 +95,24 @@ mod ending {
     impl Marked {
         /// Look the call up by name: Apple documents neither symbol, so a macOS without them is refused
         /// here and not by the loader.
-        fn by(mark: &RunMark) -> Result<Self, ContainmentError> {
-            let find = |name: &std::ffi::CStr| {
-                // SAFETY: `name` is NUL terminated, and `RTLD_DEFAULT` searches the loaded images.
-                let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-                if found.is_null() {
-                    Err(ContainmentError::MechanismUnavailable {
-                        requested: name.to_string_lossy().into_owned(),
-                        platform: crate::platform::Platform::MacOS,
-                    })
-                } else {
-                    Ok(found)
-                }
+        fn by(mark: RunMark) -> Result<Self, ContainmentError> {
+            let find = |symbol: &std::ffi::CStr| {
+                // SAFETY: `symbol` is NUL terminated, and `RTLD_DEFAULT` searches the loaded images.
+                let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
+                (!found.is_null())
+                    .then_some(found)
+                    .ok_or_else(|| unusable(format!("this macOS has no {symbol:?}")))
             };
             let check = find(c"sandbox_check")?;
             let quiet = find(c"SANDBOX_CHECK_NO_REPORT")?.cast::<c_int>();
-            let name = |name: String| {
-                CString::new(name).map_err(|error| {
-                    ContainmentError::ConfigValidation(format!("run mark: {error}"))
-                })
-            };
+            let name = |ending| CString::new(mark.name() + ending).expect("a name with no NUL");
             Ok(Self {
                 // SAFETY: libsystem_sandbox exports the function with this signature.
                 check: unsafe { std::mem::transmute::<*mut c_void, SandboxCheck>(check) },
                 // SAFETY: the symbol is a constant `int` of the same library.
                 filter: GLOBAL_NAME | unsafe { *quiet },
-                mark: name(mark.0.clone())?,
-                other: name(format!("{}-not", mark.0))?,
+                mark: name(""),
+                other: name("-not"),
             })
         }
 
@@ -192,28 +153,27 @@ mod ending {
                 if seen.others.contains(&pid) {
                     continue;
                 }
-                let (unique, marks, program) = loop {
+                let (marks, process) = loop {
                     let Some(asked) = identity(pid) else {
                         continue 'processes;
                     };
                     let marks = self.marks(pid);
                     // No name is read of a process outside the run.
-                    let program = matches!(marks, Ok(true)).then(|| program_name(pid));
+                    let process = matches!(marks, Ok(true)).then(|| MarkedProcess {
+                        pid,
+                        unique: asked.process,
+                        program: program_name(pid),
+                    });
                     // The answers are about this program only while its PID names the same one, so
                     // nothing comes between this and `found`.
                     if identity(pid) == Some(asked) {
-                        break (asked.process, marks, program);
+                        break (marks, process);
                     }
                 };
                 if let Err(error) = marks {
                     seen.unanswered.get_or_insert(error);
                 }
-                if let Some(program) = program {
-                    let process = MarkedProcess {
-                        pid,
-                        unique,
-                        program,
-                    };
+                if let Some(process) = process {
                     found(&process);
                     all.push(process);
                 } else {
@@ -227,8 +187,7 @@ mod ending {
         fn end(&self, limit: Duration) -> Result<BTreeMap<String, usize>, ContainmentError> {
             // The caller is in no sandbox. A check that finds the mark here would find it on every
             // program of the operator's too, so it ends nothing.
-            // SAFETY: getpid reads this process's identifier.
-            if self.marks(unsafe { libc::getpid() })? {
+            if self.marks(std::process::id() as libc::pid_t)? {
                 return Err(unusable(
                     "sandbox_check finds the run's mark on the box itself, so it cannot tell the \
                      run's processes from others, and the box ended none"
@@ -243,15 +202,16 @@ mod ending {
             }
             let started = Instant::now();
             // By the unique number, because the next look can still see one on its way out.
-            let mut ended = HashMap::new();
+            let mut ended = HashSet::new();
+            let mut names = BTreeMap::new();
             let mut quiet = 0;
             while quiet < QUIET_PASSES {
                 let found = self.each(&mut seen, |process| {
                     // SAFETY: kill takes no pointer.
-                    if unsafe { libc::kill(process.pid, libc::SIGKILL) } == 0 {
-                        ended
-                            .entry(process.unique)
-                            .or_insert_with(|| process.program.clone());
+                    if unsafe { libc::kill(process.pid, libc::SIGKILL) } == 0
+                        && ended.insert(process.unique)
+                    {
+                        *names.entry(process.program.clone()).or_default() += 1;
                     }
                 })?;
                 if found.is_empty() {
@@ -268,36 +228,27 @@ mod ending {
                     quiet = 0;
                 }
             }
-            if let Some(error) = seen.unanswered {
-                return Err(error);
-            }
-            let mut names = BTreeMap::new();
-            for name in ended.into_values() {
-                *names.entry(name).or_default() += 1;
-            }
-            Ok(names)
+            seen.unanswered.map_or(Ok(names), Err)
         }
     }
 
     impl RunMark {
         /// Draw the mark of one run, or refuse on a macOS that cannot tell whose sandbox a process is in.
         pub fn draw() -> Result<Self, ContainmentError> {
-            let mut bytes = [0_u8; MARK_DIGITS / 2];
-            // SAFETY: `bytes` is writable for its whole length, below the call's limit of 256.
-            if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+            let mut bits = [0; 2];
+            // SAFETY: `bits` is writable for its whole size, below the call's limit of 256.
+            if unsafe { libc::getentropy(bits.as_mut_ptr().cast(), size_of_val(&bits)) } != 0 {
                 return Err(failed("drawing the run's mark"));
             }
-            let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            let mark = Self(format!("{MARK_PREFIX}{digits}"));
-            Marked::by(&mark)?;
+            let mark = Self(bits);
+            Marked::by(mark)?;
             Ok(mark)
         }
 
         /// Refuse a sandbox of this process that does not carry the mark, whose descendants a run could
         /// then not find.
-        pub(crate) fn require_on_this_process(&self) -> Result<(), ContainmentError> {
-            // SAFETY: getpid reads this process's identifier.
-            let this = unsafe { libc::getpid() };
+        pub(crate) fn require_on_this_process(self) -> Result<(), ContainmentError> {
+            let this = std::process::id() as libc::pid_t;
             if Marked::by(self)?.marks(this)? {
                 Ok(())
             } else {
@@ -307,7 +258,7 @@ mod ending {
 
         /// Refuse a process `pid` of the run on which the caller, from outside, does not find the mark; a
         /// process that is gone passes.
-        pub fn require_on(&self, pid: u32) -> Result<(), ContainmentError> {
+        pub fn require_on(self, pid: u32) -> Result<(), ContainmentError> {
             let pid = pid as libc::pid_t;
             // not the version: the helper becomes the agent by an exec meanwhile
             let process = || identity(pid).map(|asked| asked.process);
@@ -323,7 +274,7 @@ mod ending {
         /// End every process whose sandbox carries the mark, wherever it moved, and answer how many of
         /// each program name were ended; an error once `limit` passed and one still ran.
         pub fn end_processes(
-            &self,
+            self,
             limit: Duration,
         ) -> Result<BTreeMap<String, usize>, ContainmentError> {
             Marked::by(self)?.end(limit)
@@ -345,27 +296,25 @@ mod ending {
 
     /// The PID of every process of this host.
     fn processes() -> Result<Vec<libc::pid_t>, ContainmentError> {
-        // SAFETY: a null buffer of no bytes asks for the count alone.
-        let mut room = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let mut pids: Vec<libc::pid_t> = vec![0; 4096];
         loop {
-            if room <= 0 {
-                return Err(failed("listing the processes of this host"));
-            }
-            // Room for the processes that start before the second call.
-            let mut pids: Vec<libc::pid_t> = vec![0; room as usize + 256];
             // SAFETY: the buffer is writable for the length given in bytes.
             let listed = unsafe {
                 libc::proc_listallpids(
                     pids.as_mut_ptr().cast(),
-                    (pids.len() * size_of::<libc::pid_t>()) as c_int,
+                    size_of_val(pids.as_slice()) as c_int,
                 )
             };
-            if listed > 0 && (listed as usize) < pids.len() {
+            if listed <= 0 {
+                return Err(failed("listing the processes of this host"));
+            }
+            // A full buffer may have left some out.
+            if (listed as usize) < pids.len() {
                 pids.truncate(listed as usize);
                 pids.retain(|pid| *pid > 0);
                 return Ok(pids);
             }
-            room = listed;
+            pids.resize(pids.len() * 2, 0);
         }
     }
 
@@ -455,12 +404,23 @@ mod ending {
                 .expect("a program that is gone needs no mark");
         }
 
+        type FakeCheck = unsafe extern "C" fn(libc::pid_t, *const c_char, c_int) -> c_int;
+
+        /// A drawn mark that asks `check` in place of macOS.
+        fn answered_by(check: FakeCheck) -> Marked {
+            let mark = RunMark::draw().expect("this macOS answers sandbox_check");
+            let mut marked = Marked::by(mark).expect("this macOS answers sandbox_check");
+            // SAFETY: the caller's fourth argument is one that `check` never reads.
+            marked.check = unsafe { std::mem::transmute::<FakeCheck, SandboxCheck>(check) };
+            marked
+        }
+
         /// **A program that enters another sandbox between the two questions carries no mark**, although
         /// its first answer came from outside every sandbox and its second from inside one.
         #[test]
         fn a_program_that_enters_another_sandbox_carries_no_mark() {
             let mark = RunMark::draw().expect("this macOS answers sandbox_check");
-            let marked = Marked::by(&mark).expect("this macOS answers sandbox_check");
+            let marked = Marked::by(mark).expect("this macOS answers sandbox_check");
             for _ in 0..60 {
                 let mut other = std::process::Command::new("/usr/bin/sandbox-exec")
                     .args(["-p", "(version 1)(allow default)(deny mach-lookup)"])
@@ -511,15 +471,7 @@ mod ending {
                 .expect("the shell starts");
             *ITS_INPUT.lock().unwrap() = leaving.stdin.take();
             LEAVING.store(leaving.id() as i32, SeqCst);
-            let mut marked = Marked::by(&RunMark::draw().expect("a mark")).expect("an answer");
-            // SAFETY: the caller's fourth argument is one that this function never reads.
-            marked.check = unsafe {
-                std::mem::transmute::<
-                    unsafe extern "C" fn(libc::pid_t, *const c_char, c_int) -> c_int,
-                    SandboxCheck,
-                >(check)
-            };
-            let found = marked.each(&mut Seen::default(), |_| {});
+            let found = answered_by(check).each(&mut Seen::default(), |_| {});
             leaving.kill().expect("sleep ends");
             leaving.wait().expect("sleep is reaped");
             assert!(ITS_INPUT.lock().unwrap().is_none(), "nobody asked about it");
@@ -556,16 +508,7 @@ mod ending {
                 .spawn()
                 .expect("sleep starts");
             ODD.store(odd.id() as i32, SeqCst);
-            let mark = RunMark::draw().expect("this macOS answers sandbox_check");
-            let mut marked = Marked::by(&mark).expect("this macOS answers sandbox_check");
-            // SAFETY: the caller's fourth argument is one that this function never reads.
-            marked.check = unsafe {
-                std::mem::transmute::<
-                    unsafe extern "C" fn(libc::pid_t, *const c_char, c_int) -> c_int,
-                    SandboxCheck,
-                >(check)
-            };
-            let ended = marked.end(Duration::from_secs(2));
+            let ended = answered_by(check).end(Duration::from_secs(2));
             odd.kill().expect("sleep ends");
             odd.wait().expect("sleep is reaped");
             let error = ended.expect_err("a process gave no answer").to_string();
@@ -577,37 +520,6 @@ mod ending {
         #[test]
         fn each_draw_is_another_mark() {
             assert_ne!(RunMark::draw().unwrap(), RunMark::draw().unwrap());
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_shape_of_a_drawn_mark_loads() {
-        let digits = "0123456789abcdef0123456789abcdef";
-        let drawn = format!("\"strands-box-{digits}\"");
-        let mark: RunMark = serde_json::from_str(&drawn).expect("a drawn mark");
-        assert_eq!(serde_json::to_string(&mark).unwrap(), drawn);
-        assert_eq!(
-            mark.seatbelt_filter(),
-            format!("(global-name \"strands-box-{digits}\")")
-        );
-        for other in [
-            String::new(),
-            "com.apple.pasteboard.1".to_string(),
-            "strands-box-".to_string(),
-            format!("strands-box-{}", &digits[1..]),
-            format!("strands-box-{}\")", &digits[2..]),
-            format!("strands-box-{}", digits.to_uppercase()),
-        ] {
-            assert!(
-                serde_json::from_value::<RunMark>(serde_json::Value::String(other.clone()))
-                    .is_err(),
-                "{other:?} must be refused"
-            );
         }
     }
 }

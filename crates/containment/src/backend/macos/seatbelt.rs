@@ -868,10 +868,11 @@ pub(crate) fn render_profile_with_streams(
             ));
     }
     if let Some(mark) = config.run_mark() {
+        let name = mark.name();
         cells
             .entry(RUNTIME_SERVICES)
             .or_default()
-            .push_str(&format!("(allow mach-lookup {})\n", mark.seatbelt_filter()));
+            .push_str(&format!("(allow mach-lookup (global-name \"{name}\"))\n"));
     }
 
     // Leaf-only: a bundled JS/Node runtime calls `getifaddrs` at startup. It reads the `net.*`
@@ -1573,7 +1574,7 @@ mod tests {
     }
 
     /// The smallest configuration that this profile renders, with `mark` when there is one.
-    fn marked_by(mark: Option<&crate::RunMark>) -> ContainmentConfig {
+    fn marked_by(mark: Option<crate::RunMark>) -> ContainmentConfig {
         let config = ContainmentConfig::new()
             .set_network(Network::localhost().connect(41080))
             .expect("localhost")
@@ -1590,8 +1591,8 @@ mod tests {
     #[test]
     fn a_profile_allows_its_own_runs_mark_alone() {
         let name = "strands-box-0123456789abcdef0123456789abcdef";
-        let mark: crate::RunMark = serde_json::from_str(&format!("\"{name}\"")).expect("a mark");
-        let marked = marked_by(Some(&mark));
+        let bits = format!("{:?}", [0x0123456789abcdef_u64; 2]);
+        let marked = marked_by(Some(serde_json::from_str(&bits).expect("a mark")));
         let profile = render_profile(&marked).expect("the profile renders");
         assert_eq!(profile.matches("strands-box-").count(), 1, "{profile}");
         assert!(
@@ -1618,7 +1619,7 @@ mod tests {
         // Stands in for a macOS that takes the profile and whose `sandbox_check` does not see the rule.
         let applied_nothing = |_: &str| Ok(());
         let mark = crate::RunMark::draw().expect("a mark");
-        let error = apply_validated_profile(&marked_by(Some(&mark)), applied_nothing)
+        let error = apply_validated_profile(&marked_by(Some(mark)), applied_nothing)
             .expect_err("no sandbox carries the mark");
         assert!(error.to_string().contains("the run's mark"), "{error}");
         apply_validated_profile(&marked_by(None), applied_nothing)

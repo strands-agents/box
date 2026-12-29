@@ -752,13 +752,7 @@ impl Contained {
         };
 
         #[cfg(target_os = "macos")]
-        let launched = {
-            let check = hosted.mark_check(group.leader);
-            move || {
-                check();
-                launched();
-            }
-        };
+        let launched = hosted.with_mark_check(group.leader, launched);
         // The one reader of the setup status, started once per spawn.
         #[cfg(unix)]
         if let Err(error) = trampoline.watch_launch(launched) {
@@ -1352,10 +1346,6 @@ impl Signals {
         let mut guard = ShutdownSignals::default();
         #[cfg(unix)]
         if self.restore_default {
-            if let Some(signal) = self.stopped_by {
-                // SAFETY: restoring the default disposition of a signal this process listened for.
-                unsafe { libc::signal(signal, libc::SIG_DFL) };
-            }
             let signals = [
                 Some(libc::SIGINT),
                 Some(libc::SIGTERM),
@@ -1369,7 +1359,9 @@ impl Signals {
                 unsafe { libc::sigemptyset(&mut action.sa_mask) };
                 let mut previous = std::mem::MaybeUninit::uninit();
                 // SAFETY: a valid signal and action atomically replace and save the old disposition.
-                if unsafe { libc::sigaction(signal, &action, previous.as_mut_ptr()) } == 0 {
+                if unsafe { libc::sigaction(signal, &action, previous.as_mut_ptr()) } == 0
+                    && self.stopped_by != Some(signal)
+                {
                     // SAFETY: a successful sigaction initialized the complete previous action.
                     guard
                         .previous
@@ -1385,7 +1377,7 @@ impl Signals {
     async fn wait_forwarding(&mut self, group: &mut ProcessGroup) -> Result<ExitStatus, BoxError> {
         #[cfg(unix)]
         {
-            loop {
+            self.stopped_by = loop {
                 let hangup = async {
                     match self.hangup.as_mut() {
                         Some(hangup) => hangup.recv().await,
@@ -1396,19 +1388,18 @@ impl Signals {
                     status = group.wait() => return status,
                     received = self.interrupt.recv() => {
                         if received.is_none() {
-                            return group.wait().await;
+                            break None;
                         }
                         group.signal(libc::SIGINT)?;
                     }
-                    received = self.terminate.recv() => {
-                        self.stopped_by = received.map(|()| libc::SIGTERM);
-                        return ended_by(received, group).await;
-                    }
-                    received = hangup => {
-                        self.stopped_by = received.map(|()| libc::SIGHUP);
-                        return ended_by(received, group).await;
-                    }
+                    received = self.terminate.recv() => break received.map(|()| libc::SIGTERM),
+                    received = hangup => break received.map(|()| libc::SIGHUP),
                 }
+            };
+            // `stop` ends the group, so the status is its `SIGTERM` or `SIGKILL` death for either signal.
+            match self.stopped_by {
+                Some(_) => group.stop().await,
+                None => group.wait().await,
             }
         }
         #[cfg(not(unix))]
@@ -1444,16 +1435,6 @@ impl Drop for ShutdownSignals {
             unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
         }
     }
-}
-
-/// The workload's own status once a signal has told the box to end: `stop` ends the group, so the
-/// status is its `SIGTERM` or `SIGKILL` death for either signal.
-#[cfg(unix)]
-async fn ended_by(received: Option<()>, group: &mut ProcessGroup) -> Result<ExitStatus, BoxError> {
-    if received.is_none() {
-        return group.wait().await;
-    }
-    group.stop().await
 }
 
 /// The workload's exit code, or `128 + signal` when it died from one.

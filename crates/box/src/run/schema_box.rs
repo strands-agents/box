@@ -29,8 +29,6 @@ use crate::run::hosted::{OUTLIVED_LIMIT, end_outlived};
 /// A box with no agent, no policy engine, and no gateway, whose folder goes away with it.
 pub(crate) struct SchemaBox {
     launcher: McpLeafLauncher,
-    #[cfg(target_os = "macos")]
-    run_mark: containment::RunMark,
     _lock: RootLock,
     _directory: TempDir,
 }
@@ -61,8 +59,6 @@ impl SchemaBox {
         if let Some(declared) = &declared {
             refuse_box_state(&approved, declared)?;
         }
-        #[cfg(target_os = "macos")]
-        let run_mark = containment::RunMark::draw()?;
         // no gateway and no collector listens, and no route gives a placeholder
         let attachment = Attachment {
             proxy_port: 0,
@@ -71,7 +67,7 @@ impl SchemaBox {
             trust_bundle: None,
             phantoms: Vec::new(),
             #[cfg(target_os = "macos")]
-            run_mark: run_mark.clone(),
+            run_mark: containment::RunMark::draw()?,
         };
         let launcher = McpLeafLauncher::new(
             attachment,
@@ -89,8 +85,6 @@ impl SchemaBox {
         );
         Ok(Self {
             launcher,
-            #[cfg(target_os = "macos")]
-            run_mark,
             _lock: lock,
             _directory: directory,
         })
@@ -112,7 +106,7 @@ impl SchemaBox {
     /// Linux it ended with its server.
     pub(crate) fn end_programs(self) -> Result<(), BoxError> {
         #[cfg(target_os = "macos")]
-        end_outlived(&self.run_mark, OUTLIVED_LIMIT)?.report();
+        end_outlived(self.launcher.attachment.run_mark, OUTLIVED_LIMIT)?.report();
         Ok(())
     }
 }
