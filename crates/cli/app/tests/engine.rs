@@ -824,24 +824,29 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
     }
 }
 
-/// **Ctrl+] while a pause waits for the agent opens no view**, and the agent has its keys after `fg`.
+/// **What the user types after Ctrl+Z is for the shell**, also while the pause waits for the agent to end an
+/// escape sequence, which it never does here.
 #[test]
-fn the_key_of_the_view_is_dropped_while_a_pause_waits() {
-    // a frame that the agent does not end, which a pause waits for
-    let mut run = RunInAShell::start("", &format!("printf '\\033[?2026h'\n{IN_LINE}"), false);
+fn the_shell_gets_the_keys_after_ctrl_z() {
+    let agent = IN_LINE.replace("while", "printf '\\033]0;title'\nwhile");
+    let mut run = RunInAShell::start("", &agent, false);
     run.step("\x1a", "", false);
     std::thread::sleep(Duration::from_millis(80));
-    run.step("\x1d", "Stopped", false);
+    run.step("echo typed-$((40+2))\n", "typed-42", false);
     run.step("clear; fg\n", "RESIZED", false);
     run.step("hello!\n", "GOT hello", false);
 }
 
-/// **With no shell above `box`, Ctrl+Z gives the agent back at once**: nothing could continue a pause.
+/// **With no shell above `box`, Ctrl+Z gives the agent back at once**: nothing could continue a pause. That
+/// is also so where the terminal belongs to another session, as after `su -c` on Linux.
 #[test]
 fn ctrl_z_with_no_shell_does_not_pause_the_run() {
-    let mut run = RunInAShell::start("exec", FULL_SCREEN, true);
-    run.step("\x1a", "REDRAWN", true);
-    run.step("hello!\n", "GOT hello", false);
+    let own_session = r#"perl -MPOSIX -e 'fork ? wait : (POSIX::setsid(), exec @ARGV)'"#;
+    for before in ["exec", own_session] {
+        let mut run = RunInAShell::start(before, FULL_SCREEN, true);
+        run.step("\x1a", "REDRAWN", true);
+        run.step("hello!\n", "GOT hello", false);
+    }
 }
 
 /// **A paused run ends with its shell**, as when its window closes, also where it ignores the hangup, as

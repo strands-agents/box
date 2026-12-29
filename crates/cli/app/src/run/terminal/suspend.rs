@@ -51,6 +51,12 @@ fn signal(group: libc::pid_t, signal: libc::c_int) {
 /// Stop this process with its whole group, a script that started it included. Return true after `fg`, and
 /// false when the run ends instead, while its shell keeps the terminal or is gone.
 pub(super) fn wait_for_fg(terminal: libc::c_int) -> io::Result<bool> {
+    // SAFETY: reads of the kernel's job state.
+    let foreground = || unsafe { libc::tcgetpgrp(terminal) == libc::getpgrp() };
+    // The terminal of another session, as after `su -c` on Linux, has no shell for this run
+    if !foreground() {
+        return Ok(true);
+    }
     // Box Core ends the run for these, and an ignored one does not
     let ends = [libc::SIGHUP, libc::SIGTERM].into_iter();
     let ends = ends.filter(|signal| !is_ignored(*signal));
@@ -70,8 +76,7 @@ pub(super) fn wait_for_fg(terminal: libc::c_int) -> io::Result<bool> {
             if !continued && step < STEPS {
                 continue;
             }
-            // SAFETY: reads of the kernel's job state.
-            if unsafe { libc::tcgetpgrp(terminal) == libc::getpgrp() } {
+            if foreground() {
                 return Ok(true);
             }
             // `kill %1` and a closed window send one beside the signal that continues the run

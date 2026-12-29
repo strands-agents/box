@@ -280,7 +280,7 @@ gets one only when it draws nothing by itself, because Claude Code draws when it
 shell's lines for a change of its window. When the run is woken to end, as by `kill %1` or a closed window,
 `box` leaves the terminal alone. Policy, egress and the Shell stop with `box`, so nothing new passes them
 during a pause. Each tool and each stdio MCP server has a process group of its own and goes on, inside its
-sandbox.
+sandbox, until it waits for `box`, as a tool does when the pipe for its output is full.
 
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
 calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long

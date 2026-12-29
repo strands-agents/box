@@ -125,8 +125,9 @@ terminal that doesn't set it.
 
 Press **Ctrl+Z** to get your shell back, and run `fg` when you want to go on. The agent stops, and so does
 `box`: a request to the model, a connection, and the next command in the box's shell wait for `fg`. A
-program that the box's shell already started goes on, such as a build or a `git push`, and so does a
-process that the agent runs in the background. To stop one of those, stop the agent or the program first.
+program that the box's shell already started, such as a build, goes on until it needs `box`: for a new
+connection, or to print much. A program that the agent runs in the background can go on too. To stop one of
+those, stop the agent or the program first.
 
 Keep a pause short while the model is answering. `box` ends each request five minutes after it began, paused
 or not, and the agent then has to ask again.

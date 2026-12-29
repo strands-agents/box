@@ -555,9 +555,7 @@ fn relay(
         }
         input.reload_available = policy_status.pending && policy_status.enabled;
         if std::mem::take(&mut input.suspend) && visible {
-            suspending.get_or_insert_with(Instant::now);
-        }
-        if suspending.is_some() {
+            suspending = Some(Instant::now());
             opening = None;
             input.toggle_view = view.is_some();
             input.open = false;
@@ -584,7 +582,7 @@ fn relay(
         }
         if !master_closed
             && output.is_empty()
-            && suspending.is_some_and(|at| may_open(&terminal.output_state, at))
+            && suspending.is_some_and(|at| may_pause(&terminal.output_state, at))
         {
             suspending = None;
             if !pause(terminal, &mut output, master)? {
@@ -741,7 +739,7 @@ fn relay(
                 },
                 // An agent that prints without a break would put a pause off for ever
                 events: (if phase != DisplayPhase::Ready
-                    && !suspending.is_some_and(|at| may_open(&terminal.output_state, at))
+                    && !suspending.is_some_and(|at| may_pause(&terminal.output_state, at))
                     && held < HELD_LIMIT
                     && output.len()
                         + native_startup
@@ -761,7 +759,12 @@ fn relay(
                 revents: 0,
             },
             libc::pollfd {
-                fd: if master_closed || pending_input.closed || phase != DisplayPhase::Agent {
+                // Keys after Ctrl+Z are for the shell
+                fd: if master_closed
+                    || pending_input.closed
+                    || suspending.is_some()
+                    || phase != DisplayPhase::Agent
+                {
                     -1
                 } else {
                     terminal.input.as_raw_fd()
@@ -912,6 +915,12 @@ fn relay(
 /// and after the agent's synchronized update or a short wait for it.
 fn may_open(state: &native::OutputState, requested: Instant) -> bool {
     state.boundary() && (!state.synchronized() || requested.elapsed() >= SYNCHRONIZED_WAIT)
+}
+
+/// Whether the run may pause now: where the activity view may open, or anywhere after a short wait, so
+/// that an agent can't put a pause off with a sequence that it never ends.
+fn may_pause(state: &native::OutputState, requested: Instant) -> bool {
+    may_open(state, requested) || requested.elapsed() >= SYNCHRONIZED_WAIT
 }
 
 /// Open the activity view on the host's alternate screen, which keeps the agent's screen. An agent
@@ -1188,7 +1197,7 @@ impl Drop for Terminal {
 }
 
 /// The bytes that put each mode that an agent can change back to a shell's.
-const SHELL_SCREEN: &str = "\x1b7\x1b[?6l\x1b[r\x1b8\
+const SHELL_SCREEN: &str = "\x1b]8;;\x1b\\\x0f\x1b7\x1b[?6l\x1b[r\x1b8\
     \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\
     \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?2031l\x1b[?2048l\x1b[>4m\x1b[=0u\
     \x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b(B\x1b[0m\x1b[0 q\x1b[?25h";

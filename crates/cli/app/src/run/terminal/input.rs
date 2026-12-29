@@ -76,6 +76,10 @@ impl Input {
 
     pub(super) fn route(&mut self, bytes: &[u8], agent: &mut Vec<u8>) {
         for &byte in bytes {
+            // The keys after Ctrl+Z are for the shell, which can't get what `box` has read
+            if self.suspend {
+                return;
+            }
             if self.paste {
                 self.pasted(byte, agent);
                 continue;
@@ -333,7 +337,8 @@ mod tests {
         assert!(input.actions.is_empty());
     }
 
-    /// **Only a press of Ctrl+Z pauses the run**, in each form a terminal sends it.
+    /// **Only a press of Ctrl+Z pauses the run**, in each form a terminal sends it, and the agent gets
+    /// neither the key nor what came with it.
     #[test]
     fn a_press_of_ctrl_z_pauses_the_run_and_a_paste_does_not() {
         for (bytes, pauses) in [
@@ -344,8 +349,10 @@ mod tests {
             (b"\x1b[200~a\x1ab\x1b[201~", false),
         ] {
             for mut input in [Input::new(), open()] {
-                input.route(bytes, &mut Vec::new());
+                let mut agent = Vec::new();
+                input.route(&[bytes, b"ls\r"].concat(), &mut agent);
                 assert_eq!(input.suspend, pauses, "{bytes:?}");
+                assert!(!pauses || agent.is_empty(), "{agent:?}");
             }
         }
     }

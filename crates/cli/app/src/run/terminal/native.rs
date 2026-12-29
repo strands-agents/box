@@ -83,7 +83,7 @@ impl OutputState {
     /// protocol keeps a stack for each screen, so the shell gets an entry of its own on both. A soft reset
     /// would clear them in some terminals.
     pub(super) fn leave(&self) -> Vec<u8> {
-        let mut output = b"\x1b[?2026l\x1b[>0u".to_vec();
+        let mut output = b"\x18\x1b\\\x1b[?2026l\x1b[>0u".to_vec();
         if let Some(mode) = self.alternate {
             output.extend_from_slice(format!("\x1b[?{mode}l\x1b[>0u").as_bytes());
         }
@@ -212,6 +212,9 @@ impl OutputState {
         self.cursor_hidden = false;
         self.synchronized = false;
         self.mouse = Default::default();
+        self.shell = Default::default();
+        self.other_keys.clear();
+        self.cursor_style.clear();
     }
 }
 
@@ -429,6 +432,18 @@ mod tests {
         );
         let (mode, _) = write(b"\x1b[?1049l");
         assert!(mode.contains(term::TermMode::DISAMBIGUATE_ESC_CODES));
+        // a full reset by the agent, or by a program that it ran
+        state.process(b"\x1bc");
+        write(b"\x1bc");
+        let mut enter = Vec::new();
+        state.enter(&mut enter);
+        assert_eq!(write(&enter), plain, "{:?}", String::from_utf8(enter));
+        // a link and a line-drawing charset that the agent left on
+        write(b"\x1b]8;;https://example.test\x1b\\\x1b)0\x0e");
+        write(&state.leave());
+        write(b"q\x08");
+        let cell = host.grid_mut().cursor_cell();
+        assert_eq!((cell.c, cell.hyperlink()), ('q', None));
     }
 
     #[test]
