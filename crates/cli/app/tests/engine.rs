@@ -631,9 +631,11 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
     (command.spawn().unwrap(), std::fs::File::from(pair.master))
 }
 
-/// An agent that draws on a screen of its own, and writes to `ticks` each second until it reads a line.
+/// An agent that draws on a screen of its own, also when it ends, and writes to `ticks` each second until
+/// it reads a line.
 const FULL_SCREEN: &str = r#"
 trap 'printf "\033[2J\033[HREDRAWN"' WINCH
+trap 'printf "\033[?1049hBYE"; exit' TERM
 printf '\033[?1049h\033[?1000;1006hREADY'
 while ! IFS= read -r -t 1 line; do echo >> ticks; done
 printf '\033[?1000;1006;1049lGOT %s\n' "$line"
@@ -647,79 +649,46 @@ while ! IFS= read -r -t 1 line; do :; done
 echo "GOT $line"
 "#;
 
-/// An agent that prints without a break.
+/// An agent that prints colors and two-byte characters without a break.
 const FLOOD: &str = r#"
-line=$(printf 'x%.0s' {1..4000})
+line=$(printf '\033[31m\303\251x%.0s' {1..1000})
 echo READY
 while :; do echo "$line"; done
 "#;
 
-/// A program at a terminal with a run in it: a shell, or `box` itself.
-struct RunAtTerminal {
+/// An interactive shell at a terminal, with a run in it.
+struct RunInAShell {
     scene: Scene,
-    program: Child,
+    shell: Child,
     input: std::fs::File,
     received: std::sync::mpsc::Receiver<Vec<u8>>,
     screen: vt100::Parser,
 }
 
-impl RunAtTerminal {
-    /// A run of `agent` that Ctrl+Z paused in a shell.
-    fn paused(agent: &str) -> Self {
-        let mut run = Self::started(agent, true);
-        run.step("\x1a", "Stopped", false);
-        run
-    }
-
-    /// A run of `agent` in a shell, below an interactive shell of its own when `below_a_shell` is set.
-    fn started(agent: &str, below_a_shell: bool) -> Self {
-        Self::started_from(agent, below_a_shell, false)
-    }
-
-    fn started_from(agent: &str, below_a_shell: bool, ignores_hangup: bool) -> Self {
-        let mut run = Self::start(agent, below_a_shell, |scene, script| {
-            let mut shell = scene.process(Path::new("/bin/bash"));
-            shell
-                .args(["--noprofile", "--norc", "-i"])
-                .current_dir(scene.workspace())
-                .env("PS1", "shell> ")
-                .env("BOX", env!("CARGO_BIN_EXE_box"))
-                .env("SCRIPT", script);
-            shell
-        });
-        run.step("", "shell> ", false);
-        // an interactive bash of macOS gives its children no ignored hangup
-        let before = if ignores_hangup {
-            r#"sh -c 'trap "" HUP; exec "$@"' sh "#
-        } else {
-            ""
-        };
-        let own_screen = agent == FULL_SCREEN;
-        let line = format!("{before}\"$BOX\" run probe -- -c \"$SCRIPT\"\n");
-        run.step(&line, "READY", own_screen);
-        run
-    }
-
-    /// Below a shell, `agent` is the job of an interactive one, so the keys go to another group than the
-    /// session's own, and that shell goes on when it sees its job stop. A Linux box refuses a shell its
-    /// jobs, so there `agent` always leads its session.
-    fn start(
-        agent: &str,
-        below_a_shell: bool,
-        program: impl FnOnce(&Scene, &str) -> Command,
-    ) -> Self {
+impl RunInAShell {
+    /// Start `agent` by `<before> box run`. In a `nested` one, `agent` is the job of an interactive shell in
+    /// the box, so the keys go to another group than the session's own, and that shell goes on when it sees
+    /// its job stop. A Linux box refuses a shell its jobs, so there `agent` always leads its session.
+    fn start(before: &str, agent: &str, nested: bool) -> Self {
         use std::io::Read as _;
 
         let scene = Scene::new();
         let file = scene.workspace().join("agent.sh");
         std::fs::write(&file, agent).unwrap();
         let file = file.display();
-        let script = if below_a_shell && cfg!(target_os = "macos") {
+        let script = if nested && cfg!(target_os = "macos") {
             format!(r#"exec "$BASH" --noprofile --norc -ic "\"\$BASH\" '{file}'; :""#)
         } else {
             format!(r#"exec "$BASH" '{file}'"#)
         };
-        let (program, input) = spawn_at_terminal(program(&scene, &script));
+        let mut shell = scene.process(Path::new("/bin/bash"));
+        shell
+            .args(["--noprofile", "--norc", "-i"])
+            .current_dir(scene.workspace())
+            .env("PS1", "shell> ")
+            .env("BOX", env!("CARGO_BIN_EXE_box"))
+            .env("SCRIPT", script);
+        let (shell, input) = spawn_at_terminal(shell);
         let mut output = input.try_clone().unwrap();
         let (send, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -730,13 +699,17 @@ impl RunAtTerminal {
                 }
             }
         });
-        Self {
+        let mut run = Self {
             scene,
-            program,
+            shell,
             input,
             received,
             screen: vt100::Parser::new(40, 200, 0),
-        }
+        };
+        run.step("", "shell> ", false);
+        let line = format!("{before} \"$BOX\" run probe -- -c \"$SCRIPT\"\n");
+        run.step(&line, "READY", agent == FULL_SCREEN);
+        run
     }
 
     /// Type `keys` and wait for `needle`, on a screen of the agent or of `box` when `own_screen` is set.
@@ -780,10 +753,10 @@ impl RunAtTerminal {
 }
 
 /// A failed test leaves no stopped run behind.
-impl Drop for RunAtTerminal {
+impl Drop for RunInAShell {
     fn drop(&mut self) {
-        let _ = self.program.kill();
-        let _ = self.program.wait();
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
     }
 }
 
@@ -791,7 +764,8 @@ impl Drop for RunAtTerminal {
 /// the agent does nothing, also after `bg`, and it finds its screen and its keys again.
 #[test]
 fn ctrl_z_pauses_the_run_until_fg() {
-    let mut run = RunAtTerminal::paused(FULL_SCREEN);
+    let mut run = RunInAShell::start("", FULL_SCREEN, true);
+    run.step("\x1a", "Stopped", false);
     run.step("clear; echo away-$((40+2))\n", "away-42", false);
     let before = run.ticks();
     run.step("bg; sleep 2; clear; jobs\n", "Stopped", false);
@@ -818,7 +792,7 @@ fn a_pause_makes_an_agent_that_draws_in_line_draw_once() {
         (&draws, "CONTINUED", "RESIZED"),
         (&spins, "RESIZED", "CONTINUED"),
     ] {
-        let mut run = RunAtTerminal::started(agent, false);
+        let mut run = RunInAShell::start("", agent, false);
         // two signals that continue an agent can arrive as one by chance
         for _ in 0..4 {
             run.step("\x1a", "Stopped", false);
@@ -838,7 +812,7 @@ fn a_pause_makes_an_agent_that_draws_in_line_draw_once() {
 /// **An agent that prints without a break can't put a pause off.**
 #[test]
 fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
-    let mut run = RunAtTerminal::started(FLOOD, true);
+    let mut run = RunInAShell::start("", FLOOD, true);
     // one pause can come at once by chance
     for _ in 0..4 {
         let pressed = Instant::now();
@@ -846,7 +820,7 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
         let waited = pressed.elapsed();
         assert!(waited < Duration::from_secs(5), "{waited:?}");
         run.step("clear; echo away-$((40+2))\n", "away-42", false);
-        run.step("fg\n", "xxxx", false);
+        run.step("fg\n", "éxéx", false);
     }
 }
 
@@ -854,7 +828,7 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
 #[test]
 fn the_key_of_the_view_is_dropped_while_a_pause_waits() {
     // a frame that the agent does not end, which a pause waits for
-    let mut run = RunAtTerminal::started(&format!("printf '\\033[?2026h'\n{IN_LINE}"), false);
+    let mut run = RunInAShell::start("", &format!("printf '\\033[?2026h'\n{IN_LINE}"), false);
     run.step("\x1a", "", false);
     std::thread::sleep(Duration::from_millis(80));
     run.step("\x1d", "Stopped", false);
@@ -865,37 +839,44 @@ fn the_key_of_the_view_is_dropped_while_a_pause_waits() {
 /// **With no shell above `box`, Ctrl+Z gives the agent back at once**: nothing could continue a pause.
 #[test]
 fn ctrl_z_with_no_shell_does_not_pause_the_run() {
-    let mut run = RunAtTerminal::start(FULL_SCREEN, true, |scene, script| {
-        scene.command(&scene.workspace(), "probe", &["-c", script])
-    });
-    run.step("", "READY", true);
+    let mut run = RunInAShell::start("exec", FULL_SCREEN, true);
     run.step("\x1a", "REDRAWN", true);
     run.step("hello!\n", "GOT hello", false);
 }
 
 /// **A paused run ends with its shell**, as when its window closes, also where it ignores the hangup, as
-/// under `nohup`. It ends by `kill %1` too, which leaves the terminal with the shell, and no stopped job
+/// under `nohup`. It ends by `kill %1` too, and leaves the shell its screen, its input and its modes, also
 /// where the shell keeps a job in the background from writing.
 #[test]
 fn a_paused_run_ends_with_its_shell_and_by_a_kill() {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
     use std::io::Write as _;
 
-    for (by_kill, ignores_hangup) in [(false, false), (false, true), (true, false)] {
-        let mut run = RunAtTerminal::started_from(FULL_SCREEN, true, ignores_hangup);
+    // an interactive bash of macOS gives its children no ignored hangup
+    let ignored = r#"sh -c 'trap "" HUP; exec "$@"' sh"#;
+    // the last one leaves a line in the terminal that only the shell may read
+    let kills = ["kill %1\n", "kill %1; sleep 2\n\n"];
+    for (before, kill) in [("", ""), (ignored, ""), ("", kills[0]), ("", kills[1])] {
+        let mut run = RunInAShell::start(before, FULL_SCREEN, kill.is_empty());
         run.step("\x1a", "Stopped", false);
         assert!(run.left().len() >= 2, "{:?}", run.left());
-        if by_kill {
-            run.input.write_all(b"stty tostop; kill %1\n").unwrap();
+        if kill.is_empty() {
+            run.shell.kill().unwrap();
         } else {
-            run.program.kill().unwrap();
+            // the agent's `read` times out during the pause, so it answers the end at once
+            write!(run.input, "stty tostop; sleep 1; {kill}").unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while !run.left().is_empty() {
             assert!(Instant::now() < deadline, "still there: {:?}", run.left());
             std::thread::sleep(Duration::from_millis(100));
         }
-        if by_kill {
-            run.step("clear; echo shell-$((40+2))\n", "shell-42", false);
+        if !kill.is_empty() {
+            run.step("", " ended", false);
+            let modes = tcgetattr(&run.input).unwrap().local_flags;
+            let line_by_line = modes.contains(LocalFlags::ICANON);
+            assert!(!line_by_line || kill == kills[1], "not the prompt's modes");
+            run.step("\n", "Done", false);
         }
     }
 }
