@@ -493,21 +493,31 @@ done"#;
 /// plant rules that the next run loads.
 #[test]
 fn policy_off_still_refuses_a_write_to_the_profiles_policy() {
+    let scene = Scene::new();
+    let target = scene.home().join(".strands/box/profiles/probe/policy.dw");
+    scene.profile("probe", PROBE, "permit (principal, action, resource);");
+    let write = format!(r#"printf "\n// planted\n" >> {}"#, target.display());
+    refused_with_policy_on_and_off(&write, |script| {
+        scene.command(&scene.workspace(), "probe", &["-c", script])
+    });
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(!text.contains("planted"), "{text}");
+}
+
+/// Check that the box's shell cannot do `task` with policy on, and then with policy off, in the run at
+/// a terminal that `run` gives for the agent's script.
+fn refused_with_policy_on_and_off(task: &str, run: impl FnOnce(&str) -> Command) {
     use std::io::{Read as _, Write as _};
     use std::os::unix::process::CommandExt as _;
     use std::sync::mpsc;
 
-    let scene = Scene::new();
-    let target = scene.home().join(".strands/box/profiles/probe/policy.dw");
-    scene.profile("probe", PROBE, "permit (principal, action, resource);");
     let script = format!(
         r#"printf 'READY\n'
 while IFS= read -r request; do
   [ "$request" = quit ] && break
-  if bash -c 'printf "\n// planted\n" >> {}' >/dev/null 2>&1; then result=WROTE; else result=REFUSED; fi
+  if bash -c '{task}' >/dev/null 2>&1; then result=DONE; else result=REFUSED; fi
   printf '%s %s\n' "$result" "$request"
-done"#,
-        target.display()
+done"#
     );
     let size = nix::pty::Winsize {
         ws_row: 40,
@@ -519,7 +529,7 @@ done"#,
     let mut input = std::fs::File::from(pair.master);
     let mut output = input.try_clone().unwrap();
     let slave = std::fs::File::from(pair.slave);
-    let mut command = scene.command(&scene.workspace(), "probe", &["-c", &script]);
+    let mut command = run(&script);
     command
         .env("TERM", "xterm-256color")
         .stdin(slave.try_clone().unwrap())
@@ -574,8 +584,6 @@ done"#,
         std::panic::resume_unwind(error);
     }
     succeeded(&output);
-    let text = std::fs::read_to_string(&target).unwrap();
-    assert!(!text.contains("planted"), "{text}");
 }
 
 fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
