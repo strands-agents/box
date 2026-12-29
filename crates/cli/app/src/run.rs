@@ -1479,13 +1479,9 @@ pub(crate) fn prepare_tool_scratch(resolved: &Resolved, run: &Path) -> Result<()
         if process.env.get("TMPDIR").map(Path::new) != Some(folder.as_path()) {
             continue;
         }
+        create_real_directory(&folder, run)?; // refuses a link
+        remove_box_written(&folder)?;
         create_real_directory(&folder, run)?;
-        let entries =
-            std::fs::read_dir(&folder).map_err(|source| io_error("list", &folder, source))?;
-        for entry in entries {
-            let entry = entry.map_err(|source| io_error("list", &folder, source))?;
-            remove_if_present(&entry.path())?;
-        }
     }
     Ok(())
 }
@@ -2277,8 +2273,7 @@ enum Hold {
 
 /// Remove the run folder `path` while `_held` holds its lock, so no box starts in it meanwhile.
 fn remove_held(path: &Path, _held: &Option<std::fs::File>) -> Result<bool, Error> {
-    remove_box_written(&path.join(lang::CODE))?;
-    remove_if_present(path)
+    remove_box_written(path)
 }
 
 /// Take the lock that a box holds on its run folder for as long as it runs, or return `running`

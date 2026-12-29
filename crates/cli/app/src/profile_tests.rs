@@ -3442,6 +3442,7 @@ fn run_code_is_refused_outside_the_agents_env() {
         format!("filesystem.read = [{name}]"),
         format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = {name}"),
         "env.X = { value = \"1\", when = { variable = \"run.code\", equals = \"\" } }".into(),
+        format!("env.X = {{ value = \"1\", when = {name} }}"),
     ] {
         let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
         let refused = reason.contains("valid only in the agent's `env`");
@@ -3926,11 +3927,13 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
         std::fs::create_dir_all(runs.join(id).join("box")).expect("a run");
         std::fs::write(runs.join(id).join("profile-name"), "claude\n").expect("a record");
     }
-    // a killed run leaves the folder of its agent's code, which the agent can close
-    let code = runs.join("b-0123456789abcdef/code");
-    std::fs::create_dir_all(code.join("library")).expect("a folder");
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
-    std::fs::set_permissions(&code, closed).expect("a mode");
+    // a killed run leaves what its agent and its tools wrote, in folders that they can close
+    for written in ["code", "tool-tmp/git"] {
+        let folder = runs.join("b-0123456789abcdef").join(written);
+        std::fs::create_dir_all(folder.join("library")).expect("a folder");
+        let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+        std::fs::set_permissions(&folder, closed).expect("a mode");
+    }
     let ids = launcher
         .profile_boxes(Some(&["claude".to_string()]))
         .expect("the boxes of claude");
@@ -3951,24 +3954,35 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
 }
 
 /// **`box profile clean` removes each box beside one that it cannot remove, and reports that one.**
+#[cfg(target_os = "macos")]
 #[test]
 fn a_profile_clean_goes_on_after_a_box_that_stays() {
-    use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().expect("a temporary root");
     let launcher = Launcher::from_host().home(root.path().join("home"));
     let runs = launcher.runs_root();
     let ids = ["b-0123456789abcdef", "b-fedcba9876543210"].map(String::from);
-    let closed = runs.join(&ids[0]).join("box");
     for id in &ids {
-        std::fs::create_dir_all(runs.join(id).join("box/state")).expect("a run");
+        std::fs::create_dir_all(runs.join(id)).expect("a run");
+        std::fs::write(runs.join(id).join("file"), "").expect("a file");
     }
-    let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
-    mode(0).expect("a closed folder");
+    let fixed = runs.join(&ids[0]).join("file");
+    let flag = |flag| {
+        let mut chflags = std::process::Command::new("/usr/bin/chflags");
+        assert!(
+            chflags
+                .arg(flag)
+                .arg(&fixed)
+                .status()
+                .expect("chflags")
+                .success()
+        );
+    };
+    flag("uchg");
 
     let held = launcher.hold_boxes(&ids, "clean").expect("no box runs");
     let mut removed = 0;
     let error = held.remove(&mut removed).expect_err("a box that stays");
-    mode(0o700).expect("an open folder");
+    flag("nouchg");
     assert!(error.to_string().contains(&ids[0]), "{error}");
     assert_eq!(removed, 1);
     assert!(!runs.join(&ids[1]).exists());

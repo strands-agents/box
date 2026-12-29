@@ -6597,7 +6597,10 @@ impl<S: Sources> Resolver<'_, S> {
                 }
                 Piece::Text(literal) => out.push_str(&literal),
                 Piece::Name(name) => {
-                    let value = if name == RUN_CODE && at.starts_with("agent.env.") {
+                    let value = if name == RUN_CODE
+                        && at.starts_with("agent.env.")
+                        && !at.ends_with(" when")
+                    {
                         let folder = self.run_code.insert(run_code(self.inputs.box_dir));
                         utf8(folder).map_err(|error| error.to_string())
                     } else {
