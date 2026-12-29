@@ -429,7 +429,7 @@ extends both instead.
 | Setting | Merge behavior |
 | --- | --- |
 | Pack order | Resolve `packs` left to right. Each pack's `extend` merges before that pack. A shared dependency merges once, on its first occurrence. Cycles fail. Each plugin in `plugins` merges after the packs, and the profile merges last. |
-| Tables and scalar values | Tables merge by key, except for tool replacement below; a later scalar replaces the earlier value. A later table cannot remove an inherited key. |
+| Tables and scalar values | Tables merge by key, except for tool replacement below and `[acp]`, which a later table replaces as a whole; a later scalar replaces the earlier value. A later table cannot remove an inherited key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces a pack's tool of that name that uses `program`, including its settings and grammar. Supply the command tool's own settings and policy permit. |
 | Operator commands | A command without `program` in an operator pack replaces a shipped program-form tool in either order. All shipped settings and grammar for that tool are omitted. Other tool tables and other pack settings keep the normal merge rules. |
 | Filesystem lists and `[storage] directories` | Append and deduplicate. An empty list does not revoke inherited entries. Change the owning pack or its controlling input to remove them. |

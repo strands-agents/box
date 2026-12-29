@@ -3773,7 +3773,10 @@ pub(crate) fn merge_table(base: &mut toml::Table, over: toml::Table, at: &mut Ve
     for (key, value) in over {
         at.push(key.clone());
         match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(old)), toml::Value::Table(new)) if !is_env_value(at) => {
+            // an `[acp]` with no key says something too
+            (Some(toml::Value::Table(old)), toml::Value::Table(new))
+                if !is_env_value(at) && *at != [crate::acp::TABLE] =>
+            {
                 merge_table(old, new, at)
             }
             (Some(toml::Value::Array(old)), toml::Value::Array(new)) if joins(at) => {

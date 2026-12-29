@@ -1233,8 +1233,8 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
 }
 
 /// **An editor that starts a boxed agent over ACP is asked to do nothing outside the box**, and the agent
-/// gets none of the editor's keys. The last message arrives whole. A command that says ACP in a profile with
-/// no `[acp]` does not start.
+/// gets none of the editor's keys. The last message arrives whole. A profile whose command says ACP, with no
+/// `[acp]`, does not start.
 #[test]
 fn an_agent_cannot_reach_out_of_the_box_through_the_editor() {
     use std::io::{BufRead as _, BufReader, Write as _};
@@ -1245,7 +1245,9 @@ fn an_agent_cannot_reach_out_of_the_box_through_the_editor() {
         &format!("{PROBE}\n[acp]\nargument = \"--acp\"\n"),
         PROBE_POLICY,
     );
-    scene.profile("undeclared", PROBE, PROBE_POLICY);
+    let command = r#""--norc", "-c", "echo AGENT RAN >&2", "--acp"]"#;
+    let undeclared = PROBE.replace(r#""--norc"]"#, command);
+    scene.profile("undeclared", &undeclared, PROBE_POLICY);
     // answers the editor, asks it for a command, and shows what it got
     let agent = r#"read -r hello
 echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
@@ -1258,15 +1260,15 @@ long=aaa
 while [ ${#long} -lt 3000000 ]; do long=$long$long; done
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan","x":"'$long'"}}}'
 exit 3"#;
-    let start = |profile: &str| {
-        let mut command = scene.command(&scene.workspace(), profile, &["-c", agent, "--acp"]);
+    let start = |profile: &str, arguments: &[&str]| {
+        let mut command = scene.command(&scene.workspace(), profile, arguments);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command.spawn().expect("box starts")
     };
-    let mut run = start("declared");
+    let mut run = start("declared", &["-c", agent, "--acp"]);
     let mut writes = run.stdin.take().unwrap();
     let mut lines = BufReader::new(run.stdout.take().unwrap()).lines();
     let editor = std::thread::spawn(move || {
@@ -1309,18 +1311,19 @@ exit 3"#;
     }
 
     let runs = scene.runs().len();
-    let output = wait_for_output(start("undeclared"));
+    let output = wait_for_output(start("undeclared", &[]));
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success() && !said.contains("AGENT GOT"),
+        !output.status.success() && !said.contains("AGENT RAN"),
         "{said}"
     );
     assert!(said.contains("[acp]\nargument = "), "{said}");
     assert_eq!(scene.runs().len(), runs, "a refused start leaves a folder");
 }
 
-/// **A boxed agent does not outlive its editor**, also when it writes nothing and reads nothing. A person at
-/// a terminal gets what the agent writes, because no program obeys it there.
+/// **A boxed agent does not outlive its editor**, also when it writes nothing and reads nothing, and when one
+/// end is a terminal. A person with both ends at a terminal gets what the agent writes, because no program
+/// obeys it there.
 #[test]
 fn a_run_for_an_editor_ends_with_it_and_a_run_at_a_terminal_is_no_such_run() {
     use std::io::Read as _;
@@ -1328,18 +1331,23 @@ fn a_run_for_an_editor_ends_with_it_and_a_run_at_a_terminal_is_no_such_run() {
     let scene = Scene::new();
     let profile = format!("{PROBE}\n[acp]\nargument = \"--acp\"\n");
     scene.profile("declared", &profile, PROBE_POLICY);
+    let fifo = scene.workspace().join("fifo");
+    let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status();
+    assert!(made.expect("mkfifo runs").success());
+    // it holds both ends of the pipe that it reads, so it waits for ever
     let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan"}}}'
-while :; do sleep 1; done"#;
+read -r x <>fifo"#;
+    let pair = nix::pty::openpty(None, None).unwrap();
     let mut run = scene
         .command(&scene.workspace(), "declared", &["-c", agent, "--acp"])
-        .stdin(Stdio::piped())
+        .stdin(std::fs::File::from(pair.slave))
         .stdout(Stdio::piped())
         .spawn()
         .expect("box starts");
-    let (writes, mut reads) = (run.stdin.take(), run.stdout.take().unwrap());
+    let mut reads = run.stdout.take().unwrap();
     let editor = std::thread::spawn(move || {
         reads.read_exact(&mut [0; 9]).expect("the agent is there");
-        drop((writes, reads));
+        drop((pair.master, reads));
     });
     wait_for_output(run);
     editor.join().unwrap();

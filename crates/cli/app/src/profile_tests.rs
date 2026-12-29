@@ -16292,10 +16292,14 @@ fn an_agent_pack_or_a_profile_holds_acp() {
         ("packs = [\"@box/speaks\"]\n".to_string(), serve()),
         (format!("{agent}{ACP}"), serve()),
         (format!("{agent}[acp]\n"), Acp::Always),
-        // the profile has the last word
+        // the profile has the last word, also with a table that holds no key
         (
             "packs = [\"@box/speaks\"]\n[acp]\nargument = false\n".to_string(),
             Acp::Never,
+        ),
+        (
+            "packs = [\"@box/speaks\"]\n[acp]\n".to_string(),
+            Acp::Always,
         ),
     ] {
         let resolved = scene.resolve(&profile(&text)).expect("a profile");

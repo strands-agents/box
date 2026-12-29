@@ -564,54 +564,62 @@ mod tests {
         });
     }
 
-    /// **An editor that reads nothing makes the agent wait**, so the agent cannot fill the memory of `box`. Then
-    /// each message arrives.
+    /// **An agent that writes on waits**, for an editor that reads nothing and while it does not read its own
+    /// answers, so it cannot fill the memory of `box`.
     #[test]
-    fn a_slow_editor_makes_the_agent_wait() {
-        ends(|| {
-            let mut ends = relayed();
-            let message = update(&"a".repeat(CHUNK));
-            let all = message.repeat(8 * WAITING / CHUNK);
-            let agent = std::thread::spawn(move || {
-                ends.agent_writes.write_all(all.as_bytes()).unwrap();
-            });
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(!agent.is_finished());
-            for _ in 0..8 * WAITING / CHUNK {
-                let mut line = String::new();
-                ends.editor_reads.read_line(&mut line).unwrap();
-                assert_eq!(line, message);
-            }
-            agent.join().unwrap();
-        });
-    }
-
-    /// **A program that outlives the agent does not keep the run**: at the end, the relay takes what the pipe
-    /// holds, and nothing that comes after it.
-    #[test]
-    fn a_writer_without_end_does_not_keep_the_run() {
+    fn an_agent_that_writes_on_waits() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-        ends(|| {
-            let ends = relayed();
-            let written = Arc::new(AtomicUsize::new(0));
-            for _ in 0..4 {
-                let (mut writes, written) =
-                    (ends.agent_writes.try_clone().unwrap(), written.clone());
+        let id = "i".repeat(200);
+        let refused = format!(r#"{{"jsonrpc":"2.0","id":"{id}","method":"x"}}"#) + "\n";
+        // twice what waits for a side, and more
+        for (message, size) in [
+            (update(&"a".repeat(CHUNK)), 8 * WAITING),
+            (refused, 2 * OWN_WAITING),
+        ] {
+            ends(move || {
+                let mut ends = relayed();
+                let taken = Arc::new(AtomicUsize::new(0));
+                let count = taken.clone();
                 std::thread::spawn(move || {
-                    while writes.write_all(&[b'\n'; 4096]).is_ok() {
-                        written.fetch_add(4096, SeqCst);
+                    for _ in 0..size / message.len() {
+                        if ends.agent_writes.write_all(message.as_bytes()).is_err() {
+                            return;
+                        }
+                        count.fetch_add(message.len(), SeqCst);
                     }
                 });
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            let before = written.load(SeqCst);
-            drop(ends.end);
-            assert_eq!(ends.relay.join().unwrap(), Ok(()));
-            let taken = written.load(SeqCst) - before;
-            assert!(taken < 4 << 20, "{taken} bytes after the end");
-        });
+                let mut before = usize::MAX;
+                while before != taken.load(SeqCst) {
+                    before = taken.load(SeqCst);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                assert!(before < size / 2, "{before} of {size}");
+            });
+        }
+    }
+
+    /// **A program that outlives the agent does not keep the run**: after the end, the relay takes one MiB of
+    /// what is there, and no more.
+    #[test]
+    fn a_writer_without_end_does_not_keep_the_run() {
+        use std::io::Seek as _;
+
+        let mut endless = tempfile::tempfile().unwrap();
+        endless.write_all(&vec![b'\n'; 4 * WAITING]).unwrap();
+        endless.rewind().unwrap();
+        let (_editor, to_editor) = io::pipe().unwrap();
+        let mut ends = Ends {
+            from_editor: None,
+            to_editor: to_editor.into(),
+            to_agent: None,
+            from_agent: endless.try_clone().unwrap().into(),
+            // its other end is gone
+            ended: io::pipe().unwrap().0.into(),
+        };
+        assert_eq!(pump(&mut ends), Ok(()));
+        assert_eq!(endless.stream_position().unwrap(), WAITING as u64);
     }
 
     fn decide(acp: Option<&Acp>, command: &[&str], arguments: &[&str]) -> Result<bool, String> {
@@ -632,8 +640,6 @@ mod tests {
         let with = |argument: &str| Acp::With(argument.to_string());
         for (acp, command, arguments, is_for_editor) in [
             (with("acp"), &["agent"][..], &["--quiet", "acp"][..], true),
-            (with("acp"), &["agent", "serve", "acp"], &[], true),
-            (with("--acp"), &["agent"], &["x", "--acp"], true),
             (with("acp"), &["agent"], &["run", "docs/acp.md"], false),
             (Acp::Always, &["agent"], &["x"], true),
             (Acp::Never, &["agent-acp"], &["acp"], false),

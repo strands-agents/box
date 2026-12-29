@@ -80,7 +80,8 @@ argument = "acp"
 | --- | --- |
 | `argument` | What makes the agent answer an editor, such as `acp` or `--acp`. Put it before any other word that you pass after `--`: `box` refuses a run such as `-- explain acp`, because it can't tell a prompt from the argument. Put a prompt in quotes. Leave the key out for an agent that always answers an editor, and write `false` for one that never does. |
 
-An agent pack can hold the table. For an agent without one, write it in your profile.
+An agent pack can hold the table. For an agent without one, write it in your profile. A profile's `[acp]`
+replaces the pack's as a whole.
 
 | What | In the box |
 | --- | --- |
@@ -92,7 +93,7 @@ An agent pack can hold the table. For an agent without one, write it in your pro
 | Extensions of the protocol that only one editor and one agent know (`_meta`) | Left out. |
 
 The first time that `box` refuses what an agent asks of the editor, or leaves out a server, it says so on
-stderr, which most editors keep in a log. It prints at most 64 different lines there. When the editor is gone,
+stderr, which most editors keep in a log. After 64 different lines, it says that it lists no more. When the editor is gone,
 `box` ends the run. At a terminal, `box` doesn't stand between the two, because a person reads what the agent
 writes. What the box doesn't control is in
 [An editor shows what the agent writes](limitations.md#an-editor-shows-what-the-agent-writes).
@@ -456,7 +457,7 @@ names the version to update to. A requirement that this `box` does not know is r
 
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
-cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
+cannot remove one. Only [`[acp]`](#acp) is replaced as a whole. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
 the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.

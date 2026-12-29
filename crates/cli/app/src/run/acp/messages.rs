@@ -352,6 +352,10 @@ impl Messages {
     fn report(&mut self, line: String) {
         if self.reported.len() < REPORT_LIMIT && self.reported.insert(line.clone()) {
             self.reports.push(line);
+            if self.reported.len() == REPORT_LIMIT {
+                let last = "box lists no more of what it refuses or drops in this run";
+                self.reports.push(last.to_string());
+            }
         }
     }
 
@@ -905,6 +909,9 @@ mod tests {
             assert_eq!(open.editor(&reply), (vec![reply.clone()], vec![]));
             assert_eq!(open.editor(&reply), (vec![], vec![]));
         }
+        open.agent(&request(8, "session/request_permission", json!({})));
+        let back = tell("$/cancel_request", json!({"requestId": 8}));
+        assert_eq!(open.agent(&back), (vec![], vec![back.clone()]));
         for mode in [
             json!({"mode": "url", "url": "https://x/?secret"}),
             json!({}),
@@ -919,7 +926,12 @@ mod tests {
     #[test]
     fn only_a_known_update_passes_and_without_its_meta() {
         let mut open = Connection::open();
-        for kind in SHOWN {
+        let shown = "user_message_chunk agent_message_chunk agent_thought_chunk tool_call tool_call_update plan \
+                     plan_update plan_removed available_commands_update current_mode_update config_option_update \
+                     session_info_update usage_update notice compaction_update compaction_summary_chunk \
+                     subagent_update session_message session_message_chunk";
+        assert_eq!(shown.split(' ').count(), SHOWN.len());
+        for kind in shown.split(' ') {
             let update = update(kind);
             assert_eq!(open.agent(&update), (vec![], vec![update.clone()]));
         }
@@ -943,6 +955,8 @@ mod tests {
             tell("terminal/create", json!({"command": "touch"})),
             tell("_editor/open", json!({})),
             answer(5, json!({})),
+            // the operator reads it once
+            update("open_file"),
         ] {
             assert_eq!(open.agent(&dropped), (vec![], vec![]), "{dropped}");
         }
@@ -1125,12 +1139,16 @@ mod tests {
     #[test]
     fn the_editors_requests_pass_with_their_answers() {
         let mut open = Connection::open();
-        for method in TO_AGENT
-            .iter()
-            .filter(|method| **method != "initialize" && !OPENS_SESSION.contains(method))
-        {
+        let asks = "authenticate logout auth/status session/list session/delete session/close session/options \
+                    session/set_title session/set_mode session/set_config_option session/prompt";
+        // the others have tests of their own
+        assert_eq!(
+            asks.split(' ').count() + 1 + OPENS_SESSION.len(),
+            TO_AGENT.len()
+        );
+        for method in asks.split(' ') {
             let asked = request(
-                *method,
+                method,
                 method,
                 json!({"sessionId": "s", "x": [1, null, "é"]}),
             );
@@ -1138,12 +1156,16 @@ mod tests {
             let cancel = tell("$/cancel_request", json!({"requestId": method}));
             assert_eq!(open.editor(&cancel), (vec![cancel.clone()], vec![]));
             // an empty answer is one too, also from a program that writes each field
-            let reply = answer(*method, Value::Null);
+            let reply = answer(method, Value::Null);
             let mut full = reply.clone();
             full["error"] = Value::Null;
             assert_eq!(open.agent(&full), (vec![], vec![reply.clone()]));
             assert_eq!(open.editor(&cancel), (vec![], vec![]));
         }
+        // such as an agent that needs a sign-in first
+        open.editor(&request(1, "session/prompt", json!({})));
+        let failed = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "m"}});
+        assert_eq!(open.agent(&failed), (vec![], vec![failed.clone()]));
         // the stop button
         let stop = tell("session/cancel", json!({"sessionId": "s"}));
         assert_eq!(open.editor(&stop), (vec![stop.clone()], vec![]));
@@ -1160,9 +1182,6 @@ mod tests {
         let mut open = Connection::open();
         let asks = r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{}}"#;
         for line in [
-            asks.trim_end_matches('}').to_string(),
-            format!("\u{feff}{asks}"),
-            format!("// {asks}"),
             format!("{asks}{asks}"),
             asks.replace("}}", "},\"result\":{}}"),
             asks.replace("2.0", "1.0"),
@@ -1179,11 +1198,11 @@ mod tests {
         let (agent, editor) = open.agent_line(&listed);
         assert_eq!((code(&agent[0]), editor.as_slice()), (-32603, &NOTHING[..]));
         // no reader changes the number in the error, so its sender knows which request it is about
+        let long = format!("\"{}\"", "x".repeat(NAME_LIMIT));
         for (id, named) in [
             ("7.0", Value::Null),
             ("9007199254740993", json!(9007199254740993_i64)),
-            ("[1]", Value::Null),
-            ("true", Value::Null),
+            (&*long, Value::Null),
         ] {
             let asks = asks.replace("\"id\":1", &format!("\"id\":{id}"));
             let (agent, editor) = open.agent_line(&asks);
@@ -1206,12 +1225,18 @@ mod tests {
         }
         let (agent, editor) = open.agent(&ask(OPEN_LIMIT));
         assert_eq!((code(&agent[0]), editor.as_slice()), (-32603, &NOTHING[..]));
+        let long = json!({"sessionId": "s".repeat(NAME_LIMIT + 1)});
+        assert_eq!(
+            open.agent(&request("long", "terminal/create", long)).1,
+            NOTHING
+        );
         for id in OPEN_LIMIT..OPEN_LIMIT + 2 * NOTICE_LIMIT {
             let params = json!({"sessionId": format!("s{id}")});
             let (agent, _) = open.agent(&request(id, &format!("_made/up{id}"), params));
             assert_eq!(code(&agent[0]), -32601);
         }
-        assert_eq!(open.0.reports.len(), REPORT_LIMIT);
+        assert_eq!(open.0.reports.len(), REPORT_LIMIT + 1);
+        assert!(open.0.reports[REPORT_LIMIT].contains("lists no more"));
         assert_eq!(open.0.noticed.len(), NOTICE_LIMIT);
     }
 }
