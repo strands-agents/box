@@ -587,6 +587,14 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
     own.save(json!({}));
     let unread = "not in the box: your providers in ~/.mine/more.json: box can't read it";
     assert_eq!(lines(&own.shown()), [unread]);
+    std::fs::write(&more, "{}").expect("a second file");
+    let name = own.scene.workspace().join("name.json");
+    std::fs::hard_link(&more, &name).expect("a second name in the project");
+    let linked = "not in the box: your providers in ~/.mine/more.json: it has a second name (a hard link), \
+                  through which a box could change it; keep one name, or save a copy under this one";
+    assert_eq!(lines(&own.shown()), [linked]);
+    std::fs::remove_file(&name).expect("the second name");
+    assert_eq!(lines(&own.shown()), [""; 0]);
     std::fs::remove_file(&more).expect("the second file");
 
     let vault = "[secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\

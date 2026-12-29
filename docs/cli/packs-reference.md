@@ -380,7 +380,8 @@ other field it comes in, because limits and prices are numbers. The run prints o
 stays out, with the field and never its text.
 [A provider in the agent's settings](credentials.md#a-provider-in-the-agents-settings) lists the other
 reasons. `box` reads the files of a row by the rules for
-[`[[mcp-servers]]`](#mcp-servers-in-a-pack): none in your project, or anywhere else that a box can write.
+[`[[mcp-servers]]`](#mcp-servers-in-a-pack): none in your project, or anywhere else that a box can write. It
+also reads none that has a second name (a hard link), because that name can be in such a place.
 A key that the agent saved goes to such a provider only when each row is in a pack that ships with `box`, and
 your profile doesn't choose the folder of the files.
 

@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::compile::authority;
-use crate::files::read_regular;
+use crate::files::open_regular;
 use crate::host::tilde;
 use crate::lang::Layer;
 use crate::mcp::{self, Format};
@@ -31,6 +32,9 @@ const ENV: &str = "env://";
 const NO_KEY: &str =
     "it names no variable with a key that box can use; set one, or save the key in the agent";
 const NO_HEADER: &str = "box does not know which header takes its key";
+const UNREADABLE: &str = "box can't read it";
+const SHARED: &str = "it has a second name (a hard link), through which a box could change it; keep one name, or \
+                      save a copy under this one";
 const TAKEN: &str = "another provider, route, or MCP server has its host or its variable";
 
 /// A `[[model-providers]]` row: where the settings hold a table of providers, and what a provider holds.
@@ -198,18 +202,20 @@ pub fn bring_in(
         let is_toml = target.is_some_and(|edit| edit.kind == Format::Toml);
         let kind = if is_toml { Format::Toml } else { Format::Jsonc };
         for (file, refused) in &table.files {
-            let read = || kind.parse(&read_regular(file).ok()?).ok();
-            match refused.is_none().then(read).flatten() {
-                Some(document) => {
+            let document = match refused {
+                Some(why) => Err(why.as_str()),
+                // not the words of a parser, which can hold a line of the file
+                None => read(file).and_then(|text| kind.parse(&text).map_err(|_| UNREADABLE)),
+            };
+            match document {
+                Ok(document) => {
                     let providers = at(&document, &table.row.key).and_then(Value::as_object);
                     for (name, block) in providers.into_iter().flatten() {
                         found.push((index, name.clone(), block.clone()));
                     }
                 }
-                None if std::fs::symlink_metadata(file).is_err() => {}
-                None => {
-                    // not the words of a parser, which can hold a line of the file
-                    let why = refused.as_deref().unwrap_or("box can't read it");
+                Err(_) if std::fs::symlink_metadata(file).is_err() => {}
+                Err(why) => {
                     let file = tilde(home, file);
                     lines.push(format!("not in the box: your providers in {file}: {why}"));
                 }
@@ -482,6 +488,16 @@ impl<S: Sources> Split<'_, S> {
         self.routes.retain(|_, one| !covers(&route, one));
         self.routes.insert(name, route);
         Ok(())
+    }
+}
+
+/// The text of the settings file `file`, which only its own name leads to, or why `box` does not read it.
+fn read(file: &Path) -> Result<String, &'static str> {
+    let opened = open_regular(file).map_err(|_| UNREADABLE)?;
+    let names = opened.metadata().map_err(|_| UNREADABLE)?.nlink();
+    match names {
+        1 => std::io::read_to_string(opened).map_err(|_| UNREADABLE),
+        _ => Err(SHARED),
     }
 }
 

@@ -99,6 +99,8 @@ it can start with another model. These are the reasons to look for:
 - **Its address starts with `http://`.** The box sends a key only over `https://`. A provider with an
   `http://` address and no key comes in.
 - **It's a server on your machine**, such as `http://localhost:11434`.
+- **The box could change your settings file**, because the file is in a folder that the box can write, is
+  reached through a link there, or has a second name (a hard link). Then every provider in it stays out.
 - **Its address has a path that servers can read in more than one way**, such as one with `//`, `..`, `;`,
   `+`, or a `%`.
 - **Something else has its address**: a route of your profile or another of your providers with another key
