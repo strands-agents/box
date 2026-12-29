@@ -315,7 +315,7 @@ fn an_own_port_refuses_only_the_two_reuse_options() {
     };
     let refused = fixture.self_contained(
         &probe_runs(fixture.baseline())
-            .set_network(network.clone().own(free_port()))
+            .set_network(network.clone().own(43124))
             .expect("an own port"),
         &probes("expect-deny"),
     );
@@ -323,7 +323,7 @@ fn an_own_port_refuses_only_the_two_reuse_options() {
 
     let allowed = fixture.self_contained(
         &probe_runs(fixture.baseline())
-            .set_network(network.listen(free_port()))
+            .set_network(network.listen(43124))
             .expect("a listen port"),
         &probes("expect-ok"),
     );
