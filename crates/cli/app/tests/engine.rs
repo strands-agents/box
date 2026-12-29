@@ -1672,6 +1672,10 @@ exec = [{cp:?}]
         ),
         check("shell reads", r#"bash -c "cat $CODE/program >/dev/null""#),
         check("shell runs", r#"bash -c "$CODE/program -c true""#),
+        check(
+            "shell reads a left one",
+            r#"bash -c "cat $CODE/../1/left >/dev/null""#,
+        ),
     ]
     .concat();
     let run = |flags: &[&str]| {
@@ -1682,7 +1686,7 @@ exec = [{cp:?}]
         succeeded(&output);
         assert_eq!(
             stdout(&output),
-            "empty: yes\nruns: yes\nshell reads: no\nshell runs: no\n",
+            "empty: yes\nruns: yes\nshell reads: no\nshell runs: no\nshell reads a left one: no\n",
             "{flags:?}: {}",
             stderr(&output)
         );
@@ -1695,7 +1699,8 @@ exec = [{cp:?}]
     let first = std::fs::read_to_string(&config).expect("a config");
     // A killed run leaves its folder, which its agent can close.
     let code = directory.join("code/1");
-    std::fs::create_dir_all(code.join("left")).expect("a folder");
+    std::fs::create_dir_all(&code).expect("a folder");
+    std::fs::write(code.join("left"), "").expect("a file");
     let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
     std::fs::set_permissions(&code, closed).expect("a mode");
     run(&["--box-id", &box_id(&directory)]);

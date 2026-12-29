@@ -187,6 +187,9 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .map(|directory| utf8(directory))
         .collect::<Result<_, _>>()?;
     let run_code = profile.storage.run_code.as_deref().map(utf8).transpose()?;
+    // with what a killed run of this box left
+    let every_run_code = profile.storage.run_code.as_deref().and_then(Path::parent);
+    let every_run_code = every_run_code.map(utf8).transpose()?;
     let native = profile.agent.native_filesystem_policy;
     let native = native.or(profile.experimental_features.native_filesystem_policy);
     if run_code.is_some() && native == Some(true) {
@@ -237,7 +240,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         add(&mut process.filesystem.deny, &deny);
     }
     for (name, tool) in &mut profile.tool {
-        tool.filesystem.deny.extend(run_code.clone());
+        tool.filesystem.deny.extend(every_run_code.clone());
         drop_covered_files(&mut tool.filesystem, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
@@ -353,7 +356,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
                 .chain(denied_everywhere.iter().cloned())
                 .collect()
         };
-        for entry in denied.into_iter().chain(run_code.clone()) {
+        for entry in denied.into_iter().chain(every_run_code.clone()) {
             if !list
                 .iter()
                 .any(|item| item.as_str() == Some(entry.as_str()))
@@ -655,7 +658,7 @@ fn generated_policy(
             ),
         );
     }
-    if let Some(folder) = &profile.storage.run_code {
+    if let Some(folder) = profile.storage.run_code.as_deref().and_then(Path::parent) {
         let folder = tilde(home, folder);
         for (id, action, condition) in [
             ("run_code_read", "fs:read", within(&folder)),

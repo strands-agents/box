@@ -3402,7 +3402,8 @@ fn only_the_agent_reaches_the_folder_for_its_code() {
         scene.compile(&profile(text), None).expect("a config")
     };
     let folder = crate::lang::run_code(&scene.instance().box_directory);
-    let folder = folder.to_str().expect("UTF-8");
+    // each start's folder lies in it
+    let folder = folder.parent().and_then(Path::to_str).expect("UTF-8");
 
     let run = compiled("\"${{ run.code }}\"");
     for id in ["run_code_read", "run_code_spawn"] {
