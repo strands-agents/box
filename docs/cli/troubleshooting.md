@@ -458,6 +458,10 @@ aws sso login --profile your-profile   # or: aws login --profile your-profile
 If it says that `aws` is not found, install the AWS CLI. If the box can write the folder that holds `aws`,
 such as a project's `.venv/bin`, install it in another folder on your `PATH`.
 
+If it says `No module named 'awscli'`, your AWS CLI came from `pip install --user`. `box` starts it without the Python
+packages of your home folder, because a box can sometimes write there. Install the AWS CLI with AWS's own
+installer, Homebrew, or `pipx`.
+
 ### The credentials daemon refuses the run
 
 Before the agent starts, the box checks that the
