@@ -431,12 +431,13 @@ holds `/` or ends in `.toml` is a path, so a project can keep its profile in its
 profile file declares `[profile] name`, which selects its storage and box IDs as a folder name does.
 `box` refuses a name that a profile in `~/.strands/box/profiles/` has, and a name that another file owns.
 It records the owning file in `~/.strands/box/storage/<name>/.profile-source`, outside every directory a
-run can write. `box` also refuses a profile file, or a policy file, in the project, outside its
-`.box` folder, because the agent can write the project. It refuses one in `storage/` or `r/` of each
-box home for the same reason: agents and tools write there.
+run can write. `box` also refuses a profile file, or a policy file, in the project, outside the `.box`
+folders that every process is denied, because the agent can write the project: the `.box` of the
+project, and of [the folder that the agent starts in](#the-workspace-is-the-current-directory). It
+refuses one in `storage/` or `r/` of each box home for the same reason: agents and tools write there.
 Later runs trust the file, so it gets the protections of the box home: `box` refuses a write grant
 that reaches the file or a policy file, a file with a second hard link, another owner, or group or
-other write, and a project that holds a recorded profile file outside its own `.box`. The compiled
+other write, and a project that holds a recorded profile file outside those `.box` folders. The compiled
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
 

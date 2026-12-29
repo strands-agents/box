@@ -193,36 +193,47 @@ fn owned(name: String, owner: PathBuf, record: PathBuf) -> Error {
     }
 }
 
+/// Whether a process of a run may write `path` of `workspace`: every process is denied the `.box` of
+/// the workspace, and of the folder `start` that the agent starts in.
+fn may_write(path: &Path, workspace: &Path, start: Option<&Path>) -> bool {
+    let mut denied = std::iter::once(workspace).chain(start);
+    path.starts_with(workspace)
+        && !denied.any(|folder| path.starts_with(folder.join(PROJECT_CONFIGURATION)))
+}
+
 /// A profile file and its policy files, which no write grant may reach because later runs trust
-/// them. The project's `.box` folder is left out, because every process is denied it.
+/// them. A file of the project that no process [may write](may_write) is left out.
 fn profile_file_protections(
     file: Option<&Path>,
     profile: &Profile,
     workspace: &Path,
+    start: Option<&Path>,
 ) -> Result<Vec<PathBuf>, Error> {
     let Some(file) = file else {
         return Ok(Vec::new());
     };
-    let denied = workspace.join(PROJECT_CONFIGURATION);
     let mut protected = vec![file.to_path_buf()];
     protected.extend(profile.policy_files()?);
-    protected.retain(|path| !path.starts_with(&denied));
+    protected.retain(|path| !path.starts_with(workspace) || may_write(path, workspace, start));
     Ok(protected)
 }
 
-/// Refuse `workspace` when it holds a profile file that an earlier run loaded, outside its `.box`,
-/// because the agent of a box here could change it before that profile's next run.
-fn refuse_workspace_holding_profiles(box_home: &Path, workspace: &Path) -> Result<(), Error> {
+/// Refuse `workspace` when it holds a profile file that an earlier run loaded, and the agent of a box
+/// here [could change it](may_write) before that profile's next run.
+fn refuse_workspace_holding_profiles(
+    box_home: &Path,
+    workspace: &Path,
+    start: Option<&Path>,
+) -> Result<(), Error> {
     let Ok(entries) = std::fs::read_dir(box_home.join("storage")) else {
         return Ok(());
     };
-    let protected = workspace.join(PROJECT_CONFIGURATION);
     for entry in entries.flatten() {
         let Ok(owner) = std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)) else {
             continue;
         };
         let profile = PathBuf::from(owner.trim_end());
-        if profile.starts_with(workspace) && !profile.starts_with(&protected) && profile.exists() {
+        if may_write(&profile, workspace, start) && profile.exists() {
             return Err(Error::WorkspaceHoldsProfile {
                 workspace: workspace.to_path_buf(),
                 profile,
@@ -281,9 +292,9 @@ fn private_group(gid: u32, user: nix::unistd::Uid) -> bool {
     }
 }
 
-/// Refuse `path` when it is in `workspace` and outside the project's `.box` folder.
-fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
-    if path.starts_with(workspace) && !path.starts_with(workspace.join(PROJECT_CONFIGURATION)) {
+/// Refuse `path` when it is in `workspace` and a process of the run [may write](may_write) it.
+fn refuse_in_workspace(path: &Path, workspace: &Path, start: Option<&Path>) -> Result<(), Error> {
+    if may_write(path, workspace, start) {
         return Err(Error::ProfileInWorkspace {
             path: path.to_path_buf(),
             workspace: workspace.to_path_buf(),
@@ -843,11 +854,11 @@ impl Launcher {
                 });
             }
         }
-        refuse_in_workspace(&file, workspace)?;
+        refuse_in_workspace(&file, workspace, self.start())?;
         refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
-            refuse_in_workspace(&policy, workspace)?;
+            refuse_in_workspace(&policy, workspace, self.start())?;
             refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
@@ -1228,8 +1239,9 @@ impl Launcher {
         for folder in std::iter::once(workspace.as_path()).chain(self.start()) {
             refuse_linked_project_configuration(folder)?;
         }
-        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        refuse_workspace_holding_profiles(&self.host.box_home, &workspace, self.start())?;
+        let trusted =
+            profile_file_protections(file.as_deref(), &profile, &workspace, self.start())?;
         let extra: Vec<PathBuf> = trusted.clone();
         let runs = runs_root(&self.host.box_home);
         let base = box_home_base(&self.host.home, &self.host.box_home);
@@ -1937,8 +1949,9 @@ impl Launcher {
         } = self.locate(argument, &workspace, |_| {})?;
         let name = name.as_str();
         let instance = preview_instance(&self.host.box_home);
-        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        refuse_workspace_holding_profiles(&self.host.box_home, &workspace, self.start())?;
+        let trusted =
+            profile_file_protections(file.as_deref(), &profile, &workspace, self.start())?;
         let extra: Vec<PathBuf> = trusted.clone();
         let CompiledRun {
             compiled,

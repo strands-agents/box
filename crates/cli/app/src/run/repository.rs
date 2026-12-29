@@ -93,7 +93,7 @@ impl Launcher {
             || is_profile_path(profile)
             || holds(&self.host.home)
             || holds(&self.host.box_home)
-            || refuse_workspace_holding_profiles(&self.host.box_home, repository).is_err()
+            || refuse_workspace_holding_profiles(&self.host.box_home, repository, None).is_err()
         {
             return None;
         }
