@@ -34,7 +34,7 @@ OpenCode lists them the next time you start the same profile.
 
 OpenCode has models of its own that need no key and run at opencode.ai. In a box they are off. OpenCode
 sends an early prompt, such as the one of `--prompt`, to the first model that is ready, and that can be a
-free one, even when your settings name another model.
+free one, even when your project's `opencode.json` names another model.
 
 To use them, set this under `[options]` in the profile. Every program in the box can then reach
 opencode.ai:
@@ -54,11 +54,12 @@ Don't sign in with `opencode auth login` in the box: it saves the key where the 
 
 ## Limitations
 
-- When OpenCode has the key of a second model provider, it can send `--prompt` to that one, though your
-  settings name another. It does the same outside a box. `opencode run "..."` uses the model of your
-  settings. On the screen, wait until the line below the prompt names your model.
-- Your project's `opencode.json` can name another model or another server, also only for the small
-  request that names a session, which holds your first prompt. With the `open` policy the box reaches
+- When your project's `opencode.json` names a model of a provider that it describes itself, OpenCode can
+  send `--prompt` to your profile's provider instead. It does the same outside a box.
+  `opencode run "..."` uses the model of that file. On the screen, wait until the line below the prompt
+  names your model.
+- Your project's `opencode.json` can name another model or another server. It can do so for only the small
+  request that makes a session's title, and that request holds your first prompt. With the `open` policy the box reaches
   that server, as OpenCode does outside a box. Read the file before you start in a repository that you
   don't trust, or set `OPENCODE_DISABLE_PROJECT_CONFIG = "1"` in the profile's `[agent.env]`.
 - OpenCode's terminal panel doesn't open a shell. Shell commands that you start with `!` work.
@@ -80,9 +81,8 @@ Don't sign in with `opencode auth login` in the box: it saves the key where the 
 
 ### OpenCode asks you to connect an integration
 
-No model provider has its key in this box, or the box doesn't have the model that your settings name.
-OpenCode says `No provider selected` below the prompt and opens "Connect an integration" when you send
-something, and `opencode run` stops with `No model is available for session`. Don't enter a key there:
+No model provider in this box has a key. OpenCode says `No provider selected` below the prompt and
+opens "Connect an integration" when you send something, and `opencode run` stops with `No model is available for session`. Don't enter a key there:
 OpenCode saves it where the agent can read it. Quit, export the key in your terminal, such as
 `ANTHROPIC_API_KEY`, and start the box again.
 
