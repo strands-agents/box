@@ -1726,8 +1726,8 @@ It sits in Kiro's own data folder, beside the sign-in, so this is the one part o
 that a pack grants, read and run only.
 
 A planted program in that folder is no new risk. The grant is read and run, so the box cannot
-write the folder, and it does not run a file it can write, which is why Kiro CLI's own unpack into
-storage fails. Only the operator, or a program that runs as the operator, can change the folder,
+write the folder, and it does not run a file from storage, which is why Kiro CLI's own unpack there
+fails. Only the operator, or a program that runs as the operator, can change the folder,
 and such a program can already replace the agent's own program, which the box runs too. A link in
 the folder to the sign-in would need the same access, and the box opens a link's target only when
 a grant covers that target.
