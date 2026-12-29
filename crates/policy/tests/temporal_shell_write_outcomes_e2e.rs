@@ -312,6 +312,25 @@ fn a_write_only_open_that_empties_a_shell_file_counts() {
     });
 }
 
+/// A read-write open (`<>`) of a host file leaves its content, so closing it with nothing written
+/// doesn't count, and one that writes does.
+#[test]
+fn a_read_write_open_of_a_host_file_counts_only_when_it_writes() {
+    let project = project();
+    let (mut shell, _policy, _backend) = governed(project.path(), &write_budget(1));
+    let source = || std::fs::read_to_string(project.path().join("source")).expect("source");
+    run(async {
+        let empty = "true 1<> /work/source";
+        assert_allowed(&shell.run(empty).await, empty);
+        assert_eq!(source(), "payload");
+        let write = "printf w 1<> /work/source";
+        assert_allowed(&shell.run(write).await, write);
+        assert_eq!(source(), "wayload");
+        let next = shell.run("printf w > /work/d.txt").await;
+        assert_budget_refused(&next, "the write after the second open");
+    });
+}
+
 /// A rule that forbids commands after a write to a path fires as soon as the write opens, so a
 /// command grouped inside the write's own redirect is refused before the write closes.
 #[test]

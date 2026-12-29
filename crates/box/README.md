@@ -338,7 +338,8 @@ impact on builds that previously persisted each event.
 After successful startup, explicit shutdown first stops the workload, closes policy reload and discovery admission,
 and joins the broker, discovery, native monitoring, and gateway connection workers.
 Box then stops and joins the timer and performs the final history flush. Gateway shutdown
-interrupts client sockets while allowing the existing upstream outcome handling to finish.
+interrupts client sockets, and each upstream socket whose response head has arrived, while allowing
+the existing upstream outcome handling to finish.
 Cleanup after a startup error is best effort; it does not certify that every producer stopped.
 Shutdown can wait for an upstream request or callback to finish; it has no fixed completion deadline.
 

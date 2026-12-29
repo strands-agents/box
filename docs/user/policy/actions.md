@@ -355,9 +355,10 @@ write failed partway. A rule that counts content writes names
 redirect onto a file records `completed`, even when it writes no bytes; a write to a device such as
 `/dev/null` records only its `descriptor_issued`. An append that writes nothing, such as
 the open by which `touch` creates a file, records only its `descriptor_issued`, and so does an open
-to read. A read-write open (`<>`) of a file outside every
-host folder records `descriptor_issued` too, and nothing when it closes. A time change from
-`touch` records `completed`.
+to read. A read-write open (`<>`) of a file in a host folder records `descriptor_issued` when it
+opens, and `completed` when it closes only if it wrote bytes. One of a file outside every host folder
+records `descriptor_issued`, and nothing when it closes. A time change from `touch` records
+`completed`.
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 

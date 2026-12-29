@@ -1019,7 +1019,6 @@ mod tests {
     }
 
     /// A box directory after the first use that a run commits for `record`.
-    #[cfg(unix)]
     fn first_used_box(name: &str) -> (tempfile::TempDir, BoxRoot, ConfigureRequest) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1054,7 +1053,6 @@ mod tests {
 
     /// Run `store_configuration` on `root` as a run holding its lock does; `None` when no alias
     /// image is installed beside the test binary to materialize.
-    #[cfg(unix)]
     fn store(
         root: &BoxRoot,
         request: &ConfigureRequest,
@@ -1073,7 +1071,6 @@ mod tests {
         )
     }
 
-    #[cfg(unix)]
     fn record_inode(root: &BoxRoot) -> u64 {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -1083,7 +1080,6 @@ mod tests {
             .ino()
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_new_box_keeps_the_record_its_first_use_committed() {
         let (_home, root, request) = first_used_box("probe");
@@ -1105,7 +1101,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_existing_box_commits_only_a_changed_record() {
         let (_home, root, mut request) = first_used_box("probe");
@@ -1620,7 +1615,6 @@ vendor_langsmith_deny = { kind = "langsmith", secret.ref = "env://KEY", include 
     /// **The check of the secret sources judges the tables of the tools that the run keeps**: a
     /// left-out tool brings no table to it, the same table refuses the run when its program is
     /// installed, and a refusal to leave a tool out waits for the check.
-    #[cfg(unix)]
     #[test]
     fn the_secret_source_check_judges_no_table_of_a_left_out_tool() {
         use crate::run::secret_sources::tests::{PRINTER, StandIn};
