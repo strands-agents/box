@@ -1554,8 +1554,9 @@ a repository that the operator did not choose. The answer is in the profile's st
 `default/`, where no box can write. It counts for that directory and that repository, each of which
 `box` knows by its path, device, and inode. It also counts with nobody to ask, because the operator gave it.
 Without an answer, the agent then gets the directory alone, and the run prints the flag that gives it
-the rest. `box` resolves the project before it asks anything, and refuses the run when that path names
-another folder after the answers.
+the rest. `box` resolves the project and the current directory before it asks anything, and refuses the
+run when the path of the project, or of the folder that the agent starts in, names another folder after
+the answers.
 
 **Rejected.** A workspace key in the profile: one profile then serves one project. Read and
 write on the workspace in every run: the earlier answer, replaced because no profile could take

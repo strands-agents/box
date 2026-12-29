@@ -354,34 +354,39 @@ fn a_home_workspace_is_refused_before_the_starter_asks_anything() {
 }
 
 /// **A run works in the folder that it asked about**, and not in one that another box puts at its path
-/// while the operator answers.
+/// while the operator answers, also when the project is a folder above it.
 #[test]
 fn a_folder_that_another_one_replaced_during_a_question_is_refused() {
     let host = FakeHost::new();
-    let (project, private) = (host.project(), host.home().join("private"));
+    let (folder, private) = (host.project().join("part"), host.home().join("private"));
     let replacements: [fn(&Path, &Path) -> std::io::Result<()>; 2] = [
-        |private, project| std::os::unix::fs::symlink(private, project),
-        |private, project| std::fs::rename(private, project),
+        |private, folder| std::os::unix::fs::symlink(private, folder),
+        |private, folder| std::fs::rename(private, folder),
     ];
-    for (round, replace) in replacements.into_iter().enumerate() {
+    for (round, replace) in replacements.iter().chain(&replacements).enumerate() {
         std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut launcher = host.launcher();
+        let mut workspace = Folder::at(&folder).unwrap();
+        if round >= replacements.len() {
+            workspace = launcher.work_on(Folder::at(&host.project()).unwrap(), workspace);
+        }
         let result = prepare_run(
             "claude",
             None,
-            &host.launcher(),
-            Folder::at(&project),
+            &launcher,
+            Ok(workspace),
             Instant::now(),
             |_| {
-                std::fs::rename(&project, host.home().join(format!("moved-{round}"))).unwrap();
-                replace(&private, &project).unwrap();
+                std::fs::rename(&folder, host.home().join(format!("moved-{round}"))).unwrap();
+                replace(&private, &folder).unwrap();
                 Ok(())
             },
             |_, _| None,
         );
         let error = result.err().expect("a refusal").to_string();
         assert!(error.contains("it was moved or replaced"), "{error}");
-        std::fs::remove_file(&project).ok();
-        std::fs::create_dir_all(&project).unwrap();
+        std::fs::remove_file(&folder).ok();
     }
 }
 

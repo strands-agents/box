@@ -114,7 +114,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
-                start: self.launcher.start.as_deref(),
+                start: self.launcher.start(),
             },
         )
         .map_err(|error| error.to_string())?;

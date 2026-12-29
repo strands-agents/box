@@ -540,7 +540,7 @@ pub struct Launcher {
     banner: Option<bool>,
     terminal: bool,
     /// The folder below the workspace that the agent starts in, when it is not the workspace.
-    start: Option<PathBuf>,
+    start: Option<Folder>,
     /// The workspace, when `--project` or the operator's answer named it.
     named_project: Option<PathBuf>,
 }
@@ -687,9 +687,14 @@ impl Launcher {
                  outside your home folder"
             );
         }
-        self.start = (below && reached).then_some(current.path);
+        self.start = (below && reached).then_some(current);
         self.named_project = Some(project.path.clone());
         project
+    }
+
+    /// The folder below the workspace that the agent starts in, when it is not the workspace.
+    fn start(&self) -> Option<&Path> {
+        self.start.as_ref().map(|start| start.path.as_path())
     }
 
     /// Show the banner when all standard streams are terminals, as `flag` says, or else as
@@ -1196,6 +1201,9 @@ impl Launcher {
             return Err(Error::NoHome);
         }
         let workspace = Folder::at(workspace)?.path;
+        if let Some(start) = &self.start {
+            start.refuse_replaced()?;
+        }
         let Located {
             name,
             profile,
@@ -1217,7 +1225,7 @@ impl Launcher {
                 starting.phase(label);
             }
         };
-        for folder in std::iter::once(&workspace).chain(&launcher.start) {
+        for folder in std::iter::once(workspace.as_path()).chain(self.start()) {
             refuse_linked_project_configuration(folder)?;
         }
         refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
@@ -1252,7 +1260,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
-                    start: launcher.start.as_deref(),
+                    start: self.start(),
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1273,7 +1281,7 @@ impl Launcher {
             } = run;
             let moved = if reused {
                 recorded_workspace(&instance.directory.join("box.toml"))?
-                    .map(|last| (last, launcher.start.as_ref().unwrap_or(&workspace).clone()))
+                    .map(|last| (last, self.start().unwrap_or(&workspace).to_path_buf()))
                     .filter(|(last, now)| last != now)
             } else {
                 None
@@ -1289,7 +1297,7 @@ impl Launcher {
                 write_and_check(&instance.directory, &compiled, &resolved)?.0
             };
             if cfg!(target_os = "linux") {
-                for folder in std::iter::once(&workspace).chain(&launcher.start) {
+                for folder in std::iter::once(workspace.as_path()).chain(self.start()) {
                     create_real_directory(&folder.join(PROJECT_CONFIGURATION), &workspace)?;
                 }
             }
@@ -1957,7 +1965,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
-                start: self.start.as_deref(),
+                start: self.start(),
             },
         )?;
         let CopyLines {
