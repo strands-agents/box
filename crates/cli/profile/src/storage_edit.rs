@@ -20,8 +20,6 @@ pub struct Setting {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
     pub kind: Format,
-    /// The host file and the copy may hold comments and trailing commas, which `box` skips.
-    pub jsonc: bool,
     /// The paths that reach storage, or `None` to keep the whole file.
     pub keep: Option<Vec<KeyPath>>,
     pub set: Vec<Setting>,
@@ -61,24 +59,13 @@ impl Edit {
 
     /// The text of the first copy of `host`: the `keep` paths, then each `set` row.
     pub(crate) fn first_copy(&self, host: &str) -> Result<(String, Kept), Failure> {
-        let mut document = self.read(host)?;
+        let mut document = Document::parse(self.kind, host)?;
         let kept = match &self.keep {
             Some(keep) => document.keep(keep),
             None => Kept::default(),
         };
         document.set(&self.set)?;
         Ok((document.text(), kept))
-    }
-
-    /// The text of the host's file or of the copy, read as the row's `kind` names: a `jsonc` file
-    /// without its comments and trailing commas.
-    fn read(&self, text: &str) -> Result<Document, Failure> {
-        if !self.jsonc {
-            return Document::parse(self.kind, text);
-        }
-        let json = crate::jsonc::to_json(text)
-            .map_err(|error| Failure::Parse(format!("not JSONC: {error}")))?;
-        Document::parse(self.kind, &json)
     }
 
     /// `copy` with each `keep` value of `host` that it lacks, and the paths added, or `None` when
@@ -89,11 +76,11 @@ impl Edit {
         copy: &str,
         host: &str,
     ) -> Result<Option<(String, Vec<KeyPath>)>, Failure> {
-        let mut copied = self.read(copy)?;
+        let mut copied = Document::parse(self.kind, copy)?;
         let Some(keep) = &self.keep else {
             return Ok(None);
         };
-        let mut host = self.read(host)?;
+        let mut host = Document::parse(self.kind, host)?;
         host.keep(keep);
         let mut added = Vec::new();
         for path in keep {
@@ -109,9 +96,9 @@ impl Edit {
 
     /// `copy` with each `set` row applied, or `None` when it already holds each value.
     pub(crate) fn rewrite(&self, copy: &str) -> Result<Option<String>, Failure> {
-        let mut document = self.read(copy)?;
+        let mut document = Document::parse(self.kind, copy)?;
         // a `jsonc` copy with the same values keeps its comments
-        let before = self.jsonc.then(|| document.text());
+        let before = (self.kind == Format::Jsonc).then(|| document.text());
         document.set(&self.set)?;
         let text = document.text();
         Ok((text != before.as_deref().unwrap_or(copy)).then_some(text))
@@ -123,7 +110,7 @@ impl Edit {
             return Ok(None);
         }
         let empty = match self.kind {
-            Format::Json => "{}",
+            Format::Json | Format::Jsonc => "{}",
             Format::Toml => "",
         };
         let mut document = Document::parse(self.kind, empty)?;
@@ -158,9 +145,9 @@ enum Document {
 impl Document {
     fn parse(kind: Format, text: &str) -> Result<Self, Failure> {
         match kind {
-            Format::Json => serde_json::from_str(text)
-                .map(Self::Json)
-                .map_err(|error| Failure::Parse(format!("not JSON: {error}"))),
+            Format::Json | Format::Jsonc => {
+                kind.parse(text).map(Self::Json).map_err(Failure::Parse)
+            }
             Format::Toml => text
                 .parse::<DocumentMut>()
                 .map(Self::Toml)
@@ -561,7 +548,6 @@ mod tests {
     fn edit(kind: Format, keep: Option<&[&[&str]]>, set: &[(&[&str], &str)]) -> Edit {
         Edit {
             kind,
-            jsonc: false,
             keep: keep.map(|keep| keep.iter().map(|keys| path(keys)).collect()),
             set: set
                 .iter()
@@ -689,7 +675,7 @@ mod tests {
     {
         for kind in [Format::Json, Format::Toml] {
             let (string_parent, table_key, list_key) = match kind {
-                Format::Json => (
+                Format::Json | Format::Jsonc => (
                     r#"{"projects": "none"}"#,
                     r#"{"projects": {"/Users/me/my.app": {"trust_level": {"a": "b"}}}}"#,
                     r#"{"projects": {"/Users/me/my.app": {"trust_level": ["a"]}}}"#,
@@ -734,7 +720,6 @@ mod tests {
     fn typed(kind: Format, set: &[(&[&str], toml::Value)]) -> Edit {
         Edit {
             kind,
-            jsonc: false,
             keep: None,
             set: set
                 .iter()
@@ -789,8 +774,7 @@ mod tests {
     /// **A comment in a `jsonc` copy stops no run and stays** until a value changes.
     #[test]
     fn a_jsonc_copy_keeps_its_comments_until_a_value_changes() {
-        let mut edit = edit(Format::Json, Some(&[&["model"]]), &[(&["theme"], "dark")]);
-        edit.jsonc = true;
+        let edit = edit(Format::Jsonc, Some(&[&["model"]]), &[(&["theme"], "dark")]);
         let copy = "{\n  // mine\n  \"model\": \"o3\",\n  \"theme\": \"dark\",\n}";
         assert_eq!(edit.rewrite(copy), Ok(None));
         let changed = edit.rewrite(&copy.replace("dark", "light"));
@@ -1063,7 +1047,7 @@ mod tests {
         let host = "{\n  // mine\n  \"model\": \"m\", /* and */ \"theme\": \"dark\",\n}";
         let mut row = filling(&[&["model"], &["theme"]]);
         assert!(matches!(row.first_copy(host), Err(Failure::Parse(_))));
-        row.jsonc = true;
+        row.kind = Format::Jsonc;
         let (copy, _) = row.first_copy(host).expect("a first copy");
         assert_eq!(copy, "{\n  \"model\": \"m\",\n  \"theme\": \"dark\"\n}\n");
         assert_eq!(

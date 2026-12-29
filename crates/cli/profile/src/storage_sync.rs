@@ -2242,7 +2242,6 @@ mod tests {
         let file = StorageFile {
             edit: Some(crate::storage_edit::Edit {
                 kind: crate::mcp::Format::Json,
-                jsonc: false,
                 keep: None,
                 set: vec![crate::storage_edit::Setting {
                     key: vec!["checks".into()],

@@ -1219,7 +1219,6 @@ mod tests {
     fn shell(value: &str) -> Edit {
         Edit {
             kind: Format::Json,
-            jsonc: false,
             keep: None,
             set: vec![Setting {
                 key: vec!["shellPath".into()],
@@ -2112,7 +2111,6 @@ mod tests {
             "config/settings.json",
             Edit {
                 kind: Format::Json,
-                jsonc: false,
                 keep: Some(vec![vec!["model".into()], vec!["theme".into()]]),
                 set: Vec::new(),
                 fill: false,
@@ -2278,7 +2276,6 @@ mod tests {
     fn filling() -> Edit {
         Edit {
             kind: Format::Json,
-            jsonc: false,
             keep: Some(vec![vec!["done".into()]]),
             set: Vec::new(),
             fill: true,

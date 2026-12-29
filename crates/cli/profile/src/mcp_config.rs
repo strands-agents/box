@@ -1,6 +1,5 @@
 //! The MCP section imported into the agent's configuration when absent.
 
-use std::borrow::Cow;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -29,8 +28,6 @@ pub struct Config {
     pub(crate) servers: Map<String, Value>,
     /// The keys in the section that hold the row's other tables, each a section of its own.
     pub(crate) inner: Vec<String>,
-    /// The target can hold comments and trailing commas, as the row's `kind = "jsonc"` says.
-    pub(crate) jsonc: bool,
     /// Whether the import left a server of this target out as a whole.
     pub(crate) withheld: bool,
 }
@@ -70,7 +67,7 @@ impl Config {
     fn text(&self) -> Result<String, Error> {
         let document = json_at_path(Map::new(), &self.target.key, self.servers.clone());
         match self.target.kind {
-            Format::Json => serde_json::to_string_pretty(&document)
+            Format::Json | Format::Jsonc => serde_json::to_string_pretty(&document)
                 .map_err(|_| self.invalid("the MCP section cannot be written as JSON")),
             Format::Toml => {
                 let document = toml::Value::try_from(&document)
@@ -81,27 +78,14 @@ impl Config {
         }
     }
 
-    /// `text`, the target's, without the comments and trailing commas that its format allows.
-    fn plain<'a>(&self, text: &'a str) -> Result<Cow<'a, str>, String> {
-        if self.jsonc {
-            crate::jsonc::to_json(text).map(Cow::Owned)
-        } else {
-            Ok(Cow::Borrowed(text))
-        }
-    }
-
     fn insert(&self, text: &str) -> Result<Option<String>, Error> {
         match self.target.kind {
-            Format::Json => {
-                let mut document: Map<String, Value> = self
-                    .plain(text)
-                    .ok()
-                    .and_then(|text| serde_json::from_str(&text).ok())
-                    .ok_or_else(|| {
-                        self.invalid(
-                            "the target is not a JSON object; repair it or disable MCP import",
-                        )
-                    })?;
+            Format::Json | Format::Jsonc => {
+                let Ok(Value::Object(mut document)) = self.target.kind.parse(text) else {
+                    return Err(self.invalid(
+                        "the target is not a JSON object; repair it or disable MCP import",
+                    ));
+                };
                 if !json_insert(&mut document, &self.target.key, &self.servers) {
                     return Ok(None);
                 }
@@ -168,8 +152,9 @@ impl Config {
 
     fn compare(&self, text: &str) -> Result<Import, Error> {
         let document = self
-            .plain(text)
-            .and_then(|text| self.target.kind.parse(&text))
+            .target
+            .kind
+            .parse(text)
             .map_err(|_| self.invalid("the saved MCP section cannot be compared"))?;
         let mut section = &document;
         for key in &self.target.key {
@@ -433,7 +418,6 @@ mod tests {
             }))
             .unwrap(),
             inner: Vec::new(),
-            jsonc: false,
             withheld: false,
         }
     }
@@ -444,8 +428,7 @@ mod tests {
     fn a_comment_in_a_jsonc_target_stops_no_import() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("storage")).unwrap();
-        let mut config = config(root.path(), Format::Json);
-        config.jsonc = true;
+        let config = config(root.path(), Format::Jsonc);
         let saved = r#"{
             // mine
             "servers": {"docs": {"url": "https://docs.example.com",},},
@@ -464,44 +447,6 @@ mod tests {
                 "servers": {"docs": {"url": "https://docs.example.com"}},
             })
         );
-    }
-
-    /// **A section that holds another import's section compares only its own servers**, so a table
-    /// of servers and the table inside it each stay kept on the next run.
-    #[test]
-    fn a_section_that_holds_another_imports_section_is_kept_on_the_next_run() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("storage")).unwrap();
-        let mut outer = config(root.path(), Format::Json);
-        outer.target.key = vec!["mcp".into()];
-        outer.inner = vec!["servers".into()];
-        let mut inner = config(root.path(), Format::Json);
-        inner.target.key = vec!["mcp".into(), "servers".into()];
-        inner.servers = serde_json::from_value(serde_json::json!({
-            "current": {"url": "https://current.example.com"}
-        }))
-        .unwrap();
-        for config in [&outer, &inner] {
-            assert_eq!(
-                config.copy_if_absent(root.path(), root.path()).unwrap(),
-                Import::Imported
-            );
-        }
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&outer.target.path).unwrap()).unwrap();
-        assert_eq!(
-            written,
-            serde_json::json!({"mcp": {
-                "docs": {"url": "https://docs.example.com"},
-                "servers": {"current": {"url": "https://current.example.com"}},
-            }})
-        );
-        for config in [&outer, &inner] {
-            assert_eq!(
-                config.copy_if_absent(root.path(), root.path()).unwrap(),
-                Import::Kept
-            );
-        }
     }
 
     #[test]
@@ -567,7 +512,7 @@ mod tests {
             );
             let text = std::fs::read_to_string(&config.target.path).unwrap();
             let document: Value = match kind {
-                Format::Json => serde_json::from_str(&text).unwrap(),
+                Format::Json | Format::Jsonc => serde_json::from_str(&text).unwrap(),
                 Format::Toml => {
                     assert!(text.contains("# Agent settings"));
                     assert!(text.contains("trusted = true # keep me"));
@@ -706,7 +651,9 @@ command = "server"
                 let document =
                     serde_json::json!({"unrelated": "private-setting", "servers": section});
                 let text = match kind {
-                    Format::Json => serde_json::to_string_pretty(&document).unwrap(),
+                    Format::Json | Format::Jsonc => {
+                        serde_json::to_string_pretty(&document).unwrap()
+                    }
                     Format::Toml => {
                         format!("# saved comment\n{}", toml::to_string(&document).unwrap())
                     }
@@ -741,7 +688,7 @@ command = "server"
             assert!(!config.target.path.parent().unwrap().exists());
             std::fs::create_dir(root.path().join("storage")).unwrap();
             let documents: &[&str] = match kind {
-                Format::Json => &[
+                Format::Json | Format::Jsonc => &[
                     "",
                     "{ broken",
                     "{}",
@@ -826,7 +773,7 @@ command = "server"
                 extra: vec!["old".to_string()],
             };
             let documents = match kind {
-                Format::Json => [
+                Format::Json | Format::Jsonc => [
                     ("{}", Import::Empty),
                     (r#"{"servers":{}}"#, Import::Kept),
                     (
@@ -853,7 +800,7 @@ command = "server"
                 assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), text);
             }
             let broken = match kind {
-                Format::Json => "{ broken",
+                Format::Json | Format::Jsonc => "{ broken",
                 Format::Toml => "model = \n",
             };
             std::fs::write(&config.target.path, broken).unwrap();

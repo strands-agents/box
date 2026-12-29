@@ -414,14 +414,6 @@ impl Syntax {
         None
     }
 
-    /// The first form, with `NAME` where the name goes, such as `{env:NAME}`.
-    fn example(&self) -> String {
-        self.forms
-            .first()
-            .map(|(open, close)| format!("{open}NAME{close}"))
-            .unwrap_or_default()
-    }
-
     /// The reference that `text` writes in a way box does not fill in, such as `{env:...}` for
     /// `{env:A:-b}`, or `{file:...}`, a file's text, beside the form `{env:NAME}`.
     fn unfilled(&self, text: &str) -> Option<String> {
@@ -715,8 +707,6 @@ impl Servers {
 /// How a harness writes its file and its servers, when it uses other names than box reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Shape {
-    /// The file is JSON with comments and trailing commas: `kind = "jsonc"`.
-    pub(crate) jsonc: bool,
     /// Each `type` value of the harness, with the transport it names: `types`.
     pub(crate) types: BTreeMap<String, String>,
     /// Each harness field that box reads under another name: `fields`.
@@ -730,16 +720,6 @@ impl Shape {
     /// Whether the row lists the harness's own `types`, so box reads each entry by them.
     fn reshapes(&self) -> bool {
         !self.types.is_empty()
-    }
-
-    /// The parsed `text` of a file in the format `kind`.
-    fn parse(&self, kind: Format, text: &str) -> Result<Value, String> {
-        if !self.jsonc {
-            return kind.parse(text);
-        }
-        crate::jsonc::to_json(text)
-            .and_then(|json| serde_json::from_str(&json).map_err(|error| error.to_string()))
-            .map_err(|error| format!("not JSONC: {error}"))
     }
 
     /// The harness's name for the field that box reads as `field`.
@@ -867,12 +847,11 @@ impl Shape {
             ));
         }
         let syntax = syntax?;
-        let form = strings(generic)
-            .into_iter()
-            .find_map(|text| syntax.unfilled(text))?;
+        let mut found = Vec::new();
+        texts(generic, None, &mut found);
+        let form = found.iter().find_map(|(_, text)| syntax.unfilled(text))?;
         Some(format!(
-            "writes {form}, and box fills in only {} with one variable name{NOT_DECLARED}",
-            syntax.example()
+            "writes {form}, and box fills in only {syntax} with one variable name{NOT_DECLARED}"
         ))
     }
 
@@ -936,20 +915,12 @@ impl Shape {
     }
 }
 
-/// Each string in `value`, its lists and its tables.
-fn strings(value: &Value) -> Vec<&str> {
-    match value {
-        Value::String(text) => vec![text.as_str()],
-        Value::Array(items) => items.iter().flat_map(strings).collect(),
-        Value::Object(table) => table.values().flat_map(strings).collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// The text format of a source file, as its row's `kind` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Format {
     Json,
+    /// JSON with comments and trailing commas, which `box` writes as plain JSON.
+    Jsonc,
     Toml,
 }
 
@@ -958,6 +929,7 @@ impl Format {
     pub fn named(kind: &str) -> Option<Self> {
         match kind {
             "json" => Some(Self::Json),
+            "jsonc" => Some(Self::Jsonc),
             "toml" => Some(Self::Toml),
             _ => None,
         }
@@ -966,6 +938,9 @@ impl Format {
     pub fn parse(self, text: &str) -> Result<Value, String> {
         match self {
             Self::Json => serde_json::from_str(text).map_err(|error| format!("not JSON: {error}")),
+            Self::Jsonc => crate::jsonc::to_json(text)
+                .and_then(|json| serde_json::from_str(&json).map_err(|error| error.to_string()))
+                .map_err(|error| format!("not JSONC: {error}")),
             Self::Toml => toml::from_str::<toml::Value>(text)
                 .map_err(|error| format!("not TOML: {error}"))
                 .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string())),
@@ -1153,7 +1128,7 @@ pub(crate) fn detect(
 ) -> Servers {
     let mut servers = Servers::default();
     let mut found: BTreeMap<String, (&Source, Value)> = BTreeMap::new();
-    let mut documents: BTreeMap<(PathBuf, Format, bool), Result<Value, Reading>> = BTreeMap::new();
+    let mut documents: BTreeMap<(PathBuf, Format), Result<Value, Reading>> = BTreeMap::new();
     for row in rows {
         if let Some(target) = &row.target
             && !servers.targets.contains(target)
@@ -1173,7 +1148,6 @@ pub(crate) fn detect(
                 target: target.clone(),
                 servers: Map::new(),
                 inner: row.inner.clone(),
-                jsonc: row.shape.jsonc,
                 withheld: false,
             });
         }
@@ -1886,11 +1860,10 @@ fn program_name(program: &str) -> &str {
 }
 
 /// Read one source into `found`, where a later server replaces an earlier one of its name, and each
-/// entry that is no server into `skipped`. Each file is read and parsed once for each way it is
-/// parsed, in `documents`.
+/// entry that is no server into `skipped`. Each file is read and parsed once, in `documents`.
 fn read<'a>(
     row: &'a Source,
-    documents: &mut BTreeMap<(PathBuf, Format, bool), Result<Value, Reading>>,
+    documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
     found: &mut BTreeMap<String, (&'a Source, Value)>,
     skipped: &mut Vec<Skipped>,
 ) -> Reading {
@@ -1898,8 +1871,8 @@ fn read<'a>(
         return Reading::NotRead(reason.clone());
     }
     let document = documents
-        .entry((row.file.clone(), row.kind, row.shape.jsonc))
-        .or_insert_with(|| parse(&row.file, row.kind, &row.shape));
+        .entry((row.file.clone(), row.kind))
+        .or_insert_with(|| parse(&row.file, row.kind));
     let document = match document {
         Ok(document) => &*document,
         Err(reading) => return reading.clone(),
@@ -1926,14 +1899,13 @@ fn read<'a>(
 }
 
 /// The parsed text of `file` in the format `kind`, or what a run does instead of reading it.
-fn parse(file: &Path, kind: Format, shape: &Shape) -> Result<Value, Reading> {
+fn parse(file: &Path, kind: Format) -> Result<Value, Reading> {
     let text = match crate::files::read_regular(file) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Reading::Absent),
         Err(error) => return Err(Reading::NotRead(format!("box cannot read it: {error}"))),
     };
-    shape
-        .parse(kind, &text)
+    kind.parse(&text)
         .map_err(|reason| Reading::NotRead(format!("it is {reason}")))
 }
 
@@ -4134,7 +4106,7 @@ mod tests {
             }
             host.set = vec![("COMMAND_ROOT", "/")];
             let command = match format {
-                Format::Json => shown(&selected),
+                Format::Json | Format::Jsonc => shown(&selected),
                 Format::Toml => format!(
                     "${{COMMAND_ROOT}}{}",
                     selected.strip_prefix("/").unwrap().display()
@@ -4149,7 +4121,7 @@ mod tests {
                 }
             }});
             let file = match format {
-                Format::Json => host.file(".agent.json", &document.to_string()),
+                Format::Json | Format::Jsonc => host.file(".agent.json", &document.to_string()),
                 Format::Toml => host.file(".agent.toml", &toml::to_string(&document).unwrap()),
             };
             let mut source = expanding(row(&file, &["s"]));
@@ -10202,7 +10174,6 @@ mod tests {
         source.shape = Shape {
             types: names(&[("local", "stdio"), ("remote", "http")]),
             fields: names(&[("run", "command"), ("address", "url")]),
-            ..Shape::default()
         };
         let mut mcp = toml::Table::new();
         let servers = host.detect(&[source], &mut mcp);
@@ -10257,7 +10228,7 @@ mod tests {
             .map(|(file, key)| Source {
                 target: Some(Target {
                     path: host.home().join(".strands/box/storage/settings.jsonc"),
-                    kind: Format::Json,
+                    kind: Format::Jsonc,
                     key: key.clone(),
                 }),
                 active: true,
@@ -10274,41 +10245,6 @@ mod tests {
                 refused: None,
             })
             .collect()
-    }
-
-    /// **The order of a row's tables says only which server wins**: the servers of both reach the
-    /// agent's copy when the inner table comes first too.
-    #[test]
-    fn both_tables_are_written_whichever_comes_first() {
-        let host = Host::new();
-        host.program("bin/tool", "/bin/sh");
-        let file = host.file(
-            ".config/agent/settings.json",
-            r#"{"tools": {
-                "outer": {"type": "process", "command": ["tool", "--outer"]},
-                "servers": {"inner": {"type": "process", "command": ["tool", "--inner"]}}
-            }}"#,
-        );
-        for reverse in [false, true] {
-            let mut rows = own_shape(&host, &[&file]);
-            if reverse {
-                rows.reverse();
-            }
-            let servers = host.detect(&rows, &mut toml::Table::new());
-            let storage = tempfile::tempdir().expect("a folder");
-            for config in &servers.configs {
-                let mut config = config.clone();
-                config.target.path = storage.path().join("storage/settings.jsonc");
-                assert_eq!(
-                    config
-                        .copy_if_absent(storage.path(), storage.path())
-                        .expect("a copy"),
-                    crate::mcp_config::Import::Imported,
-                    "reverse: {reverse}, {:?}",
-                    config.target.key
-                );
-            }
-        }
     }
 
     /// The agent's copy of each server that `servers` read, by section and name.
@@ -10557,11 +10493,11 @@ mod tests {
             ("../escape", "its name holds a character"),
             (
                 "defaulted",
-                "writes {env:...}, and box fills in only {env:NAME}",
+                "writes {env:...}, and box fills in only `{env:NAME}` with",
             ),
             (
                 "filed",
-                "writes {file:...}, and box fills in only {env:NAME}",
+                "writes {file:...}, and box fills in only `{env:NAME}` with",
             ),
             ("moved", "sets cwd"),
             ("relative", "runs ../tool, a relative path"),

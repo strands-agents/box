@@ -3881,20 +3881,9 @@ pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, 
     let forms = match row.get("env-var-syntax") {
         None => None,
         Some(toml::Value::String(form)) => Some(vec![form.clone()]),
-        Some(toml::Value::Array(items)) if !items.is_empty() => Some(
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    format!("`{at} env-var-syntax` is not a string or a list of strings")
-                })?,
-        ),
-        Some(_) => {
-            return Err(format!(
-                "`{at} env-var-syntax` is not a string or a list of strings"
-            ));
-        }
+        Some(forms) => Some(texts(forms).ok_or_else(|| {
+            format!("`{at} env-var-syntax` is not a string or a list of strings")
+        })?),
     };
     let command_prefix = string_field(row, "command-prefix", at)?;
     if command_prefix.as_deref() == Some("") {
@@ -3972,14 +3961,8 @@ pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, 
     };
     let kind = string_field(row, "kind", at)?
         .ok_or_else(|| format!("`{at}` needs `kind`, \"json\", \"jsonc\", or \"toml\""))?;
-    let jsonc = kind == "jsonc";
-    let kind = if jsonc {
-        mcp::Format::Json
-    } else {
-        mcp::Format::named(&kind).ok_or_else(|| {
-            format!("`{at} kind = {kind:?}` is not \"json\", \"jsonc\", or \"toml\"")
-        })?
-    };
+    let kind = mcp::Format::named(&kind)
+        .ok_or_else(|| format!("`{at} kind = {kind:?}` is not \"json\", \"jsonc\", or \"toml\""))?;
     let keys = match (row.get("key"), row.get("keys")) {
         (Some(_), Some(_)) => return Err(format!("`{at}` holds both `key` and `keys`")),
         (key, None) => vec![key.and_then(texts).ok_or_else(|| {
@@ -3997,23 +3980,14 @@ pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, 
         Some(toml::Value::String(key)) if !key.is_empty() && !has_placeholder(key) => {
             Some(vec![key.clone()])
         }
-        Some(toml::Value::Array(keys))
-            if !keys.is_empty()
-                && keys
-                    .iter()
-                    .all(|key| key.as_str().is_some_and(|key| !key.is_empty())) =>
-        {
-            Some(
-                keys.iter()
-                    .filter_map(|key| key.as_str().map(str::to_string))
-                    .collect(),
-            )
-        }
-        Some(_) => {
-            return Err(format!(
-                "`{at} target-key` is a nonempty literal key, or a list of one or more keys, \
-                 such as [\"projects\", \"${{{{ workspace }}}}\", \"mcpServers\"]"
-            ));
+        Some(keys) => {
+            let keys = texts(keys).filter(|keys| !keys.iter().any(String::is_empty));
+            Some(keys.ok_or_else(|| {
+                format!(
+                    "`{at} target-key` is a nonempty literal key, or a list of one or more keys, \
+                     such as [\"projects\", \"${{{{ workspace }}}}\", \"mcpServers\"]"
+                )
+            })?)
         }
     };
     let target = string_field(row, "target", at)?;
@@ -4031,7 +4005,7 @@ pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, 
     Ok(McpRow {
         files,
         kind,
-        shape: mcp_shape(row, at, jsonc)?,
+        shape: mcp_shape(row, at)?,
         keys,
         env_var_locations,
         env_var_syntax,
@@ -4042,7 +4016,7 @@ pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, 
 }
 
 /// What a `[[mcp-servers]]` row says of how the harness writes a server: `types` and `fields`.
-fn mcp_shape(row: &toml::Table, at: &str, jsonc: bool) -> Result<mcp::Shape, String> {
+fn mcp_shape(row: &toml::Table, at: &str) -> Result<mcp::Shape, String> {
     let names = |key: &str| -> Result<BTreeMap<String, String>, String> {
         match row.get(key) {
             None => Some(BTreeMap::new()),
@@ -4094,11 +4068,7 @@ fn mcp_shape(row: &toml::Table, at: &str, jsonc: bool) -> Result<mcp::Shape, Str
     if types.is_empty() && !fields.is_empty() {
         return Err(format!("`{at} fields` needs the row's `types`"));
     }
-    Ok(mcp::Shape {
-        jsonc,
-        types,
-        fields,
-    })
+    Ok(mcp::Shape { types, fields })
 }
 
 /// A list of one or more texts.
@@ -5881,7 +5851,7 @@ impl<S: Sources> Resolver<'_, S> {
             || row
                 .get("fill")
                 .is_some_and(|fill| fill != &toml::Value::Boolean(false));
-        let (kind, jsonc) = match (kind, edits) {
+        let kind = match (kind, edits) {
             (None, false) => return Ok(None),
             (Some(_), false) => {
                 return Err(format!(
@@ -5893,12 +5863,9 @@ impl<S: Sources> Resolver<'_, S> {
                     "`{at}` needs `kind`, \"json\", \"jsonc\", or \"toml\", for `keep` and `set`"
                 ));
             }
-            (Some(kind), true) if kind == "jsonc" => (mcp::Format::Json, true),
-            (Some(kind), true) => mcp::Format::named(&kind)
-                .map(|kind| (kind, false))
-                .ok_or_else(|| {
-                    format!("`{at} kind = {kind:?}` is not \"json\", \"jsonc\", or \"toml\"")
-                })?,
+            (Some(kind), true) => mcp::Format::named(&kind).ok_or_else(|| {
+                format!("`{at} kind = {kind:?}` is not \"json\", \"jsonc\", or \"toml\"")
+            })?,
         };
         let keep = match row.get("keep") {
             None => None,
@@ -5991,7 +5958,6 @@ impl<S: Sources> Resolver<'_, S> {
         }
         Ok(Some(Edit {
             kind,
-            jsonc,
             keep,
             set,
             fill,
@@ -6079,14 +6045,13 @@ impl<S: Sources> Resolver<'_, S> {
             let overlaps = |target: &crate::mcp_config::Target| {
                 sources
                     .iter()
-                    .filter_map(|source| Some((source.target.as_ref()?, source.shape.jsonc)))
-                    .any(|(other, jsonc)| {
-                        let one_kind = other.kind == target.kind && jsonc == written.shape.jsonc;
+                    .filter_map(|source| source.target.as_ref())
+                    .any(|other| {
                         let beside = other.path == target.path
-                            && one_kind
+                            && other.kind == target.kind
                             && !other.key.starts_with(&target.key)
                             && !target.key.starts_with(&other.key);
-                        !(one_kind && other == target)
+                        other != target
                             && !beside
                             && (other.path.starts_with(&target.path)
                                 || target.path.starts_with(&other.path))

@@ -8485,7 +8485,8 @@ mod on_the_host {
     }
 
     /// **An agent that reads two JSONC files, each with a table of servers inside another, gets
-    /// every server in its own shape**: a later file wins by name, and each table keeps its keys.
+    /// every server in its own shape**: a later file wins by name, and each table keeps its keys, also
+    /// when the row names the inner one first.
     #[test]
     fn an_import_reads_each_table_of_each_jsonc_file_and_writes_it_in_the_agents_shape() {
         let host = FakeHost::new();
@@ -8511,7 +8512,7 @@ keep = [["model"]]
 [[mcp-servers]]
 files = ["~/.acme/settings.json", "~/.acme/settings.jsonc"]
 kind = "jsonc"
-keys = [["tools"], ["tools", "servers"]]
+keys = [["tools", "servers"], ["tools"]]
 target = "config/settings.jsonc"
 types = { process = "stdio", web = "http" }
 env-var-syntax = "{env:NAME}"

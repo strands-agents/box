@@ -192,8 +192,9 @@ fn parse_place(value: &toml::Value, owner: &str) -> Result<Place, String> {
                 ));
             }
             let kind = string(table, "kind", &at)?;
-            let kind = Format::named(&kind)
-                .ok_or_else(|| format!("the `kind` of {at} is {kind:?}; it is json or toml"))?;
+            let kind = Format::named(&kind).ok_or_else(|| {
+                format!("the `kind` of {at} is {kind:?}; it is json, jsonc, or toml")
+            })?;
             let key = match table.get("key") {
                 Some(toml::Value::Array(items)) if !items.is_empty() => items
                     .iter()
