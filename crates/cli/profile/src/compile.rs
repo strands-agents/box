@@ -669,9 +669,7 @@ fn generated_policy(
         }
     }
     protected_root_rules(&mut rules, run);
-    let logins = profile.secret_source.get(crate::saved_logins::SCHEME);
-    let folders = strings_in(logins.and_then(|source| source.get("reads")));
-    for (index, folder) in folders.into_iter().enumerate() {
+    for (index, folder) in profile.login_folders.iter().enumerate() {
         let prefix = format!("saved_logins_{index}");
         directory_rules(&mut rules, run, &prefix, Path::new(folder), true);
     }
@@ -703,10 +701,10 @@ fn protected_root_rules(rules: &mut Rules, run: &Run<'_>) {
     }
 }
 
-/// A `forbid` on writing, deleting, and moving `directory` and everything in it, on reading them when
-/// it is `closed`, and on moving or deleting each folder above it and each link on its written path.
-/// The rules name each path as a decision reports it, and leave out what a box home's forbids already
-/// cover. Whether it wrote any.
+/// A `forbid` on writing, deleting, and moving `directory` and everything in it, and on moving or deleting
+/// each folder above it and each link on its written path. When it is `closed`, they forbid reading it and
+/// making a missing folder above it too, and leave a project in it open. The rules name each path as a
+/// decision reports it, and leave out what a box home's forbids already cover. Whether it wrote any.
 fn directory_rules(
     rules: &mut Rules,
     run: &Run<'_>,
@@ -758,23 +756,38 @@ fn directory_rules(
         return false;
     }
     rules.gap();
+    let named =
+        |folder: &PathBuf| format!("context.input.path == {}", literal(&tilde(&home, folder)));
     if protected {
-        let named = tilde(&home, &real);
-        let below = format!(
-            "context.input.path == {} || context.input.path like {}",
-            literal(&named),
-            pattern_below(&named),
-        );
-        let read = closed.then_some(("fs:read", "read"));
-        for (action, verb) in read.into_iter().chain([
-            ("fs:write", "write"),
-            ("fs:delete", "delete"),
-            ("fs:move", "move"),
+        let inside = |folder: &Path| {
+            let folder = tilde(&home, folder);
+            format!(
+                "context.input.path == {} || context.input.path like {}",
+                literal(&folder),
+                pattern_below(&folder),
+            )
+        };
+        let workspace = (run.resolve)(run.workspace);
+        let below = match closed && within(&workspace, &real) {
+            true => format!("({}) && !({})", inside(&real), inside(&workspace)),
+            false => inside(&real),
+        };
+        // a missing folder could be made as a link to another one
+        let missing = folders.iter().filter(|folder| closed && !folder.exists());
+        let missing: String = missing
+            .map(|folder| format!(" || {}", named(folder)))
+            .collect();
+        let made = format!("{below}{missing}");
+        let read = closed.then_some(("fs:read", "read", &below));
+        for (action, verb, paths) in read.into_iter().chain([
+            ("fs:write", "write", &made),
+            ("fs:delete", "delete", &below),
+            ("fs:move", "move", &below),
         ]) {
             rules.forbid(
                 &format!("{prefix}_{verb}"),
                 &format!(
-                    "(principal, action == Box::Action::{action:?}, resource) when {{ {below} }};"
+                    "(principal, action == Box::Action::{action:?}, resource) when {{ {paths} }};"
                 ),
             );
         }
@@ -782,11 +795,7 @@ fn directory_rules(
     if folders.is_empty() {
         return true;
     }
-    let folders = folders
-        .iter()
-        .map(|folder| format!("context.input.path == {}", literal(&tilde(&home, folder))))
-        .collect::<Vec<_>>()
-        .join(" || ");
+    let folders = folders.iter().map(named).collect::<Vec<_>>().join(" || ");
     for (action, verb) in [("fs:move", "move"), ("fs:delete", "delete")] {
         rules.forbid(
             &format!("{prefix}_folder_{verb}"),
