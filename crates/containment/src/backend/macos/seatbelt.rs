@@ -658,15 +658,17 @@ pub(crate) fn render_profile_with_streams(
             continue;
         }
         let escaped_home = escaped(home)?;
-        // The folders that mark a repository answer `ENOENT`, there or not, so a tool that looks for its
-        // repository goes on as on Linux. No other name may: Node's recursive `mkdir` of `~/.npm` never
-        // ends while `~/.npm` answers `ENOENT` and `~` is there.
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-            "(deny file-test-existence (subpath \"{escaped_home}\"))\n\
-             (deny file-test-existence (require-all (subpath \"{escaped_home}\") \
-             (regex #\"/\\.(git|hg)$\")) (with errno 2))\n"
+            "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
         ));
     }
+    // The folders that mark a repository answer `ENOENT`, there or not, so a tool that looks for its
+    // repository goes on as on Linux. No other name may: Node's recursive `mkdir` of `~/.npm` never
+    // ends while `~/.npm` answers `ENOENT` and `~` is there.
+    cells
+        .entry(DENY_EXISTENCE)
+        .or_default()
+        .push_str("(deny file-test-existence (regex #\"/\\.(git|hg)$\") (with errno 2))\n");
     // Leaf discovery
     // (docs/design/decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated):
     // render EACH discovery root as its own subtree — the root itself, not an overlapping home
