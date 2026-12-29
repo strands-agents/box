@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::lang::unwrapped;
+use crate::saved_logins::SCHEME;
 
 /// A route's key that leaves the route out of the box when nobody names its secret.
 pub const OPTIONAL: &str = "optional";
@@ -75,13 +76,18 @@ fn shown((name, place): &(String, String)) -> String {
     }
 }
 
+/// What a run prints as the place of a key saved in the agent.
+const SAVED: &str = "saved login";
+
 /// The place of a route's key as a run prints it, such as `GROQ_API_KEY`.
 fn place(route: &toml::Value) -> String {
     let reference = route.as_table().and_then(secret).unwrap_or_default();
-    reference
-        .strip_prefix("env://")
-        .unwrap_or(reference)
-        .to_string()
+    match reference.split_once("://") {
+        Some((SCHEME, _)) => SAVED,
+        Some(("env", variable)) => variable,
+        _ => reference,
+    }
+    .to_string()
 }
 
 /// The optional routes of one run.
@@ -96,6 +102,8 @@ pub struct OptionalRoutes {
     /// Each one whose key the host names and that another route or an MCP server keeps out, as its
     /// name and the place of its key.
     pub gave_way: Vec<(String, String)>,
+    /// Why each login saved in the agent stays out, one line each.
+    pub logins_left_out: Vec<String>,
 }
 
 impl OptionalRoutes {
@@ -121,7 +129,11 @@ impl OptionalRoutes {
                 taken.add(route);
             }
         }
-        for name in &self.names {
+        // a saved login comes before a variable, as in the agent
+        let is_saved =
+            |name: &&String| routes.get(*name).is_some_and(|route| place(route) == SAVED);
+        let (saved, others): (Vec<&String>, Vec<&String>) = self.names.iter().partition(is_saved);
+        for name in saved.into_iter().chain(others) {
             let Some(route) = routes.get(name) else {
                 continue;
             };
@@ -142,7 +154,7 @@ impl OptionalRoutes {
     }
 
     /// What a run says of them: the ones in the box and how many have no key here, then the ones that
-    /// gave way.
+    /// gave way and the saved logins that stay out.
     pub fn lines(&self) -> Vec<String> {
         let list = |routes: &[_]| routes.iter().map(shown).collect::<Vec<_>>().join(", ");
         let mut lines = match (list(&self.kept), self.left_out) {
@@ -160,6 +172,7 @@ impl OptionalRoutes {
                 list(&self.gave_way)
             ));
         }
+        lines.extend(self.logins_left_out.iter().cloned());
         lines
     }
 }
@@ -272,6 +285,17 @@ fn holds(wide: &str, narrow: &str) -> bool {
     let ((host, port, path), narrow) = (parts(wide), parts(narrow));
     let same_port = port == narrow.1 || (port.is_none() && web(&narrow.1));
     host == narrow.0 && same_port && takes(&path, &narrow.2)
+}
+
+/// Whether another entry of `routes` or `servers` puts the stand-in of another secret in a variable of
+/// the route `name`.
+pub(crate) fn share_a_variable(name: &str, routes: &toml::Table, servers: &toml::Table) -> bool {
+    let own: BTreeMap<String, StandIn> = routes.get(name).into_iter().flat_map(stand_ins).collect();
+    let others = routes.iter().filter(|(other, _)| *other != name);
+    let mut others = others
+        .chain(servers)
+        .flat_map(|(_, entry)| stand_ins(entry));
+    others.any(|(variable, held)| own.get(&variable).is_some_and(|own| *own != held))
 }
 
 /// Each variable that holds the stand-in of a secret of `entry`.

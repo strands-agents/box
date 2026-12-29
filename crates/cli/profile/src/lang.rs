@@ -12,6 +12,7 @@ use crate::mcp;
 use crate::optional_routes::{OPTIONAL, OptionalRoutes, names_key, take_key_variables};
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
+use crate::saved_logins;
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
 use crate::storage_files::{Refusals, StorageFile};
 
@@ -36,6 +37,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    saved_logins::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -1330,6 +1332,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
     }
+    saved_logins::check(layer)?;
     if let Some(key) = refused.iter().find(|key| layer.table.contains_key(**key)) {
         let reason = if layer.shared {
             format!("a pack holds no `{key}`; `{key}` belongs in a profile")
@@ -1402,7 +1405,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                saved_logins::TABLE,
+            ],
         )
     } else {
         (
@@ -6244,6 +6255,7 @@ impl<S: Sources> Resolver<'_, S> {
                         let Some(route) = item.as_table_mut().filter(|_| !off.contains(key)) else {
                             continue;
                         };
+                        route.remove(saved_logins::LOGIN);
                         let key_variables = take_key_variables(key, route)?;
                         if !self.is_optional(key, route)? {
                             continue;

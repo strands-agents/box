@@ -53,7 +53,7 @@ const PROTECTED_PATHS: &str = "deny";
 
 /// The contract between Box Core and the program of a secret source, which `box` writes for a
 /// plugin.
-const PROTOCOL: &str = "box.secret-source.v1";
+pub(crate) const PROTOCOL: &str = "box.secret-source.v1";
 
 /// The values of `[plugin] kind`.
 const KINDS: &[&str] = &[SECRET_SOURCE];

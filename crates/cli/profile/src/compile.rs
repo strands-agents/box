@@ -669,6 +669,12 @@ fn generated_policy(
         }
     }
     protected_root_rules(&mut rules, run);
+    let logins = profile.secret_source.get(crate::saved_logins::SCHEME);
+    let folders = strings_in(logins.and_then(|source| source.get("reads")));
+    for (index, folder) in folders.into_iter().enumerate() {
+        let prefix = format!("saved_logins_{index}");
+        directory_rules(&mut rules, run, &prefix, Path::new(folder), true);
+    }
     trusted_file_rules(&mut rules, home, "profile", run.trusted);
     trusted_file_rules(&mut rules, home, "settings", &profile.servers.settings);
     Ok((rules, unstarted))
@@ -681,7 +687,7 @@ fn generated_policy(
 /// own, and a root that resolves into a box home keeps only the rules on the links to it.
 fn protected_root_rules(rules: &mut Rules, run: &Run<'_>) {
     if let Some(resources) = run.resources {
-        directory_rules(rules, run, "resources", resources);
+        directory_rules(rules, run, "resources", resources, false);
     }
     let mut index = 0;
     for root in run.protected {
@@ -691,16 +697,23 @@ fn protected_root_rules(rules: &mut Rules, run: &Run<'_>) {
         {
             continue;
         }
-        if directory_rules(rules, run, &format!("protected_{index}"), root) {
+        if directory_rules(rules, run, &format!("protected_{index}"), root, false) {
             index += 1;
         }
     }
 }
 
-/// A `forbid` on writing, deleting, and moving `directory` and everything in it, and on moving or
-/// deleting each folder above it and each link on its written path. The rules name each path as a
-/// decision reports it, and leave out what a box home's forbids already cover. Whether it wrote any.
-fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &Path) -> bool {
+/// A `forbid` on writing, deleting, and moving `directory` and everything in it, on reading them when
+/// it is `closed`, and on moving or deleting each folder above it and each link on its written path.
+/// The rules name each path as a decision reports it, and leave out what a box home's forbids already
+/// cover. Whether it wrote any.
+fn directory_rules(
+    rules: &mut Rules,
+    run: &Run<'_>,
+    prefix: &str,
+    directory: &Path,
+    closed: bool,
+) -> bool {
     let home = (run.resolve)(run.home);
     let box_homes: Vec<PathBuf> = run
         .box_homes
@@ -752,11 +765,12 @@ fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &P
             literal(&named),
             pattern_below(&named),
         );
-        for (action, verb) in [
+        let read = closed.then_some(("fs:read", "read"));
+        for (action, verb) in read.into_iter().chain([
             ("fs:write", "write"),
             ("fs:delete", "delete"),
             ("fs:move", "move"),
-        ] {
+        ]) {
             rules.forbid(
                 &format!("{prefix}_{verb}"),
                 &format!(

@@ -40,6 +40,7 @@ use crate::storage_sync::{
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
 use strands_box_cli_profile::optional_routes::OptionalRoutes;
+use strands_box_cli_profile::saved_logins::SavedLogins;
 
 mod banner;
 #[cfg(test)]
@@ -310,7 +311,10 @@ fn refuse_in_box_storage(path: &Path, host: &Host) -> Result<(), Error> {
 /// Where `packs` and `extend` find a pack for `host`: `box`'s own packs, the operator's, and each
 /// collection that the operator's `config.toml` lists.
 pub(crate) fn lookup(host: &Host) -> Result<Lookup, Error> {
-    lookup_at(resources::root().ok().map(|root| root.join("packs")), host)
+    let named = host.variable_os(resources::VARIABLE);
+    let executable = crate::installation::executable().ok();
+    let root = resources::root_from(named, executable.as_deref()).ok();
+    lookup_at(root.map(|root| root.join("packs")), host)
 }
 
 /// [`lookup`] with `box`'s own packs in `vendored`.
@@ -341,6 +345,7 @@ pub(crate) struct CompiledRun {
     /// Each declared secret source, as `(scheme, program, the plugin that declares it)`, with no
     /// plugin for a source of the profile.
     pub(crate) sources: Vec<(String, String, Option<String>)>,
+    pub(crate) saved_logins: SavedLogins,
 }
 
 pub(crate) struct RunSettings<'a> {
@@ -350,6 +355,8 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// The logins that the run started with, for a compile while it runs.
+    pub(crate) saved_logins: Option<SavedLogins>,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -365,7 +372,8 @@ fn refuse_home_workspace(home: &Path, workspace: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Resolve a profile against `host` for a run in `workspace`, and compile it for `instance`.
+/// Resolve a profile against `host` for a run in `workspace`, and compile it for `instance`, without
+/// the keys saved in the agent when only they stop it.
 pub(crate) fn compile_run(
     source: Loaded<'_>,
     host: &Host,
@@ -374,6 +382,35 @@ pub(crate) fn compile_run(
     extra_protected: &[PathBuf],
     env: &dyn Fn(&str) -> Option<String>,
     mut settings: RunSettings<'_>,
+) -> Result<CompiledRun, Error> {
+    let compile = |settings: &mut RunSettings<'_>| {
+        compile_once(
+            source,
+            host,
+            workspace,
+            instance,
+            extra_protected,
+            env,
+            settings,
+        )
+    };
+    match (compile(&mut settings), settings.saved_logins.take()) {
+        (Err(error), Some(logins)) if logins.any() => {
+            settings.saved_logins = Some(logins.stopped_by(&error));
+            compile(&mut settings)
+        }
+        (compiled, _) => compiled,
+    }
+}
+
+fn compile_once(
+    source: Loaded<'_>,
+    host: &Host,
+    workspace: &Path,
+    instance: &Instance,
+    extra_protected: &[PathBuf],
+    env: &dyn Fn(&str) -> Option<String>,
+    settings: &mut RunSettings<'_>,
 ) -> Result<CompiledRun, Error> {
     refuse_home_workspace(&host.home, workspace)?;
     let mut sources = HostSources::new(host, workspace, env);
@@ -412,11 +449,25 @@ pub(crate) fn compile_run(
     if let Some(observations) = settings.observations.as_deref_mut() {
         observations.initial_packs(&layers);
     }
+    let logins = settings
+        .saved_logins
+        .get_or_insert_with(|| SavedLogins::read(&layers, host));
     let (mut resolved, launchers) =
         source
             .profile
-            .resolve_layers(&layers, &packs_at, &mut sources, &inputs)?;
-    if let Some(observations) = settings.observations {
+            .resolve_layers(&logins.routed(&layers), &packs_at, &mut sources, &inputs)?;
+    let mut roots = vec![workspace.to_path_buf(), storage.clone()];
+    roots.extend(host.box_homes());
+    logins
+        .guard(&layers, &resolved, &roots, &host.home)
+        .map_err(|reason| Error::Profile {
+            path: source.profile.path.clone(),
+            line: None,
+            reason,
+        })?;
+    resolved.optional_routes.logins_left_out = logins.left_out.clone();
+    let saved_logins = logins.clone();
+    if let Some(observations) = settings.observations.as_deref_mut() {
         observations.resolved_packs(&layers, &launchers, &resolved.servers);
     }
     if matches!(settings.display, Display::Banner) {
@@ -470,6 +521,7 @@ pub(crate) fn compile_run(
         packs,
         plugins,
         sources: declared,
+        saved_logins,
     })
 }
 
@@ -1211,6 +1263,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    saved_logins: None,
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1764,6 +1817,7 @@ impl Preview {
                 "gave_way": rows(&self.optional_routes.gave_way, |(route, key)| {
                     json!({"route": route, "key": key})
                 }),
+                "logins_left_out": self.optional_routes.logins_left_out,
             },
             "copies": rows(&self.copies, |(source, target, action)| {
                 json!({"source": source, "target": target, "action": action})
@@ -1921,6 +1975,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                saved_logins: None,
             },
         )?;
         let CopyLines {
@@ -2718,6 +2773,11 @@ impl Launch {
         events: Option<strands_box::RunEventSender>,
     ) -> Result<ExitCode, Error> {
         let result = if terminal::attached() {
+            // the report goes to the run's log
+            let out = |line: &&String| line.starts_with("not in the box: ");
+            for line in self.optional_routes.iter().filter(out) {
+                eprintln!("box: optional routes: {line}");
+            }
             terminal::run(self, events, |options| {
                 strands_box::run(self.config.clone(), args.to_vec(), options)
             })
@@ -3019,6 +3079,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    saved_logins: None,
                 },
             )
             .unwrap()
@@ -3046,6 +3107,7 @@ mod tests {
         optional_routes.kept = vec![(text("groq"), text("GROQ_API_KEY"))];
         optional_routes.left_out = 1;
         optional_routes.gave_way = vec![(text("minimax"), text("MINIMAX_API_KEY"))];
+        optional_routes.logins_left_out = vec![text("not in the box: acme")];
         Preview {
             box_toml: text(box_toml),
             policy: text("@id(\"own\") permit (principal, action, resource);\n"),
@@ -3155,6 +3217,7 @@ mod tests {
                 "kept": [{"route": "groq", "key": "GROQ_API_KEY"}],
                 "left_out": 1,
                 "gave_way": [{"route": "minimax", "key": "MINIMAX_API_KEY"}],
+                "logins_left_out": ["not in the box: acme"],
             },
             "copies": [{
                 "source": "~/.claude/rules",
