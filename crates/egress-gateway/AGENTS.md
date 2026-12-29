@@ -38,7 +38,8 @@ The root freeze covers this facade.
   encoded bodies the scrubber cannot inspect. After a WebSocket upgrade, bytes pass unscrubbed.
 - Keep the upstream deadline through body receipt and downstream backpressure. After downstream
   abandonment, drain upstream within the same runtime and connection slot so the outcome records
-  actual completion or failure, not merely the last successful downstream write.
+  actual completion or failure, not merely the last successful downstream write. Shutdown is the
+  exception: it closes an upstream socket whose response head arrived, and the outcome records that.
 - Preserve both capability pattern checks. Collision detection counts setters, not query strips;
   a strip and add deliberately share a target. Decode query keys before stripping them.
 - A WebSocket relay requires a validated handshake and matching `101` response. Keep ordinary
