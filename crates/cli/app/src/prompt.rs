@@ -1455,6 +1455,8 @@ fn select_choice(
                     continue;
                 }
                 selected = Some(match (selected, key) {
+                    (Some(index), Key::Up) if !terminal.wraps => index.saturating_sub(1),
+                    (Some(index), _) if !terminal.wraps => (index + 1).min(choices.len() - 1),
                     (Some(index), Key::Up) => (index + choices.len() - 1) % choices.len(),
                     (Some(index), _) => (index + 1) % choices.len(),
                     (None, Key::Up) => choices.len() - 1,

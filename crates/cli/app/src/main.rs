@@ -986,6 +986,7 @@ fn ask_for_the_repository(part: &Part) -> Result<bool, Error> {
     let all = format!("All of {all}, as without a box");
     // Enter takes the first: an agent can make, move, or remove a `.git`, and rename the folder
     match Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
+        .without_wrap()
         .pick_choice("What the agent gets", &["Only this folder", &all])
     {
         Err(Error::StarterAborted { .. }) => Err(Error::ExitRequested),

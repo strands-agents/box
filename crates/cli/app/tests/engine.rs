@@ -287,7 +287,8 @@ fn a_run_in_a_folder_of_a_repository_asks_once_for_all_of_it() {
 
     make();
     assert!(unanswered() && !reached());
-    typed(&[], &[(QUESTION, "\r")]);
+    // Up stays on the first choice, and Down on the last
+    typed(&[], &[(QUESTION, "\x1b[A\r")]);
     assert!(!reached() && !unanswered() && !reached());
     typed(&["--project", "../.."], &[]);
     assert!(reached() && !unanswered() && reached());
@@ -304,7 +305,7 @@ fn a_run_in_a_folder_of_a_repository_asks_once_for_all_of_it() {
     let alone = stderr(&run(&[]).output().expect("box runs"));
     let flag = format!("add --project {} before any --\n", repository.display());
     assert!(alone.contains(&flag), "{alone}");
-    typed(&[], &[(QUESTION, "\x1b[B\r")]);
+    typed(&[], &[(QUESTION, "\x1b[B\x1b[B\r")]);
     assert!(reached() && !unanswered() && reached());
     typed(&[], &[]);
     assert!(reached());
