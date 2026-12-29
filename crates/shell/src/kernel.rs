@@ -415,11 +415,11 @@ impl ShellKernel {
                 pending.push((format!("{path}{part}{end}"), below));
             } else if let Ok(entries) = self.list_dir(proc, folder).await {
                 for entry in entries {
-                    if !wildcard::matches(part, &entry.name) {
-                        continue;
-                    }
                     if proc.check_limits().is_some() {
                         return Vec::new();
+                    }
+                    if !wildcard::matches(part, &entry.name) {
+                        continue;
                     }
                     let matched = format!("{path}{}", entry.name);
                     if below.is_empty()
@@ -814,9 +814,7 @@ impl Kernel for ShellKernel {
                 continue;
             };
             let names: Vec<&str> = below.split('/').collect();
-            // In-memory names give `[` no meaning, so a set here would match only a part of them.
             if names.len() <= parts.len()
-                && !parts[..names.len()].iter().any(|part| part.contains('['))
                 && names
                     .iter()
                     .zip(&parts)

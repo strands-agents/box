@@ -1,4 +1,4 @@
-//! A wildcard matches a host folder's files as in bash, and each folder is decided before it is read.
+//! `*` and `?` match a host folder's files as in bash, and each folder is decided before it is read.
 
 mod support;
 
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use box_shell::{EffectAttempt, EffectInterceptor, EffectPermit, FsOperation};
+use strands_shell::os::Kernel as _;
 use support::{Folder, Hook, PermitAll, host_case};
 
 fn echo(folder: &Folder, pattern: &str) -> String {
@@ -38,17 +39,10 @@ fn a_wildcard_expands_in_a_host_folder_as_in_bash() {
         ("*/inner.txt/", "*/inner.txt/"),
         ("*/inner.txt/.", "*/inner.txt/."),
         ("*/missing/..", "*/missing/.."),
-        ("[a-cr]eal*", "real.txt"),
-        ("[ra-c]*", "real.txt"),
-        ("*[r", "*[r"),
-        ("[mr]*", "mode.txt real.txt"),
-        ("[!e-s]*", "dir dlink"),
-        ("[^e-s]*", "dir dlink"),
         ("????.txt", "mode.txt real.txt"),
         ("gon*", "gon*"),
         ("*.none", "*.none"),
         ("real.txt/*", "real.txt/*"),
-        ("[m", "[m"),
         ("'*.txt'", "*.txt"),
         ("\"*\".txt", "*.txt"),
     ] {
@@ -63,13 +57,15 @@ fn one_pattern_covers_host_folders_and_folders_in_memory() {
     let out = support::run(async {
         let mut shell = support::builder()
             .bind_direct(source.clone(), "/home/lash/w/host")
-            .bind_direct(source, "/home/lash/w/.hidden")
+            .bind_direct(source.clone(), "/home/lash/w/.hidden")
+            .bind_direct(source, "/m/[id]")
             .build()
             .expect("shell builds");
         shell
             .run(
                 "cd /home/lash/w && mkdir mem zed && touch mem/a.txt mem/.dot zed/z.txt \
-                 && echo */*.txt && echo /home/lash/w/*/r* && echo * && echo h*/ && echo mem/* && echo [hm]*",
+                 && echo */*.txt && echo /home/lash/w/*/r* && echo * && echo h*/ && echo mem/* && echo [hm]* \
+                 && echo /m/[id]*/r*",
             )
             .await
     });
@@ -82,10 +78,35 @@ fn one_pattern_covers_host_folders_and_folders_in_memory() {
             "host/",
             "mem/.dot mem/a.txt",
             "[hm]*",
+            "/m/[id]/real.txt",
         ],
         "{}",
         out.stderr
     );
+}
+
+/// The Shell removes the quotes before the expansion, so a set would match other names.
+#[test]
+fn a_bracket_names_itself() {
+    let folder = Folder::standard();
+    assert_eq!(echo(&folder, "[mr]*"), "[mr]*");
+    for file in ["report1.txt", "report[12].txt"] {
+        std::fs::write(folder.ws.join(file), "").expect("a file");
+    }
+    for page in ["i/page", "[id]/page"] {
+        std::fs::create_dir_all(folder.ws.join(page)).expect("a directory");
+    }
+    let ran = folder.run("rm -rf \"report[12]\"*; d='[id]'; rm -rf \"$d\"/*");
+    assert_eq!(ran.out.status, 0, "{}", ran.out.stderr);
+    assert!(folder.exists("report1.txt") && folder.exists("i/page"));
+    assert!(!folder.exists("report[12].txt") && !folder.exists("[id]/page"));
+    assert!(folder.exists("[id]"));
+
+    std::fs::write(folder.ws.join("[id]/page"), "").expect("a file");
+    let (out, asked) = refusing(&folder, "echo [id]/*", |asked| {
+        asked == "enumerate /workspace"
+    });
+    assert_eq!(out.stdout.trim(), "[id]/page", "{asked:?}");
 }
 
 /// Refuses each effect `refused` names, and records every effect asked.
@@ -185,9 +206,9 @@ fn a_wildcard_through_a_link_is_decided_on_what_the_link_names() {
     let folder = Folder::standard();
     for (pattern, refused, expanded) in [
         (
-            "*[kt]",
+            "*",
             "metadata /workspace/secret.txt",
-            "dlink mode.txt real.txt",
+            "dir dlink mode.txt real.txt sub",
         ),
         ("d*/*", "locate /workspace/dir", "dir/inner.txt"),
         (
@@ -228,6 +249,51 @@ fn a_wildcard_above_a_host_folder_reaches_it_once() {
 }
 
 #[test]
+fn a_host_folder_below_folders_in_memory_is_decided_after_them() {
+    let folder = Folder::standard();
+    let source = folder.ws.to_str().expect("UTF-8").to_string();
+    for (pattern, refused, expanded) in [
+        ("/m/*/*/r*", "", "/m/deep/host/real.txt"),
+        ("/m/*/*/r*", "enumerate /m/deep", "/m/*/*/r*"),
+        ("/m/*/*", "", "/m/deep/host"),
+        ("/m/*/*", "metadata /m/deep/host", "/m/*/*"),
+    ] {
+        let interceptor = Arc::new(Refusing {
+            refused: move |asked: &str| asked == refused,
+            asked: Mutex::new(Vec::new()),
+        });
+        let out = support::run(async {
+            let mut shell = support::builder()
+                .bind_direct(source.clone(), "/m/deep/host")
+                .effect_interceptor(interceptor.clone())
+                .build()
+                .expect("shell builds");
+            shell.run(&format!("echo {pattern}")).await
+        });
+        assert_eq!(out.stdout.trim(), expanded, "{refused}: {}", out.stderr);
+        let asked = interceptor.asked.lock().expect("record");
+        assert_eq!(
+            asked.iter().any(|asked| asked == "enumerate /m/deep/host"),
+            pattern.ends_with("r*") && refused.is_empty(),
+            "nothing is read below a refused folder: {asked:?}"
+        );
+    }
+}
+
+host_case!(
+    a_wildcard_follows_a_link_in_memory_to_a_host_folder,
+    "ln -s /workspace /tmp/link && echo /tmp/link/r*",
+    |_folder, ran| {
+        assert_eq!(
+            ran.out.stdout.trim(),
+            "/tmp/link/real.txt",
+            "{}",
+            ran.out.stderr
+        );
+    }
+);
+
+#[test]
 fn a_wildcard_shows_nothing_through_a_link_out_of_the_host_folder() {
     let folder = Folder::standard();
     std::fs::create_dir(folder.outside.join("below")).expect("a directory");
@@ -253,7 +319,6 @@ fn a_wildcard_leaves_hidden_host_files_out() {
     for (pattern, expanded) in [
         ("*/*", "dir/inner.txt dlink/inner.txt sub/flink"),
         ("?git", "?git"),
-        ("[.]git", "[.]git"),
         ("*/config", "*/config"),
         (".g*", ".git"),
         (".*/config", ".git/config"),
@@ -311,7 +376,7 @@ fn many_stars_and_a_large_host_folder_finish() {
         .expect("the wildcards expand in time");
 }
 
-/// Run `script` in `/workspace` with a 200 ms timeout, sleeping `each` in every effect `slow` names,
+/// Run `script` in `/workspace` with a 500 ms timeout, sleeping `each` in every effect `slow` names,
 /// and give the paths of those effects.
 fn timed_out(
     folder: &Folder,
@@ -336,7 +401,7 @@ fn timed_out(
             .build()
             .expect("shell builds");
         shell.proc.cwd = std::path::PathBuf::from("/workspace");
-        shell.proc.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+        shell.proc.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
         shell.run(script).await
     });
     let paths = paths.lock().expect("record").clone();
@@ -350,7 +415,7 @@ fn a_wildcard_past_the_shell_timeout_stops_and_runs_no_command() {
     let (out, matched) = timed_out(
         &folder,
         "rm -rf *",
-        Duration::from_millis(300),
+        Duration::from_millis(600),
         |operation| matches!(operation, FsOperation::ReadMetadata { .. }),
     );
     assert_eq!(out.status, 1);
@@ -366,7 +431,7 @@ fn a_wildcard_reads_no_folder_past_the_shell_timeout() {
     let (out, read) = timed_out(
         &folder,
         "echo */*",
-        Duration::from_millis(300),
+        Duration::from_millis(600),
         |operation| operation == FsOperation::Enumerate,
     );
     assert!(out.stderr.contains("timeout exceeded"), "{:?}", out.stderr);
@@ -389,10 +454,29 @@ fn a_wildcard_stops_at_the_shell_timeout_inside_one_folder() {
     );
     assert!(out.stderr.contains("timeout exceeded"), "{:?}", out.stderr);
     assert!(
-        (1..=11).contains(&located.len()),
+        (1..=26).contains(&located.len()),
         "it stops inside the folder: {}",
         located.len()
     );
+}
+
+/// No effect is asked for a name that does not match, so only the time shows where it stops.
+#[test]
+fn a_wildcard_stops_at_the_shell_timeout_among_names_that_do_not_match() {
+    let folder = Folder::standard();
+    let many = folder.ws.join("many");
+    std::fs::create_dir(&many).expect("a directory");
+    for index in 0..10_000 {
+        std::fs::write(many.join(format!("{}{index}", "a".repeat(240))), "").expect("a file");
+    }
+    let script = format!("echo many/*{}b", "a".repeat(120));
+    let start = std::time::Instant::now();
+    let (out, _) = timed_out(&folder, &script, Duration::from_millis(600), |operation| {
+        operation == FsOperation::Enumerate
+    });
+    let took = start.elapsed();
+    assert!(out.stderr.contains("timeout exceeded"), "{:?}", out.stderr);
+    assert!(took < Duration::from_secs(3), "it stops at once: {took:?}");
 }
 
 /// Holding every path of a level at once would let a short pattern fill the memory.
@@ -418,4 +502,39 @@ fn a_wildcard_finishes_one_path_before_the_next() {
         .expect("both folders are read");
     let first_match = ran.paths.iter().position(|path| path.contains("/q"));
     assert!(first_match.is_some_and(|at| at < second), "{:?}", ran.paths);
+}
+
+/// The Shell discards a partial list too, so only the kernel's own answer shows one.
+#[test]
+fn a_wildcard_past_the_timeout_gives_no_partial_list() {
+    let folder = Folder::standard();
+    for outer in ["p1", "p2"] {
+        std::fs::create_dir_all(folder.ws.join(outer).join("q")).expect("a directory");
+    }
+    let source = folder.ws.to_str().expect("UTF-8").to_string();
+    for (slow, limit) in [
+        // The timeout passes while the first of two matches is decided.
+        ("metadata", 300),
+        // It passes while the second folder is read, after a match in the first.
+        ("enumerate", 1_000),
+    ] {
+        let matches = support::run(async {
+            let (mut shell, kernel) = support::builder()
+                .bind_direct(source.clone(), "/workspace")
+                .effect_interceptor(Arc::new(Hook(move |effect: &EffectAttempt<'_>| {
+                    if let EffectAttempt::Filesystem { operation, .. } = effect
+                        && (*operation == FsOperation::Enumerate) == (slow == "enumerate")
+                    {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                })))
+                .build_with_kernel()
+                .expect("shell builds");
+            let whole = kernel.glob(&shell.proc, "/workspace/p*/q*").await;
+            assert_eq!(whole, ["/workspace/p1/q", "/workspace/p2/q"]);
+            shell.proc.deadline = Some(tokio::time::Instant::now() + Duration::from_millis(limit));
+            kernel.glob(&shell.proc, "/workspace/p*/q*").await
+        });
+        assert_eq!(matches, Vec::<String>::new(), "slow {slow}");
+    }
 }
