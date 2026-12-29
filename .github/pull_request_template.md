@@ -14,6 +14,26 @@ Keep this opening to one to four sentences. Delete optional or unused bullets th
 - **Trade-off: [Answer]**. State the benefit, who pays the cost, and any workaround.
 A short code or configuration example can follow the point it illustrates. -->
 
+## Before and after
+
+<!-- Show one scenario: the main thing a user or operator does that this change affects.
+Give the real command and its real output, on the base and on this pull request, trimmed to a few lines. Never invent output.
+Delete this section when there is nothing a person can see or run, as for a docs-only or internal change. -->
+
+**Before**, on the base commit `[SHA]`: <!-- One sentence on what happens today. -->
+
+```console
+$ [command]
+[output]
+```
+
+**After**, on this pull request at `[SHA]`: <!-- One sentence on what happens now. -->
+
+```console
+$ [command]
+[output]
+```
+
 ## Design and system changes
 
 - **Design: [Answer]**. <!-- Changed or remains the same. Name the affected behavior or interface. -->
@@ -24,7 +44,7 @@ A short code or configuration example can follow the point it illustrates. -->
 
 - **Rationale: [Answer]**. <!-- Explain the choice and link to the relevant code or design decision. -->
 - **Likelihood: [Answer]**. <!-- Explain what would cause the outcome named in the summary and whether reverting the change would restore normal behavior. -->
-- **Implementation: [Answer]**. <!-- Describe the operation before and after. Add a labeled point for any compatibility or dependency change. -->
+- **Implementation: [Answer]**. <!-- Say how the code path changes; "Before and after" shows what a person sees. Add a labeled point for any compatibility or dependency change. -->
 - **Related work: [Answer]**. <!-- Link relevant issues, earlier decisions, or deferred work. -->
 
 </details>

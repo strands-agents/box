@@ -90,6 +90,9 @@ The `box:` lines before these are notes about something the run leaves out, such
 `box: skipped tool pnpm (@box/pnpm): pnpm is not on PATH`. [`box profile show`](#box-profile-show)
 prints the same notes, with `!`, before you run.
 
+The agent reads and writes a redirected file through a pipe, and needs no grant for it. See
+[redirected input and output](../user/config.md#redirected-input-and-output).
+
 ### The activity banner
 
 While the agent runs, a one-line banner below it shows the profile, your project, and what the
@@ -135,7 +138,9 @@ name = "weather-agent"
 ```
 
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
-run in, or in the project's `.box` folder, and outside every write grant.
+run in, or in the project's `.box` folder, and outside every write grant. `box` also refuses a file
+in `~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own.
+With `BOX_HOME` set, it checks those two folders in both places.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 
@@ -598,4 +603,5 @@ variables, listed in [Installer variables](install.md#installer-variables).
 | `2` | The command line is wrong, such as an unknown flag. |
 | `130` | You pressed Ctrl+C at a prompt. |
 
-`box run` exits with the agent's status.
+`box run` exits with the agent's status, or with `1` when the agent succeeded and Box couldn't copy its
+[redirected input or output](../user/config.md#redirected-input-and-output).

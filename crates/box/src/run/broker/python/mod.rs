@@ -8,6 +8,7 @@
 mod clock;
 mod effects;
 mod fetch;
+mod scan;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,6 +118,7 @@ pub(super) async fn drive_monty(
     let interceptor = MontyPep {
         policy: policy_interceptor,
         recorder: Arc::clone(recorder),
+        scan_budget: scan::MAX_SCAN_ENTRIES.into(),
     };
     // `CollectString` with a byte cap rather than a buffer this module grows: the workload
     // chooses how much a script prints, so the writer enforces the cap. Exceeding it raises
@@ -424,6 +426,122 @@ mod tests {
             "the script sees a NameError: status={} stderr={}",
             outcome.status,
             outcome.stderr
+        );
+    }
+
+    /// Binary handle writes reach the file, including an overwrite at a sought cursor.
+    #[tokio::test]
+    async fn binary_handle_writes_land_in_the_file() {
+        let (root, reach) = fixture();
+        let outcome = run_script_in(
+            "with open('o.bin', 'wb') as f:\n    f.write(b'abcdef')\n    f.seek(2)\n    f.write(b'XY')\n\
+             print(open('o.bin', 'rb').read())\n",
+            &permissive(),
+            &reach,
+        )
+        .await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(outcome.stdout, "b'abXYef'\n");
+        let written = root
+            .path()
+            .canonicalize()
+            .expect("the root resolves")
+            .join("home/o.bin");
+        assert_eq!(std::fs::read(written).expect("the file exists"), b"abXYef");
+    }
+
+    /// Every module the user docs list imports, and one this box does not bundle raises a
+    /// catchable `ModuleNotFoundError`.
+    #[tokio::test]
+    async fn the_bundled_modules_import_and_another_raises_module_not_found() {
+        let outcome = run_script(
+            "import annotationlib, asyncio, base64, binascii, bisect, collections, colorsys, copy\n\
+             import csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, itertools\n\
+             import json, keyword, math, os, os.path, pathlib, posixpath, random, re, stat\n\
+             import statistics, sys, time, tomllib, typing, unicodedata\n\
+             try:\n    import not_a_bundled_module\nexcept ModuleNotFoundError:\n    print('missing')\n",
+            &permissive(),
+        )
+        .await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(outcome.stdout, "missing\n");
+    }
+
+    /// Every subtree scan works, and a rule about a directory inside the tree still applies to it.
+    #[tokio::test]
+    async fn subtree_scans_walk_the_tree_one_decision_at_a_time() {
+        let (_root, reach) = fixture();
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("<test>"),
+            text: r#"permit(principal, action, resource);
+                     forbid(principal, action == Box::Action::"fs:read", resource)
+                     when { context.input.path like "*/secret/*" };"#
+                .to_string(),
+        }]);
+        let script = r"
+import os
+from pathlib import Path
+os.mkdir('d')
+os.mkdir('d/sub')
+os.mkdir('d/secret')
+open('d/a.txt', 'w').write('a')
+open('d/sub/b.txt', 'w').write('b')
+open('d/secret/key', 'w').write('k')
+print(sorted(entry.name for entry in os.scandir('d')))
+print(sorted((top, sorted(dirs), sorted(files)) for top, dirs, files in os.walk('d')))
+print(sorted(str(path) for path in Path('d').glob('*.txt')))
+print(sorted(str(path) for path in Path('d').rglob('*')))
+print(sorted(str(top) for top, _, _ in Path('d').walk()))
+";
+        let outcome = run_script_in(script, &policy, &reach).await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(
+            outcome.stdout,
+            "['a.txt', 'secret', 'sub']\n\
+             [('d', ['secret', 'sub'], ['a.txt']), ('d/secret', [], []), ('d/sub', [], ['b.txt'])]\n\
+             ['d/a.txt']\n\
+             ['d/a.txt', 'd/secret', 'd/sub', 'd/sub/b.txt']\n\
+             ['d', 'd/secret', 'd/sub']\n"
+        );
+    }
+
+    /// A root the script may not list fails each scan as CPython fails an unreadable root:
+    /// `os.scandir` raises, `os.walk` hands the error to `onerror`, and a glob yields nothing.
+    #[tokio::test]
+    async fn a_refused_root_fails_each_scan_as_cpython_fails_an_unreadable_one() {
+        let (_root, reach) = fixture();
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("<test>"),
+            text: r#"permit(principal, action, resource);
+                     forbid(principal, action == Box::Action::"fs:read", resource)
+                     when { context.input.operation == Box::FsReadOperation::"enumerate"
+                            && context.input.path like "*/d" };"#
+                .to_string(),
+        }]);
+        let script = r"
+import os
+from pathlib import Path
+os.mkdir('d')
+open('d/a.txt', 'w').write('a')
+try:
+    os.scandir('d')
+except PermissionError:
+    print('scandir raised')
+errors = []
+def collect(error):
+    errors.append(type(error).__name__)
+print(list(os.walk('d', onerror=collect)), errors)
+print(list(Path('d').glob('*')))
+";
+        let outcome = run_script_in(script, &policy, &reach).await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(
+            outcome.stdout,
+            "scandir raised\n[] ['PermissionError']\n[]\n"
         );
     }
 

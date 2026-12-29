@@ -3,6 +3,7 @@
 name = "@box/node"
 version = 1
 kind = "tool"
+extend = ["@box/node-denials"]
 
 [inputs.node.path]
 description = "The node program."

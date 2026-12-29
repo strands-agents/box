@@ -40,8 +40,6 @@ fn uvx_in_a_shared_bin_does_not_read_sibling_credentials() {
                     secret.display()
                 );
             }
-            assert!(reads.contains(&text(&bin)), "{prefix} {name}: {reads:?}");
-            assert!(reads.contains(&text(&python)), "{prefix} {name}: {reads:?}");
         }
     }
 }

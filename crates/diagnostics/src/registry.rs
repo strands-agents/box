@@ -79,6 +79,7 @@ codes! {
     P0102 => policy warning, "programs spelled as a path", "A `program` literal holds a path separator, so it matches only that spelling of the program.";
     P0103 => policy warning, "temporal permits that may be inert", "A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply.";
     P0104 => policy warning, "patterns rooted above the home", "A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out.";
+    P0105 => policy warning, "spawn forbids on program alone", "A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and neither a pattern such as `*/git` nor `program_path`, so another spelling of the same program compares differently.";
     // Policy: decisions.
     P0201 => policy warning, "policy evaluation failures", "A rule errored while it decided a request, so the request was denied.";
     P0202 => policy warning, "requests policy could not check", "Policy could not check a request, so it was denied as an internal fault.";
@@ -117,6 +118,7 @@ codes! {
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
     B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
     B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start.";
+    B0125 => strands_box error, "directories as standard streams", "The box's standard input, output, or error is a directory, so the box did not start.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";
     B0202 => strands_box note, "exposed credential stores", "A process's filesystem grant reaches a credential store.";
@@ -129,11 +131,12 @@ codes! {
     B0209 => strands_box note, "clear-text MCP telemetry disclosures", "A telemetry target receives each MCP tool call's arguments and output in clear text.";
     B0210 => strands_box note, "native egress disclosures", "A process connects to the network directly, with no egress gateway, no network policy decision, and no credential injection.";
     B0211 => strands_box note, "native trust disclosures", "Box gives a process with native egress no proxy and no certificate authority, so its client uses its own defaults.";
-    B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches the program it runs, so the process can replace that program.";
+    B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches a program it may run, so the process can replace that program.";
     B0213 => strands_box note, "log-only mode disclosures", "The policy runs in log-only mode, so each denial is recorded and the action goes ahead.";
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
+    B0218 => strands_box note, "workload telemetry disclosures", "A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";
@@ -166,6 +169,7 @@ codes! {
     B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start.";
     B1006 => strands_box warning, "workloads paused at their CPU limit", "The workload reached `limits.cpu`, so Linux paused it for part of each period.";
     B1007 => strands_box warning, "workloads slowed near their memory limit", "The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit.";
+    B1008 => strands_box error, "failed copies of redirected streams", "Copying a standard stream that was redirected to a file failed, so part of the input or output is missing.";
     // Box: broker connections.
     B1101 => strands_box warning, "rejected broker clients", "The broker rejected a client of its socket.";
     B1102 => strands_box warning, "failed broker clients", "Serving a client of the broker's socket failed.";

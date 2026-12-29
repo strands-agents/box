@@ -53,9 +53,6 @@ impl CaseSpec {
 /// Every case in the compiled suite, from the generated manifest.
 pub const MANIFEST: &[CaseSpec] = include!(concat!(env!("OUT_DIR"), "/case_manifest.rs"));
 
-/// The result vocabulary a row may carry. Anything else is malformed.
-pub const RESULTS: &[&str] = &["PASS", "FAIL", "ERROR", "SKIP"];
-
 /// The note prefix every declared-inapplicable SKIP row carries, written only by
 /// `run_case_on`. A SKIP whose note does not start with this is a problem.
 pub const SKIP_NOTE_PREFIX: &str = "not applicable on ";

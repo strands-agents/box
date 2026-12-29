@@ -80,11 +80,6 @@ impl std::fmt::Debug for Locator {
     }
 }
 
-// A `CredentialRef` — a locator paired with the destination it is bound to — lived here until
-// 2026-08-07. It was the argument type of the removed `CredentialProcessor::process`, and a
-// `RouteSpec` already pairs exactly those two things, so keeping it meant one shape existing
-// only to be rebuilt from another on every resolve.
-
 #[cfg(test)]
 mod tests {
     use super::*;

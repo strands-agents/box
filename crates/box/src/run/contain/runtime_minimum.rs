@@ -88,10 +88,6 @@ mod tests {
     use super::*;
 
     /// **Every cell the box receives exists, in the kind its scope names.**
-    ///
-    /// The two properties this used to assert over its own table — no exec, and no write beyond the
-    /// null device — moved with the data, to
-    /// `containment::floor::no_set_carries_exec_and_only_the_null_device_is_written`.
     #[test]
     fn every_reported_cell_exists_in_the_kind_its_scope_names() {
         let reported = leaf_cells();

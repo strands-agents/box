@@ -1,0 +1,24 @@
+# What the agent may not read or change while gh is one of its tools. @box/gh extends this pack,
+# so a profile that names @box/gh gets these entries too.
+[pack]
+name = "@box/gh-denials"
+version = 1
+kind = "support"
+
+[inputs.xdg.config_home]
+description = "The folder that holds each program's settings folder: XDG_CONFIG_HOME, or ~/.config."
+from = "env:XDG_CONFIG_HOME"
+default = "${{ home }}/.config"
+
+[inputs.gh.config_dir]
+description = "Where gh keeps its settings and, without a system credential store, its login."
+from = "env:GH_CONFIG_DIR"
+default = "${{ inputs.xdg.config_home }}/gh"
+
+[agent.filesystem]
+deny = [
+    # gh writes its token here as plain text when it finds no system credential store, or with
+    # `gh auth login --insecure-storage` (https://cli.github.com/manual/gh_auth_login,
+    # https://cli.github.com/manual/gh_help_environment).
+    { path = "${{ inputs.gh.config_dir }}/hosts.yml", optional = true },
+]
