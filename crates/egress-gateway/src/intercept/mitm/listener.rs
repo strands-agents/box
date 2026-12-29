@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use crate::audit::RequestId;
@@ -16,7 +16,7 @@ use crate::audit::Decision as AuditDecision;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
 use crate::transport::socket::{Socket, SocketShutdown};
 
-/// The bounded set of client sockets whose connection workers have not finished.
+/// The bounded set of connections whose workers have not finished.
 pub(super) struct Connections {
     max: usize,
     state: Mutex<ConnectionState>,
@@ -25,7 +25,23 @@ pub(super) struct Connections {
 
 struct ConnectionState {
     stopped: bool,
-    sockets: Vec<Arc<SocketShutdown>>,
+    sockets: Vec<Arc<ConnectionSockets>>,
+}
+
+/// The sockets shutdown interrupts on one connection: the client, and the upstream once it replies.
+struct ConnectionSockets {
+    client: SocketShutdown,
+    upstream: OnceLock<SocketShutdown>,
+}
+
+impl ConnectionSockets {
+    fn shutdown(&self) {
+        // Client first: the workload must not get the end of a body the upstream close cut short.
+        self.client.shutdown();
+        if let Some(upstream) = self.upstream.get() {
+            upstream.shutdown();
+        }
+    }
 }
 
 impl Connections {
@@ -50,8 +66,8 @@ impl Connections {
             return false;
         }
         state.stopped = true;
-        for socket in &state.sockets {
-            socket.shutdown();
+        for sockets in &state.sockets {
+            sockets.shutdown();
         }
         self.freed.notify_all();
         true
@@ -65,11 +81,14 @@ impl Connections {
         if state.stopped {
             return None;
         }
-        let socket = Arc::new(socket);
-        state.sockets.push(socket.clone());
+        let sockets = Arc::new(ConnectionSockets {
+            client: socket,
+            upstream: OnceLock::new(),
+        });
+        state.sockets.push(sockets.clone());
         Some(Permit {
             connections: self.clone(),
-            socket,
+            sockets,
         })
     }
 }
@@ -77,7 +96,31 @@ impl Connections {
 /// A registered connection whose slot remains held through terminal outcome recording.
 struct Permit {
     connections: Arc<Connections>,
-    socket: Arc<SocketShutdown>,
+    sockets: Arc<ConnectionSockets>,
+}
+
+/// Lets gateway shutdown interrupt one connection's upstream socket once its response head arrives.
+pub(crate) struct UpstreamCut {
+    connections: Arc<Connections>,
+    sockets: Arc<ConnectionSockets>,
+}
+
+impl UpstreamCut {
+    /// Have shutdown interrupt `upstream`, at once if shutdown has begun.
+    pub(crate) fn arm(self, upstream: SocketShutdown) {
+        // `shutdown` holds this lock, so it either finds the upstream or this finds `stopped`.
+        let state = self
+            .connections
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            upstream.shutdown();
+        } else {
+            // One cut per connection, so the cell is empty.
+            let _ = self.sockets.upstream.set(upstream);
+        }
+    }
 }
 
 impl Drop for Permit {
@@ -89,7 +132,7 @@ impl Drop for Permit {
             .unwrap_or_else(|e| e.into_inner());
         state
             .sockets
-            .retain(|socket| !Arc::ptr_eq(socket, &self.socket));
+            .retain(|sockets| !Arc::ptr_eq(sockets, &self.sockets));
         self.connections.freed.notify_one();
     }
 }
@@ -122,7 +165,7 @@ impl Drop for WorkerThreads {
     }
 }
 
-/// Accept bounded connections, then interrupt clients and join their workers on shutdown.
+/// Accept bounded connections, then interrupt their sockets and join their workers on shutdown.
 pub(super) fn accept_loop<S: Socket + Send + 'static>(
     incoming: impl Iterator<Item = io::Result<S>>,
     state: Arc<SharedState>,
@@ -149,9 +192,13 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
             break;
         };
         let state = state.clone();
+        let cut = UpstreamCut {
+            connections: permit.connections.clone(),
+            sockets: permit.sockets.clone(),
+        };
         if let Ok(thread) = std::thread::Builder::new().spawn(move || {
             let _permit = permit;
-            let _ = crate::proxy::server::serve_connection(stream, &state, connect_only);
+            let _ = crate::proxy::server::serve_connection(stream, &state, connect_only, cut);
         }) {
             workers.threads.push(thread);
         }

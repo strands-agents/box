@@ -1853,11 +1853,11 @@ pub(crate) fn answer_warnings(
     request: &Request<'_>,
     mut terminal: Option<&mut Terminal<'_>>,
 ) -> Result<Vec<(String, String)>, Error> {
-    // A plugin's inputs ask nothing, so only the packs are merged.
+    // A plugin's inputs ask nothing, so only the packs are merged, each by its full name.
     let mut only_packs = Vec::new();
     for entry in packs {
-        if plugin_or_full(request, entry)?.is_ok() {
-            only_packs.push(entry.clone());
+        if let Ok(pack) = plugin_or_full(request, entry)? {
+            only_packs.push(pack);
         }
     }
     let declarations = merged(&only_packs, request, None)?.declarations;

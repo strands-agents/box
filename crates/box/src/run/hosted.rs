@@ -485,19 +485,23 @@ pub(crate) struct McpLeafLauncher {
     approved: Arc<ApprovedReach>,
     protected_sources: Vec<AuthoritySource>,
     /// The agent's workspace — the contained MCP leaf's working directory. NOT the box's
-    /// `private/mcp` (the non-unix/no-launcher fallback start's cwd): that is private Box state and
+    /// `private/mcp` (the no-launcher fallback start's cwd): that is private Box state and
     /// a leaf grant on it is refused ("would expose private Box state").
     workspace: PathBuf,
+    /// The egress of every server, when it is not the one that the server's own table selects.
+    egress: Option<EgressMode>,
 }
 
 impl McpLeafLauncher {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         attachment: Attachment,
         layout: BoxRoot,
         record: Record,
         approved: Arc<ApprovedReach>,
         protected_sources: Vec<AuthoritySource>,
         workspace: PathBuf,
+        egress: Option<EgressMode>,
         #[cfg(any(
             all(target_os = "macos", feature = "native-filesystem-policy"),
             all(target_os = "linux", feature = "native-filesystem-policy")
@@ -516,6 +520,7 @@ impl McpLeafLauncher {
             approved,
             protected_sources,
             workspace,
+            egress,
         }
     }
 
@@ -584,7 +589,9 @@ impl McpLeafLauncher {
             stored: &self.record,
             protected_sources: &self.protected_sources,
         };
-        let egress = EgressMode::for_spec(&contained.spec);
+        let egress = self
+            .egress
+            .unwrap_or_else(|| EgressMode::for_spec(&contained.spec));
         let boundary = Boundary::translate(
             &contained.spec,
             Launch {
@@ -985,6 +992,7 @@ impl HostedBox {
                 egress_policy,
                 Arc::clone(&recorder),
                 Arc::clone(&catalogs),
+                Arc::clone(&coordinator),
             ),
             Box::new(telemetry::EgressDecisionRecorder::over(Arc::clone(
                 &recorder,
@@ -1122,6 +1130,7 @@ impl HostedBox {
                 Arc::clone(&approved),
                 protected_sources.to_vec(),
                 workspace.to_path_buf(),
+                None,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")
@@ -1718,9 +1727,7 @@ mod tests {
         let decided = capture.last().expect("the engine decided the spawn");
         assert_eq!(decided.action(), r#"Tool::git::Action::"push""#);
         assert!(
-            refused.starts_with(&format!(
-                "policy denied this operation on '{path}' [default-deny]"
-            )),
+            refused.starts_with("policy denied this operation on 'git' [default-deny]"),
             "{refused}"
         );
     }
@@ -2775,7 +2782,6 @@ when temporal {
         assert!(hosted.approved().commands().get("gone").is_none());
     }
 
-    #[cfg(unix)]
     fn place_aliases(root: &BoxRoot, record: &Record) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -2786,7 +2792,6 @@ when temporal {
         }
     }
 
-    #[cfg(unix)]
     async fn wait_for_file(path: &Path) -> bool {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !path.is_file() {
@@ -2797,10 +2802,8 @@ when temporal {
         .is_ok()
     }
 
-    #[cfg(unix)]
     use crate::test_support::{HELD_GROUP, SIGNALS, process_exists, processes_exit, wait_for_pids};
 
-    #[cfg(unix)]
     async fn send_mcp_frame(
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         body: crate::run::broker::protocol::Body,
@@ -2817,7 +2820,6 @@ when temporal {
         .expect("the MCP transport frame is written");
     }
 
-    #[cfg(unix)]
     async fn send_mcp_json(
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         value: serde_json::Value,
@@ -2833,7 +2835,6 @@ when temporal {
         .await;
     }
 
-    #[cfg(unix)]
     async fn initialized_mcp_client(
         root: &BoxRoot,
         program: &str,
@@ -2909,7 +2910,6 @@ when temporal {
         (reader, writer)
     }
 
-    #[cfg(unix)]
     async fn connection_closes(reader: &mut tokio::net::unix::OwnedReadHalf) -> bool {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while let Ok(Some(_)) = crate::run::broker::protocol::read_frame::<
@@ -2980,7 +2980,6 @@ when temporal {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn teardown_wakes_waiters_reaps_processes_and_joins_finalization_before_withdrawal() {
         let operator = tempfile::tempdir().expect("operator home");
@@ -3144,7 +3143,6 @@ wait"#;
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fatal_durable_staging_stops_the_supervised_workload_and_withdraws_live_state() {
         let _supervising = SIGNALS.lock().await;
@@ -3243,7 +3241,6 @@ while :; do :; done"#
 
     /// A supervised workload run from `script` through `[agent] command`, with `"$1"` naming a
     /// writable file for its pids.
-    #[cfg(unix)]
     struct SupervisedWorkload {
         _supervising: tokio::sync::MutexGuard<'static, ()>,
         _operator: tempfile::TempDir,
@@ -3251,12 +3248,10 @@ while :; do :; done"#
         pids: Vec<libc::pid_t>,
     }
 
-    #[cfg(unix)]
     async fn supervised_workload(script: &str, pid_count: usize) -> SupervisedWorkload {
         supervised_workload_with(script, pid_count, |_| {}).await
     }
 
-    #[cfg(unix)]
     async fn supervised_workload_with(
         script: &str,
         pid_count: usize,
@@ -3327,7 +3322,6 @@ while :; do :; done"#
     /// **A setup failure after spawn ends the whole workload process group.** Every post-spawn
     /// error in `run` leaves through a `?` that drops the `Contained`, and the drop is what ends the
     /// group: the leader and its descendant are both gone once the box has returned.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_setup_failure_after_spawn_ends_the_whole_workload_process_group() {
         let workload = supervised_workload(HELD_GROUP, 2).await;
@@ -3344,7 +3338,6 @@ while :; do :; done"#
     /// **A normal exit still ends the descendants the leader left behind.** The leader exits zero
     /// with a `SIGTERM`-ignoring child still running; `wait` reports the leader's own status and the
     /// child is gone when it returns.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_normal_exit_ends_the_descendants_the_leader_left_behind() {
         let workload = supervised_workload(
@@ -3376,7 +3369,6 @@ while :; do :; done"#
     /// report the run's outcome with the group's pids. A listener is registered first, so the
     /// process never sees the default action. Each signal can be raised once per process: the box
     /// restores the default disposition after it handles `SIGTERM` or `SIGHUP`.
-    #[cfg(unix)]
     async fn box_signalled_after_spawn(
         signal: libc::c_int,
         kind: tokio::signal::unix::SignalKind,
@@ -3403,7 +3395,6 @@ while :; do :; done"#
     /// exists.** The signal lands after spawn and before `wait` is called; without a handler armed
     /// at spawn the box would die on the default action and leave the group behind, and a handler
     /// armed only by `wait` would never see this delivery.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_terminate_signal_to_the_box_ends_the_workload_before_the_box_exits() {
         let (outcome, pids) = box_signalled_after_spawn(
@@ -3425,7 +3416,6 @@ while :; do :; done"#
 
     /// **`SIGHUP` to the box ends the workload the same way.** The run reports the workload's own
     /// death, which `stop` causes with `SIGTERM` and then `SIGKILL`, not the signal the box received.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hangup_signal_to_the_box_ends_the_workload_before_the_box_exits() {
         let (outcome, pids) = box_signalled_after_spawn(
@@ -3454,7 +3444,6 @@ while :; do :; done"#
     /// leader traps `SIGINT` and exits zero on its own, and the run reports that zero. Its
     /// background child inherits `SIGINT` ignored, as `sh` gives every async command, so the sweep
     /// after the leader's exit is what ends it.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupt_to_the_box_reaches_the_workloads_group() {
         let (outcome, pids) = box_signalled_after_spawn(
@@ -3477,7 +3466,6 @@ while :; do :; done"#
     }
 
     /// Every arm of a schema install states its outcome, including the arm that stops the box.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fatal_schema_install_records_the_server_it_refused() {
         let operator = tempfile::tempdir().expect("operator home");
@@ -3518,8 +3506,104 @@ while :; do :; done"#
         );
     }
 
-    /// Every control-plane record in `path`, as `(operation, outcome, subject)`.
+    /// A remote server's accepted lists are on the control plane of the box that asked for them,
+    /// and no record holds the session, the query, or a tool's name.
     #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hosted_box_records_each_accepted_list_of_a_remote_server() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the server binds");
+        let address = upstream.local_addr().expect("the server's address");
+        tokio::spawn(async move {
+            for tools in [
+                r#"{"name":"tool-marker"}"#,
+                r#"{"name":"tool-marker"},{"name":"b"}"#,
+            ] {
+                let (mut stream, _) = upstream.accept().await.expect("a request arrives");
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    stream.read_buf(&mut request).await.expect("the request");
+                }
+                let tools = tools.replace('}', r#","inputSchema":{"type":"object"}}"#);
+                let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{tools}]}}}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.expect("the reply");
+            }
+        });
+
+        let operator = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(operator.path(), "codex");
+        let mut record = record_with_mcp(&root, Vec::new());
+        record.remote_mcp.insert(
+            "docs".to_string(),
+            toml::from_str("destinations = [\"127.0.0.1\"]\nprotocol = \"mcp\"")
+                .expect("the entry parses"),
+        );
+        let (hosted, collector, _) = open_hosted_with_sources(
+            &operator,
+            &root,
+            &record,
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: "permit (principal, action, resource);".to_string(),
+            }],
+        );
+        let gateway = hosted
+            .attachment
+            .caller
+            .proxy_url(hosted.attachment.proxy_port);
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(gateway).expect("the gateway's address"))
+            .build()
+            .expect("the client builds");
+        for _ in 0..2 {
+            let reply = client
+                .post(format!("http://{address}/mcp?key=query-marker"))
+                .header("content-type", "application/json")
+                .header("mcp-session-id", "session-marker")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .send()
+                .await
+                .expect("the gateway answers");
+            assert_eq!(reply.status(), 200);
+            assert!(
+                reply
+                    .text()
+                    .await
+                    .expect("the list")
+                    .contains("tool-marker")
+            );
+        }
+        collector.drained().await;
+
+        let path = operator.path().join("records.jsonl");
+        let installed: Vec<_> = control_records(&path)
+            .into_iter()
+            .filter(|(operation, ..)| operation == "schema_installed")
+            .map(|(_, outcome, subject)| (outcome, subject))
+            .collect();
+        let accepted = ("ok".to_string(), "docs".to_string());
+        assert_eq!(installed, [accepted.clone(), accepted]);
+        let text = std::fs::read_to_string(&path).expect("the records file");
+        for detail in [
+            "http source 1, first list, 1 tools",
+            "http source 1, replaced list, 2 tools",
+        ] {
+            assert!(text.contains(detail), "{detail}: {text}");
+        }
+        for marker in ["session-marker", "query-marker", "tool-marker"] {
+            assert!(!text.contains(marker), "{marker}: {text}");
+        }
+    }
+
+    /// Every control-plane record in `path`, as `(operation, outcome, subject)`.
     fn control_records(path: &Path) -> Vec<(String, String, String)> {
         let text = std::fs::read_to_string(path).expect("the telemetry file is readable");
         let mut found = Vec::new();
@@ -3565,7 +3649,6 @@ while :; do :; done"#
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_local_server_refuses_a_grant_replaced_after_startup_approval() {
         let home = tempfile::tempdir().expect("operator home");
@@ -3593,6 +3676,7 @@ while :; do :; done"#
                 approved,
                 Vec::new(),
                 workspace,
+                None,
                 #[cfg(any(
                     all(target_os = "macos", feature = "native-filesystem-policy"),
                     all(target_os = "linux", feature = "native-filesystem-policy")
@@ -3620,7 +3704,6 @@ while :; do :; done"#
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_tool_refuses_a_workspace_retargeted_after_directory_admission() {
         let home = tempfile::tempdir().expect("operator home");
@@ -3748,7 +3831,6 @@ while :; do :; done"#
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn spawn_directory_selection_uses_the_invoked_alias_and_longest_prefix() {
         let (_root, bin, mut record) = rustup_links();
@@ -3780,7 +3862,6 @@ while :; do :; done"#
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn spawn_directory_selection_canonicalizes_the_declared_workspace() {
         let (_root, bin, mut record) = rustup_links();
@@ -3909,7 +3990,6 @@ while :; do :; done"#
     }
 
     /// A directory holding one executable `rustup` and the `cargo` and `rustc` links to it.
-    #[cfg(unix)]
     fn rustup_links() -> (tempfile::TempDir, PathBuf, Record) {
         let root = tempfile::tempdir().expect("a directory");
         let bin = root.path().canonicalize().expect("canonical");
@@ -3928,7 +4008,6 @@ while :; do :; done"#
 
     /// **The name a program was called by selects among tables that resolve to one file**, so
     /// `rustc` runs under `[tool.rustc]` and not under the `[tool.cargo]` that shares its file.
-    #[cfg(unix)]
     #[test]
     fn the_called_name_selects_among_tools_that_resolve_to_one_file() {
         let (_root, bin, record) = rustup_links();
@@ -3950,7 +4029,6 @@ while :; do :; done"#
 
     /// **A called name no table's command has leaves selection unchanged**: the first table with the
     /// longest matching prefix, in name order, still wins.
-    #[cfg(unix)]
     #[test]
     fn a_called_name_no_tool_has_leaves_selection_unchanged() {
         let (_root, bin, record) = rustup_links();
@@ -3964,7 +4042,6 @@ while :; do :; done"#
 
     /// **A longer matching prefix still wins over the called name**: the name breaks a tie between
     /// prefixes of one length and nothing more.
-    #[cfg(unix)]
     #[test]
     fn a_longer_prefix_still_wins_over_the_called_name() {
         let (_root, bin, mut record) = rustup_links();
@@ -4074,7 +4151,6 @@ while :; do :; done"#
     /// **A file that appears at a left-out tool's path never runs with that tool's reach**: the run
     /// settled its tools before the file existed, so no table selects the file, and only an `exec`
     /// entry of the caller's own runs it, in the caller's boundary.
-    #[cfg(unix)]
     #[test]
     fn a_file_planted_at_a_left_out_tools_path_never_runs_with_its_reach() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4135,7 +4211,6 @@ while :; do :; done"#
 
     /// **A program under one of the caller's own `exec` entries runs in the caller's boundary** when
     /// no table names it: the caller's spec with the program as its command, the arguments trailing.
-    #[cfg(unix)]
     #[test]
     fn a_program_under_the_callers_exec_grant_runs_in_the_callers_boundary() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4172,7 +4247,6 @@ while :; do :; done"#
 
     /// **A program run under an `exec` grant stays on the gateway**, whatever the caller's spec
     /// holds, because the fallback takes no `network` from it.
-    #[cfg(unix)]
     #[test]
     fn a_program_under_an_exec_grant_never_takes_native_egress() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4226,7 +4300,6 @@ while :; do :; done"#
 
     /// **A program some table names never falls back to the caller**: an argument prefix that no
     /// table matches is refused, even under a caller `exec` entry.
-    #[cfg(unix)]
     #[test]
     fn a_program_a_table_names_never_falls_back_to_the_caller() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4262,7 +4335,6 @@ while :; do :; done"#
     }
 
     /// **A program under a caller `deny` entry is refused** even inside a caller `exec` entry.
-    #[cfg(unix)]
     #[test]
     fn a_denied_program_under_an_exec_entry_is_refused() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4284,7 +4356,6 @@ while :; do :; done"#
 
     /// **A `deny` entry this run cannot resolve refuses the program**, and an entry that names no
     /// file covers nothing.
-    #[cfg(unix)]
     #[test]
     fn an_unresolvable_deny_entry_refuses_and_an_absent_one_does_not() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4320,7 +4391,6 @@ while :; do :; done"#
     }
 
     /// **A program outside every caller `exec` entry is still refused** when no table names it.
-    #[cfg(unix)]
     #[test]
     fn a_program_outside_every_exec_grant_is_still_refused() {
         let root = tempfile::tempdir().expect("a directory");
@@ -4358,7 +4428,6 @@ while :; do :; done"#
     /// **The credential map is keyed by the identity the decision names**: a tool declared through a
     /// symbolic link is keyed by the file it resolves to, which is what the Shell canonicalizes a
     /// spelling or a bare name to.
-    #[cfg(unix)]
     #[test]
     fn tool_credential_paths_are_keyed_by_the_programs_canonical_identity() {
         let elsewhere = tempfile::tempdir().expect("a directory");
@@ -4438,7 +4507,6 @@ while :; do :; done"#
     /// **Selection is by the identity the decision named, compared as given**: a same-named binary
     /// elsewhere, a link to the tool that the decision did not resolve, and a program no `command`
     /// names are all refused.
-    #[cfg(unix)]
     #[test]
     fn selection_is_by_resolved_path_and_a_stranger_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;

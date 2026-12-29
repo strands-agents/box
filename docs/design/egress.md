@@ -442,7 +442,10 @@ One absolute upstream deadline covers request transmission and response receipt,
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,
 so the workload can receive a processed prefix followed by an error. Box records the request outcome
 when the upstream response completes, fails, or is abandoned, and records delivery completion
-separately.
+separately. Gateway shutdown closes the upstream connection of an exchange whose response head has
+arrived, so a body that never ends, such as an event stream, fails at shutdown instead of at the
+deadline. An exchange still waiting for its head keeps its connection until the head or the
+deadline, because a later policy rule can read the status that the head brings.
 
 ### Re-routing to a backend
 
@@ -561,9 +564,10 @@ gets placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values, so an A
 request, and the gateway replaces the signature.
 
 Both forms resolve through the AWS SDK: `aws://PROFILE` resolves only the named profile (never the
-ambient env keys or instance metadata, and a missing profile is refused), and a bare `aws://`
-resolves the default chain, the host's ambient identity, with a [warning](../user/egress.md#credential-sources).
-The decision
+ambient env keys or instance metadata unless the profile, or a source profile of its role, names
+the environment, the container endpoint or instance metadata as its `credential_source`, and a
+missing profile is refused), and a bare `aws://` resolves the default chain, the host's ambient
+identity, with a [warning](../user/egress.md#credential-sources). The decision
 [Both aws:// forms resolve through the AWS SDK and share one risk](decisions.md#a-bare-aws-resolves-the-default-credential-chain)
 states both forms and the writable-`~/.aws` cost.
 

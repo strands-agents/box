@@ -14,11 +14,13 @@
 //! | [`events`] | the channel that tells a library caller what happened to its run |
 //! | [`contain`] | the ordered path from an argv to a contained process |
 //! | [`enrichment`] | the helper programs asked about each DNS name before it connects |
+//! | [`schema_box`] | the temporary box in which `policy generate-schema` lists the tools of a stdio server |
 //! | `descriptor_limit` | the box's raised open-file limit, and the limit each child starts with |
 //! | [`telemetry`] | this box's own collector and effective decision recorder |
 //! | `netns_relay` | splicing the workload's namespace-bound listeners to their sinks (Linux) |
 //! | `resource_limits` | the workload's cgroup, which `[limits]` `processes`, `memory`, `memory_soft`, and `cpu` cap (Linux) |
 
+pub(crate) mod aws_helpers;
 pub(crate) mod broker;
 pub(crate) mod caller;
 pub(crate) mod commands;
@@ -27,7 +29,6 @@ pub(crate) mod contain;
 pub(crate) mod credential;
 pub(crate) mod decisions;
 pub(crate) mod descriptor_limit;
-#[cfg(unix)]
 pub(crate) mod diagnostics;
 pub(crate) mod enrichment;
 pub(crate) mod events;
@@ -46,6 +47,7 @@ pub(crate) mod native_enforcement;
 pub(crate) mod netns_relay;
 #[cfg(target_os = "linux")]
 pub(crate) mod resource_limits;
+pub(crate) mod schema_box;
 pub(crate) mod secret_sources;
 pub(crate) mod telemetry;
 #[cfg(target_os = "linux")]
