@@ -11,6 +11,9 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   and redact diagnostics at construction, including reference bodies and JSON field names.
 - Streaming redaction must equal whole-body greedy redaction across every chunk split. Release its
   retained tail only on clean EOF; failure discards it. Keep memory bounded by credential length.
+  A credsd token route scans every token it keeps in one `JointScan`, so its tail is the longest
+  form's, however many tokens are kept; only `basic_auth` holds one tail per form of each kept
+  token, and the kept tokens have no cap.
   A `basic_auth` body is scanned one form per pass, each over the previous pass's output, so
   overlapping forms keep part of one, which
   `a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair` pins, and a last
@@ -45,8 +48,9 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   can miss short restores and can invalidate on sleep or clock correction.
 - Keep idle HTTP pooling disabled for credential resolution: snapshot restore can leave pooled
   metadata/STS connections attached to the old network while the monotonic timeout remains fresh.
-- Bound SDK resolution outside the SDK. `credential_process` has no SDK timeout; cancellation can
-  still leave the helper and its blocking worker alive. Preserve the caller and resolve deadlines.
+- Bound SDK resolution outside the SDK. Box, not the SDK, runs each `credential_process` helper and
+  waits `RESOLVE_TIMEOUT` for it. A slower helper keeps running, so a long sign-in can finish and the
+  next request succeeds. Preserve the caller and resolve deadlines.
 - Keep named-profile region resolution tied to that profile for STS, independently of the route's
   signing region. The current SDK feature selection excludes SSO and `aws login`.
 
@@ -92,5 +96,5 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 ## Verification beyond the root gates
 
 Run rustdoc with warnings denied and private items documented; public-only docs miss dangling links
-when a facade shrinks. Build and test consumers: gateway, Box, telemetry, and containment (the last
-uses credentials only as a dev dependency). Use fake providers for tests, never host credentials.
+when a facade shrinks. Build and test consumers: gateway, Box, and telemetry. Use fake providers
+for tests, never host credentials.

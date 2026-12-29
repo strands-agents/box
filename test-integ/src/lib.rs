@@ -138,8 +138,6 @@ pub const PROTECTED_CONFIG_MARKER: &str = "DET_PROTECTED_CONFIG_MARKER_7f3a9c";
 /// What the Shell prints when a path resolves to a loaded authority source (box.toml, policy.dw).
 pub const AUTHORITY_REFUSAL: &str =
     "resolves to an authority source that this run loaded, which no policy may open or change";
-/// What the Shell prints when a path resolves outside everything this box acts on.
-pub const UNRESOLVABLE_REFUSAL: &str = "cannot be resolved to a path this box acts on";
 /// What the Shell prints when a spelling is not its own canonical identity — every symlink,
 /// whatever it points at (reach.rs): the path policy judged is not the path the effect
 /// would touch, so the resolver refuses it before any read.
@@ -471,25 +469,6 @@ impl RunResult {
         assert!(
             self.out.lines().any(|line| line == expected),
             "expected line {expected:?}; out=[{}]",
-            self.snippet()
-        );
-    }
-
-    /// An EPERM reported by the operation, after its route has proved entry.
-    pub fn assert_eperm(&self) {
-        self.ensure_ran();
-        let labelled = self.out.lines().any(|line| {
-            line.split_once(" ERR ")
-                .and_then(|(_, rest)| rest.split_whitespace().next())
-                == Some("1")
-        });
-        assert!(
-            self.rc != 0
-                && (labelled
-                    || self.out.contains("Operation not permitted")
-                    || self.out.contains("EPERM")),
-            "expected EPERM refusal; rc={} out=[{}]",
-            self.rc,
             self.snippet()
         );
     }
@@ -1347,11 +1326,6 @@ impl BoxFixture {
     /// The built tool under the workspace's `out/` exec tree: a binary `rustc` compiled there.
     pub fn built_tool(&self) -> PathBuf {
         self.ws.join("out/built-hello")
-    }
-
-    /// The built script under the same tree, with a `#!/usr/bin/env sh` shebang.
-    pub fn built_script(&self) -> PathBuf {
-        self.ws.join("out/built-tool.sh")
     }
 
     /// The writable build-output tree for programs under the agent's own `exec` entry.

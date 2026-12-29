@@ -943,12 +943,6 @@ fn a_cmd_route_is_refused_at_open() {
 }
 
 /// An `oauth2` route is refused at open, at the seam the box path actually reaches.
-///
-/// The refusal used to live at `egress-gateway`'s `RouteConfig` seam, whose `map_routes` bridge has
-/// **no production caller** — so the machinery, and the test asserting "every credential-bearing
-/// route maps through the one refusing seam", protected a path the box never takes. On the box's path
-/// the route was refused only incidentally, by the source registry declining an unclaimed scheme. A
-/// reviewer checking whether the `oauth2` fail-open was closed found the machinery and stopped.
 #[test]
 fn an_oauth2_route_is_refused_at_open() {
     let err = Vault::open(

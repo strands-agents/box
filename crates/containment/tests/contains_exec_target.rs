@@ -1186,6 +1186,38 @@ fn a_second_profile_cannot_widen_the_first() {
     );
 }
 
+/// **`Network::Blocked` reaches and holds no loopback port**, where the same box with the port in its
+/// list connects.
+#[test]
+fn a_blocked_network_reaches_no_loopback_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let address = listener.local_addr().expect("its address");
+    let connect = format!("connect:{address}");
+    for (network, probes) in [
+        (
+            Network::localhost().connect(address.port()),
+            vec![format!("expect-ok:{connect}")],
+        ),
+        (
+            Network::Blocked,
+            vec![
+                format!("expect-deny:{connect}"),
+                "expect-deny:listen:127.0.0.1:0".to_string(),
+            ],
+        ),
+    ] {
+        let (_fixtures, _home, config_path) =
+            probe_box_with(|config| config.set_network(network).expect("the network"));
+        let output = run_probe(&config_path, &probes);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn privileged_mach_services_remain_denied() {
     let (_fixtures, _home, config_path) = probe_box();

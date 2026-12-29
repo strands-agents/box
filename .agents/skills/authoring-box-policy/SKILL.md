@@ -100,9 +100,10 @@ The actions are a closed set. A policy names one; it cannot add one. The last co
   (host, after TLS).
 - Guard an optional field with `has` (`arg1`, `arg2`, `tool`, `prompt`, `uri`, `ip4`, `ip6`); an
   unguarded read is a load error.
-- `path` is a filesystem path on `fs:*` and a URL path on `http:request`. A rule that reads
-  `context.input` names actions of one family (`fs:`, `shell:`, `net:`, `http:`, `mcp:`, or one
-  tool action); any other refuses to load, so write one rule per family.
+- `path` is a filesystem path on `fs:*` and a URL path on `http:request`. Write a URL path from
+  `/`, with no query, `@` and `:` as themselves, and a space as `%20`; any other spelling refuses
+  to load. A rule that reads `context.input` names actions of one family (`fs:`, `shell:`, `net:`,
+  `http:`, `mcp:`, or one tool action); any other refuses to load, so write one rule per family.
 - Write a shell rule on `program` (what the first word resolved to), not `command`.
 - `tool:invoke`, `model:invoke`, `agent:invoke`, and `cred:inject` are removed — naming one is an
   `UnknownAction` load error.

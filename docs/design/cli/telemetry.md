@@ -118,9 +118,9 @@ gives `false`, and an unknown launch gives `null`. A preparation failure always 
 and a fixed failure category. `Error::telemetry_failure` maps CLI variants without reading their
 diagnostic text. `ProfileMissing`, and a `ProfilePath` whose file is not found, map to
 `profile_missing`. `Profile`, `ProfileName`, any other `ProfilePath`, `ProfileFileUnnamed`,
-`ProfileNameTaken`, `ProfileNameOwned`, `ProfileNameOwnerGone`, `ProfileFileShared`, and
-`ProfileInWorkspace` map to `profile_invalid`. `Policy` maps to `policy_rejected`. Other variants
-map to `unknown`.
+`ProfileNameTaken`, `ProfileNameOwned`, `ProfileNameOwnerGone`, `ProfileFileShared`,
+`ProfileInWorkspace`, and `ProfileInBoxStorage` map to `profile_invalid`. `Policy` maps to
+`policy_rejected`. Other variants map to `unknown`.
 `NotOnHost` does not distinguish the agent from another missing host input.
 
 The current invocation's `workload_started` control record with outcome `ok` confirms the
