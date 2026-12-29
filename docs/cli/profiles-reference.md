@@ -34,7 +34,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[telemetry]` | Where the box exports its records, such as to an OTLP collector. Box's [`[telemetry.<label>]` reference](../user/config.md#telemetrylabel) lists the keys. A target's `project`, `region`, `log_group`, and `log_stream` can hold [placeholders](#which-fields-take-a-placeholder), so a target can read them from your machine. So can its `destination`, unless it's a `file` target. |
 | `[secret-source.<scheme>]` | A [secret source](plugins.md) of your own, with the full path of its program as the first element of `command`. It reads no input of a pack or a plugin, and no `${{ root }}` or `${{ tool.<name>.root }}`, so you write each value of `command` yourself. A program, the interpreter that its `#!` line starts, or a path that its `command` names in full, such as the path in `-config=<path>`, that sits in your project, in `~/.strands/box`, or in a folder the agent can write, even through a link, stops the run, whatever the project access, and a `deny_write` doesn't change that. The path can be a file, a folder, or a path where nothing is yet, and a folder in `command` that holds a folder the agent can write stops the run too. `box` checks each element that holds `{ref}` once more for each reference that your profile names in that scheme, with the name of the reference in place of `{ref}`. When the completed element doesn't start with `/` or `~/`, `box` reads it as a path from `/`, where Box starts the program. Use a plugin instead when more than one profile needs it. A profile file that you run by its path can't hold one ([Rules](plugins-reference.md#a-profile-file-that-runs-by-its-path)). Its keys are Box's: Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists them, and [A message from Box Core](plugins-reference.md#a-message-from-box-core) maps them to the keys of a plugin. |
 
-A profile holds no `extend`, `[inputs]`, `[pack]`, or `[[mcp-servers]]`, and `box` stops at any
+A profile holds no `extend`, `[inputs]`, `[pack]`, `[[mcp-servers]]`, or `[[model-providers]]`, and `box` stops at any
 other key it does not know. `box run` sets a few keys for each run, so `box` refuses a profile that
 holds one of them:
 
@@ -303,6 +303,7 @@ written.
 | `source`, and each key in `keep` | Each `[[storage.files]]` row |
 | `value`, and each key in `key` | Each `[[storage.files.set]]` row |
 | `file`, and each element of `key` | Each `[[mcp-servers]]` row |
+| Each element of `files` | Each `[[model-providers]]` row |
 
 A placeholder in any other field is an error. That includes `packs`, `plugins`, `extend`, the `secret` keys
 of a route or a telemetry target, a telemetry target's `kind`, `include`, `accepts`, and `headers`,
@@ -409,7 +410,7 @@ names the version to update to. A requirement that this `box` does not know is r
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
 cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
-the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
+the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` and `[[model-providers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.
 

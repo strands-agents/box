@@ -58,12 +58,51 @@ Some logins stay out, and the run says which ones and why:
 
 - **A login from a browser**, such as a ChatGPT or GitHub Copilot account. It isn't a key.
 - **A provider with no route in the profile, or whose route your profile changes.** A saved key goes only
-  to the hosts that ship with `box`. For a host of your own, name the key in the route's `secret.ref`.
+  to the hosts that ship with `box`, and to the address in [your own settings of the
+  agent](#a-provider-in-the-agents-settings). For another host, name the key in the route's `secret.ref`.
 - **One of two providers that use one variable**, such as `ZHIPU_API_KEY` for both of Z.AI's plans. The
   agent finds one placeholder in a variable, so the box takes one key for it: a saved key before a
   variable, then the first one by name.
 - **All of them, when the box can reach the folder of the database**, through a grant or because the
   folder is in your project. A box that can change that file could choose the keys.
+
+### A provider in the agent's settings
+
+Some agents let you add a model provider in their settings, such as your company's gateway. When the agent's
+pack [says where](packs-reference.md#model-providers-in-a-pack), `box run` brings in each one that you have
+in your own settings, and you change nothing:
+
+```text
+box: optional routes: your provider work (WORK_KEY) at llm.example.com
+```
+
+The key is the one that you saved in the agent for this provider, or else the variable that the settings
+name. The line says which. The agent gets a placeholder, and the box puts the real key in only on a request
+to the host and port beside the provider in your settings. So if a project's settings, or the agent, point
+the same provider at another address, that server gets the placeholder. A change to your settings comes in
+at the next `box run`.
+
+A provider that the agent knows works the same way when you give it only another address, such as a proxy in
+front of the Anthropic API. It takes the key that the provider has in the agent.
+
+Some providers stay out, and the run says which ones and why. The agent then doesn't know that provider, and
+it can start with another model. These are the reasons to look for:
+
+- **Its key stands in the settings as text, or in a file.** Save the key in the agent, or put it in a
+  variable and name that. The line names the field. The text can stay where the agent has another key that
+  comes first. Any other text that the box doesn't know, such as a second token, keeps the provider out too.
+- **None of its variables is set in this terminal**, and the agent saved no key for it.
+- **Its address starts with `http://`.** The box sends a key only over `https://`. A provider with an
+  `http://` address and no key comes in.
+- **It's a server on your machine**, such as `http://localhost:11434`.
+- **Something else has its host**: a route of your profile, an MCP server, or another of your providers with
+  another key. When a route there has the same key in the same header, the provider comes in and uses it.
+
+A short key, such as `none`, works, but the box hides a key wherever a server's answer repeats it. An answer
+with that word in it then has `[REDACTED]` in its place.
+
+If the key is a part of the address itself, such as `https://llm.example.com/<key>/v1`, the agent does get
+it, because the address goes in as you wrote it.
 
 ## AWS credentials
 

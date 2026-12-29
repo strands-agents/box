@@ -9,7 +9,7 @@ use crate::mcp::Format;
 pub type KeyPath = Vec<String>;
 
 /// One `[[storage.files.set]]` row: the value a copy holds at `key` after each run. The value is
-/// a string, a number, a boolean, or a list of those.
+/// a string, a number, a boolean, or a list of those, or a table that `box` itself sets whole.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setting {
     pub key: KeyPath,
@@ -426,7 +426,7 @@ fn json_set(
         return json_set(child, key, depth + 1, text);
     }
     match map.get_mut(name) {
-        Some(held @ Value::Object(_)) => Err(Blocked {
+        Some(held @ Value::Object(_)) if !text.is_table() => Err(Blocked {
             at: key.to_vec(),
             what: json_kind(held),
         }),
@@ -441,7 +441,8 @@ fn json_set(
     }
 }
 
-/// A `set` value as JSON. `lang` admits only strings, finite numbers, booleans, and lists of those.
+/// A `set` value as JSON. `lang` admits only strings, finite numbers, booleans, and lists of those from
+/// a file.
 fn json_value(value: &toml::Value) -> Value {
     match value {
         toml::Value::String(text) => Value::String(text.clone()),
@@ -450,7 +451,7 @@ fn json_value(value: &toml::Value) -> Value {
         toml::Value::Boolean(flag) => Value::Bool(*flag),
         toml::Value::Array(items) => Value::Array(items.iter().map(json_value).collect()),
         toml::Value::Datetime(date) => Value::String(date.to_string()),
-        toml::Value::Table(_) => Value::Null,
+        toml::Value::Table(fields) => serde_json::json!(fields),
     }
 }
 
@@ -499,6 +500,10 @@ fn toml_set(
         return toml_set(child, key, depth + 1, text);
     }
     match table.get_mut(name) {
+        Some(held) if text.is_table() => {
+            *held = Item::Value(toml_value(text));
+            Ok(())
+        }
         Some(Item::Value(held)) if !matches!(held, toml_edit::Value::InlineTable(_)) => {
             let decor = held.decor().clone();
             let mut value = toml_value(text);
@@ -533,7 +538,11 @@ fn toml_value(value: &toml::Value) -> toml_edit::Value {
         toml::Value::Array(items) => {
             toml_edit::Value::Array(items.iter().map(toml_value).collect())
         }
-        toml::Value::Table(_) => InlineTable::new().into(),
+        toml::Value::Table(fields) => {
+            let fields = fields.iter();
+            let fields = fields.map(|(key, value)| (key.as_str(), toml_value(value)));
+            toml_edit::Value::InlineTable(fields.collect())
+        }
     }
 }
 

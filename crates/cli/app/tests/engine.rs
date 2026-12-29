@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "engine/own_providers.rs"]
+mod own_providers;
+
 /// A profile that runs `bash` as the agent. The corpus's scripted layer runs the same file.
 const PROBE: &str = include_str!("../../../../test-corpus/profiles/probe/profile.toml");
 

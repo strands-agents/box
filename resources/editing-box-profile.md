@@ -384,12 +384,12 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | File | Accepted contents |
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
-| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. Only a pack that ships with `box` holds `[saved-logins]`, or `login` on a route: they give the route the key that the agent saved. |
-| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
+| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`, and `[[model-providers]]`. It writes no `[agent]` table. Only a pack that ships with `box` holds `[saved-logins]`, or `login` on a route: they give the route the key that the agent saved. |
+| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`, `[[model-providers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
 
-A profile has no `[pack]`, `[inputs]`, `extend`, `include`, `[run]`, or `[[mcp-servers]]`. Packs have no `packs`,
+A profile has no `[pack]`, `[inputs]`, `extend`, `include`, `[run]`, `[[mcp-servers]]`, or `[[model-providers]]`. Packs have no `packs`,
 `plugins`, `policies`, `[profile]`, `[options]`, `agent-args`, `file-attributes`, `[limits]`, `[project]`,
 `[banner]`, `[experimental-features]`, or `[secret-source.<scheme>]`.
 `[banner] enabled = false` turns off the activity banner for the profile; it changes no grant or rule.
@@ -447,6 +447,7 @@ extends both instead.
 | Input declarations | All declarations contribute constraints; see [Inputs](#input-declarations-and-values). |
 | Routes | Two packs cannot declare the same `[egress.<name>]`. The profile can override a pack's route keys or add its own route. |
 | MCP imports | `[[mcp-servers]]` rows append. A later row wins for a server with the same name. Profile tables then replace or extend it according to `type`; see [MCP servers](#mcp-servers). |
+| Model providers | `[[model-providers]]` rows append. A provider that two files or two tables hold stays out. |
 
 Conditions apply after merging. A false `when` on a table removes everything merged into that
 table, including another file's additions. Put conditions on the narrowest entry or value that
@@ -801,6 +802,27 @@ A login created inside the box stays in storage, readable by programs in the box
 An unexpected route key makes it a credentialed route and must pass that validation. A
 conditional `secret` is refused because removing it could open unauthenticated access. Use two
 separately conditioned routes if authentication differs between systems.
+
+### Providers in the agent's own settings
+
+An agent pack's `[[model-providers]]` rows bring in the providers that the operator added to the agent's
+settings on the host, such as a company's gateway. Each one that comes in has an `[egress.own-<name>]` route
+to the host in those settings. Its key is the one that the agent saved for that name, or a variable that the
+settings name; a key as text keeps it out. To change one, tell the operator to edit the agent's settings on
+the host. `box profile show` prints an `optional` line for each provider, with the reason when it stays out.
+
+| `[[model-providers]]` key | Meaning |
+| --- | --- |
+| `files`, `key` | Settings files, in the format of the target's row, and the key path to the table of providers |
+| `target` | Target of a `[[storage.files]]` row with a `kind`; each run writes the table there again |
+| `address` | List of key paths where the URL can stand, first match first |
+| `variables` | Key path to a provider's list of variables for its key; a saved key needs it |
+| `api-key` | Key path to the text of the key, which must name a variable |
+| `headers` | Key path to the provider's headers; each one must name a variable unless `plain` lists it |
+| `package`, `key-headers` | Key path to the field that picks the API, and a map from its values to the header that takes the key; `Authorization` without them |
+| `env-var-syntax` | How a text names a variable, with `NAME`; without it, a text is a variable's name |
+| `plain` | Fields and headers whose text is never a key; any other text keeps the provider out |
+| `when` | Read the files only when the condition holds |
 
 ## Filesystem access and policy
 

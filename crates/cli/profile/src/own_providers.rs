@@ -1,0 +1,520 @@
+//! The model providers of the operator's own settings: the host of each one gets a route with the
+//! provider's key, and the agent gets the provider with the variable of a stand-in.
+//!
+//! The key is one that the agent saved, or a variable. A text that can be a key keeps its provider out.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::compile::authority;
+use crate::files::read_regular;
+use crate::host::tilde;
+use crate::lang::Layer;
+use crate::mcp::{self, Format};
+use crate::optional_routes::{Taken, place_of, served};
+use crate::plugin::SECRET_SOURCE;
+use crate::profile::Resolved;
+use crate::reference::{Credentials, Sources};
+use crate::saved_logins::{SCHEME, SavedLogins, shipped_secrets};
+use crate::storage_edit::{KeyPath, Setting};
+use crate::tool::is_host_name;
+
+/// The pack table that says where the agent's settings hold its providers.
+pub(crate) const TABLE: &str = "model-providers";
+
+const ENV: &str = "env://";
+const NO_KEY: &str =
+    "it names no variable with a key that box can use; set one, or save the key in the agent";
+const NO_HEADER: &str = "box does not know which header takes its key";
+const TAKEN: &str = "another provider, route, or MCP server has its host or its variable";
+
+/// A `[[model-providers]]` row: where the settings hold a table of providers, and what a provider holds.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub(crate) struct Row {
+    pub(crate) files: Vec<String>,
+    /// The table of providers, in the files and in `target`.
+    key: KeyPath,
+    pub(crate) target: String,
+    /// Each place of the address; the first that is there counts.
+    address: Vec<KeyPath>,
+    /// The list of variables that can hold the key, before `api_key`. A saved key needs it.
+    #[serde(default)]
+    variables: KeyPath,
+    api_key: KeyPath,
+    #[serde(default)]
+    headers: KeyPath,
+    #[serde(default)]
+    package: KeyPath,
+    /// The header of the key by package, when it is not always `Authorization`.
+    #[serde(default)]
+    key_headers: BTreeMap<String, String>,
+    /// Each field and header whose text is no key.
+    #[serde(default)]
+    plain: Vec<String>,
+    /// How a text names a variable; without it, a text is a variable's name.
+    #[serde(default)]
+    env_var_syntax: String,
+    pub(crate) when: Option<toml::Value>,
+}
+
+impl Row {
+    fn is_plain(&self, field: &str) -> bool {
+        self.plain.iter().any(|one| one.eq_ignore_ascii_case(field))
+    }
+
+    /// The names in the list of variables of a provider, when it has one.
+    fn listed<'a>(&self, written: &'a Value) -> Option<Vec<&'a str>> {
+        match at(written, &self.variables).filter(|_| !self.variables.is_empty())? {
+            Value::Array(names) => Some(names.iter().filter_map(Value::as_str).collect()),
+            one => Some(one.as_str().into_iter().collect()),
+        }
+    }
+
+    /// Whether a provider names its key itself, and not only by its name.
+    fn names_a_key(&self, written: &Value) -> bool {
+        self.listed(written)
+            .is_some_and(|listed| !listed.is_empty())
+            || at(written, &self.api_key).is_some_and(|text| text != "")
+    }
+
+    /// The header of a provider's key: the one of its package, or of the route that `box` ships for it.
+    fn key_header<'a>(
+        &'a self,
+        written: &Value,
+        shipped: &[(&String, &'a toml::Value)],
+    ) -> Result<Option<&'a str>, &'static str> {
+        let has_packages = !self.key_headers.is_empty();
+        if let Some(package) = at(written, &self.package).filter(|_| has_packages) {
+            let header = self.key_headers.get(package.as_str().unwrap_or_default());
+            return header.map(|header| Some(header.as_str())).ok_or(NO_HEADER);
+        }
+        let shipped_header = shipped
+            .first()
+            .and_then(|(_, one)| one.get("header")?.as_str());
+        let is_known = !has_packages || !shipped.is_empty();
+        Ok(is_known.then(|| shipped_header.unwrap_or("Authorization")))
+    }
+
+    /// The first field of `value`, which is at `path` of a provider, that holds a text `box` does not know.
+    fn unknown<'a>(&self, value: &'a Value, path: &mut Vec<&'a str>) -> Option<&'a str> {
+        let mut own = vec![&self.variables, &self.api_key, &self.headers];
+        own.extend(&self.address);
+        own.extend((!self.key_headers.is_empty()).then_some(&self.package));
+        let is_here = |own: &KeyPath| !own.is_empty() && own.iter().eq(path.iter());
+        if own.into_iter().any(is_here) {
+            return None;
+        }
+        let field = path.last().copied().unwrap_or_default();
+        match value {
+            Value::String(text) => (!text.is_empty() && !self.is_plain(field)).then_some(field),
+            Value::Array(items) => items.iter().find_map(|item| self.unknown(item, path)),
+            Value::Object(fields) => fields.iter().find_map(|(name, value)| {
+                path.push(name);
+                let found = self.unknown(value, path);
+                path.pop();
+                found
+            }),
+            _ => None,
+        }
+    }
+
+    /// The scheme before a key, such as `Bearer `, and the variable, of a text that holds nothing else.
+    fn variable<'a>(&self, text: &'a Value) -> Option<(&'a str, &'a str)> {
+        let text = text.as_str()?;
+        let (before, name) = match self.env_var_syntax.split_once("NAME") {
+            None => ("", text),
+            Some((open, close)) => text.strip_suffix(close)?.split_once(open)?,
+        };
+        let is_scheme = ["", "Bearer ", "Basic ", "Token "].contains(&before);
+        (is_scheme && mcp::is_variable(name)).then_some((before, name))
+    }
+}
+
+/// A row with its paths filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Table {
+    pub(crate) row: Row,
+    /// Each settings file, and why `box` does not read it.
+    pub(crate) files: Vec<(PathBuf, Option<String>)>,
+    /// The index of the storage row that writes `target`.
+    pub(crate) copy: usize,
+    /// Whether the profile chooses where the files are.
+    pub(crate) is_chosen: bool,
+}
+
+/// The rows of `table`, or what is wrong with one.
+pub(crate) fn rows(table: &toml::Table) -> Result<Vec<Row>, String> {
+    let rows = table.get(TABLE).cloned();
+    let rows = rows.unwrap_or(toml::Value::Array(Vec::new())).try_into();
+    let rows: Vec<Row> =
+        rows.map_err(|error: toml::de::Error| format!("`[[{TABLE}]]`: {}", error.message()))?;
+    for row in &rows {
+        let paths = [&row.key, &row.api_key].into_iter().chain(&row.address);
+        if row.address.is_empty() || paths.into_iter().any(Vec::is_empty) {
+            return Err(format!(
+                "`[[{TABLE}]]` has an empty `key`, `api-key`, or `address`"
+            ));
+        }
+        if !row.env_var_syntax.is_empty() && !row.env_var_syntax.contains("NAME") {
+            return Err(format!("`[[{TABLE}]] env-var-syntax` holds no `NAME`"));
+        }
+    }
+    Ok(rows)
+}
+
+/// What brings the operator's providers in, and the routes of the ones that are in so far.
+struct Split<'a, S> {
+    resolved: &'a Resolved,
+    layers: &'a [Layer],
+    logins: &'a SavedLogins,
+    sources: &'a S,
+    credentials: Credentials,
+    /// What each route and server has, with the routes of the providers that are in so far.
+    taken: Taken,
+    routes: toml::Table,
+}
+
+/// Give each provider of the operator's settings a route in `resolved`, and the agent the provider, or
+/// say why it stays out.
+pub fn bring_in(
+    resolved: &mut Resolved,
+    layers: &[Layer],
+    logins: &SavedLogins,
+    sources: &impl Sources,
+    home: &Path,
+) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut found: Vec<(usize, String, Value)> = Vec::new();
+    for (index, table) in resolved.provider_tables.iter().enumerate() {
+        let target = resolved.storage.files[table.copy].edit.as_ref();
+        let is_toml = target.is_some_and(|edit| edit.kind == Format::Toml);
+        let kind = if is_toml { Format::Toml } else { Format::Jsonc };
+        for (file, refused) in &table.files {
+            let read = || kind.parse(&read_regular(file).ok()?).ok();
+            match refused.is_none().then(read).flatten() {
+                Some(document) => {
+                    let providers = at(&document, &table.row.key).and_then(Value::as_object);
+                    for (name, block) in providers.into_iter().flatten() {
+                        found.push((index, name.clone(), block.clone()));
+                    }
+                }
+                None if std::fs::symlink_metadata(file).is_err() => {}
+                None => {
+                    // not the words of a parser, which can hold a line of the file
+                    let why = refused.as_deref().unwrap_or("box can't read it");
+                    let file = tilde(home, file);
+                    lines.push(format!("not in the box: your providers in {file}: {why}"));
+                }
+            }
+        }
+    }
+    let declared = resolved.secret_source.clone().into();
+    let declared = toml::Table::from_iter([(SECRET_SOURCE.to_string(), declared)]);
+    let mut split = Split {
+        resolved,
+        layers,
+        logins,
+        sources,
+        credentials: Credentials::of(&declared, &resolved.source_owners),
+        taken: Taken::by(resolved.egress.values().chain(resolved.mcp.values())),
+        routes: toml::Table::new(),
+    };
+    // two rows can write one table
+    let mut kept: BTreeMap<(usize, &KeyPath), toml::Table> = BTreeMap::new();
+    for table in &resolved.provider_tables {
+        kept.entry((table.copy, &table.row.key)).or_default();
+    }
+    for (number, (index, name, block)) in found.iter().enumerate() {
+        let table = &resolved.provider_tables[*index];
+        let result = match found.iter().filter(|(_, other, _)| other == name).count() {
+            1 => split.provider(table, name, block, number),
+            _ => Err("your settings hold it more than once; keep it in one place".into()),
+        };
+        let shown = format!("your provider {}", name.escape_debug());
+        match result {
+            Ok((block, place)) => {
+                let kept = kept.entry((table.copy, &table.row.key)).or_default();
+                kept.insert(name.clone(), block);
+                lines.extend(place.map(|place| format!("{shown} {place}")));
+            }
+            Err(why) => lines.push(format!("not in the box: {shown}: {why}")),
+        }
+    }
+    let routes = split.routes;
+    let kept = kept
+        .into_iter()
+        .map(|((copy, key), kept)| (copy, key.clone(), kept.into()));
+    for (copy, key, value) in kept.collect::<Vec<_>>() {
+        let edit = resolved.storage.files[copy].edit.as_mut();
+        edit.expect("a row that sets values")
+            .set
+            .push(Setting { key, value });
+    }
+    resolved.egress.extend(routes);
+    // one cause can stop two rows, or a provider that is there twice
+    let mut seen = BTreeSet::new();
+    lines.retain(|line| seen.insert(line.clone()));
+    resolved.optional_routes.own_providers = lines;
+}
+
+impl<S: Sources> Split<'_, S> {
+    /// The provider `name` as the agent gets it, with its key and its host for a line, or why it stays out.
+    fn provider(
+        &mut self,
+        table: &Table,
+        name: &str,
+        written: &Value,
+        number: usize,
+    ) -> Result<(toml::Value, Option<String>), String> {
+        let row = &table.row;
+        if !mcp::allowed_name(name) {
+            return Err("its name holds more than letters, digits, `.`, `_`, and `-`".into());
+        }
+        if !written.is_object() {
+            return Err("it is not a table of settings".into());
+        }
+        let mut addresses = Vec::new();
+        for url in row.address.iter().filter_map(|path| at(written, path)) {
+            let url = url.as_str().unwrap_or_default();
+            addresses.push((url, destination(url)?));
+        }
+        let address = addresses.first();
+        if let Some(field) = row.unknown(written, &mut Vec::new()) {
+            let field = field.escape_debug();
+            return Err(format!("box can't tell whether its `{field}` holds a key"));
+        }
+        let shipped = shipped_secrets(self.layers, name);
+        let key = self.key(table, name, written, &shipped, number)?;
+        let header = row.key_header(written, &shipped)?;
+        let mut secrets = self.header_keys(row, written)?;
+
+        let mut block = written.clone();
+        let is_alone = secrets.is_empty();
+        let has_own_key = row.names_a_key(written) || !is_alone;
+        let mut is_served = address.is_none() && !has_own_key;
+        if let Some((reference, mut variable)) = key.filter(|_| !is_served) {
+            // without an address, the header is the one of the route that `box` ships
+            let header = match address {
+                Some(_) => header.ok_or(NO_HEADER)?,
+                None => header.unwrap_or_default(),
+            };
+            let place = address.map(|(url, host)| {
+                let path = url.splitn(4, '/').nth(3);
+                format!("{host}/{}", path.unwrap_or_default())
+            });
+            // without an address, only a route of this provider goes to its host
+            let is_its = |one: &String| shipped.iter().any(|(name, _)| *name == one);
+            let routes = self.resolved.egress.iter().chain(&self.routes);
+            let routes = routes.filter(|(one, _)| address.is_some() || is_its(one));
+            let routes = routes.map(|(_, route)| route);
+            let other = served(routes, &reference, header, place.as_deref()).filter(|_| is_alone);
+            if let Some(other) = other {
+                (is_served, variable) = (true, other);
+            }
+            if !row.variables.is_empty() {
+                take(&mut block, &row.api_key);
+                put(&mut block, &row.variables, json!([variable]));
+            }
+            secrets.insert(
+                0,
+                json!({ "ref": reference, "env": variable, "header": header }),
+            );
+        }
+        let block = toml::Value::try_from(block);
+        let block = block.map_err(|_| "it holds a value that box can't write")?;
+        let Some((url, host)) = address else {
+            return match is_served {
+                true => Ok((block, None)),
+                false => Err("it names a key of its own and no address".into()),
+            };
+        };
+        if url.starts_with("http://") && !secrets.is_empty() {
+            return Err("its url is http://, and box sends a key only over https://".into());
+        }
+        let reference = secrets.first().and_then(|secret| secret["ref"].as_str());
+        let line = format!("({}) at {host}", reference.map_or("no key", place_of));
+        if !is_served {
+            self.attach(name, host, secrets)?;
+        }
+        Ok((block, Some(line)))
+    }
+
+    /// The reference and the variable of the key of `name`, in the agent's order: a saved key, a listed
+    /// variable, then `api-key`.
+    fn key(
+        &self,
+        Table { row, is_chosen, .. }: &Table,
+        name: &str,
+        written: &Value,
+        shipped: &[(&String, &toml::Value)],
+        number: usize,
+    ) -> Result<Option<(String, String)>, String> {
+        let from = |variable: &str| Some((format!("{ENV}{variable}"), variable.to_string()));
+        let has_list = !row.variables.is_empty();
+        if has_list && !is_chosen && self.logins.goes_to_own_provider(name, self.layers) {
+            return Ok(Some((
+                format!("{SCHEME}://{name}"),
+                format!("BOX_KEY_{number}"),
+            )));
+        }
+        let known = shipped.iter().filter(|_| has_list);
+        let known = known.filter_map(|(_, one)| one.get("ref")?.as_str()?.strip_prefix(ENV));
+        let listed = row.listed(written);
+        let mut variables = listed
+            .clone()
+            .unwrap_or_else(|| known.collect())
+            .into_iter();
+        if let Some(variable) = variables.find(|variable| self.holds_key(variable)) {
+            return Ok(from(variable));
+        }
+        let Some(text) = at(written, &row.api_key).filter(|text| *text != "") else {
+            return match listed.is_none_or(|listed| listed.is_empty()) {
+                true => Ok(None),
+                false => Err(NO_KEY.into()),
+            };
+        };
+        let variable = row.variable(text).filter(|(before, _)| before.is_empty());
+        let (_, variable) = variable.ok_or_else(|| is_a_key(last(&row.api_key)))?;
+        match self.holds_key(variable) {
+            true => Ok(from(variable)),
+            false => Err(NO_KEY.into()),
+        }
+    }
+
+    /// The secret of each header in `written`.
+    fn header_keys(&self, row: &Row, written: &Value) -> Result<Vec<Value>, String> {
+        let headers = at(written, &row.headers).filter(|_| !row.headers.is_empty());
+        let headers = headers.map(|headers| headers.as_object().ok_or(last(&row.headers)));
+        let headers = headers.transpose().map_err(is_a_key)?;
+        let headers = headers.into_iter().flatten();
+        let keys = headers.filter(|(header, _)| !row.is_plain(header));
+        let secrets = keys.map(|(header, text)| {
+            let variable = row.variable(text).filter(|_| mcp::allowed_name(header));
+            let (before, name) = variable.ok_or_else(|| is_a_key(header))?;
+            let reference = format!("{ENV}{name}");
+            match self.holds_key(name) {
+                true => {
+                    Ok(json!({ "ref": reference, "env": name, "header": header, "prefix": before }))
+                }
+                false => Err(NO_KEY.into()),
+            }
+        });
+        secrets.collect()
+    }
+
+    /// Whether the variable `name` holds a key that Box Core takes and that the agent gets no other way.
+    fn holds_key(&self, name: &str) -> bool {
+        let value = self.sources.env(name).unwrap_or_default();
+        let is_key = !value.trim().is_empty() && !value.contains(char::is_control);
+        let mut agent = self.resolved.agent.env.iter();
+        is_key
+            && mcp::is_variable(name)
+            && !mcp::reserved_for_key(name)
+            && !agent.any(|(other, held)| other == name || *held == value)
+            && self.credentials.passing(name).is_none()
+    }
+
+    /// Give `host` a route that attaches `secrets`, or say why Box Core would refuse it.
+    fn attach(&mut self, name: &str, host: &str, mut secrets: Vec<Value>) -> Result<(), String> {
+        let mut route = json!({ "destinations": [host] });
+        let mut seen = BTreeSet::new();
+        for secret in &mut secrets {
+            let header = secret["header"].to_string().to_lowercase();
+            if !seen.insert(header) || !seen.insert(secret["ref"].to_string()) {
+                return Err("it sends one key in two headers, or two keys in one".into());
+            }
+            // the stand-in of one variable starts in one way on every route
+            let egress = self.resolved.egress.values();
+            let mut others = egress.filter_map(|route| route.get("secret"));
+            let other = others
+                .find(|one| one.get("ref").and_then(toml::Value::as_str) == secret["ref"].as_str());
+            if let Some(start) = other.and_then(|one| one.get("phantom_prefix")) {
+                secret["phantom_prefix"] = json!(start);
+            }
+        }
+        match secrets.len() {
+            0 => {}
+            1 => route["secret"] = secrets.remove(0),
+            _ => {
+                for (number, secret) in secrets.into_iter().enumerate() {
+                    route["credential"][format!("key-{number}")] = secret;
+                }
+            }
+        }
+        let route = toml::Value::try_from(route).expect("tables of text");
+        // two providers can have one host and the same keys
+        if self.routes.values().any(|one| *one == route) {
+            return Ok(());
+        }
+        let name = format!("own-{name}");
+        if self.resolved.egress.contains_key(&name) || self.taken.shares(&route) {
+            return Err(TAKEN.into());
+        }
+        self.taken.add(&route);
+        self.routes.insert(name, route);
+        Ok(())
+    }
+}
+
+/// The value at `path` in `block`.
+fn at<'a>(block: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(block, |value, key| value.get(key))
+}
+
+/// Take the value at `path` out of `block`.
+fn take(block: &mut Value, path: &[String]) -> Option<Value> {
+    let (last, parents) = path.split_last()?;
+    let mut parents = parents.iter();
+    let parent = parents.try_fold(block, |value, key| value.get_mut(key))?;
+    parent.as_object_mut()?.shift_remove(last)
+}
+
+/// Put `value` at `path` in `block`, in place of all that is no table on the way.
+fn put(mut block: &mut Value, path: &[String], value: Value) {
+    for key in path {
+        if !block.is_object() {
+            *block = json!({});
+        }
+        block = &mut block[key];
+    }
+    *block = value;
+}
+
+fn last(path: &[String]) -> &str {
+    path.last().map_or("", String::as_str)
+}
+
+/// Why a provider stays out whose `field` holds more than the name of a variable.
+fn is_a_key(field: &str) -> String {
+    let field = field.escape_debug();
+    format!(
+        "its `{field}` holds text that can be a key; save the key in the agent, or put it in a variable"
+    )
+}
+
+/// The destination of the address `url`, or why its provider stays out.
+fn destination(url: &str) -> Result<String, String> {
+    let destination = mcp::destination(url)?;
+    let (host, port) = authority(&destination);
+    let ip = host.parse::<Ipv4Addr>().ok();
+    if ["localhost", "host.box.internal"].contains(&host)
+        || host.ends_with(".localhost")
+        || ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    {
+        return Err("it is a server on this machine, which box does not bring in".into());
+    }
+    // a name that ends in a number is an IPv4 address in another form
+    let end = host.rsplit('.').next().unwrap_or_default();
+    let is_name = is_host_name(host) && !end.starts_with(|c: char| c.is_ascii_digit());
+    let is_port = |port: &str| !port.starts_with('0') && port.parse::<NonZeroU16>().is_ok();
+    match (is_name || ip.is_some()) && port.is_none_or(is_port) && !url.contains(['?', '#']) {
+        true => Ok(destination),
+        false => Err("its url is not a host with an optional port and path".into()),
+    }
+}

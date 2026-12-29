@@ -11,6 +11,7 @@ use crate::error::Error;
 use crate::host::{Host, canonicalize, expand_home, is_executable_file, resolved, tilde};
 use crate::lang::{Layer, Refusal, VENDORED, lies_under, unwrapped};
 use crate::optional_routes::{KEY_VARIABLES, OPTIONAL, share_a_variable};
+use crate::own_providers;
 use crate::plugin::{PROTOCOL, SECRET_SOURCE};
 use crate::profile::Resolved;
 
@@ -53,8 +54,8 @@ pub struct SavedLogins {
     key: String,
     /// Each provider that has a key.
     providers: BTreeSet<String>,
-    /// Why each other login stays out of the box, one line each.
-    pub left_out: Vec<String>,
+    /// Why each login that `box` does not read stays out, one line each.
+    left_out: Vec<String>,
 }
 
 /// Refuse what only `box`'s own packs hold, so that no other file sends a saved key to a host of
@@ -91,6 +92,20 @@ fn routes(layer: &Layer) -> impl Iterator<Item = (&String, &toml::Value)> {
     let egress = layer.table.get("egress").and_then(toml::Value::as_table);
     let routes = egress.into_iter().flatten();
     routes.map(|(name, route)| (name, unwrapped(route)))
+}
+
+/// The name and the secret of each route that `box` ships for `provider`.
+pub(crate) fn shipped_secrets<'a>(
+    layers: &'a [Layer],
+    provider: &str,
+) -> Vec<(&'a String, &'a toml::Value)> {
+    let own = layers.iter().filter(|one| one.name.starts_with(VENDORED));
+    let is_its = |route: &toml::Value| route.get(LOGIN)?.as_str().map(|login| login == provider);
+    let its = own
+        .flat_map(routes)
+        .filter(|(_, route)| is_its(route) == Some(true));
+    its.filter_map(|(name, route)| Some((name, route.get("secret")?)))
+        .collect()
 }
 
 /// The variable that the secret of `route` reads.
@@ -183,23 +198,49 @@ impl SavedLogins {
                 others.join(", ")
             ));
         }
-        let taken = logins.routes(layers);
-        let takes = |name: &&String| taken.values().any(|(login, _)| login == *name);
-        let no_route = logins.providers.iter().filter(|name| !takes(name));
-        let no_route: Vec<String> = no_route.map(printed).collect();
+        logins
+    }
+
+    /// Say in `resolved` which logins stay out, and drop the secret source when no route reads it.
+    pub fn leave_out(&self, layers: &[Layer], resolved: &mut Resolved) {
+        let egress = resolved.egress.to_string();
+        let taken = self.routes(layers);
+        let takes = |name: &&String| {
+            taken.values().any(|(login, _)| login == *name)
+                || egress.contains(&format!("\"{SCHEME}://{name}\""))
+        };
+        let no_route = self.providers.iter().filter(|name| !takes(name));
+        let no_route: Vec<String> = no_route
+            .map(|name| name.escape_debug().to_string())
+            .collect();
+        let lines = &mut resolved.optional_routes.logins_left_out;
+        lines.clone_from(&self.left_out);
         if !no_route.is_empty() {
-            logins.left_out.push(format!(
-                "not in the box: the key saved in {agent} for {}, because this profile has no \
-                 route for it or changes the one that box ships",
+            lines.push(format!(
+                "not in the box: the key saved in {} for {}, because this profile has no route for \
+                 it or changes the one that box ships",
+                self.agent,
                 no_route.join(", ")
             ));
         }
-        logins
+        let owner = resolved.source_owners.get(SCHEME);
+        if owner.is_some_and(|owner| owner == SOURCE) && !egress.contains(&format!("{SCHEME}://")) {
+            resolved.secret_source.remove(SCHEME);
+        }
     }
 
     /// Whether a run would take a saved key.
     pub fn any(&self) -> bool {
         !self.providers.is_empty()
+    }
+
+    /// Whether the key of `provider` can go to the host that the agent's settings give it. Only packs that
+    /// `box` ships then say where the settings are, so the host is the operator's own choice.
+    pub(crate) fn goes_to_own_provider(&self, provider: &str, layers: &[Layer]) -> bool {
+        let tables = layers.iter();
+        let tables = tables.filter(|layer| layer.table.contains_key(own_providers::TABLE));
+        let shipped: Vec<bool> = tables.map(|one| one.name.starts_with(VENDORED)).collect();
+        shipped.contains(&true) && !shipped.contains(&false) && self.providers.contains(provider)
     }
 
     /// These logins when every one stays out of the box, because of `reason`.
@@ -263,7 +304,10 @@ impl SavedLogins {
             .into_iter()
             .map(|(name, (_, route))| (name, json!({ "secret": route["secret"] })))
             .collect();
-        if let Some(profile) = layers.last().filter(|_| !secrets.is_empty()) {
+        let mut names = self.providers.iter();
+        let is_read =
+            !secrets.is_empty() || names.any(|name| self.goes_to_own_provider(name, layers));
+        if let Some(profile) = layers.last().filter(|_| is_read) {
             let source = json!({
                 "protocol": PROTOCOL,
                 "command": command(SQLITE, &self.opened, &self.key),
@@ -320,7 +364,7 @@ impl SavedLogins {
                 }
             }
         }
-        if routes.is_empty() {
+        if !self.any() || !resolved.secret_source.contains_key(SCHEME) {
             return Ok(());
         }
         if let Some(what) = self.reached(resolved, roots, home) {
@@ -488,8 +532,10 @@ mod tests {
             let layers = shelf.layers();
             let logins = SavedLogins::read(&layers, &shelf.host);
             assert!(!format!("{logins:?}").contains("made-up"), "{logins:?}");
+            let mut resolved = Resolved::default();
+            logins.leave_out(&layers, &mut resolved);
             assert_eq!(
-                logins.left_out,
+                resolved.optional_routes.logins_left_out,
                 [
                     "not in the box: browser, elsewhere, which acme signed in to without an API key. \
                      If a provider takes an API key, set that key in this terminal to use it",

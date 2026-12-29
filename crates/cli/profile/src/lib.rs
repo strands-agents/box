@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod mcp_config;
 pub mod npx;
 pub mod optional_routes;
+pub mod own_providers;
 pub mod plugin;
 pub mod profile;
 mod program;

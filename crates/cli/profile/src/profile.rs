@@ -95,6 +95,8 @@ pub struct Resolved {
     pub tools: crate::tool::Tools,
     #[serde(skip)]
     pub optional_routes: crate::optional_routes::OptionalRoutes,
+    #[serde(skip)]
+    pub(crate) provider_tables: Vec<crate::own_providers::Table>,
 }
 
 /// The experimental features a profile can select.

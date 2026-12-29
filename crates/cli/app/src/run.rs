@@ -40,6 +40,7 @@ use crate::storage_sync::{
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
 use strands_box_cli_profile::optional_routes::OptionalRoutes;
+use strands_box_cli_profile::own_providers;
 use strands_box_cli_profile::saved_logins::SavedLogins;
 
 mod banner;
@@ -465,7 +466,8 @@ fn compile_once(
             line: None,
             reason,
         })?;
-    resolved.optional_routes.logins_left_out = logins.left_out.clone();
+    own_providers::bring_in(&mut resolved, &layers, logins, &sources, &host.home);
+    logins.leave_out(&layers, &mut resolved);
     let saved_logins = logins.clone();
     if let Some(observations) = settings.observations.as_deref_mut() {
         observations.resolved_packs(&layers, &launchers, &resolved.servers);
@@ -1830,6 +1832,7 @@ impl Preview {
                     json!({"route": route, "key": key})
                 }),
                 "logins_left_out": self.optional_routes.logins_left_out,
+                "own_providers": self.optional_routes.own_providers,
             },
             "copies": rows(&self.copies, |(source, target, action)| {
                 json!({"source": source, "target": target, "action": action})
@@ -3120,6 +3123,7 @@ mod tests {
         optional_routes.left_out = 1;
         optional_routes.gave_way = vec![(text("minimax"), text("MINIMAX_API_KEY"))];
         optional_routes.logins_left_out = vec![text("not in the box: acme")];
+        optional_routes.own_providers = vec![text("your provider acme (ACME_KEY) at acme.example")];
         Preview {
             box_toml: text(box_toml),
             policy: text("@id(\"own\") permit (principal, action, resource);\n"),
@@ -3230,6 +3234,7 @@ mod tests {
                 "left_out": 1,
                 "gave_way": [{"route": "minimax", "key": "MINIMAX_API_KEY"}],
                 "logins_left_out": ["not in the box: acme"],
+                "own_providers": ["your provider acme (ACME_KEY) at acme.example"],
             },
             "copies": [{
                 "source": "~/.claude/rules",

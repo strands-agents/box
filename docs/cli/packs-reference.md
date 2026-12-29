@@ -23,6 +23,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
 | `[[mcp-servers]]` | Agent and support packs. | The files on your machine that hold the agent's [MCP servers](#mcp-servers-in-a-pack). |
+| `[[model-providers]]` | Agent and support packs. | Where the agent's settings on your machine hold [the model providers that you added](#model-providers-in-a-pack). |
 | `[mcp.<name>]` | Agent and support packs. | Only `filesystem`, `network`, and `mach` grants for one of your servers. See [MCP servers](profiles-reference.md#mcp-servers). |
 | `[agent]` | Support packs. | Agent settings, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[tool.<name>]` | Agent and support packs. | A [tool table](profiles-reference.md#a-tool-table-in-the-full-form), or additions to a tool. |
@@ -332,6 +333,54 @@ env-var-syntax = "{env:NAME}"
 - `box` declares no server that has another `type`, that sets `cwd`, or that writes a variable in a
   form `box` does not fill in, such as `{file:key.txt}` when the row's form is `{env:NAME}`. The
   report gives the reason.
+
+## `[[model-providers]]` in a pack
+
+A `[[model-providers]]` row says where the agent's settings on your machine hold the model providers that
+you added yourself, such as your company's gateway. For each one, `box run` adds a route to the host in your
+settings, with the key that you saved in the agent or that a variable holds. It writes the provider into the
+agent's settings in storage, where the agent finds the placeholder.
+
+This row is for an agent whose `~/.my-agent/settings.json` holds
+`{ "models": { "work": { "url": "https://llm.example.com/v1", "apiKey": "{env:WORK_KEY}" } } }`:
+
+```toml
+[[model-providers]]
+files = ["${{ home }}/.my-agent/settings.json"]
+key = ["models"]                       # the table of providers,
+target = "config/settings.json"        # and the agent's own file, which gets the same table
+address = [["url"]]                    # where one provider has its address,
+api-key = ["apiKey"]                   # and the variable of its key
+headers = ["headers"]
+env-var-syntax = "{env:NAME}"
+plain = ["name", "X-Title"]            # fields and headers that never hold a key
+```
+
+| Key | What it does |
+| --- | --- |
+| `files` | Required. The settings files. Each one is a [path](profiles-reference.md#paths). A provider that stands in two of them, or in the tables of two rows, stays out. |
+| `key` | Required. The keys that lead to the table of providers, one for each level. Each run writes this table in `target` again, as a whole. |
+| `target` | Required. The target of a [`[[storage.files]]`](#copy-files-into-storage) row that has a `kind`. The files have that format too, and JSON can hold comments. |
+| `address` | Required. Each place where a provider can have its URL, as a list of key lists. The first one that is there counts. |
+| `variables` | The keys that lead to the provider's list of variables that can hold the key. The first one that your shell sets counts, before `api-key`. A key that you [saved in the agent](#the-keys-saved-in-the-agent) comes before both, when the row has `variables`: `box` then puts a variable of its own there. |
+| `api-key` | Required. The keys that lead to the text of the key, which must name a variable. |
+| `headers` | The keys that lead to the provider's table of headers. The text of each header must name a variable, after `Bearer`, `Basic`, or `Token` if you like, unless `plain` lists the header. |
+| `package`, `key-headers` | For an agent that sends the key in a header of the provider's API. `package` leads to the field that picks the API, and `key-headers` maps each of its values to a header, such as `{ "claude-api" = "x-api-key" }`. A provider without the field takes the header of the route that `box` ships for a provider of its name. Without `key-headers`, the key goes in `Authorization`, after `Bearer`. |
+| `env-var-syntax` | How a text in the settings names a variable, with `NAME` where the name goes, such as `"{env:NAME}"`. Without it, each key and header is the name of a variable. |
+| `plain` | The fields and headers whose text is never a key. |
+| `when` | Read the files only when the condition holds, as in [`when`](profiles-reference.md#when). |
+
+A provider without an address and without a key comes in as it is. A provider with an address and no key
+gets a route that adds no key.
+
+`box` can't tell a key from any other text, so it guesses nothing: when a provider holds text in a field
+that `plain` doesn't list and that no key of the row names, the whole provider stays out. So does one whose
+key is text. The run prints one line for it, with the field and never its text.
+[A provider in the agent's settings](credentials.md#a-provider-in-the-agents-settings) lists the other
+reasons. `box` reads the files of a row by the rules for
+[`[[mcp-servers]]`](#mcp-servers-in-a-pack): none in your project, or anywhere else that a box can write.
+A key that the agent saved goes to such a provider only when each row is in a pack that ships with `box`, and
+your profile doesn't choose the folder of the files.
 
 ## Storage
 

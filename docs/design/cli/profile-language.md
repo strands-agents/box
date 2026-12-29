@@ -1129,7 +1129,7 @@ What keeps a saved key where the operator put it:
 
 | Threat | What stops it |
 | --- | --- |
-| A profile, a profile file that runs by its path, or a pack sends a saved key to a host of its own. | `saved_logins::check` refuses `[saved-logins]` and `login` outside `box`'s own packs. A route that another file changes takes no saved key. `SavedLogins::guard` reads the resolved tables, which are what Box Core gets: it refuses a `saved-login://` that `box` did not write, and each route that takes a saved key must be the shipped one, field by field. So a shipped route whose host an input names takes none. |
+| A profile, a profile file that runs by its path, or a pack sends a saved key to a host of its own. | `saved_logins::check` refuses `[saved-logins]` and `login` outside `box`'s own packs. A route that another file changes takes no saved key. `SavedLogins::guard` reads the resolved tables, which are what Box Core gets: it refuses a `saved-login://` that `box` did not write, and each route that takes a saved key must be the shipped one, field by field. The one other host is that of [a provider in the agent's settings](#providers-in-the-agents-settings). So a shipped route whose host an input names takes none. |
 | A box writes the database and picks the key, or reads it. | `SavedLogins::guard` finds each grant of each process, the project, the run's storage, and the box home that reach the folder, through a link too. Then the source's `reads` keeps the folder from every sandbox, and the `saved_logins_*` forbids keep the Shell and Monty from it, also while [policy is off](decisions.md#policy-off-keeps-the-forbids-box-writes). |
 | The key shows up in a file, an argument, or a message. | The source's command and `box.toml` hold the provider's name only. |
 
@@ -1139,6 +1139,51 @@ logins cause, such as a saved key and another route's key for one variable. In `
 route with a saved key comes before one with a variable. A compile during the run keeps the logins that
 the run started with, because a new login on the host would otherwise turn a policy edit into a change
 that needs a restart.
+
+## Providers in the agent's settings
+
+An operator can add a model provider in the agent's own settings, as one block that holds an address, the
+variable of a key, and models. A `[[model-providers]]` row in the agent's pack says where the settings hold
+these blocks and what each field is ([the keys](../../cli/packs-reference.md#model-providers-in-a-pack)), so
+`box` names no agent. `own_providers::bring_in` reads each block after the MCP import:
+
+1. The address gives the destination, a host and a port. `[egress.own-<name>]` names it alone.
+2. The key is the first of these that is there, in the order of the agent: the login that the agent saved for
+   a provider of that name, a variable that the block lists, then the variable in the text of its key. It
+   becomes `saved-login://<name>` or `env://<NAME>` in that route, so Box Core reads it from a source that it
+   has already.
+3. The block goes into the agent's settings in storage, as one more `set` value of a `[[storage.files]]` row.
+   Its list of variables then names the one that has the stand-in: the operator's own variable, or one that
+   `box` makes for a saved login, such as `BOX_KEY_0`. Each run sets the whole table again, so a provider that
+   the operator removed is gone, and so is a change by a box.
+
+A block that names only another address for a provider that `box` ships takes the variables and the header of
+the shipped routes for it (`saved_logins::shipped_secrets`).
+
+A route of the profile that has the key already serves the block (`optional_routes::served`): the block then
+names the variable of that route's stand-in, and `box` adds no route. So a block with no address uses the
+route that `box` ships for its provider.
+
+`box` never looks for a key in the text of a block, so it cannot let one through. The text of a key that the
+agent would use must be the name of a variable, and one that it would pass over is taken out. A text in any
+other field or header that `plain` does not list keeps the whole block out (`Row::unknown`).
+
+What keeps a key where the operator put it:
+
+| Threat | What stops it |
+| --- | --- |
+| A project's settings, or the agent's copy, name a provider again with another address. | Only the row's files make a route, and none that a box can write, as for `[[mcp-servers]]`. The agent then sends the stand-in to that address, and no route puts a key in. |
+| A pack or a profile sends a saved login to a host of its own. | `SavedLogins::goes_to_own_provider` takes a saved login only when each `[[model-providers]]` row is in a pack that `box` ships, and `Table::is_chosen` keeps it out when the profile sets an input that the files' paths read. `SavedLogins::guard` runs before the providers come in, so it still refuses each `saved-login://` that another file writes. |
+| A box reads the saved logins. | `SavedLogins::routed` adds the secret source before the merge also for these providers, so the checks of a grant, a copy into storage, and the project see it as for a shipped route. `SavedLogins::leave_out` takes the source out again when no route reads it. |
+| A key goes over plain HTTP, or to a server on the operator's machine. | `own_providers::destination` and the check of the scheme. Box Core carries a key only over TLS, except to `host.box.internal`, a name that the operator's own settings do not use. |
+| A message prints a key. | Each reason names a field, and never a text or a variable as the settings write it, because an operator can paste a key there. A parse error gives no text of the parser, which can quote a line of the file. |
+
+Box Core refuses a second route for a host, a second stand-in for a variable, and one secret twice on a route.
+Each of these would stop the run, so `own_providers` keeps the provider out and says why. A route or a server
+that has the host already wins, also an [optional route](#optional-routes) whose key the operator has. Two
+providers with one host and one key share the route.
+
+A key that is a part of the address reaches the agent, because `box` cannot tell it from a path.
 
 ## Routes with only `destinations`
 
@@ -1353,7 +1398,7 @@ value = "${{ box }}/bin/bash"
   `box profile show` lists the copy as `absent on this host, so it will hold only what it sets`.
 - **Each `set` row replaces one value.** Its `value` is a string, a number, `true` or `false`, or
   a list of those, and only a string holds a placeholder. A table, a date, `nan`, or `inf` stops
-  the load. It replaces any value that is not a table where it stands, a list included, adds a
+  the load; only `box` itself sets a table, for the [providers](#providers-in-the-agents-settings). It replaces any value that is not a table where it stands, a list included, adds a
   missing key at the end of its table, and creates each missing table. A key that holds a table,
   or a parent that is not a table, stops the run. There are no list indexes. Two rows on one key, or on a key and a key below it, stop the load.
 - **A `set` row can take a `when`**, read at load like any other `when`. A row whose `when` does
@@ -1839,7 +1884,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | --- | --- |
 | A value breaks out of its quotes | Each destination encodes the value. No placeholder in `policy.dw`, in a key, or in an `[options]` value, and no shell text. |
 | A value changes what a program parses, or a route's host | The input needs `pattern` or `values` ([Bounds](#bounds)). |
-| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Only a route of `box`'s own packs takes a [saved login](#saved-logins). Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
+| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Only a route of `box`'s own packs takes a [saved login](#saved-logins), and the address that the operator's own settings give its provider ([providers](#providers-in-the-agents-settings)). Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
 | A pack reads a secret into the box | No `from = "env:<NAME>"`, on an input or an `env` entry, for a variable that an `env://` credential reads, a `secret.env` names, or a secret source passes to its program as a credential. A downloaded pack needs more limits, listed under [Not built](#not-built). |
 | A pack widens the policy | A pack holds no `policies`, even an empty list. |
 | A pack opens a host | A route with only `destinations` permits only lowercase host names with an optional port, and only `net:connect` and `http:request` ([routes with only `destinations`](#routes-with-only-destinations)). |

@@ -409,6 +409,7 @@ fn resolve_tools(
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
     resolved.tools = tools;
+    resolved.provider_tables = expanded.provider_tables;
     Ok((resolved, expanded.mcp_sources))
 }
 

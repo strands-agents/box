@@ -10,6 +10,7 @@ use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
 use crate::optional_routes::{OPTIONAL, OptionalRoutes, names_key, take_key_variables};
+use crate::own_providers;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::saved_logins;
@@ -37,6 +38,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    own_providers::TABLE,
     saved_logins::TABLE,
 ];
 
@@ -1327,7 +1329,14 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             BANNER,
         ]
     } else {
-        &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS]
+        &[
+            EXTEND,
+            INCLUDE,
+            "inputs",
+            "pack",
+            MCP_SERVERS,
+            own_providers::TABLE,
+        ]
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
@@ -1412,6 +1421,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
                 "inputs",
                 "storage",
                 MCP_SERVERS,
+                own_providers::TABLE,
                 saved_logins::TABLE,
             ],
         )
@@ -2418,6 +2428,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
             collect_values(&section, &mut Vec::new(), &mut values).map_err(invalid)?;
         }
         check_mcp_rows(&table).map_err(invalid)?;
+        own_providers::rows(&table).map_err(invalid)?;
         refuse_duplicate_targets(&mut targets, &layer.name, &table).map_err(|reason| {
             Error::Profile {
                 path: root.clone(),
@@ -3824,6 +3835,7 @@ fn joins(at: &[String]) -> bool {
         || at == ["storage", "files"]
         || at == ["storage", "hooks"]
         || at == [MCP_SERVERS]
+        || at == [own_providers::TABLE]
         || at == ["agent", "ingress"]
         || matches!(at, [mcp, _, mach, list] if mcp == "mcp" && mach == MACH && MACH_LISTS.contains(&list.as_str()))
 }
@@ -4341,6 +4353,7 @@ pub(crate) struct Expanded {
     pub(crate) storage: Storage,
     pub(crate) inputs: Vec<Input>,
     pub(crate) mcp_sources: Vec<mcp::Source>,
+    pub(crate) provider_tables: Vec<own_providers::Table>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
     pub(crate) optional_routes: OptionalRoutes,
@@ -4469,6 +4482,7 @@ pub(crate) fn expand(
             ));
         }
     };
+    let provider_rows = own_providers::rows(&table).map_err(refused)?;
     let mut tool_rows: Vec<(String, toml::Value)> = Vec::new();
     let mut tool_storage: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
     if let Some(toml::Value::Table(tools)) = table.get_mut("tool") {
@@ -4607,6 +4621,13 @@ pub(crate) fn expand(
     let mut files = files;
     files.extend(copies);
     files.retain(|file| !resolver.skipped.contains_key(&file.target));
+    let provider_tables = resolver
+        .provider_tables(provider_rows, &files, &refusals)
+        .map_err(|reason| Unresolved {
+            reason,
+            absent: resolver.absent,
+            tool: None,
+        })?;
     let storage = Storage {
         root: inputs.storage.to_path_buf(),
         directories: resolver.storage.values().cloned().collect(),
@@ -4634,6 +4655,7 @@ pub(crate) fn expand(
         storage,
         inputs: resolver.read,
         mcp_sources,
+        provider_tables,
         dropped: resolver.dropped,
         optional_routes: resolver.optional_routes,
     })
@@ -6036,6 +6058,48 @@ impl<S: Sources> Resolver<'_, S> {
                 refusals.check_way(&file, &straight).err()
             });
         Ok((file, refused))
+    }
+
+    /// Each `[[model-providers]]` row, resolved, with the row of `files` that writes its target.
+    fn provider_tables(
+        &mut self,
+        rows: Vec<own_providers::Row>,
+        files: &[StorageFile],
+        refusals: &Refusals,
+    ) -> Result<Vec<own_providers::Table>, String> {
+        let mut tables = Vec::new();
+        for (index, row) in rows.into_iter().enumerate() {
+            let at = format!("{}[{index}]", own_providers::TABLE);
+            if let Some(when) = &row.when
+                && !self.when(when, &format!("{at} when"))?
+            {
+                continue;
+            }
+            let target = self.target(&row.target, &at)?.0;
+            let writes = |file: &StorageFile| file.target == target && file.edit.is_some();
+            let Some(copy) = files.iter().position(writes) else {
+                // the run says why that file is not written
+                if self.skipped.contains_key(&target) {
+                    continue;
+                }
+                return Err(format!(
+                    "`{at} target` is no target of a `[[storage.files]]` row with a `kind`"
+                ));
+            };
+            let mut settings = Vec::new();
+            for file in &row.files {
+                settings.push(self.settings(file, &format!("{at} files"), "provider", refusals)?);
+            }
+            let mut options = self.values.keys().map(|name| format!("inputs.{name}"));
+            let in_files = |name: String| row.files.iter().any(|file| file.contains(&name));
+            tables.push(own_providers::Table {
+                files: settings,
+                copy,
+                is_chosen: options.any(in_files),
+                row,
+            });
+        }
+        Ok(tables)
     }
 
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies

@@ -81,13 +81,16 @@ const SAVED: &str = "saved login";
 
 /// The place of a route's key as a run prints it, such as `GROQ_API_KEY`.
 fn place(route: &toml::Value) -> String {
-    let reference = route.as_table().and_then(secret).unwrap_or_default();
+    place_of(route.as_table().and_then(secret).unwrap_or_default()).to_string()
+}
+
+/// The place that the secret `reference` names, as a run prints it.
+pub(crate) fn place_of(reference: &str) -> &str {
     match reference.split_once("://") {
         Some((SCHEME, _)) => SAVED,
         Some(("env", variable)) => variable,
         _ => reference,
     }
-    .to_string()
 }
 
 /// The optional routes of one run.
@@ -104,6 +107,8 @@ pub struct OptionalRoutes {
     pub gave_way: Vec<(String, String)>,
     /// Why each login saved in the agent stays out, one line each.
     pub logins_left_out: Vec<String>,
+    /// Where each provider of the operator's own settings gets its key, or why it stays out, one line each.
+    pub own_providers: Vec<String>,
 }
 
 impl OptionalRoutes {
@@ -173,6 +178,7 @@ impl OptionalRoutes {
             ));
         }
         lines.extend(self.logins_left_out.iter().cloned());
+        lines.extend(self.own_providers.iter().cloned());
         lines
     }
 }
@@ -180,7 +186,7 @@ impl OptionalRoutes {
 /// What the routes and servers before one hold. Box Core sends a destination one credential, gives
 /// a variable one stand-in, and stops at a second one.
 #[derive(Default)]
-struct Taken {
+pub(crate) struct Taken {
     /// Each destination, whether its entry takes the whole host, and its entry's `secret.ref`.
     destinations: Vec<(String, bool, Option<String>)>,
     /// Each variable that holds a stand-in, with what decides the stand-in.
@@ -191,7 +197,14 @@ struct Taken {
 type StandIn = (Option<String>, Option<String>);
 
 impl Taken {
-    fn add(&mut self, entry: &toml::Value) {
+    /// What `entries` hold.
+    pub(crate) fn by<'a>(entries: impl Iterator<Item = &'a toml::Value>) -> Self {
+        let mut taken = Self::default();
+        entries.for_each(|entry| taken.add(entry));
+        taken
+    }
+
+    pub(crate) fn add(&mut self, entry: &toml::Value) {
         // a route with no credential becomes a policy rule, so it takes nothing in Box Core
         if crate::compile::is_open_route(entry) {
             return;
@@ -202,7 +215,7 @@ impl Taken {
         self.variables.extend(stand_ins(entry));
     }
 
-    fn shares(&self, entry: &toml::Value) -> bool {
+    pub(crate) fn shares(&self, entry: &toml::Value) -> bool {
         destinations(entry).any(|(one, whole)| {
             self.destinations
                 .iter()
@@ -224,6 +237,26 @@ impl Taken {
                     .any(|(other, _, secret)| secret.as_deref() == own && holds(other, &one))
             })
     }
+}
+
+/// The variable of the stand-in that one of `routes` gives for the secret `reference`, when it sends the
+/// secret in `header` to all that `place` names. Without a place, any host and header counts.
+pub(crate) fn served<'a>(
+    mut routes: impl Iterator<Item = &'a toml::Value>,
+    reference: &str,
+    header: &str,
+    place: Option<&str>,
+) -> Option<String> {
+    let route = routes.find(|route| {
+        let own = route.as_table().and_then(secret);
+        let held = |key: &str| route.get("secret")?.get(key);
+        let sent = held("header").map_or(Some("Authorization"), toml::Value::as_str);
+        let in_header = held("placement").is_none_or(|one| one.as_str() == Some("header"));
+        let is_header = in_header && sent.is_some_and(|sent| sent.eq_ignore_ascii_case(header));
+        let reaches = |place: &str| destinations(route).any(|(one, _)| holds(&one, place));
+        own == Some(reference) && place.is_none_or(|place| is_header && reaches(place))
+    });
+    stand_ins(route?).next().map(|(variable, _)| variable)
 }
 
 /// Each destination of `entry`, and whether Box Core matches it by its host alone, as it does for

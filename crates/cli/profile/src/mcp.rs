@@ -193,7 +193,7 @@ fn written_as_options(value: &str) -> bool {
 }
 
 /// Whether a remote server's key cannot come from `name`, because Box Core sets it or writes over it.
-fn reserved_for_key(name: &str) -> bool {
+pub(crate) fn reserved_for_key(name: &str) -> bool {
     matches!(name, "HOME" | "PATH") || box_owned(name) || loads_code(name)
 }
 
@@ -1910,7 +1910,7 @@ fn parse(file: &Path, kind: Format) -> Result<Value, Reading> {
 }
 
 /// Whether Box Core takes `name` as a server name: letters, digits, `.`, `_`, and `-`.
-fn allowed_name(name: &str) -> bool {
+pub(crate) fn allowed_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -2347,7 +2347,7 @@ fn query_keys(url: &str, syntax: Option<&Syntax>) -> Result<(String, Vec<Key>), 
 }
 
 /// Whether `name` is a variable name: a letter or `_`, then letters, digits, and `_`.
-fn is_variable(name: &str) -> bool {
+pub(crate) fn is_variable(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -3609,7 +3609,7 @@ pub(crate) fn check_links(
 
 /// The `host[:port]` destination of an `http://` or `https://` URL, or why it has none, in a
 /// reason that prints no part of the URL.
-fn destination(url: &str) -> Result<String, String> {
+pub(crate) fn destination(url: &str) -> Result<String, String> {
     if has_variable(url, None) {
         return Err(VARIABLE_IN_URL.into());
     }
