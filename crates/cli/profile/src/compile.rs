@@ -186,6 +186,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .iter()
         .map(|directory| utf8(directory))
         .collect::<Result<_, _>>()?;
+    let run_code = profile.storage.run_code.as_deref().map(utf8).transpose()?;
     let filesystem = &mut profile.agent.filesystem;
     filesystem.read.extend(storage.iter().cloned());
     filesystem.write.extend(storage.iter().cloned());
@@ -224,6 +225,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         add(&mut process.filesystem.deny, &deny);
     }
     for (name, tool) in &mut profile.tool {
+        tool.filesystem.deny.extend(run_code.clone());
         drop_covered_files(&mut tool.filesystem, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
@@ -339,7 +341,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
                 .chain(denied_everywhere.iter().cloned())
                 .collect()
         };
-        for entry in denied {
+        for entry in denied.into_iter().chain(run_code.clone()) {
             if !list
                 .iter()
                 .any(|item| item.as_str() == Some(entry.as_str()))
@@ -349,6 +351,11 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         }
     }
     refuse_reach(&profile, run)?;
+    // after the reach check, which refuses a folder that a process both writes and runs from
+    let grants = &mut profile.agent.filesystem;
+    for list in [&mut grants.read, &mut grants.write, &mut grants.exec] {
+        list.extend(run_code.clone());
+    }
     let journal = run.instance.directory.join("records.jsonl");
     let mut telemetry = profile.telemetry.clone();
     telemetry.insert(
@@ -635,6 +642,24 @@ fn generated_policy(
                 literal(&tilde(home, script))
             ),
         );
+    }
+    if let Some(folder) = &profile.storage.run_code {
+        let folder = tilde(home, folder);
+        for (id, action, condition) in [
+            ("run_code_read", "fs:read", within(&folder)),
+            (
+                "run_code_spawn",
+                "shell:spawn",
+                format!("context.input.program_path like {}", pattern_below(&folder)),
+            ),
+        ] {
+            rules.forbid(
+                id,
+                &format!(
+                    "(principal, action == Box::Action::{action:?}, resource) when {{ {condition} }};"
+                ),
+            );
+        }
     }
     let writable: Vec<String> = profile
         .storage

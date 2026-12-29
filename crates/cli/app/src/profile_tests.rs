@@ -3387,6 +3387,51 @@ fn an_exec_folder_that_holds_a_write_grant_is_refused() {
     }
 }
 
+/// **An agent pack that names `run.code` closes that folder to each tool and each local server, and,
+/// also while policy is off, to the box's Shell and Python.**
+#[test]
+fn only_the_agent_reaches_the_folder_for_its_code() {
+    let scene = Scene::new();
+    let compiled = |variable: &str| {
+        scene.share(
+            "agent",
+            &format!("[run]\ncommand = [\"/bin/agent\"]\n[env]\nLIBRARIES = {variable}"),
+        );
+        let text = "packs = [\"@box/agent\"]\n[tool.t]\ncommand = [\"/usr/bin/true\"]\n\
+                    [mcp.m]\ntype = \"stdio\"\ncommand = [\"/usr/bin/true\"]";
+        scene.compile(&profile(text), None).expect("a config")
+    };
+    let folder = crate::lang::run_code(&scene.instance().box_directory);
+    let folder = folder.to_str().expect("UTF-8");
+
+    let run = compiled("\"${{ run.code }}\"");
+    for id in ["run_code_read", "run_code_spawn"] {
+        assert!(run.box_forbids.contains(id), "policy off keeps {id}");
+    }
+    let config = table(&run);
+    for process in [&config["tool"]["t"], &config["mcp"]["m"]] {
+        let deny = process["filesystem"]["deny"].as_array().expect("a list");
+        assert!(deny.contains(&folder.into()), "{process}");
+    }
+
+    let config = compiled("{ value = \"${{ run.code }}\", when = \"linux\" }").box_toml;
+    assert!(!config.contains(folder), "{config}");
+}
+
+#[test]
+fn run_code_is_refused_outside_the_agents_env() {
+    let scene = Scene::new();
+    let name = "\"${{ run.code }}\"";
+    for more in [
+        format!("filesystem.read = [{name}]"),
+        format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = {name}"),
+    ] {
+        let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
+        let refused = reason.contains("valid only in the agent's `env`");
+        assert!(refused, "{more}: {reason}");
+    }
+}
+
 #[test]
 fn a_write_grant_over_box_state_is_refused() {
     let scene = Scene::new();
@@ -3864,6 +3909,11 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
         std::fs::create_dir_all(runs.join(id).join("box")).expect("a run");
         std::fs::write(runs.join(id).join("profile-name"), "claude\n").expect("a record");
     }
+    // a killed run leaves the folder of its agent's code, which the agent can close
+    let code = runs.join("b-0123456789abcdef/code");
+    std::fs::create_dir_all(code.join("library")).expect("a folder");
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+    std::fs::set_permissions(&code, closed).expect("a mode");
     let ids = launcher
         .profile_boxes(Some(&["claude".to_string()]))
         .expect("the boxes of claude");
