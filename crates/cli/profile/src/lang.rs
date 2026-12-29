@@ -971,23 +971,32 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Refuse a `when` or a `value` on a pack's whole `[egress]` or `[telemetry]`, because it applies
-/// after the merge, to entries that no check of this pack sees.
+/// Refuse a `when` or a `value` on a pack's whole `[egress]` or `[telemetry]`, because the checks of
+/// who owns a route or a key read one pack at a time, and it applies after the merge.
 fn check_pack_conditions(table: &toml::Table) -> Result<(), Refusal> {
     for section in ["egress", "telemetry"] {
-        for key in ["when", "value"] {
-            if table
-                .get(section)
-                .is_some_and(|entries| entries.get(key).is_some())
-            {
-                return Err(Refusal::at(
-                    format!(
-                        "a pack's `[{section}]` takes no `{key}`, because it would apply to what \
-                         the profile and other packs declare there too; put `when` on one \
-                         `[{section}.<name>]`"
-                    ),
-                    &[section, key],
-                ));
+        let Some(entries) = table.get(section) else {
+            continue;
+        };
+        for (key, reason) in [
+            (
+                "when",
+                format!(
+                    "a pack's `[{section}]` takes no `when`, because it would apply to what the \
+                     profile and other packs declare there too; put `when` on one \
+                     `[{section}.<name>]`"
+                ),
+            ),
+            (
+                "value",
+                format!(
+                    "a pack declares no `[{section}.value]`, because beside a `when` on \
+                     `[{section}]` that name is the value of the whole table; use another name"
+                ),
+            ),
+        ] {
+            if entries.get(key).is_some() {
+                return Err(Refusal::at(reason, &[section, key]));
             }
         }
     }
@@ -8811,10 +8820,11 @@ mod tests {
         ] {
             shelf.share("p", &format!("[{section}]\n{body}"));
             let refused = reason(shelf.chain("packs = [\"@box/p\"]").expect_err(key));
-            assert!(
-                refused.starts_with(&format!("a pack's `[{section}]` takes no `{key}`,")),
-                "{refused}"
-            );
+            let names = match key {
+                "when" => format!("a pack's `[{section}]` takes no `when`,"),
+                _ => format!("a pack declares no `[{section}.value]`,"),
+            };
+            assert!(refused.starts_with(&names), "{refused}");
         }
     }
 
