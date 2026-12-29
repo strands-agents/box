@@ -1950,18 +1950,25 @@ fn lift_tool_pack(layer: &mut Layer) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `value` is exactly `{ value, when }`, which `Resolver::walk` unwraps.
+fn is_conditional(value: &toml::Value) -> bool {
+    value.as_table().is_some_and(|table| {
+        table.len() == 2 && table.contains_key("when") && table.contains_key("value")
+    })
+}
+
 /// `value`, or its `value` when it is written as `{ value, when }`.
 pub(crate) fn unwrapped(value: &toml::Value) -> &toml::Value {
-    match value.get("when").and(value.get("value")) {
-        Some(inner) => inner,
-        None => value,
+    if is_conditional(value) {
+        return &value["value"];
     }
+    value
 }
 
 /// `value`, or its `value` when it is written as `{ value, when }`.
 fn unwrapped_mut(value: &mut toml::Value) -> &mut toml::Value {
-    if value.get("when").is_some() && value.get("value").is_some() {
-        return value.get_mut("value").expect("a value");
+    if is_conditional(value) {
+        return &mut value["value"];
     }
     value
 }
@@ -3024,15 +3031,10 @@ fn check_native_policy_in_pack(table: &toml::Table) -> Result<(), Refusal> {
     // Follow the one-level `{ when, value }` shape that `Resolver::walk` unwraps at each
     // collection or process boundary. Keep `value` in the source path for the refusal.
     fn conditional<'a>(value: &'a toml::Value, path: &mut Vec<&str>) -> &'a toml::Value {
-        if let Some(table) = value.as_table()
-            && table.len() == 2
-            && table.contains_key("when")
-            && let Some(inner) = table.get("value")
-        {
+        if is_conditional(value) {
             path.push("value");
-            return inner;
         }
-        value
+        unwrapped(value)
     }
     let process_refusal = |process: &toml::Value, mut path: Vec<&str>| {
         conditional(process, &mut path)
@@ -8814,6 +8816,19 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    /// The resolver unwraps `{ value, when }` only when it holds nothing else, so a tool that is
+    /// named `value` hides no other tool from a check.
+    #[test]
+    fn a_tool_named_value_beside_a_when_hides_no_other_tool() {
+        let table = toml::from_str(
+            "[tool]\nwhen = \"macos\"\n[tool.value]\ncommand = [\"a\"]\n\
+             [tool.b]\ncommand = [{ value = \"b\", when = \"macos\" }]",
+        )
+        .expect("TOML");
+        let refused = check_programs(&table).expect_err("a `when` on the program of `b`");
+        assert!(refused.contains("[tool.b] command"), "{refused}");
     }
 
     #[test]
