@@ -69,7 +69,7 @@ File access has several separate parts. Knowing that a file exists, listing its 
 | List directories | Enumerate directory entries without granting file-content reads. | `list` names a directory tree. |
 | Inspect file information | Query metadata, such as existence and attributes, without reading file contents. | The agent's `metadata` list names a directory tree. |
 
-A refused path under the operator's home answers `EPERM`, whether it exists or not. The folders that mark a repository, `.git`, `.hg`, `.svn`, and `.jj`, are the exception: in the home, and in each folder between it and a granted tree, they answer `ENOENT`, also whether they exist or not. A program that looks for its repository asks for them in each folder above the project, and many stop at any error but `ENOENT`. No other name can answer so: Node's recursive `mkdir` never returns when `~/.npm` answers that it is not there and `~` answers that it is. On Linux every ungranted path is absent.
+A refused path under the operator's home answers `EPERM`, whether it exists or not. The folders that mark a repository, `.git` and `.hg`, are the exception: in every folder of the home that no grant covers they answer `ENOENT`, also whether they exist or not. Inside a grant they answer as they are, and in a credential store or under a `deny` entry they keep `EPERM`. A program that looks for its repository asks for them in each folder above the project, and many stop at any error but `ENOENT`. No other name can answer so: Node's recursive `mkdir` never returns when `~/.npm` answers that it is not there and `~` answers that it is. On Linux every ungranted path is absent.
 
 Setting `workspace` chooses the program's initial working directory. Setting `HOME` chooses its home directory. Neither setting grants access to the contents of that directory.
 
@@ -148,16 +148,18 @@ each difference is one change to that sandbox's Seatbelt profile:
 | Loads what it builds | An `(allow file-map-executable ...)` over that sandbox's own writable grants, after the write cell's deny. |
 | Sees what exists across the home | `(allow file-test-existence ...)` and `(allow file-read-metadata ...)` over the operator home, then denies of both over the box directory and the credential stores. |
 | Reads startup network settings | `(allow sysctl-read (sysctl-name-prefix "net."))` and `(allow system-socket (socket-domain AF_ROUTE))`. |
-| Reads Chromium's startup host facts | `(allow sysctl-read (sysctl-name "kern.osproductversion") (sysctl-name "hw.memsize"))`. |
+| Reads the macOS version | `(allow sysctl-read (sysctl-name "kern.osproductversion"))`. |
 
 Chromium's browser process stops at startup without the last row. It reads the macOS version and
 the physical memory size, and stops when either read fails. Both are public facts about the host.
+Both profiles already read the memory size, because a runtime can size its heap from it and stop
+when the read fails.
 Chromium also publishes a Mach rendezvous service that its child processes look up. No profile
 grants that by default: the tool or MCP server that runs Chromium names its prefix in its
 [`mach` table](containment.md#mach-services-on-macos), and the docs there state what a register
 grant reaches. Playwright's headless shell was measured on macOS 27.0.1.
-`only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls`,
-`a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not`, and
+`only_a_leaf_with_runtime_services_reads_the_os_version`,
+`both_boxes_read_the_memory_size_and_only_a_leaf_reads_the_os_version`, and
 `a_leaf_without_a_mach_table_publishes_no_chromium_name` hold the rules.
 
 Both profiles carry

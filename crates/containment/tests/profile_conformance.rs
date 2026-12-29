@@ -368,12 +368,12 @@ fn renderer_only_replaces_the_checked_in_placeholders() {
     );
 }
 
-/// The profile reads eight named sysctls, and no ninth.
+/// The profile reads nine named sysctls, and no tenth.
 ///
 /// Whole names rather than a prefix, because a prefix over `kern.` reaches `kern.procargs2`,
 /// which holds another process's argument vector.
 #[test]
-fn the_profile_reads_exactly_eight_named_sysctls() {
+fn the_profile_reads_exactly_nine_named_sysctls() {
     let (_directory, config) = fixed_config();
     let profile = generate_seatbelt_profile(&config).expect("fixed profile");
     let rules = rules(&profile);
@@ -389,6 +389,7 @@ fn the_profile_reads_exactly_eight_named_sysctls() {
         names,
         [
             "hw.machine",
+            "hw.memsize",
             "hw.ncpu",
             "hw.pagesize_compat",
             "kern.argmax",
@@ -1528,13 +1529,12 @@ fn agent_account_lookup_does_not_grant_leaf_network_runtime_services() {
     }
 }
 
-/// Chromium's startup sysctl rule renders once in a leaf with runtime services, and nowhere else.
+/// Chromium's OS version rule renders once in a leaf with runtime services, and nowhere else.
 /// No profile publishes a Mach name without a `mach` grant.
 #[test]
-fn only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls() {
-    const CHROMIUM_RULES: [&str; 1] = [
-        "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))",
-    ];
+fn only_a_leaf_with_runtime_services_reads_the_os_version() {
+    const CHROMIUM_RULES: [&str; 1] =
+        ["(allow sysctl-read (sysctl-name \"kern.osproductversion\"))"];
 
     let (_leaf_dir, leaf) = fixed_config_with_write(false);
     let leaf_profile = generate_seatbelt_profile(&leaf.allow_broad_exec().allow_runtime_services())
@@ -1567,7 +1567,6 @@ fn only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls() {
         let rules = rules(&profile);
         for needle in [
             "kern.osproductversion",
-            "hw.memsize",
             "mach-register",
             "org.chromium.Chromium",
         ] {
@@ -1887,8 +1886,8 @@ fn the_rendered_profile_grants_exactly_these_operations_and_no_others() {
         "file-write-times",
         "file-read-metadata", // path-ancestors of the read-only root
         "file-read*",         // read-only root subtree
-        // One rule holds all eight names, so this stays one entry. The name set has its own
-        // test, `the_profile_reads_exactly_eight_named_sysctls`.
+        // One rule holds all nine names, so this stays one entry. The name set has its own
+        // test, `the_profile_reads_exactly_nine_named_sysctls`.
         "sysctl-read",
         "network-bind",
         "network-inbound",
