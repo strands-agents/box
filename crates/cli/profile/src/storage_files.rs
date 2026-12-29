@@ -1053,7 +1053,7 @@ pub(crate) fn fill(file: &StorageFile, kept: &str) -> Result<Option<String>, Err
 /// Replace the copy of `file` with what `change` makes of its text, when `change` returns a text.
 /// `box` opens each directory from the storage root down and the copy without following a link,
 /// so a box that swaps a link in cannot make a run write anywhere else.
-fn edit_copy(
+pub(crate) fn edit_copy(
     file: &StorageFile,
     leave: bool,
     change: impl FnOnce(&str) -> Result<Option<String>, Error>,
