@@ -2142,7 +2142,11 @@ or one that names a host twice or names something other than a DNS name. A `time
 the bare number 500``.
 
 Before Box stores the box record, it refuses a helper program that it cannot check or that the
-workload can write, and a grant that reaches a path in `reads`. The policy load refuses, as `B0103`,
+workload can write, and a grant that reaches a path in `reads`. It keeps the files that the
+helper's `command` runs from the workload as it does for a secret source: each file that a later
+element names, each interpreter in a `#!` line, and each link on the way, with the same limits. See
+[the arguments](#what-box-protects). `deny_write` and `deny` don't lift that refusal, because the
+helper runs outside every sandbox. The policy load refuses, as `B0103`,
 a rule that reads an entry no table declares, and a rule that reads a label its table does not name. [Troubleshooting load
 failures](policy.md#troubleshooting-load-failures) shows it.
 

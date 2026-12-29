@@ -1647,7 +1647,6 @@ mod tests {
         )
     }
 
-    /// A collector with one file target at `path` that takes `signal`.
     /// An enricher with no entry, for a box that declares none.
     fn no_enrichment() -> Arc<crate::run::enrichment::Enricher> {
         Arc::new(
@@ -1661,6 +1660,7 @@ mod tests {
         )
     }
 
+    /// A collector with one file target at `path` that takes `signal`.
     fn collector_taking(path: &std::path::Path, signal: telemetry::Signal) -> Arc<Collector> {
         let target = telemetry::Target::new(telemetry::TargetKind::File, path.to_string_lossy())
             .receiving(vec![signal]);

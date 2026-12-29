@@ -431,7 +431,8 @@ impl ConfiguredCommands {
         }
     }
 
-    /// Each place that decides which file a stdio server's `command` or an AWS helper starts.
+    /// Each place that decides which file a stdio server's `command`, an AWS helper, a secret
+    /// source, or an enrichment helper starts.
     pub(crate) fn on_demand_places(&self) -> Vec<PathBuf> {
         let places = self.on_demand.iter().flat_map(|started| &started.places);
         places.cloned().collect()
@@ -1122,6 +1123,39 @@ mod tests {
         let commands = ConfiguredCommands::load(&record).expect("the program loads");
         for file in [script, missing, home.join("absent/key")] {
             assert!(commands.on_demand_places().contains(&file), "{file:?}");
+        }
+    }
+
+    /// A script that an enrichment helper names is a place that no interpreter changes, there or
+    /// missing, in the run's commands and in the startup check's.
+    #[test]
+    fn a_script_of_an_enrichment_helper_is_kept_from_the_interpreters() {
+        let directory = tempfile::tempdir().expect("directory");
+        let script = directory.path().join("helper.sh");
+        std::fs::write(&script, "").expect("a script");
+        let script = script.canonicalize().expect("a real path");
+        let missing = script.with_file_name("missing.sh");
+        let mut record = record(Path::new("/bin/sh"));
+        record.tool.clear();
+        let mut entry = crate::test_support::enrichment_entry(
+            &["malware"],
+            crate::record::config::enrichment::Confidence::High,
+        );
+        entry.command = vec!["/bin/sh".to_string()];
+        for file in [&script, &missing] {
+            entry.command.push(file.display().to_string());
+        }
+        entry.command.push("--key=~/absent/key".into());
+        record.enrichment.insert("threat".to_string(), entry);
+        let home = operator_home_directory().expect("a home");
+        let home = home.canonicalize().expect("a real path");
+        let loaded = ConfiguredCommands::load(&record).expect("the program loads");
+        let checked = ConfiguredCommands::of_enrichment_helpers(&record.enrichment)
+            .expect("the helper loads");
+        for commands in [loaded, checked] {
+            for file in [&script, &missing, &home.join("absent/key")] {
+                assert!(commands.on_demand_places().contains(file), "{file:?}");
+            }
         }
     }
 

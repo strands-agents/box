@@ -648,6 +648,79 @@ fn a_grant_that_can_change_the_helper_is_refused() {
     );
 }
 
+/// A run whose agent may write a script or an interpreter that the helper's command runs is
+/// refused before the box stores its record, as for a secret source.
+#[test]
+fn a_grant_that_can_change_a_file_the_helper_runs_is_refused() {
+    for case in ["script", "interpreter"] {
+        let helper = Helper::new();
+        let writable = tempfile::tempdir().expect("a writable directory");
+        let granted = writable
+            .path()
+            .canonicalize()
+            .expect("the directory resolves");
+        let outside = tempfile::tempdir().expect("a directory outside the grants");
+        let outside = outside
+            .path()
+            .canonicalize()
+            .expect("the directory resolves");
+        let started = tempfile::tempdir().expect("a directory for the start marker");
+        let marker = started.path().join("started");
+        let body = format!(
+            "#!/bin/sh\ntouch '{}'\nexec '{}' \"$@\"\n",
+            marker.display(),
+            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+        );
+        let (program, place) = if case == "script" {
+            let script = granted.join("helper.sh");
+            std::fs::write(&script, &body).expect("the script writes");
+            (
+                format!("\"/bin/sh\", {:?}", script.display().to_string()),
+                script,
+            )
+        } else {
+            let interpreter = granted.join("interpreter");
+            std::fs::write(&interpreter, &body).expect("the interpreter writes");
+            let program = outside.join("helper");
+            std::fs::write(&program, format!("#!{}\n", interpreter.display()))
+                .expect("the helper writes");
+            std::fs::set_permissions(
+                &program,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .expect("the helper is executable");
+            (format!("{:?}", program.display().to_string()), interpreter)
+        };
+        let table = helper.table("threat", &[], "").replace(
+            &format!("{:?}", env!("CARGO_BIN_EXE_box-enrichment-blocklist")),
+            &program,
+        );
+        let name = match case {
+            "script" => "enrich-runs-script",
+            _ => "enrich-runs-interpreter",
+        };
+        let (configured, output) = Request::with_config(name, THREAT_POLICY, &table)
+            .agent_read(&[granted.as_path()])
+            .agent_write(&[granted.as_path()])
+            .attempt();
+        let text = seen(&output);
+        assert!(!output.status.success(), "{case}: {text}");
+        assert!(
+            text.contains(&format!(
+                "this write grant can change {}, and the `command` of [enrichment.threat] uses it \
+                 outside every sandbox",
+                place.display()
+            )) && helper.asked().is_empty(),
+            "{case}: the refusal names the file and the helper's table: {text}"
+        );
+        assert!(!marker.exists(), "{case}: the helper never started: {text}");
+        assert!(
+            stored_records(&configured.root()).is_empty(),
+            "{case}: the box stored no record before it refused: {text}"
+        );
+    }
+}
+
 /// Each box record under `root`, at any depth.
 fn stored_records(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else {
