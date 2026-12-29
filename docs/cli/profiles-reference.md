@@ -28,6 +28,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[filesystem] deny_write` | Folders that no process in the box can change, such as `${{ workspace }}/.venv`. `box` adds each one to the agent, each tool, and each MCP server that can write it. See [Protect a folder the agent runs from](profiles.md#protect-a-folder-the-agent-runs-from). |
 | `[filesystem] deny` | Paths that no process in the box can reach, such as a folder of keys. `box` adds each one to the agent, each tool, and each MCP server, and refuses the box's shell and Python a read or change there. `[filesystem]` holds no other key but a `when` for the whole table. See [Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process). |
 | `[banner] enabled` | `false` turns off the activity banner for this profile, and `true` turns it on. [`[banner]`](config.md#banner) says which setting wins. See [The activity banner](cli.md#the-activity-banner). |
+| `[acp]` | Says that the agent answers an editor. See [`[acp]`](#acp). |
 | `[limits]` | Limits of the box's shell, and on Linux the process, memory, and CPU caps of everything in the box. See [Limits](#limits). |
 | `[experimental-features]` | See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
 | `[agent]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, [`[storage]`](packs-reference.md#storage) | Additions to what the packs say, such as a second project folder in `[agent.filesystem]` or your own credential in `[egress.bedrock.secret]`. They merge over the packs, as [Merge order](#merge-order) states. |
@@ -63,6 +64,45 @@ alternative.
 
 A profile's table replaces a pack's value, so `file-watching = false` in a profile's
 `[tool.<name>]` turns off what the tool pack's `[run]` sets.
+
+## `[acp]`
+
+Some editors start an agent themselves and talk to it over the Agent Client Protocol (ACP), on the agent's
+stdin and stdout. The editor runs outside the box, and an agent can ask it to start a command or to read and
+write a file. So `box` stands between the two, for each agent that has this table:
+
+```toml
+[acp]
+argument = "acp"
+```
+
+| Key | What it does |
+| --- | --- |
+| `argument` | What makes the agent answer an editor, such as `acp` or `--acp`. Put it before any other word that you pass after `--`: `box` refuses a run such as `-- explain acp`, because it can't tell a prompt from the argument. Put a prompt in quotes. Leave the key out for an agent that always answers an editor, and write `false` for one that never does. |
+
+An agent pack can hold the table. For an agent without one, write it in your profile.
+
+| What | In the box |
+| --- | --- |
+| Your prompts, sessions, and settings in the editor | Reach the agent. |
+| The agent's answers, tool calls, plans, and questions to you | Reach the editor. |
+| A command that the agent asks the editor to run, and a file that it asks the editor to read or write | Refused. The agent uses its own tools, which the box checks. |
+| The MCP servers that the editor sends with a session | Left out, because the agent could read their keys. [Add them to the profile](#mcp-servers) in place of that. |
+| A link that the agent asks you to open, and a sign-in that the editor would start for the agent | Left out. |
+| Extensions of the protocol that only one editor and one agent know (`_meta`) | Left out. |
+
+The first time that `box` refuses what an agent asks of the editor, or leaves out a server, it says so on
+stderr, which most editors keep in a log. When the editor is gone, `box` ends the run. At a terminal, `box`
+doesn't stand between the two, because a person reads what the agent writes. What the box doesn't control is in
+[An editor shows what the agent writes](limitations.md#an-editor-shows-what-the-agent-writes).
+
+In the editor's settings, add an agent whose command is `box` and whose arguments start the profile, such as
+`run my-agent -- acp`.
+
+`box` refuses a run with no terminal whose command names ACP when the table does not say so, because the editor
+would then act for the agent with nothing in between. It looks for the word `acp` as the first argument, in the
+name of an option such as `--acp`, and in the name of the program, such as `npx @scope/agent-acp`. The error says
+what to write. A prompt, or the path of a file that the agent reads, changes nothing.
 
 ## Limits
 

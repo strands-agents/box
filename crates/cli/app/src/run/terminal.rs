@@ -218,7 +218,7 @@ impl Drop for Redirect {
     }
 }
 
-fn duplicate(fd: i32) -> io::Result<File> {
+pub(super) fn duplicate(fd: i32) -> io::Result<File> {
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if copy == -1 {
         Err(io::Error::last_os_error())
