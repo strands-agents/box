@@ -26,6 +26,8 @@ pub struct Target {
 pub struct Config {
     pub target: Target,
     pub(crate) servers: Map<String, Value>,
+    /// The keys in the section that hold the row's other tables, each a section of its own.
+    pub(crate) inner: Vec<String>,
     /// Whether the import left a server of this target out as a whole.
     pub(crate) withheld: bool,
 }
@@ -65,7 +67,7 @@ impl Config {
     fn text(&self) -> Result<String, Error> {
         let document = json_at_path(Map::new(), &self.target.key, self.servers.clone());
         match self.target.kind {
-            Format::Json => serde_json::to_string_pretty(&document)
+            Format::Json | Format::Jsonc => serde_json::to_string_pretty(&document)
                 .map_err(|_| self.invalid("the MCP section cannot be written as JSON")),
             Format::Toml => {
                 let document = toml::Value::try_from(&document)
@@ -78,13 +80,12 @@ impl Config {
 
     fn insert(&self, text: &str) -> Result<Option<String>, Error> {
         match self.target.kind {
-            Format::Json => {
-                let mut document: Map<String, Value> =
-                    serde_json::from_str(text).map_err(|_| {
-                        self.invalid(
-                            "the target is not a JSON object; repair it or disable MCP import",
-                        )
-                    })?;
+            Format::Json | Format::Jsonc => {
+                let Ok(Value::Object(mut document)) = self.target.kind.parse(text) else {
+                    return Err(self.invalid(
+                        "the target is not a JSON object; repair it or disable MCP import",
+                    ));
+                };
                 if !json_insert(&mut document, &self.target.key, &self.servers) {
                     return Ok(None);
                 }
@@ -179,7 +180,7 @@ impl Config {
             }
         }
         for name in saved.keys() {
-            if !self.servers.contains_key(name) {
+            if !self.servers.contains_key(name) && !self.inner.contains(name) {
                 extra.push(name.clone());
             }
         }
@@ -416,8 +417,36 @@ mod tests {
                 "docs": {"url": "https://docs.example.com"}
             }))
             .unwrap(),
+            inner: Vec::new(),
             withheld: false,
         }
+    }
+
+    /// **A comment in the agent's own copy stops no run** when the agent takes comments there: the
+    /// saved section still compares, and a missing one still comes in.
+    #[test]
+    fn a_comment_in_a_jsonc_target_stops_no_import() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("storage")).unwrap();
+        let config = config(root.path(), Format::Jsonc);
+        let saved = r#"{
+            // mine
+            "servers": {"docs": {"url": "https://docs.example.com",},},
+        }"#;
+        std::fs::write(&config.target.path, saved).unwrap();
+        let import = || config.copy_if_absent(root.path(), root.path()).unwrap();
+        let written = || std::fs::read_to_string(&config.target.path).unwrap();
+        assert_eq!(import(), Import::Kept);
+        assert_eq!(written(), saved, "a kept section is not written again");
+        std::fs::write(&config.target.path, "{\"theme\": \"dark\", // mine\n}").unwrap();
+        assert_eq!(import(), Import::Imported);
+        assert_eq!(
+            serde_json::from_str::<Value>(&written()).unwrap(),
+            serde_json::json!({
+                "theme": "dark",
+                "servers": {"docs": {"url": "https://docs.example.com"}},
+            })
+        );
     }
 
     #[test]
@@ -483,7 +512,7 @@ mod tests {
             );
             let text = std::fs::read_to_string(&config.target.path).unwrap();
             let document: Value = match kind {
-                Format::Json => serde_json::from_str(&text).unwrap(),
+                Format::Json | Format::Jsonc => serde_json::from_str(&text).unwrap(),
                 Format::Toml => {
                     assert!(text.contains("# Agent settings"));
                     assert!(text.contains("trusted = true # keep me"));
@@ -622,7 +651,9 @@ command = "server"
                 let document =
                     serde_json::json!({"unrelated": "private-setting", "servers": section});
                 let text = match kind {
-                    Format::Json => serde_json::to_string_pretty(&document).unwrap(),
+                    Format::Json | Format::Jsonc => {
+                        serde_json::to_string_pretty(&document).unwrap()
+                    }
                     Format::Toml => {
                         format!("# saved comment\n{}", toml::to_string(&document).unwrap())
                     }
@@ -657,7 +688,7 @@ command = "server"
             assert!(!config.target.path.parent().unwrap().exists());
             std::fs::create_dir(root.path().join("storage")).unwrap();
             let documents: &[&str] = match kind {
-                Format::Json => &[
+                Format::Json | Format::Jsonc => &[
                     "",
                     "{ broken",
                     "{}",
@@ -742,7 +773,7 @@ command = "server"
                 extra: vec!["old".to_string()],
             };
             let documents = match kind {
-                Format::Json => [
+                Format::Json | Format::Jsonc => [
                     ("{}", Import::Empty),
                     (r#"{"servers":{}}"#, Import::Kept),
                     (
@@ -769,7 +800,7 @@ command = "server"
                 assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), text);
             }
             let broken = match kind {
-                Format::Json => "{ broken",
+                Format::Json | Format::Jsonc => "{ broken",
                 Format::Toml => "model = \n",
             };
             std::fs::write(&config.target.path, broken).unwrap();

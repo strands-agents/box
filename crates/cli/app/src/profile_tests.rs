@@ -8689,6 +8689,101 @@ mod on_the_host {
         assert!(copied["mcp_servers"].get("new").is_some());
     }
 
+    /// **An agent that reads two JSONC files, each with a table of servers inside another, gets
+    /// every server in its own shape**: a later file wins by name, and each table keeps its keys, also
+    /// when the row names the inner one first.
+    #[test]
+    fn an_import_reads_each_table_of_each_jsonc_file_and_writes_it_in_the_agents_shape() {
+        let host = FakeHost::new();
+        let home = host.home();
+        let write = |path: &str, text: &str| {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+            std::fs::write(path, text).expect("a file");
+        };
+        operator_pack(
+            &host,
+            "acme",
+            r#"[run]
+command = ["/usr/bin/true"]
+[storage]
+directories = ["config"]
+[[storage.files]]
+source = "~/.acme/settings.jsonc"
+target = "config/settings.jsonc"
+kind = "jsonc"
+fill = true
+keep = [["model"]]
+[[mcp-servers]]
+files = ["~/.acme/settings.json", "~/.acme/settings.jsonc"]
+kind = "jsonc"
+keys = [["tools", "servers"], ["tools"]]
+target = "config/settings.jsonc"
+types = { process = "stdio", web = "http" }
+env-var-syntax = "{env:NAME}"
+"#,
+        );
+        write(
+            ".strands/box/profiles/acme/profile.toml",
+            "packs = [\"acme\"]\n",
+        );
+        write(
+            ".acme/settings.json",
+            r#"{"tools": {"servers": {
+                "first": {"type": "web", "url": "https://first.example.com/mcp"},
+                "old": {"type": "web", "url": "https://replaced.example.com/mcp"},
+                "current": {"type": "web", "url": "https://replaced.example.com/mcp"}}}}"#,
+        );
+        write(
+            ".acme/settings.jsonc",
+            r#"{
+                "model": "mine", // the one I use
+                "tools": {
+                    "old": {"type": "web", "url": "https://old.example.com/mcp", "team": "docs"},
+                    "servers": {"current": {"type": "web", "url": "https://current.example.com/mcp"}},
+                },
+            }"#,
+        );
+        let prepared = || {
+            host.launcher()
+                .prepare("acme", &host.project(), None)
+                .expect("a launch")
+        };
+        let launch = prepared();
+        let copy =
+            storage_root(&home.join(".strands/box"), "acme").join("agent/config/settings.jsonc");
+        let shown = crate::host::tilde(&home, &copy);
+        assert_eq!(
+            launch.mcp_imports(),
+            [format!("Imported MCP settings into {shown}.")],
+            "one line for one file"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&copy).expect("a copy")).expect("JSON");
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "model": "mine",
+                "tools": {
+                    "old": {"type": "web", "url": "https://old.example.com/mcp", "team": "docs"},
+                    "servers": {
+                        "first": {"type": "web", "url": "https://first.example.com/mcp"},
+                        "current": {"type": "web", "url": "https://current.example.com/mcp"},
+                    },
+                },
+            })
+        );
+        let compiled: toml::Table =
+            toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml"))
+                .expect("TOML");
+        let declared = compiled["mcp"].as_table().expect("servers");
+        assert_eq!(
+            declared.keys().collect::<Vec<_>>(),
+            ["current", "first", "old"]
+        );
+        assert!(prepared().mcp_imports().is_empty(), "the next run keeps it");
+    }
+
     #[test]
     fn mcp_import_leaves_existing_sections_and_empty_sources_alone() {
         let host = FakeHost::new();
@@ -11299,7 +11394,7 @@ fn a_storage_files_edit_needs_its_kind_and_well_formed_rows() {
     for (row, expected) in [
         (
             "keep = [[\"model\"]]",
-            "`storage.files[0]` needs `kind`, \"json\" or \"toml\", for `keep` and `set`",
+            "`storage.files[0]` needs `kind`, \"json\", \"jsonc\", or \"toml\", for `keep` and `set`",
         ),
         (
             "kind = \"json\"\nfill = true",
@@ -11320,7 +11415,7 @@ fn a_storage_files_edit_needs_its_kind_and_well_formed_rows() {
         ),
         (
             "kind = \"yaml\"\nkeep = [[\"a\"]]",
-            "`storage.files[0] kind = \"yaml\"` is not \"json\" or \"toml\"",
+            "`storage.files[0] kind = \"yaml\"` is not \"json\", \"jsonc\", or \"toml\"",
         ),
         (
             "kind = \"json\"\nkeep = []",
@@ -11568,6 +11663,226 @@ fn a_storage_files_source_where_a_box_can_write_is_refused() {
     scene
         .resolve(&profile(&row("${{ home }}/.claude/CLAUDE.md")))
         .expect("an instruction file is accepted");
+}
+
+#[test]
+fn a_storage_files_source_through_the_project_is_left_out_when_it_is_optional() {
+    let scene = Scene::new();
+    let step = scene.workspace().join("CLAUDE.md");
+    let shared = scene.home().join("shared.md");
+    let source = scene.home().join("CLAUDE.md");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    std::os::unix::fs::symlink(&step, &source).expect("a link into the project");
+    let row = |optional: bool| {
+        format!(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"${{{{ home }}}}/CLAUDE.md\"\n\
+             target = \"config/CLAUDE.md\"\noptional = {optional}"
+        )
+    };
+    let storage = |optional| {
+        scene
+            .resolve(&profile(&row(optional)))
+            .expect("a run")
+            .storage
+    };
+    for optional in [true, false] {
+        let storage = storage(optional);
+        assert_eq!((storage.files.len(), storage.skipped.len()), (1, 0));
+    }
+
+    std::fs::write(&shared, "shared").expect("the file that the project links to");
+    let reason = "~/CLAUDE.md passes through the workspace, ~/work/project; box copies nothing \
+                  through there; to bring it in, link straight to a place outside it";
+    let left_out = storage(true);
+    assert_eq!(
+        crate::storage_sync::copy_state(&left_out.files[0], &left_out).expect("a state"),
+        crate::storage_files::State::Absent,
+        "the row stays, so its `set` values still reach the copy"
+    );
+    assert_eq!(left_out.skipped, [(source.clone(), reason.to_string())]);
+    assert_eq!(
+        scene.refusal(&row(false)),
+        format!("`storage.files[0] source`: {reason}")
+    );
+
+    std::fs::remove_file(&source).expect("remove");
+    std::os::unix::fs::symlink(&shared, &source).expect("a link straight to the file");
+    let straight = storage(true);
+    let mut named = straight.files[0].clone();
+    named.source = shared;
+    let copy = crate::storage_sync::copy_state(&straight.files[0], &straight).expect("a state");
+    assert!(
+        matches!(copy, crate::storage_files::State::WillCopy(_)),
+        "the advice brings the file in: {copy:?}"
+    );
+    assert_eq!(
+        copy,
+        crate::storage_sync::copy_state(&named, &straight).expect("a state"),
+        "the link gives the copy that the shared file itself gives"
+    );
+    assert!(straight.skipped.is_empty(), "{straight:?}");
+}
+
+#[test]
+fn a_required_source_through_the_project_stops_the_run_unless_its_copy_is_used_as_it_is() {
+    let scene = Scene::new();
+    let shared = scene.home().join("shared.json");
+    let step = scene.workspace().join("settings.json");
+    std::fs::write(&shared, r#"{"theme": "dark"}"#).expect("the file that the project links to");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    std::os::unix::fs::symlink(&step, scene.home().join("settings.json")).expect("a link");
+    let row = |source: &str, keys: &str| {
+        format!(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"{source}\"\ntarget = \"config/settings.json\"\n{keys}"
+        )
+    };
+    let through = "${{ home }}/settings.json";
+    let reason = "~/settings.json passes through the workspace, ~/work/project; box copies nothing \
+                  through there; to bring it in, link straight to a place outside it";
+    let stops = |keys: &str| {
+        assert_eq!(
+            scene.refusal(&row(through, keys)),
+            format!("`storage.files[0] source`: {reason}"),
+            "{keys}"
+        );
+    };
+    let set = "kind = \"json\"\n[[storage.files.set]]\nkey = [\"checks\"]\nvalue = \"off\"";
+    let fill = "kind = \"json\"\nkeep = [[\"theme\"]]\nfill = true";
+    for keys in ["", set, "sync = true", fill] {
+        stops(keys);
+    }
+
+    let target = scene.storage().join("agent/config/settings.json");
+    std::fs::create_dir_all(target.parent().expect("a folder")).expect("a folder");
+    let run = scene.home().join(".strands/box/r/r");
+    std::fs::create_dir_all(&run).expect("a run folder");
+    for (keys, copy) in [("", r#"{"own":1}"#), (set, r#"{"checks":"off","own":1}"#)] {
+        std::fs::write(&target, r#"{"own":1}"#).expect("a copy in storage");
+        let storage = scene
+            .resolve(&profile(&row(through, keys)))
+            .expect("a run")
+            .storage;
+        assert_eq!(
+            storage.skipped,
+            [(
+                scene.home().join("settings.json"),
+                format!("{reason}, then delete the copy in storage to take a fresh one")
+            )],
+            "{keys}"
+        );
+        crate::storage_sync::copy_files(&storage, &run, &scene.home(), &scene.home())
+            .expect("the copies");
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).expect("the copy"))
+                .expect("JSON");
+        let expected: serde_json::Value = serde_json::from_str(copy).expect("JSON");
+        assert_eq!(stored, expected, "{keys}");
+    }
+    for keys in ["sync = true", fill] {
+        stops(keys);
+    }
+    let inside = scene.refusal(&row("${{ workspace }}/settings.json", ""));
+    assert!(
+        inside.contains("lies in the workspace"),
+        "a source in the project stops the run with a copy in storage too: {inside}"
+    );
+}
+
+#[test]
+fn a_required_source_that_appears_through_the_project_after_the_load_is_not_copied() {
+    let scene = Scene::new();
+    let shared = scene.home().join("shared.md");
+    let step = scene.workspace().join("notes.md");
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    std::os::unix::fs::symlink(&step, scene.home().join("notes.md")).expect("a link");
+    let storage = scene
+        .resolve(&profile(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"${{ home }}/notes.md\"\ntarget = \"config/notes.md\"",
+        ))
+        .expect("the load passes a source that leads to nothing")
+        .storage;
+    assert_eq!((storage.files.len(), storage.skipped.len()), (1, 0));
+
+    std::fs::write(&shared, "shared").expect("the file that the project links to");
+    let run = scene.home().join(".strands/box/r/r");
+    std::fs::create_dir_all(&run).expect("a run folder");
+    let error = crate::storage_sync::copy_files(&storage, &run, &scene.home(), &scene.home())
+        .expect_err("a refusal");
+    assert!(
+        error.to_string().contains(
+            "~/notes.md passes through the workspace, ~/work/project; box copies nothing through \
+             there"
+        ),
+        "{error}"
+    );
+    assert!(!storage.files[0].target.exists(), "nothing reaches storage");
+}
+
+#[test]
+fn a_left_out_source_says_how_to_bring_the_file_in() {
+    let scene = Scene::new();
+    let step = scene.workspace().join("settings.json");
+    let shared = scene.home().join("shared.json");
+    let source = scene.home().join("settings.json");
+    let link = |to: &Path| {
+        let _ = std::fs::remove_file(&source);
+        std::os::unix::fs::symlink(to, &source).expect("a link");
+    };
+    std::os::unix::fs::symlink(&shared, &step).expect("a link out of the project");
+    let storage = |keys: &str| {
+        let row = format!(
+            "[storage]\ndirectories = [\"config\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+             [[storage.files]]\nsource = \"${{{{ home }}}}/settings.json\"\n\
+             target = \"config/settings.json\"\noptional = true\n{keys}"
+        );
+        scene.resolve(&profile(&row)).expect("a run").storage
+    };
+    let run = scene.home().join(".strands/box/r/r");
+    std::fs::create_dir_all(&run).expect("a run folder");
+    let copy = |storage: &crate::lang::Storage| {
+        std::fs::create_dir_all(&storage.root).expect("the storage folder");
+        crate::storage_sync::copy_files(storage, &run, &scene.home(), &scene.home())
+            .expect("the copies");
+    };
+    let straight = "link straight to a place outside it";
+    let fresh = "link straight to a place outside it, then delete the copy in storage to take a \
+                 fresh one";
+    let set = "kind = \"json\"\n[[storage.files.set]]\nkey = [\"checks\"]\nvalue = \"off\"";
+    let fill = "kind = \"json\"\nkeep = [[\"theme\"]]\nfill = true";
+    // `fill` adds what the copy lacks, so it keeps the value that the copy holds.
+    for (keys, new_copy, stored_copy, value) in [
+        ("", straight, fresh, "light"),
+        ("sync = true", straight, straight, "light"),
+        (fill, straight, straight, "dark"),
+        (set, fresh, fresh, "light"),
+    ] {
+        std::fs::write(&shared, r#"{"theme": "dark"}"#).expect("the shared file");
+        for (advice, expected) in [(new_copy, "dark"), (stored_copy, value)] {
+            link(&step);
+            let left_out = storage(keys);
+            let target = left_out.files[0].target.clone();
+            assert!(
+                left_out.skipped[0].1.ends_with(advice),
+                "{keys}: {left_out:?}"
+            );
+            copy(&left_out);
+
+            link(&shared);
+            if advice == fresh {
+                std::fs::remove_file(&target).expect("delete the copy");
+            }
+            let followed = storage(keys);
+            assert!(followed.skipped.is_empty(), "{keys}: {followed:?}");
+            copy(&followed);
+            let text = std::fs::read_to_string(&target).expect("the copy");
+            assert!(text.contains(expected), "{keys}: {text}");
+            std::fs::write(&shared, r#"{"theme": "light"}"#).expect("a host edit");
+        }
+        std::fs::remove_dir_all(storage(keys).root).expect("remove the storage");
+    }
 }
 
 #[test]
@@ -12934,19 +13249,23 @@ fn mcp_import_targets_require_a_storage_file_and_one_format_and_key() {
             .contains("overlaps another MCP target"),
         "the inner row first"
     );
-    scene.share(
-        "import",
-        &format!(
-            "[storage]\ndirectories = [\"config\"]\n{}{}",
-            row("config/agent.json", "one"),
-            row("config/agent.json", "one").replace("kind = \"json\"", "kind = \"toml\"")
-        ),
-    );
-    assert!(
-        scene
-            .resolve_refusal(profile_text)
-            .contains("overlaps another MCP target")
-    );
+    for (key, kind) in [("one", "toml"), ("one", "jsonc"), ("two", "jsonc")] {
+        scene.share(
+            "import",
+            &format!(
+                "[storage]\ndirectories = [\"config\"]\n{}{}",
+                row("config/agent.json", "one"),
+                row("config/agent.json", key)
+                    .replace("kind = \"json\"", &format!("kind = \"{kind}\""))
+            ),
+        );
+        assert!(
+            scene
+                .resolve_refusal(profile_text)
+                .contains("overlaps another MCP target"),
+            "{key}, {kind}"
+        );
+    }
 
     scene.share("import", &format!("[storage]\ndirectories = [\"config\"]\n[[storage.files]]\nsource = \"${{{{ home }}}}/instructions\"\ntarget = \"config/agent.json\"\n{}", row("config/agent.json", "servers")));
     assert!(
@@ -13039,16 +13358,73 @@ fn mcp_import_targets_require_a_storage_file_and_one_format_and_key() {
     }
 }
 
+/// **A row that is off fills in no `key`**, which can name a value that only its host has.
+#[test]
+fn an_inactive_mcp_servers_row_needs_no_value_for_its_key() {
+    let scene = Scene::new();
+    let text = "packs = [\"@box/import\"]\n[agent]\ncommand = [\"/bin/x\"]";
+    let row = |when: &str| {
+        format!(
+            "[storage]\ndirectories = [\"config\"]\n[[mcp-servers]]\nfile = \"/a.json\"\n\
+             kind = \"json\"\nkey = [\"${{{{ macos.toolchain }}}}\"]\n\
+             target = \"config/agent.json\"\ntarget-key = \"servers\"\nwhen = {when}"
+        )
+    };
+    let on = "{ variable = \"home\", equals = \"/elsewhere\" }";
+    scene.share("import", &row(on));
+    scene.resolve(&profile(text)).expect("a row that is off");
+}
+
 #[test]
 fn an_mcp_servers_row_is_checked_where_it_is_written() {
     let scene = Scene::new();
     let packs = "packs = [\"@box/agent\"]\n[agent]\ncommand = [\"/bin/x\"]";
     for (row, expected) in [
         (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nformat = \"json\"",
-            "`mcp-servers[0]` holds the unknown key `format`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`",
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nshape = \"json\"",
+            "`mcp-servers[0]` holds the unknown key `shape`; a row holds `file`, `files`, `kind`, \
+             `key`, `keys`, `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, \
+             `fields`, `target`, `target-key`, `when`",
+        ),
+        (
+            "files = [\"/a.json\"]\nfile = \"/b.json\"\nkind = \"json\"\nkey = [\"s\"]",
+            "`mcp-servers[0]` holds both `file` and `files`",
+        ),
+        (
+            "files = []\nkind = \"json\"\nkey = [\"s\"]",
+            "`mcp-servers[0] files` is a list of one or more paths",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nkeys = [[\"s\"]]",
+            "`mcp-servers[0]` holds both `key` and `keys`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkeys = [\"s\"]",
+            "`mcp-servers[0] keys` is a list of one or more key lists",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkeys = [[\"s\"]]\ntarget = \"config/a.json\"\ntarget-key = \"s\"",
+            "`mcp-servers[0]` holds `keys` and `target-key`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"pipe\" }",
+            "`mcp-servers[0] types.local = \"pipe\"` is not \"stdio\" or \"http\"",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = { environment = \"vars\" }",
+            "`mcp-servers[0] fields.environment = \"vars\"` names no field box reads",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = { environment = \"env\" }",
+            "`mcp-servers[0] fields` needs the row's `types`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = {}",
+            "`mcp-servers[0] types` is empty",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"stdio\" }\nfields = { environment = \"env\", variables = \"env\" }",
+            "`mcp-servers[0] fields` reads both `environment` and `variables` as `env`",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nenv-var-locations = { headers = \"header-references\" }",
@@ -13128,11 +13504,11 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
         ),
         (
             "file = \"/a.json\"\nkey = [\"s\"]",
-            "`mcp-servers[0]` needs `kind`, \"json\" or \"toml\"",
+            "`mcp-servers[0]` needs `kind`, \"json\", \"jsonc\", or \"toml\"",
         ),
         (
             "file = \"/a.json\"\nkind = \"yaml\"\nkey = [\"s\"]",
-            "`mcp-servers[0] kind = \"yaml\"` is not \"json\" or \"toml\"",
+            "`mcp-servers[0] kind = \"yaml\"` is not \"json\", \"jsonc\", or \"toml\"",
         ),
         (
             "file = \"/a.json\"\nkind = 1\nkey = [\"s\"]",
@@ -13260,6 +13636,72 @@ fn an_mcp_source_where_a_box_can_write_is_not_read_and_the_run_goes_on() {
         )
     );
     assert!(unread[1].1.starts_with("it is not JSON"), "{unread:?}");
+}
+
+#[test]
+fn an_mcp_source_reached_through_the_project_is_not_read_and_the_run_goes_on() {
+    let scene = Scene::new();
+    let row = |file: &str| {
+        format!(
+            "[[mcp-servers]]\nfile = \"${{{{ home }}}}/{file}\"\nkind = \"json\"\n\
+             key = [\"mcpServers\"]\n"
+        )
+    };
+    scene.share(
+        "agent",
+        &[row(".agent.json"), row(".agent/mcp.json")].concat(),
+    );
+    let shared = scene.home().join("shared");
+    let step = scene.workspace().join("shared");
+    let link = |to: &Path, at: &Path| {
+        let _ = std::fs::remove_file(at);
+        std::os::unix::fs::symlink(to, at).expect("a link");
+    };
+    link(&shared, &step);
+    // One source is a link itself, and one lies in a folder that is a link.
+    let point_at = |folder: &Path| {
+        link(&folder.join("own.json"), &scene.home().join(".agent.json"));
+        link(folder, &scene.home().join(".agent"));
+    };
+    let detect = || {
+        let (resolved, compiled) = scene
+            .compile_using(
+                &profile("packs = [\"@box/agent\"]\n[agent]\ncommand = [\"/bin/x\"]"),
+                &mut Fixed,
+                "/usr/bin:/bin",
+            )
+            .expect("a run goes on");
+        (
+            resolved.servers.unread_lines(&scene.home()),
+            ["own.example.com", "team.example.com"].map(|host| compiled.box_toml.contains(host)),
+        )
+    };
+
+    let unread = ["~/.agent.json", "~/.agent/mcp.json"].map(|file| {
+        let reason = format!(
+            "{file} passes through the workspace, ~/work/project; box reads no MCP configuration \
+             through there; to have it read, link straight to a place outside it"
+        );
+        (file.to_string(), reason)
+    });
+    point_at(&step);
+    assert_eq!(
+        detect(),
+        (unread.to_vec(), [false, false]),
+        "a link that leads to nothing"
+    );
+
+    std::fs::create_dir_all(&shared).expect("a folder");
+    for (file, server) in [("own.json", "own"), ("mcp.json", "team")] {
+        let text = format!(
+            r#"{{"mcpServers": {{"{server}": {{"url": "https://{server}.example.com"}}}}}}"#
+        );
+        std::fs::write(shared.join(file), text).expect("a host file");
+    }
+    assert_eq!(detect(), (unread.to_vec(), [false, false]));
+
+    point_at(&shared);
+    assert_eq!(detect(), (Vec::new(), [true, true]), "the advice works");
 }
 
 #[test]

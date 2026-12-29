@@ -881,9 +881,10 @@ Box generates policy for the project (as `[project] access` allows), declared st
 servers. It also forbids writes to protected Box configuration and `~/.local/bin`, and additional permits cannot
 override those forbids. The copied `policy.dw` holds the rules Box does not generate: the shell's
 `shell_commands` permit and the `/dev/null` permit. Keep them unless the operator asks otherwise;
-without `shell_commands` the shell runs no command. Box generates no cloud metadata block. A
-`@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
-metadata `forbid` is the operator's to add. Box refuses write grants to trusted
+without `shell_commands` the shell runs no command. Box generates no cloud metadata block. Each
+shipped policy forbids link-local addresses, which covers the common metadata address, in a rule
+whose `@id` ends in `_link_local`; keep it. A Scoped or Locked copy made by an earlier `box` lacks
+that rule, so check, and offer to add it. Any other metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
 
@@ -1003,18 +1004,19 @@ host source alone does not update an existing ordinary copy.
 | `target` | Declared storage directory followed by a relative path, such as `config/skills`; a placeholder below the directory may fill one component, such as `config/projects/${{ workspace.dashed }}/memory` |
 | `optional` | Skip a missing source, or an unsafe directory prefix read from an environment input, instead of failing |
 | `when` | Apply the row only when its condition holds |
-| `kind` | `json` or `toml` when selecting or rewriting structured values |
+| `kind` | `json`, `jsonc` (JSON with comments and trailing commas), or `toml` when selecting or rewriting structured values |
 | `keep` | Array of key paths to retain, such as `[["theme"], ["spinnerVerbs", "mode"]]`; requires `kind` |
 | `sync` | Copy changed host files on every run; cannot combine with `kind`, `keep`, `set`, or `fill` |
 | `exclude` | File or folder names a folder copy leaves out at any depth, such as `["mcp.json"]`, also on each `sync`; one whole name each, matched without regard to case, no `/` and no `*`, `?`, or `[`; needs `sync = true`; cannot combine with `kind`, `keep`, `set`, or `fill`, and refused for a source that is one file |
-| `fill` | Add missing selected values on every run; requires `keep` and `kind = "json"` or `"toml"`, and cannot have `set` |
+| `fill` | Add missing selected values on every run; requires `keep` and `kind = "json"`, `"jsonc"`, or `"toml"`, and cannot have `set` |
 
 Active rows cannot have equal or nested targets. A profile row does not replace an inherited
 row. Disable the pack's copy through its controlling input before adding your own for that
 target. For example, `claude.import-settings = false` disables the shipped Claude settings copy.
 
-Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A folder's links
-are followed only when their targets pass the same checks; unreadable entries are omitted and
+Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A source reached
+through a link there counts as absent when `optional = true`, and is an error otherwise, unless storage
+already holds a copy and the row has no `sync` or `fill`. A folder's links are followed only when their targets and each step on the way pass the same checks; unreadable entries are omitted and
 reported. Box does not inspect files for credentials. Copy selected safe keys from mixed
 settings files rather than copying credential files or entire credential-bearing folders.
 
@@ -1135,12 +1137,15 @@ Change these only when the host's MCP configuration format or saved destination 
 
 | `[[mcp-servers]]` key | Meaning |
 | --- | --- |
-| `file`, `kind`, `key` | Host path, required `json` or `toml` format, and nested key path to the server table. `file` and `key` may contain placeholders. |
+| `file`, `kind`, `key` | Host path, required `json`, `jsonc` (comments and trailing commas allowed), or `toml` format, and nested key path to the server table. `file` and `key` may contain placeholders. |
+| `files`, `keys` | Lists that replace `file` and `key` when an agent reads several files or server tables, in order; a later server replaces an earlier one of its name. With `keys`, each table goes under the same keys in `target`, and `target-key` is refused. |
 | `when` | Disable discovery for this row when false; leave any saved configuration unchanged |
-| `target`, `target-key` | Optional storage file and required destination key. The key may be a string or nested key list with placeholders. With no target, servers are declared but no agent configuration is written. |
+| `target`, `target-key` | Optional storage file and its destination key, required with `key`. The key may be a string or nested key list with placeholders. With no target, servers are declared but no agent configuration is written. |
 | `env-var-locations` | Map agent setting names to one of the roles below |
 | `env-var-syntax` | Variable syntax containing `NAME`, such as `${NAME}`, or a list of forms, such as `["${NAME}", "$NAME"]`; required by reference roles. A form with no closing text, such as `$NAME`, takes no `:-default`, and a server that writes `$$`, or `$` before the `command-prefix`, is skipped. It also enables references in URL query values. |
 | `command-prefix` | Text that starts a value the agent runs as a command, such as `!`; a server with one is skipped. Needs `env-var-syntax`. |
+| `types` | The agent's `type` values, each naming `stdio` or `http`, for an agent with its own server shape. An entry with another `type`, a `cwd`, or a variable form box does not fill in is skipped with the reason. |
+| `fields` | Agent setting names that box reads under its own names, such as `{ environment = "env" }`; needs `types` |
 
 | Variable role | Setting contents |
 | --- | --- |
@@ -1181,15 +1186,20 @@ An exact command takes precedence when a call also matches a wildcard command.
 
 ### Refresh saved MCP configuration
 
-The host configuration is read on every run to decide permissions. Editing the saved agent
+The host configuration is read on every run to decide permissions. A host file reached through a link
+in the project or in a location writable by the workload is not read, and the run reports why.
+Editing the saved agent
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 
 An import writes only when its destination key is absent. An existing empty top-level section
 still blocks import; an empty nested section is filled. No host entries means no write.
-Invalid JSON or TOML fails without changing the file. Symlinks, hard links, or non-file targets
+Invalid JSON or TOML fails without changing the file. With `jsonc`, comments in the target are read,
+and go when `box` writes the file. Symlinks, hard links, or non-file targets
 are left unchanged; symlink parents are refused. Rows sharing a target must use the same format.
 They can name the same section or separate sections, but one section cannot be inside the other.
+The tables in one row's `keys` can, such as `mcp.servers` inside `mcp`; each compares only its own
+servers, and a server named for the inner table is skipped.
 A normal storage copy cannot overlap that target; only a non-overlapping `fill` row may share it.
 
 To refresh after changing host servers:

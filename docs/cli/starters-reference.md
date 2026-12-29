@@ -41,7 +41,7 @@ pack that Box ships. A name with another scope, such as `@acme/tools`, is a pack
 | `pack` | `[[source]]` | With `input` only. Use the value only when the profile has this pack or your own pack in its place, for two packs that read one setting from different places. Must exist, as in `[starter] packs`. |
 | `equals` | `[[source]]` | With a `bool` input only, and required there: a value or a list of values. The input is `true` when the source gives one of them, and `false` when it gives any other. |
 | `file` | A place | A JSON or TOML file to read, as an absolute path, or one that starts with `~/` and a name (not `~//`), with no placeholder. Needs `kind` and `key`. |
-| `kind` | A place | With `file`: `json` or `toml`. |
+| `kind` | A place | With `file`: `json`, `jsonc`, or `toml`. |
 | `key` | A place | With `file`: the path to the value in the file, as a list of keys, such as `["env", "AWS_REGION"]`. |
 | `directory-env` | A place | With `file`: read the file from the folder in this variable instead. When the variable is unset or empty, `box` reads the folder in `file`. A relative folder, or one a box can write, is skipped with a reason. |
 | `env` | A place | An environment variable to read. A place has `file` or `env`, not both. |

@@ -257,13 +257,17 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 | Key | What it does |
 | --- | --- |
 | `file` | Required. The file that holds the servers. It is a [path](profiles-reference.md#paths), and its name does not matter. |
-| `kind` | Required. `"json"` or `"toml"`. |
+| `files` | In place of `file`, a list of files that the agent reads in this order. A server in a later file replaces one of its name. |
+| `kind` | Required. `"json"`, `"jsonc"`, or `"toml"`. `"jsonc"` is JSON that can hold comments and trailing commas. |
 | `key` | Required. The keys that lead to the table of servers, one for each level, such as `["mcp_servers"]`. A key can hold a placeholder. |
+| `keys` | In place of `key`, a list of such lists, one for each table of servers in the file, such as `[["mcp"], ["mcp", "servers"]]`. A server in a later table replaces one of its name. The order says nothing else: `box` writes each table under the same keys in `target`, so the row has no `target-key`. |
 | `env-var-locations` | Which server settings hold a variable, and how: each setting gets one of the roles below. `references` goes only on `command`, `args`, or `env`. |
 | `env-var-syntax` | How the agent writes a variable, with `NAME` where the name goes, such as `"${NAME}"`, or a list of forms, such as `["${NAME}", "$NAME"]`. A form like `$NAME`, with nothing after the name, takes no `:-default`. Required by `header-references` and `references`. With it, `box` also reads a key in the URL's query, such as `?api_key=${NAME}`. |
 | `command-prefix` | The text that starts a setting the agent runs as a command, such as `"!"`. `box` declares no server with such a setting. Needs `env-var-syntax`. |
+| `types` | The agent's `type` values, each with the kind of server it names, such as `{ local = "stdio", remote = "http" }`, for an agent that writes its servers in a shape of its own. See [An agent with its own server shape](#an-agent-with-its-own-server-shape). |
+| `fields` | Each setting that the agent names differently, with the name `box` reads it as, such as `{ environment = "env" }`. Needs `types`. |
 | `target` | A file below a storage directory, such as `config/.claude.json`. Without it, the row declares servers but writes nothing into the agent's settings. |
-| `target-key` | Required with `target`. The key in `target` that holds the servers: a top-level key, such as `mcpServers`, or a list of keys, one for each level, such as `["projects", "${{ workspace }}", "mcpServers"]`. |
+| `target-key` | Required with `target` and `key`. The key in `target` that holds the servers: a top-level key, such as `mcpServers`, or a list of keys, one for each level, such as `["projects", "${{ workspace }}", "mcpServers"]`. |
 | `when` | Read the file only when the condition holds, as in [`when`](profiles-reference.md#when). When it does not hold, the row adds nothing and leaves the stored file alone. |
 
 | Role | The setting holds | Example |
@@ -279,16 +283,55 @@ The first three roles are for a server at a URL, and the last two for a server o
 - `box` writes into `target` only while `target-key` is missing there, or is empty below the top
   level. After that it leaves the section alone, so a later change reaches the agent only after the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+- With `kind = "jsonc"`, a comment in the agent's own copy stops no run. The comments go when `box` next
+  writes into that file.
 - A `target` cannot overlap a `[[storage.files]]` target, except a `fill` row. Rows that share a
-  target use the same `kind`, and one row's section is not inside another's.
+  target use the same `kind`, and one row's section is not inside another's. The tables in one row's
+  `keys` can be, such as `mcp.servers` inside `mcp`: each compares only its own servers, and `box`
+  skips a server named `servers` in `mcp`.
 - `box` reads no file in your project, in `~/.strands/box`, in a folder the agent can write, or in a
-  folder that a [plugin](plugins.md) keeps on your machine. A file or a key your machine does not
-  have reads as no servers.
+  folder that a [plugin](plugins.md) keeps on your machine. It also reads no file that it reaches
+  through a link in one of the first three. The run goes on, and `box` prints the reason. A file or a
+  key your machine does not have reads as no servers.
 
 [MCP servers](../design/cli/profiles.md#mcp-servers) says how `box` declares a server, fills in
 its variables, and why it declares none for some, and
 [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
 has the fixes.
+
+### An agent with its own server shape
+
+Some agents don't write a server as `command`, `args`, and `env`. With `types`, a row says how the
+agent writes one:
+
+```toml
+[[mcp-servers]]
+files = ["${{ home }}/.acme/settings.json", "${{ home }}/.acme/settings.jsonc"]
+kind = "jsonc"
+keys = [["mcp"], ["mcp", "servers"]]
+target = "config/settings.jsonc"
+types = { local = "stdio", remote = "http" }   # "type": "local" is a server on your machine
+fields = { environment = "env" }               # the agent's name for env
+env-var-syntax = "{env:NAME}"
+```
+
+`box` then reads each entry as the agent writes it, and these rules hold:
+
+- An entry is a server when it has a `type` in `types`, or a `command` or a `url`. Any other
+  table, such as a table of timeouts for all servers, stays out, and the report names it. One that
+  holds only `enabled` or `disabled` stays out with no line in the report, and turns no server of
+  another file on or off.
+- `command` can be one list of the program and its arguments, and the agent's copy keeps that form.
+- With `env-var-syntax`, `command`, `args`, and `env` have the role `references`, and `headers` has
+  `header-references`, unless the row sets `env-var-locations`.
+- The agent's copy of a server is the entry as you wrote it, as for every agent, so a key written into
+  a header, or an OAuth client secret, is in it. The sign-in of your
+  vault [isn't, with some gaps](limitations.md#mcp-servers-in-the-box). A server on your machine that `box` declares has
+  its program without the folder there and no `env`, because that server runs in its own sandbox with
+  its `env`.
+- `box` declares no server that has another `type`, that sets `cwd`, or that writes a variable in a
+  form `box` does not fill in, such as `{file:key.txt}` when the row's form is `{env:NAME}`. The
+  report gives the reason.
 
 ## Storage
 
@@ -324,7 +367,7 @@ optional = true
 | `when` | Copy only when the condition holds, as in [`when`](profiles-reference.md#when). |
 | `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. Not on a row with `kind`, `keep`, `set`, or `fill`. When the row's `when` stops holding, the copy stays in storage: while a file that `box` copied is still there, each `box run` and `box profile show` name it, with the path in storage to delete and, when the `when` is a `{ variable, equals }` on an input, the option that copies it again. They name nothing when the row's `source` has a placeholder with no value, such as an input that is not set: delete what is at the row's `target` in storage to take that copy out. |
 | `exclude` | Names that a folder copy leaves out, such as `["mcp.json"]`. Each is one file or folder name, with no `/` and no `*`, `?`, or `[`: a name is matched whole, not as a pattern, and without regard to case. The copy leaves out every entry of that name at any depth, on the first copy and on each `sync`. An `exclude` added to a row whose copy is already in storage does not delete what it names from the box: each `box run` and `box profile show` name the file it kept until you delete it in storage. Only on a row with `sync = true`, and not on a row with `kind`, `keep`, `set`, or `fill`. A source that is one file stops the run. |
-| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. |
+| `kind` | `"json"`, `"jsonc"`, or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. `"jsonc"` reads your file as JSON that can hold comments and trailing commas; the copy is plain JSON. |
 | `keep` | The values to copy, as a list of key lists. Without it, the whole file is copied. See [Copy only part of a settings file](#copy-only-part-of-a-settings-file). |
 | `fill` | `true` adds each `keep` value that the copy lacks, on every run. See [Add missing values on every run](#add-missing-values-on-every-run). |
 | `[[storage.files.set]]` | Rows of `key` and `value` that write a value into the copy on every run. See [Set a value in the copy on every run](#set-a-value-in-the-copy-on-every-run). |
@@ -345,8 +388,17 @@ optional = true
   from `~/.strands/box`, or from a folder the agent can write, except a shipped pack's own files. It copies
   nothing from a path that a [plugin](plugins.md) keeps on your machine, a shipped pack's files
   included.
-- **Links.** `box profile show` lists each link in a copied folder that it follows and each entry
+- **Links.** `box` leaves out a link that ends in one of those places. It also leaves out a link that
+  passes through your project, `~/.strands/box`, or a folder the agent can write, wherever the link
+  ends. The way to a shipped pack's own files is the exception. A `source` that passes through one of
+  those three is read as absent when its row has `optional = true`, with a line that says why and how to
+  bring the file in, so the row's `set` values still apply. Without `optional = true`, it stops the run,
+  unless storage already holds a copy and the row has no `sync` or `fill`. The run then uses that copy
+  and prints the line. Deleting the copy also deletes what the agent changed in it.
+  `box profile show` lists each link in a copied folder that it follows and each entry
   it leaves out, including each one that `exclude` names. `box run` prints each entry it leaves out.
+  In a folder that is copied once, a link that you correct later comes in only after you delete the
+  copy in storage.
 - **A file that changes during the copy.** A first copy reaches storage only when none of its
   files changed while `box` copied them, so a database and its journal come from one moment. When
   one changes, `box` tries again, three times in all. When it keeps changing, the run stops before
@@ -463,13 +515,16 @@ such as `agent/config/skills/review.md`.
 | `already in storage` | The copy exists and the row has no `sync`, so the next run leaves it as it is. A `fill` row still adds the values that its `fills` line names. | To take a fresh copy, delete the copy from storage. |
 | `absent on this host` | The row is `optional` and your machine does not have the source, so the run copies nothing. | Nothing, unless you expected the file. |
 | `absent on this host, so it will hold only what it sets` | The row is `optional` and has `set` rows, and your machine does not have the source. The run writes a new file that holds only the values that the row sets. | Nothing. |
+| `left out of the copy` | The row is `optional`, and its source passes through your project, `~/.strands/box`, or a folder the agent can write. The run copies nothing from it. | Link straight to the file. When the file is there, a `link` line gives the reason. |
+| `left out of the copy, so it will hold only what it sets` | The same, for a row that has `set` rows. The run writes a new file that holds only the values that the row sets. | Link straight to the file, as the `link` line says. |
 | `holds none of the settings it keeps` | A `fill` row's source holds none of its `keep` values, so the run adds nothing. | Nothing. |
 | `in sync with the host` | A `sync` row's copy matches your file. | Nothing. |
 | `will update <path> from the host` | You changed or added the file, and the box did not change its copy, so the next run copies your version. | Nothing. |
 | `the host's edit will replace the box's edit of <path>` | You changed the file, and the box also changed or deleted its copy. The next run replaces the box's edit with your version. | To keep the box's edit, copy it out of storage before the run. |
-| `keeps the box's edit of <path>` | The box changed or deleted its copy, and you did not change the file, so the next run keeps the box's edit. | To take your version, delete the copy from storage, or edit your file. |
+| `keeps the box's edit of <path>` | The box changed or deleted its copy, and you did not change the file, so the next run keeps the box's edit. | To take your version, edit your file, or delete the whole copy of the row from storage. The second also removes the agent's other changes in that copy. |
 | `keeps the box's copy of <path>, which differs from the host` | `box` has no record of an earlier copy of the row, and the copy differs from your file. The next run keeps the copy, and your next edit of the file replaces it. | To take your version now, delete the copy from storage. |
 | `keeps <path>, which the host no longer has` | You deleted the file, and the copy keeps it. | To remove it from the box, delete it from storage. |
+| `keeps <path>, which box no longer copies from the host` | Your machine still has the file, or a link that `box` does not follow, even when that link points at nothing now. The copy leaves it out, and the `link` line says why. The box still holds a file there, from an earlier run or from the agent, and each run says so until you delete it. | To remove it from the box, delete it from storage. Every project of the profile uses that storage, so this removes it for all of them. To have it copied again, fix what the `link` line names. A file that you deleted from a copied folder stays out until you change it on your machine. |
 | `cannot update <path>: <why>` | `box` cannot bring the file up to date, for the reason that `<why>` gives, and leaves the copy as it is. | Fix what `<why>` names. |
 
 When a run brings a `sync` copy up to date, it prints what it did, such as

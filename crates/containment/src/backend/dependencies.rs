@@ -30,7 +30,11 @@ impl MissingReads {
         self.paths.is_empty()
     }
 
-    pub(super) fn require_complete(&self, backend: &str) -> Result<(), ContainmentError> {
+    pub(super) fn require_complete(
+        &self,
+        config: &ContainmentConfig,
+        backend: &str,
+    ) -> Result<(), ContainmentError> {
         // Box's supervise::trampoline_message allows 8192 characters, including error framing.
         const MAXIMUM_REASON_BYTES: usize = 6000;
         const TRUNCATED_REASON_BYTES: usize = 5500;
@@ -46,6 +50,30 @@ impl MissingReads {
             reason.push_str(&format!(
                 "\nDependency: {path:?}\nRequested by: {images:?}\n"
             ));
+        }
+        let others = config.workload_writes();
+        if !others.is_empty() {
+            // The grants that hold a named path, or every grant when a link or a second name leads there.
+            let named = |write: &&crate::config::WorkloadWrite| {
+                self.paths
+                    .iter()
+                    .flat_map(|(path, images)| std::iter::once(path).chain(images))
+                    .any(|path| match write.scope {
+                        Scope::Root => path.starts_with(&write.path),
+                        _ => *path == write.path,
+                    })
+            };
+            let mut reaching: Vec<_> = others.iter().filter(named).collect();
+            if reaching.is_empty() {
+                reaching = others.iter().collect();
+            }
+            reason.push_str("\nA chain is writable when any process in this box can write it. Write grants of other processes:\n");
+            for write in reaching.iter().take(8) {
+                reason.push_str(&format!("  {}: {:?}\n", write.holder, write.path));
+            }
+            if reaching.len() > 8 {
+                reason.push_str("  Only the first 8 are shown.\n");
+            }
         }
         reason.push_str("\nKeep existing filesystem entries. Append these paths to read_file in the affected process's filesystem table:\n");
         for path in self.paths.keys().take(32) {
@@ -106,12 +134,66 @@ pub(super) fn require_not_refused(
     Ok(())
 }
 
+/// Whether any process of the workload may write `image` or a link on a path to it.
 pub(super) fn workload_writable(
     config: &ContainmentConfig,
     image: &Path,
     backend: &str,
 ) -> Result<bool, ContainmentError> {
-    workload_writable_with_alias_check(config, image, backend, None, |_| true)
+    Ok(
+        workload_writable_with_alias_check(config, image, backend, None, |_| true)?
+            || another_process_writes(config, image, backend)?,
+    )
+}
+
+/// Whether a write grant of another process of the workload reaches `image`.
+fn another_process_writes(
+    config: &ContainmentConfig,
+    image: &Path,
+    backend: &str,
+) -> Result<bool, ContainmentError> {
+    let writes = config.workload_writes();
+    if writes.is_empty() {
+        return Ok(false);
+    }
+    let path = crate::model::PathGrant::new(image, Operation::Read, Scope::File)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let identity = std::fs::metadata(&path.resolved).map_err(|error| {
+            failure(
+                backend,
+                format!("checking dependency identity {:?}: {error}", path.resolved),
+            )
+        })?;
+        for write in writes {
+            match write.scope {
+                // A name in another process's tree can be a second link to this file, which a
+                // tree on another filesystem cannot hold. A tree that is gone holds no name.
+                Scope::Root
+                    if identity.nlink() > 1
+                        && std::fs::metadata(&write.path).map_or_else(
+                            |error| error.kind() != std::io::ErrorKind::NotFound,
+                            |tree| tree.dev() == identity.dev(),
+                        ) =>
+                {
+                    return Ok(true);
+                }
+                // A grant whose file is gone writes nothing.
+                Scope::File
+                    if std::fs::metadata(&write.path).is_ok_and(|writable| {
+                        identity.dev() == writable.dev() && identity.ino() == writable.ino()
+                    }) =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+    }
+    any_link_path(config, image, &path, backend, |node| {
+        writes.iter().any(|write| write.reaches(node))
+    })
 }
 
 pub(super) fn workload_writable_with_alias_check(
@@ -163,6 +245,28 @@ pub(super) fn workload_writable_with_alias_check(
             }
         }
     }
+    any_link_path(config, image, &path, backend, |node| {
+        config.authorizations().iter().any(|grant| {
+            grant.operation == Operation::Write
+                && match grant.scope {
+                    Scope::Root => {
+                        node.starts_with(&grant.resolved) || node.starts_with(&grant.original)
+                    }
+                    Scope::File => node == grant.resolved || node == grant.original,
+                    Scope::Dir => false,
+                }
+        })
+    })
+}
+
+/// Whether `written` holds for any path that names `image`, through each link on the way to it.
+fn any_link_path(
+    config: &ContainmentConfig,
+    image: &Path,
+    path: &PathGrant,
+    backend: &str,
+    written: impl Fn(&Path) -> bool,
+) -> Result<bool, ContainmentError> {
     let mut nodes = path.traversal_paths();
     for grant in config
         .authorizations()
@@ -185,16 +289,7 @@ pub(super) fn workload_writable_with_alias_check(
                 ),
             ));
         }
-        if config.authorizations().iter().any(|grant| {
-            grant.operation == Operation::Write
-                && match grant.scope {
-                    Scope::Root => {
-                        node.starts_with(&grant.resolved) || node.starts_with(&grant.original)
-                    }
-                    Scope::File => node == grant.resolved || node == grant.original,
-                    Scope::Dir => false,
-                }
-        }) {
+        if written(&node) {
             return Ok(true);
         }
         for ancestor in node.ancestors() {
@@ -238,7 +333,10 @@ mod tests {
             Path::new("/vendor/quote\"\n\u{007f}"),
             Path::new("/project/app\nFORGED"),
         );
-        let text = missing.require_complete("test").unwrap_err().to_string();
+        let text = missing
+            .require_complete(&ContainmentConfig::new(), "test")
+            .unwrap_err()
+            .to_string();
         assert!(
             text.contains("\\u007f"),
             "TOML forbids a literal DEL: {text}"
@@ -265,8 +363,9 @@ mod tests {
                 };
                 missing.add(Path::new(&format!("/vendor/{index:02}")), Path::new(&image));
             }
-            let ContainmentError::ApplyFailed { reason, .. } =
-                missing.require_complete("test").unwrap_err()
+            let ContainmentError::ApplyFailed { reason, .. } = missing
+                .require_complete(&ContainmentConfig::new(), "test")
+                .unwrap_err()
             else {
                 panic!("missing reads must fail application");
             };
@@ -304,7 +403,10 @@ mod tests {
             Path::new(std::ffi::OsStr::from_bytes(b"/vendor/\xff")),
             Path::new("/project/app"),
         );
-        let text = missing.require_complete("test").unwrap_err().to_string();
+        let text = missing
+            .require_complete(&ContainmentConfig::new(), "test")
+            .unwrap_err()
+            .to_string();
         assert!(text.contains("cannot be expressed in TOML"), "{text}");
         assert!(!text.contains('�'));
     }

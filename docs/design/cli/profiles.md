@@ -449,10 +449,12 @@ An agent pack lists the host files that hold its agent's MCP servers in `[[mcp-s
 [profile-language.md](profile-language.md#mcp-servers) states the row. `mcp::detect` does the
 work in this order:
 
-1. **Read.** Each row's `file` is JSON or TOML, as its `kind` says. `box` follows the `key` list to a
+1. **Read.** Each row's `file`, or each of its `files`, is JSON, JSON with comments, or TOML, as
+   its `kind` says. `box` follows the `key` list to a
    table of servers by name. A missing file or key gives no servers. A file that fails the source
-   check, or that is, holds, or lies in a `reads` or `deny` path of a declared secret source, or
-   that does not parse, is not read, and the report names it with the reason. A later
+   check, a step on the way to it included, or that is, holds, or lies in a `reads` or `deny` path
+   of a declared secret source, or that does not parse, is not read, and the report names it with
+   the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
@@ -479,7 +481,14 @@ work in this order:
    `headers Authorization`, the variable, and the source, and never the value: a key that holds
    the value is left out, and a field whose name holds it is `field name`. The reason for a stdio
    server ends as the rows below do. The comparison is
-   the one of the `env` row below: the value is a part of the text. An
+   the one of the `env` row below: the value is a part of the text. A row with `types` is read by the
+   agent's own names (`mcp::Shape`), and an entry is also skipped for a `type` that `types` lacks, a
+   `cwd`, a variable form that `box` does not fill in, or the name of an inner table of `keys`, and
+   when it is a setting and no server
+   ([an agent with its own server shape](../../cli/packs-reference.md#an-agent-with-its-own-server-shape)).
+   The exception above holds for the fields that `box` does not read there too, and the agent's copy
+   loses each of them that holds the value (`mcp::withhold_unread`). An `env` there that sets such a
+   variable counts too. An
    explicit `type` of `stdio` or `http` wins, else `command` means stdio and `url` means http. A
    server with `enabled = false` or `disabled = true`, or with a field of the other transport
    (`url` on stdio, `command`, `args`, or `env` on http), is skipped. A field with a local role on a remote server also
@@ -720,6 +729,9 @@ candidate it can run, and lists each candidate it passed over and why.
 - A `[[storage.files]]` source is, holds, or lies in the workspace, the run's storage, `~/.strands/box`
   (except `box`'s own packs), a write grant, or a `reads` or `deny` path of a declared secret
   source, as written or real. A tool's link row stops the same way.
+- A source that is not `optional` passes through the workspace, the run's storage, `~/.strands/box`,
+  or a write grant on the way to a file outside it, and its copy is not in storage, or the row has
+  `sync` or `fill`.
 - A source that is not `optional` is missing, and its target is not in storage.
 - Two rows name one target, or one target lies inside another. When one row has a `when`, the
   error names both targets and the input that turns that row off.

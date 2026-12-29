@@ -192,8 +192,9 @@ fn parse_place(value: &toml::Value, owner: &str) -> Result<Place, String> {
                 ));
             }
             let kind = string(table, "kind", &at)?;
-            let kind = Format::named(&kind)
-                .ok_or_else(|| format!("the `kind` of {at} is {kind:?}; it is json or toml"))?;
+            let kind = Format::named(&kind).ok_or_else(|| {
+                format!("the `kind` of {at} is {kind:?}; it is json, jsonc, or toml")
+            })?;
             let key = match table.get("key") {
                 Some(toml::Value::Array(items)) if !items.is_empty() => items
                     .iter()
@@ -453,6 +454,12 @@ pub(crate) fn read(source: &Source, host: &Host, refusals: &Refusals) -> Reading
                     reading
                         .skipped
                         .push(format!("{reason}; detection does not read it"));
+                    continue;
+                }
+                let straight = "detection reads nothing through there; to have it read, link \
+                                straight to a place outside it";
+                if let Err(reason) = refusals.check_way(&path, straight) {
+                    reading.skipped.push(reason);
                     continue;
                 }
                 let text = match std::fs::read_to_string(&path) {

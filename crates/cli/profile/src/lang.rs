@@ -14,7 +14,7 @@ use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::saved_logins;
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
-use crate::storage_files::{Refusals, StorageFile};
+use crate::storage_files::{LINK_STRAIGHT, Refusals, StorageFile};
 
 /// The opening of a placeholder.
 pub(crate) const OPEN: &str = "${{";
@@ -3843,59 +3843,59 @@ fn check_mcp_rows(table: &toml::Table) -> Result<(), String> {
 }
 
 /// One `[[mcp-servers]]` row as written.
-struct McpRow<'a> {
-    file: String,
-    kind: mcp::Format,
-    keys: Vec<String>,
-    env_var_locations: BTreeMap<String, mcp::Role>,
-    env_var_syntax: Option<mcp::Syntax>,
-    target: Option<(String, Vec<String>)>,
+pub(crate) struct McpRow<'a> {
+    files: Vec<String>,
+    pub(crate) kind: mcp::Format,
+    pub(crate) shape: mcp::Shape,
+    /// The keys that lead to each table of servers.
+    pub(crate) keys: Vec<Vec<String>>,
+    pub(crate) env_var_locations: BTreeMap<String, mcp::Role>,
+    pub(crate) env_var_syntax: Option<mcp::Syntax>,
+    target: Option<String>,
+    /// The keys in `target`, or `None` when each table goes under its own `keys`.
+    target_key: Option<Vec<String>>,
     when: Option<&'a toml::Value>,
 }
 
-/// One `[[mcp-servers]]` row: its `file`, its `kind`, its `key` list, its `env-var-locations`, its
-/// `env-var-syntax`, and its `when`.
-fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
+/// The keys of a `[[mcp-servers]]` row.
+const MCP_ROW_KEYS: &[&str] = &[
+    "file",
+    "files",
+    "kind",
+    "key",
+    "keys",
+    "env-var-locations",
+    "env-var-syntax",
+    "command-prefix",
+    "types",
+    "fields",
+    "target",
+    "target-key",
+    "when",
+];
+
+/// One `[[mcp-servers]]` row: its files, `kind`, the keys to each table, `env-var-locations`,
+/// `env-var-syntax`, the harness's shape, and its `target` and `when`.
+pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     let row = row
         .as_table()
         .ok_or_else(|| format!("`{at}` is not a `[[mcp-servers]]` row"))?;
-    if let Some(key) = row.keys().find(|key| {
-        !matches!(
-            key.as_str(),
-            "file"
-                | "kind"
-                | "key"
-                | "env-var-locations"
-                | "env-var-syntax"
-                | "command-prefix"
-                | "when"
-                | "target"
-                | "target-key"
-        )
-    }) {
+    if let Some(key) = row.keys().find(|key| !MCP_ROW_KEYS.contains(&key.as_str())) {
         return Err(format!(
-            "`{at}` holds the unknown key `{key}`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`"
+            "`{at}` holds the unknown key `{key}`; a row holds {}",
+            MCP_ROW_KEYS
+                .iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     let forms = match row.get("env-var-syntax") {
         None => None,
         Some(toml::Value::String(form)) => Some(vec![form.clone()]),
-        Some(toml::Value::Array(items)) if !items.is_empty() => Some(
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    format!("`{at} env-var-syntax` is not a string or a list of strings")
-                })?,
-        ),
-        Some(_) => {
-            return Err(format!(
-                "`{at} env-var-syntax` is not a string or a list of strings"
-            ));
-        }
+        Some(forms) => Some(texts(forms).ok_or_else(|| {
+            format!("`{at} env-var-syntax` is not a string or a list of strings")
+        })?),
     };
     let command_prefix = string_field(row, "command-prefix", at)?;
     if command_prefix.as_deref() == Some("") {
@@ -3954,62 +3954,148 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
             }
             env_var_locations.insert(field.clone(), role);
         }
+    } else if row.contains_key("types") && env_var_syntax.is_some() {
+        env_var_locations.extend(
+            mcp::EXPANDED_FIELDS
+                .iter()
+                .map(|field| (*field, mcp::Role::References))
+                .chain([("headers", mcp::Role::HeaderReferences)])
+                .map(|(field, role)| (field.to_string(), role)),
+        );
     }
-    let file = string_field(row, "file", at)?.ok_or_else(|| format!("`{at}` needs `file`"))?;
+    let files = match (string_field(row, "file", at)?, row.get("files")) {
+        (Some(file), None) => vec![file],
+        (None, None) => return Err(format!("`{at}` needs `file`, or `files` for several")),
+        (None, Some(files)) => {
+            texts(files).ok_or_else(|| format!("`{at} files` is a list of one or more paths"))?
+        }
+        (Some(_), Some(_)) => return Err(format!("`{at}` holds both `file` and `files`")),
+    };
     let kind = string_field(row, "kind", at)?
-        .ok_or_else(|| format!("`{at}` needs `kind`, \"json\" or \"toml\""))?;
+        .ok_or_else(|| format!("`{at}` needs `kind`, \"json\", \"jsonc\", or \"toml\""))?;
     let kind = mcp::Format::named(&kind)
-        .ok_or_else(|| format!("`{at} kind = {kind:?}` is not \"json\" or \"toml\""))?;
-    let keys = match row.get("key") {
-        Some(toml::Value::Array(items)) if !items.is_empty() => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_string))
-            .collect::<Option<Vec<_>>>(),
-        _ => None,
-    }
-    .ok_or_else(|| format!("`{at} key` is a list of one or more keys, such as [\"mcpServers\"]"))?;
+        .ok_or_else(|| format!("`{at} kind = {kind:?}` is not \"json\", \"jsonc\", or \"toml\""))?;
+    let keys = match (row.get("key"), row.get("keys")) {
+        (Some(_), Some(_)) => return Err(format!("`{at}` holds both `key` and `keys`")),
+        (key, None) => vec![key.and_then(texts).ok_or_else(|| {
+            format!("`{at} key` is a list of one or more keys, such as [\"mcpServers\"]")
+        })?],
+        (None, Some(keys)) => text_lists(keys).ok_or_else(|| {
+            format!(
+                "`{at} keys` is a list of one or more key lists, such as [[\"mcp\"], [\"mcp\", \
+                 \"servers\"]]"
+            )
+        })?,
+    };
     let target_key = match row.get("target-key") {
         None => None,
         Some(toml::Value::String(key)) if !key.is_empty() && !has_placeholder(key) => {
             Some(vec![key.clone()])
         }
-        Some(toml::Value::Array(keys))
-            if !keys.is_empty()
-                && keys
-                    .iter()
-                    .all(|key| key.as_str().is_some_and(|key| !key.is_empty())) =>
-        {
-            Some(
-                keys.iter()
-                    .filter_map(|key| key.as_str().map(str::to_string))
-                    .collect(),
-            )
-        }
-        Some(_) => {
-            return Err(format!(
-                "`{at} target-key` is a nonempty literal key, or a list of one or more keys, \
-                 such as [\"projects\", \"${{{{ workspace }}}}\", \"mcpServers\"]"
-            ));
+        Some(keys) => {
+            let keys = texts(keys).filter(|keys| !keys.iter().any(String::is_empty));
+            Some(keys.ok_or_else(|| {
+                format!(
+                    "`{at} target-key` is a nonempty literal key, or a list of one or more keys, \
+                     such as [\"projects\", \"${{{{ workspace }}}}\", \"mcpServers\"]"
+                )
+            })?)
         }
     };
-    let target = match (string_field(row, "target", at)?, target_key) {
-        (None, None) => None,
-        (Some(path), Some(key)) => Some((path, key)),
-        _ => {
-            return Err(format!(
-                "`{at}` needs both `target` and a nonempty `target-key`"
-            ));
-        }
-    };
+    let target = string_field(row, "target", at)?;
+    let several = row.contains_key("keys");
+    if several && target_key.is_some() {
+        return Err(format!(
+            "`{at}` holds `keys` and `target-key`; each table goes under its own `keys` in `target`"
+        ));
+    }
+    if target.is_some() != target_key.is_some() && !several {
+        return Err(format!(
+            "`{at}` needs both `target` and a nonempty `target-key`"
+        ));
+    }
     Ok(McpRow {
-        target,
-        file,
+        files,
         kind,
+        shape: mcp_shape(row, at)?,
         keys,
         env_var_locations,
         env_var_syntax,
+        target,
+        target_key,
         when: row.get("when"),
     })
+}
+
+/// What a `[[mcp-servers]]` row says of how the harness writes a server: `types` and `fields`.
+fn mcp_shape(row: &toml::Table, at: &str) -> Result<mcp::Shape, String> {
+    let names = |key: &str| -> Result<BTreeMap<String, String>, String> {
+        match row.get(key) {
+            None => Some(BTreeMap::new()),
+            Some(table) => table.as_table().and_then(|table| {
+                table
+                    .iter()
+                    .map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+                    .collect()
+            }),
+        }
+        .ok_or_else(|| format!("`{at} {key}` is a table from the agent's names to box's"))
+    };
+    let (types, fields) = (names("types")?, names("fields")?);
+    if types.is_empty() && row.contains_key("types") {
+        return Err(format!(
+            "`{at} types` is empty; it lists each `type` of the agent, such as {{ local = \"stdio\" }}"
+        ));
+    }
+    if let Some((name, transport)) = types
+        .iter()
+        .find(|(_, transport)| !matches!(transport.as_str(), "stdio" | "http"))
+    {
+        return Err(format!(
+            "`{at} types.{name} = {transport:?}` is not \"stdio\" or \"http\""
+        ));
+    }
+    let known: Vec<&str> = mcp::KNOWN_FIELDS
+        .iter()
+        .copied()
+        .filter(|field| *field != "type")
+        .collect();
+    if let Some((name, field)) = fields
+        .iter()
+        .find(|(_, field)| !known.contains(&field.as_str()))
+    {
+        return Err(format!(
+            "`{at} fields.{name} = {field:?}` names no field box reads; known: {}",
+            known.join(", ")
+        ));
+    }
+    let mut read = BTreeMap::new();
+    for (name, field) in &fields {
+        if let Some(other) = read.insert(field, name) {
+            return Err(format!(
+                "`{at} fields` reads both `{other}` and `{name}` as `{field}`; box reads one"
+            ));
+        }
+    }
+    if types.is_empty() && !fields.is_empty() {
+        return Err(format!("`{at} fields` needs the row's `types`"));
+    }
+    Ok(mcp::Shape { types, fields })
+}
+
+/// A list of one or more texts.
+fn texts(value: &toml::Value) -> Option<Vec<String>> {
+    let items = value.as_array().filter(|items| !items.is_empty())?;
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+/// A list of one or more lists of texts.
+fn text_lists(value: &toml::Value) -> Option<Vec<Vec<String>>> {
+    let items = value.as_array().filter(|items| !items.is_empty())?;
+    items.iter().map(texts).collect()
 }
 
 /// An absolute path without parent traversal, or a path relative to the host home.
@@ -4117,7 +4203,8 @@ pub struct Storage {
     pub launcher_caches: Vec<PathBuf>,
     /// Each copy row of `[[storage.files]]`: the agent's, then each tool's.
     pub files: Vec<StorageFile>,
-    /// Each host import omitted because its environment-derived root is unsafe.
+    /// Each host import omitted because its environment-derived root is unsafe, and each optional
+    /// source that a copy reads as absent.
     pub skipped: Vec<(PathBuf, String)>,
     /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
     /// whose target no other row copies to.
@@ -4315,6 +4402,8 @@ struct Resolver<'a, S> {
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Each optional copy source that a copy reads as absent, with the reason.
+    left_out: Vec<(PathBuf, String)>,
     /// Each turned-off row that [`Storage::turned_off`] holds.
     turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
@@ -4448,6 +4537,7 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        left_out: Vec::new(),
         turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
@@ -4523,7 +4613,11 @@ pub(crate) fn expand(
         tool_states: resolver.states.clone(),
         launcher_caches: Vec::new(),
         files,
-        skipped: resolver.skipped.into_values().collect(),
+        skipped: resolver
+            .skipped
+            .into_values()
+            .chain(resolver.left_out)
+            .collect(),
         turned_off: resolver.turned_off,
         links,
         hooks,
@@ -5599,16 +5693,34 @@ impl<S: Sources> Resolver<'_, S> {
             let relative = string_field(row, "target", &at)?
                 .ok_or_else(|| format!("`{at}` needs `target`"))?;
             let (target, relative) = self.target_in(&relative, &at, tool)?;
-            if let Some(reason) = &refused {
-                if !optional {
-                    return Err(format!("`{at} source`: {reason}"));
-                }
-            } else {
+            if refused.is_none() {
                 refusals
                     .check(&source)
                     .map_err(|reason| format!("`{at} source`: {reason}"))?;
             }
+            // The copy reads such a source as absent, so the row's `set` values still apply. A source
+            // that is absent now gets no line, and the copy checks each step again when it reads it.
+            let left_out = match &refused {
+                None if canonical(&source).is_some() => {
+                    refusals.check_way(&source, LINK_STRAIGHT).err()
+                }
+                _ => None,
+            };
+            if let Some(reason) = &refused
+                && !optional
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             let edit = self.edit(row, &at)?;
+            // Only `sync` and `fill` read the source again once a copy is in storage.
+            let once = !sync && edit.as_ref().is_none_or(|edit| !edit.fill);
+            let in_storage = std::fs::symlink_metadata(&target).is_ok();
+            if let Some(reason) = &left_out
+                && !optional
+                && !(once && in_storage)
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             if sync && edit.is_some() {
                 return Err(format!(
                     "`{at} sync = true` works only on a row without `kind`, `keep`, `set`, or \
@@ -5660,6 +5772,15 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(reason) = refused {
                 self.skipped
                     .insert(target.clone(), (source.clone(), reason));
+            }
+            if let Some(reason) = left_out {
+                let stored = in_storage || edit.as_ref().is_some_and(|edit| !edit.set.is_empty());
+                let reason = if once && stored {
+                    format!("{reason}, then delete the copy in storage to take a fresh one")
+                } else {
+                    reason
+                };
+                self.left_out.push((source.clone(), reason));
             }
             files.push(StorageFile {
                 source,
@@ -5760,11 +5881,12 @@ impl<S: Sources> Resolver<'_, S> {
             }
             (None, true) => {
                 return Err(format!(
-                    "`{at}` needs `kind`, \"json\" or \"toml\", for `keep` and `set`"
+                    "`{at}` needs `kind`, \"json\", \"jsonc\", or \"toml\", for `keep` and `set`"
                 ));
             }
-            (Some(kind), true) => mcp::Format::named(&kind)
-                .ok_or_else(|| format!("`{at} kind = {kind:?}` is not \"json\" or \"toml\""))?,
+            (Some(kind), true) => mcp::Format::named(&kind).ok_or_else(|| {
+                format!("`{at} kind = {kind:?}` is not \"json\", \"jsonc\", or \"toml\"")
+            })?,
         };
         let keep = match row.get("keep") {
             None => None,
@@ -5883,8 +6005,17 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(path)
     }
 
+    /// Each of `keys`, a template field.
+    fn texts(&mut self, keys: &[String], at: &str) -> Result<Vec<String>, String> {
+        keys.iter()
+            .enumerate()
+            .map(|(place, key)| self.text(key, &format!("{at}[{place}]"), false))
+            .collect()
+    }
+
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies
-    /// where a box can write or in a path that a secret source protects.
+    /// where a box can write, is reached through such a place, or lies in a path that a secret
+    /// source protects.
     fn mcp_sources(
         &mut self,
         rows: &[toml::Value],
@@ -5898,30 +6029,42 @@ impl<S: Sources> Resolver<'_, S> {
                 Some(when) => self.when(when, &format!("{at} when"))?,
                 None => true,
             };
-            let target = written
-                .target
-                .map(|(path, key)| -> Result<_, String> {
-                    let (path, _) = self.target(&path, &at)?;
-                    let mut keys = Vec::new();
-                    for (place, part) in key.iter().enumerate() {
-                        let part = self.text(part, &format!("{at} target-key[{place}]"), false)?;
-                        if part.is_empty() {
-                            return Err(format!("`{at} target-key[{place}]` is empty"));
-                        }
-                        keys.push(part);
-                    }
-                    Ok(crate::mcp_config::Target {
-                        path,
-                        key: keys,
-                        kind: written.kind,
-                    })
-                })
-                .transpose()?;
-            if !active && target.is_none() {
+            let path = match &written.target {
+                Some(path) => Some(self.target(path, &at)?.0),
+                None => None,
+            };
+            if !active && path.is_none() {
                 continue;
             }
-            if let Some(target) = &target
-                && sources
+            let mut tables: Vec<(Vec<String>, Option<crate::mcp_config::Target>)> = Vec::new();
+            for key in &written.keys {
+                // An inactive row reads no host file; its target still counts for the overlap check.
+                let key = if active || written.target_key.is_none() {
+                    self.texts(key, &format!("{at} key"))?
+                } else {
+                    Vec::new()
+                };
+                let target = match &path {
+                    None => None,
+                    Some(path) => {
+                        let target_key = match &written.target_key {
+                            Some(keys) => self.texts(keys, &format!("{at} target-key"))?,
+                            None => key.clone(),
+                        };
+                        if let Some(place) = target_key.iter().position(String::is_empty) {
+                            return Err(format!("`{at} target-key[{place}]` is empty"));
+                        }
+                        Some(crate::mcp_config::Target {
+                            path: path.clone(),
+                            key: target_key,
+                            kind: written.kind,
+                        })
+                    }
+                };
+                tables.push((key, target));
+            }
+            let overlaps = |target: &crate::mcp_config::Target| {
+                sources
                     .iter()
                     .filter_map(|source| source.target.as_ref())
                     .any(|other| {
@@ -5934,46 +6077,58 @@ impl<S: Sources> Resolver<'_, S> {
                             && (other.path.starts_with(&target.path)
                                 || target.path.starts_with(&other.path))
                     })
+            };
+            if tables
+                .iter()
+                .filter_map(|(_, target)| target.as_ref())
+                .any(overlaps)
             {
                 return Err(format!(
                     "`{at} target` overlaps another MCP target with a different format or key"
                 ));
             }
+            let mut files = Vec::new();
+            for file in written.files.iter().filter(|_| active) {
+                let (file, refused) = self.import_source(file, &format!("{at} file"), refusals)?;
+                let refused = refused
+                    .or_else(|| {
+                        refusals
+                            .reach(&file)
+                            .or_else(|| refusals.protects(&file))
+                            .map(|reason| {
+                                format!("{reason}; box reads no MCP configuration from there")
+                            })
+                    })
+                    .or_else(|| {
+                        let straight = "box reads no MCP configuration through there; to have it \
+                                        read, link straight to a place outside it";
+                        refusals.check_way(&file, straight).err()
+                    });
+                files.push((file, refused));
+            }
             if !active {
-                sources.push(mcp::Source {
-                    target,
-                    active,
-                    file: PathBuf::new(),
-                    kind: written.kind,
-                    key: Vec::new(),
-                    env_var_locations: written.env_var_locations,
-                    env_var_syntax: written.env_var_syntax,
-                    refused: None,
-                });
-                continue;
+                files.push((PathBuf::new(), None));
             }
-            let (file, refused) =
-                self.import_source(&written.file, &format!("{at} file"), refusals)?;
-            let mut keys = Vec::new();
-            for (place, key) in written.keys.iter().enumerate() {
-                keys.push(self.text(key, &format!("{at} key[{place}]"), false)?);
+            for (file, refused) in files {
+                for (key, target) in &tables {
+                    sources.push(mcp::Source {
+                        target: target.clone(),
+                        active,
+                        file: file.clone(),
+                        kind: written.kind,
+                        shape: written.shape.clone(),
+                        key: key.clone(),
+                        inner: tables
+                            .iter()
+                            .filter(|(other, _)| other.starts_with(key))
+                            .filter_map(|(other, _)| other.get(key.len()).cloned())
+                            .collect(),
+                        env_var_locations: written.env_var_locations.clone(),
+                        env_var_syntax: written.env_var_syntax.clone(),
+                        refused: refused.clone(),
+                    });
+                }
             }
-            let refused = refused.or_else(|| {
-                refusals
-                    .reach(&file)
-                    .or_else(|| refusals.protects(&file))
-                    .map(|reason| format!("{reason}; box reads no MCP configuration from there"))
-            });
-            sources.push(mcp::Source {
-                target,
-                active,
-                file,
-                kind: written.kind,
-                key: keys,
-                env_var_locations: written.env_var_locations,
-                env_var_syntax: written.env_var_syntax,
-                refused,
-            });
         }
         Ok(sources)
     }
