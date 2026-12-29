@@ -3495,48 +3495,34 @@ fn refuse_route_merge(
     pack: &str,
     table: &toml::Table,
 ) -> Result<(), String> {
-    let Some(toml::Value::Table(egress)) = table.get("egress").map(unwrapped) else {
-        return Ok(());
-    };
-    for (name, route) in egress {
-        if let Some(first) = owners.routes.get(name) {
+    let routes = table.get("egress").and_then(toml::Value::as_table);
+    for name in routes.into_iter().flat_map(toml::Table::keys) {
+        if let Some(first) = owners.routes.insert(name.clone(), pack.to_string()) {
             return Err(format!(
                 "`[egress.{name}]` is declared by both {first} and {pack}, and two packs cannot \
                  declare one route"
             ));
         }
-        owners.routes.insert(name.clone(), pack.to_string());
-        let route_table = unwrapped(route);
-        let credentials = route_table.get("secret").into_iter().chain(
-            route_table
-                .get("credential")
-                .map(unwrapped)
-                .and_then(toml::Value::as_table)
-                .into_iter()
-                .flat_map(toml::Table::values),
-        );
-        let variables = credentials.filter_map(|credential| {
-            unwrapped(credential)
-                .get("ref")
-                .map(unwrapped)
-                .and_then(toml::Value::as_str)
-                .and_then(|reference| reference.strip_prefix("env://"))
-        });
-        for variable in variables {
-            match owners.variables.get(variable) {
-                Some((first, route)) if first != pack => {
-                    return Err(format!(
-                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
-                     in {first} reads, and two packs cannot read one key"
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    owners
-                        .variables
-                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
-                }
-            }
+    }
+    for (at, _, reference) in plugin::references(table) {
+        let Some(variable) = reference.strip_prefix("env://") else {
+            continue;
+        };
+        let [section, name, ..] = at.as_slice() else {
+            continue;
+        };
+        if section != "egress" {
+            continue;
+        }
+        let (first, route) = owners
+            .variables
+            .entry(variable.to_string())
+            .or_insert_with(|| (pack.to_string(), name.clone()));
+        if first != pack {
+            return Err(format!(
+                "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
+                 in {first} reads, and two packs cannot read one key"
+            ));
         }
     }
     Ok(())
@@ -8865,6 +8851,12 @@ mod tests {
                 "wrapped-ref",
                 "[egress.collector]\ndestinations = [\"collector.example.com\"]\n\
                  secret.ref = { value = \"env://KEY\", when = \"linux\" }",
+            ),
+            (
+                "backend",
+                "[egress.collector]\ndestinations = [\"collector.example.com\"]\n\
+                 [[egress.collector.backends]]\nurl = \"https://collector.example.com\"\n\
+                 auth.ref = \"env://KEY\"",
             ),
         ] {
             shelf.share(pack, collector);
