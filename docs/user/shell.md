@@ -140,9 +140,10 @@ when { ["cd", "pwd", "ls", "cat", "grep", "head", "tail", "wc"].contains(context
 
 ## `shell:spawn`
 
-Decided once for each program the Shell does not implement, before Box starts it. A permit starts
-the program only under the rule in [Configuration](#configuration). `shell:spawn` has every field
-of `shell:exec`, with these differences:
+Decided once for each program the Shell does not implement, before Box starts it. A name the Shell
+implements, such as `seq`, is decided as `shell:exec`, so a `shell:spawn` rule never sees it. A
+permit starts the program only under the rule in [Configuration](#configuration). `shell:spawn` has
+every field of `shell:exec`, with these differences:
 
 | Field | Type | Present | Value |
 |---|---|---|---|
