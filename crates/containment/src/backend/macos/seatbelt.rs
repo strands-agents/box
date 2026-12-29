@@ -664,7 +664,7 @@ pub(crate) fn render_profile_with_streams(
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
             "(deny file-test-existence (subpath \"{escaped_home}\"))\n\
              (deny file-test-existence (require-all (subpath \"{escaped_home}\") \
-             (regex #\"/\\.(git|hg|svn|jj)$\")) (with errno 2))\n"
+             (regex #\"/\\.(git|hg)$\")) (with errno 2))\n"
         ));
     }
     // Leaf discovery
