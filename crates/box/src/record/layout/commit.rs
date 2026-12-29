@@ -243,7 +243,7 @@ impl BoxRoot {
 
     /// Replace the private record and bind its installed identity to the commit marker.
     pub(crate) fn write_committed_record(&self, contents: &str) -> Result<(), BoxError> {
-        self.write_committed_record_with(contents, || {})
+        self.checked_around(|| self.write_committed_record_with(contents, || {}))
     }
 
     pub(super) fn write_committed_record_with(
@@ -252,7 +252,6 @@ impl BoxRoot {
         before_install: impl FnOnce(),
     ) -> Result<(), BoxError> {
         const PENDING: &str = PENDING_RECORD_FILE;
-        self.verify_identity()?;
         let private = self.open_private()?;
         let pending = private
             .replace(

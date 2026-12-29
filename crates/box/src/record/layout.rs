@@ -1655,8 +1655,7 @@ mod tests {
                     } else {
                         assert!(!place.exists(), "{what}");
                     }
-                    // A refresh can end before the next act sees the swap.
-                    assert!(outcome.is_err() || write == Write::Refresh, "{what}");
+                    assert!(outcome.is_err(), "{what}");
                 }
             }
         }
