@@ -5,19 +5,15 @@
 
 use std::io;
 use std::os::fd::AsRawFd as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nix::libc;
+use signal_hook::iterator::Signals;
 
-/// How often, and how many times, a run that did not stop looks for the signal that continues it.
-/// Counted and not timed, because no step passes while the run is stopped.
+/// How often a run looks for the signal that woke it, and how many times before it takes that it did not
+/// stop. Counted and not timed, because no step passes while the run is stopped.
 const STEP: Duration = Duration::from_millis(10);
 const STEPS: usize = 20;
-
-/// The signals that end a run, which Box Core handles.
-const ENDS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGTERM];
 
 /// The agent's process groups while they are stopped: the one that leads its session, then the one that
 /// gets the keys where that is another one, as in an agent that is a shell.
@@ -52,71 +48,47 @@ fn signal(group: libc::pid_t, signal: libc::c_int) {
     unsafe { libc::kill(-group, signal) };
 }
 
-/// How a pause ended.
-#[derive(PartialEq)]
-pub(super) enum Woken {
-    /// The terminal is this run's again.
-    Foreground,
-    /// The run ends, and its shell keeps the terminal or is gone.
-    Ending,
-}
-
-/// Stop this process with its whole group, a script that started it included, until `fg`, or until the
-/// run has to end.
-pub(super) fn wait_for_fg(terminal: libc::c_int) -> io::Result<Woken> {
-    let continued = Arc::new(AtomicBool::new(false));
-    let ends = Arc::new(AtomicBool::new(false));
-    let mut handlers = vec![signal_hook::flag::register(
-        libc::SIGCONT,
-        continued.clone(),
-    )?];
-    // an ignored signal does not end the run
-    for signal in ENDS.into_iter().filter(|signal| !is_ignored(*signal)) {
-        handlers.push(signal_hook::flag::register(signal, ends.clone())?);
-    }
-    let woken = stop_until_woken(terminal, &continued, &ends);
-    for handler in handlers {
-        signal_hook::low_level::unregister(handler);
-    }
-    if woken == Woken::Ending {
-        // The last lines go to a terminal of the shell, where `stty tostop` would stop the run again
-        // SAFETY: a change of one signal's action.
-        unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
-    }
-    Ok(woken)
-}
-
-fn stop_until_woken(terminal: libc::c_int, continued: &AtomicBool, ends: &AtomicBool) -> Woken {
-    let mut signal = libc::SIGTSTP;
+/// Stop this process with its whole group, a script that started it included. Return true after `fg`, and
+/// false when the run ends instead, while its shell keeps the terminal or is gone.
+pub(super) fn wait_for_fg(terminal: libc::c_int) -> io::Result<bool> {
+    // Box Core ends the run for these, and an ignored one does not
+    let ends = [libc::SIGHUP, libc::SIGTERM].into_iter();
+    let ends = ends.filter(|signal| !is_ignored(*signal));
+    let mut signals = Signals::new(ends.chain([libc::SIGCONT]))?;
+    let mut ending = false;
+    let mut stop = libc::SIGTSTP;
     loop {
-        continued.store(false, Ordering::Relaxed);
+        let mut continued = false;
         // SAFETY: a signal to this process's own group.
-        unsafe { libc::kill(0, signal) };
-        let stopped = (0..STEPS).any(|_| {
+        unsafe { libc::kill(0, stop) };
+        for step in 0..2 * STEPS {
             std::thread::sleep(STEP);
-            continued.load(Ordering::Relaxed)
-        });
-        // SAFETY: reads of the kernel's job state.
-        let foreground = || unsafe { libc::tcgetpgrp(terminal) };
-        for _ in 0..STEPS {
-            if foreground() == unsafe { libc::getpgrp() } {
-                return Woken::Foreground;
+            for signal in signals.pending() {
+                continued |= signal == libc::SIGCONT;
+                ending |= signal != libc::SIGCONT;
             }
-            // `kill %1` and a closed window send a signal that ends the run beside the one that
-            // continues it
-            if ends.load(Ordering::Relaxed) {
-                return Woken::Ending;
+            if !continued && step < STEPS {
+                continue;
             }
-            std::thread::sleep(STEP);
+            // SAFETY: reads of the kernel's job state.
+            if unsafe { libc::tcgetpgrp(terminal) == libc::getpgrp() } {
+                return Ok(true);
+            }
+            // `kill %1` and a closed window send one beside the signal that continues the run
+            if ending {
+                return Ok(false);
+            }
         }
         // With no terminal, or no shell to continue the run, nobody else ends it
-        if foreground() == -1 || !stopped {
-            // SAFETY: a signal to this process, which got none that ends it.
-            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-            return Woken::Ending;
+        // SAFETY: a read of the kernel's job state, and a signal to this process.
+        unsafe {
+            if !continued || libc::tcgetpgrp(terminal) == -1 {
+                libc::kill(libc::getpid(), libc::SIGTERM);
+                return Ok(false);
+            }
         }
         // `bg`: stop again, as a program that reads the terminal does there
-        signal = libc::SIGTTIN;
+        stop = libc::SIGTTIN;
     }
 }
 

@@ -40,7 +40,6 @@ const SYNCHRONIZED_WAIT: Duration = Duration::from_millis(250);
 const HELD_LIMIT: usize = 16 * 1024 * 1024;
 /// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
 const REDRAW_NUDGE: Duration = Duration::from_millis(50);
-
 /// The time that an agent below the shell's lines gets to draw for itself after a pause.
 const REDRAW_WAIT: Duration = Duration::from_millis(300);
 
@@ -444,10 +443,6 @@ fn relay(
     let mut view: Option<OpenView> = None;
     let mut opening: Option<Instant> = None;
     let mut suspending: Option<Instant> = None;
-    // The agent's output after the place where a pause cut it.
-    let mut unread = Vec::new();
-    // The run ends while a shell has the terminal, or none is left, so nothing here touches it.
-    let mut lost = false;
     let mut nudge: Option<Instant> = None;
     // When an agent that draws nothing for itself after a pause gets a change of its window.
     let mut redraw: Option<Instant> = None;
@@ -507,11 +502,8 @@ fn relay(
             pending_files = None;
         }
         dirty |= terminal.resizes.pending().next().is_some();
-        let requested_size = if lost {
-            terminal.size
-        } else {
-            terminal_size(terminal.input.as_raw_fd())?
-        };
+        // The terminal can be gone when a pause ends the run
+        let requested_size = terminal_size(terminal.input.as_raw_fd()).unwrap_or(terminal.size);
         if requested_size != terminal.size {
             terminal.size = requested_size;
             if !master_closed
@@ -533,9 +525,7 @@ fn relay(
         }
         if redraw.is_some_and(|at| at <= Instant::now()) {
             redraw = None;
-            if !master_closed {
-                nudge_child(master, terminal.size, &mut nudge)?;
-            }
+            nudge_child(master, terminal.size, &mut nudge)?;
         }
         for _ in 0..std::mem::take(&mut input.navigation) {
             activity = activity.next();
@@ -566,6 +556,8 @@ fn relay(
         input.reload_available = policy_status.pending && policy_status.enabled;
         if std::mem::take(&mut input.suspend) && visible {
             suspending.get_or_insert_with(Instant::now);
+        }
+        if suspending.is_some() {
             opening = None;
             input.toggle_view = view.is_some();
             input.open = false;
@@ -580,8 +572,6 @@ fn relay(
                 pending_files = None;
                 panel = None;
                 drawn = None;
-            } else if suspending.is_some() {
-                input.open = false;
             } else if opening.take().is_none() {
                 opening = Some(Instant::now());
             }
@@ -592,25 +582,21 @@ fn relay(
             input.open = true;
             dirty = true;
         }
-        if !finishing
+        if !master_closed
             && output.is_empty()
             && suspending.is_some_and(|at| may_open(&terminal.output_state, at))
         {
             suspending = None;
-            match pause(terminal, &mut output, master)? {
-                suspend::Woken::Foreground => {
-                    terminal.output_state.process(&unread);
-                    output.append(&mut unread);
-                    // A second drawing below the shell's lines would clear them
-                    if terminal.output_state.alternate().is_some() {
-                        nudge_child(master, terminal.size, &mut nudge)?;
-                    } else {
-                        redraw = Some(Instant::now() + REDRAW_WAIT);
-                    }
-                }
-                suspend::Woken::Ending => lost = true,
+            if !pause(terminal, &mut output, master)? {
+                // Nothing here touches the terminal any more
+                pending_input.close();
+                finishing = true;
+            } else if terminal.output_state.alternate().is_some() {
+                nudge_child(master, terminal.size, &mut nudge)?;
+            } else {
+                // A second drawing below the shell's lines would clear them
+                redraw = Some(Instant::now() + REDRAW_WAIT);
             }
-            dirty = true;
         }
         // A policy key acts only once the view shows its result. A key pressed while the view
         // waits to open stays pending, and one left when the open is cancelled is dropped.
@@ -696,10 +682,6 @@ fn relay(
             copy_to_clipboard(&mut output, &text);
             pending_copy = show_notice.then_some(text);
         }
-        if lost {
-            output.clear();
-            written = 0;
-        }
         let before = written;
         let complete = write_pending(&mut terminal.output, &output, &mut written)?;
         if written > before {
@@ -716,13 +698,9 @@ fn relay(
             }
         }
         if master_closed && diagnostics_closed {
-            // the run ended before its pause
-            suspending = None;
-            terminal.output_state.process(&unread);
-            output.append(&mut unread);
             if output.is_empty() {
                 if finishing {
-                    if !lost {
+                    if terminal.active {
                         termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
                     }
                     terminal.active = false;
@@ -754,8 +732,6 @@ fn relay(
             }
         }
         let held = view.as_ref().map_or(0, |open| open.held.len());
-        // An agent that prints without a break would put the pause off for ever
-        let cut = suspending.is_some_and(|at| may_open(&terminal.output_state, at));
         let mut fds = [
             libc::pollfd {
                 fd: if master_closed {
@@ -763,8 +739,9 @@ fn relay(
                 } else {
                     master.as_raw_fd()
                 },
+                // An agent that prints without a break would put a pause off for ever
                 events: (if phase != DisplayPhase::Ready
-                    && !cut
+                    && !suspending.is_some_and(|at| may_open(&terminal.output_state, at))
                     && held < HELD_LIMIT
                     && output.len()
                         + native_startup
@@ -784,8 +761,7 @@ fn relay(
                 revents: 0,
             },
             libc::pollfd {
-                fd: if master_closed || lost || pending_input.closed || phase != DisplayPhase::Agent
-                {
+                fd: if master_closed || pending_input.closed || phase != DisplayPhase::Agent {
                     -1
                 } else {
                     terminal.input.as_raw_fd()
@@ -856,23 +832,20 @@ fn relay(
                         terminal.output_state.process(&output[start..]);
                         agent = &[];
                     }
-                    if let Some(at) = suspending {
-                        if unread.is_empty() {
-                            let (before, after) =
-                                cut_at_boundary(&mut terminal.output_state, agent, at);
-                            output.extend_from_slice(before);
-                            agent = after;
-                        }
-                        unread.extend_from_slice(agent);
-                        agent = &[];
-                    }
                     if view.is_none()
                         && let Some(at) = opening
                     {
-                        let (before, after) =
-                            cut_at_boundary(&mut terminal.output_state, agent, at);
-                        output.extend_from_slice(before);
-                        agent = after;
+                        // Pass the agent's bytes through up to the first place the view may open.
+                        let mut split = agent.len();
+                        for (index, &byte) in agent.iter().enumerate() {
+                            terminal.output_state.process(&[byte]);
+                            if may_open(&terminal.output_state, at) {
+                                split = index + 1;
+                                break;
+                            }
+                        }
+                        output.extend_from_slice(&agent[..split]);
+                        agent = &agent[split..];
                         if may_open(&terminal.output_state, at) && !finishing {
                             opening = None;
                             view = Some(open_view(terminal, &mut output));
@@ -941,20 +914,6 @@ fn may_open(state: &native::OutputState, requested: Instant) -> bool {
     state.boundary() && (!state.synchronized() || requested.elapsed() >= SYNCHRONIZED_WAIT)
 }
 
-/// Take the agent's `bytes` into `state` up to the first place where `box` may write, and return them
-/// with the rest.
-fn cut_at_boundary<'a>(
-    state: &mut native::OutputState,
-    bytes: &'a [u8],
-    requested: Instant,
-) -> (&'a [u8], &'a [u8]) {
-    let end = bytes.iter().position(|&byte| {
-        state.process(&[byte]);
-        may_open(state, requested)
-    });
-    bytes.split_at(end.map_or(bytes.len(), |index| index + 1))
-}
-
 /// Open the activity view on the host's alternate screen, which keeps the agent's screen. An agent
 /// already on the alternate screen is drawn over, and redrawn when the view closes.
 fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
@@ -1006,36 +965,35 @@ fn close_view(
     Ok(())
 }
 
-/// Pause the run until the shell's `fg`, which gives the host back the agent's modes, or until its end.
-fn pause(
-    terminal: &mut Terminal,
-    output: &mut Vec<u8>,
-    master: &File,
-) -> io::Result<suspend::Woken> {
-    let paused = suspend::Paused::stop(master);
-    let alternate = terminal.output_state.alternate();
-    let mut leave = Vec::new();
-    terminal.output_state.leave_modes(&mut leave);
-    restore_screen(&mut leave, alternate)?;
-    if alternate.is_none() {
+/// Pause the run until the shell's `fg`, and give the host back the agent's modes. Return false when the
+/// run ends instead, and leave the terminal to the shell.
+fn pause(terminal: &mut Terminal, output: &mut Vec<u8>, master: &File) -> io::Result<bool> {
+    let _paused = suspend::Paused::stop(master);
+    let mut leave = terminal.output_state.leave();
+    if terminal.output_state.alternate().is_none() {
         // below the agent's last lines, which can lie under its cursor
         leave.extend_from_slice(b"\x1b[999B\r\n");
     }
-    write_until(
+    // A terminal that takes no bytes for a second does not end the run
+    let _ = write_until(
         &mut terminal.output,
         &leave,
         Instant::now() + OUTPUT_DRAIN_TIMEOUT,
-    )?;
+    );
     termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
     terminal.active = false;
-    let woken = suspend::wait_for_fg(terminal.input.as_raw_fd())?;
-    if woken == suspend::Woken::Foreground {
+    let resumed = suspend::wait_for_fg(terminal.input.as_raw_fd())?;
+    if resumed {
         terminal.original = termios::tcgetattr(&terminal.input)?;
         terminal.start()?;
-        terminal.output_state.enter_modes(output);
+        terminal.output_state.enter(output);
+    } else {
+        terminal.output = File::options().write(true).open("/dev/null")?;
+        // The last lines go to a terminal of the shell, where `stty tostop` would stop the run again
+        // SAFETY: a change of one signal's action.
+        unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
     }
-    drop(paused);
-    Ok(woken)
+    Ok(resumed)
 }
 
 /// Make a full-screen agent redraw, with a window one row shorter until `nudge`.
@@ -1229,18 +1187,18 @@ impl Drop for Terminal {
     }
 }
 
+/// The bytes that put each mode that an agent can change back to a shell's.
+const SHELL_SCREEN: &str = "\x1b7\x1b[?6l\x1b[r\x1b8\
+    \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\
+    \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?2031l\x1b[?2048l\x1b[>4m\x1b[=0u\
+    \x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b(B\x1b[0m\x1b[0 q\x1b[?25h";
+
 fn restore_screen(output: &mut impl Write, alternate: Option<u16>) -> io::Result<()> {
     output.write_all(b"\x18\x1b\\\x1b[?2026l")?;
     if let Some(mode) = alternate {
         write!(output, "\x1b[?{mode}l")?;
     }
-    write!(
-        output,
-        "\x1b[!p\x1b7\x1b[?6l\x1b[r\x1b8\
-             \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\
-             \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[=0u\
-             \x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b(B\x1b[0m\x1b[0 q\x1b[?25h"
-    )
+    write!(output, "\x1b[!p{SHELL_SCREEN}")
 }
 
 pub(super) fn terminal_size(fd: i32) -> io::Result<Winsize> {
