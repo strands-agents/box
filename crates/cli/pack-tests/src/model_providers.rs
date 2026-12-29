@@ -64,6 +64,19 @@ fn a_box_routes_each_provider_pack_whose_key_the_host_holds() {
         ),
         ["anthropic", "bedrock"]
     );
+    for variable in [
+        "AWS_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    ] {
+        assert_eq!(
+            routes(&[(variable, "a-test-value")], &OPTIONAL),
+            ["bedrock"],
+            "{variable}"
+        );
+    }
     let api_key = [
         OPTIONAL[0],
         OPTIONAL[1],
