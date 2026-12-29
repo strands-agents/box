@@ -640,7 +640,7 @@ mod tests {
         let with = |argument: &str| Acp::With(argument.to_string());
         for (acp, command, arguments, is_for_editor) in [
             (with("acp"), &["agent"][..], &["--quiet", "acp"][..], true),
-            (with("acp"), &["agent"], &["run", "docs/acp.md"], false),
+            (with("acp"), &["agent"], &["run", "notes/acp.md"], false),
             (Acp::Always, &["agent"], &["x"], true),
             (Acp::Never, &["agent-acp"], &["acp"], false),
         ] {
