@@ -405,6 +405,19 @@ pub(super) mod tests {
 
     impl Scene {
         pub(in crate::run) fn new() -> Self {
+            Self::named("[agent]\ncommand = [\"/usr/bin/true\"]\n", None)
+        }
+
+        /// A run of a profile whose agent starts its own server.
+        fn own_server() -> Self {
+            let pack = "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
+                        [run]\ncommand = [\"/usr/bin/true\"]\n\
+                        [own-server]\nport-variable = \"ACME_PORT\"\n";
+            Self::named("packs = [\"served\"]\n", Some(pack))
+        }
+
+        /// A run of a named profile with a policy file, `rest`, and the pack `served` when given.
+        fn named(rest: &str, pack: Option<&str>) -> Self {
             let root = tempfile::Builder::new()
                 .prefix("bx")
                 .tempdir_in("/tmp")
@@ -414,11 +427,13 @@ pub(super) mod tests {
             let folder = home.join(".strands/box/profiles/test");
             std::fs::create_dir_all(&workspace).unwrap();
             std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(
-                folder.join("profile.toml"),
-                "policies = [\"policy.dw\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n",
-            )
-            .unwrap();
+            if let Some(pack) = pack {
+                let served = home.join(".strands/box/packs/served");
+                std::fs::create_dir_all(&served).unwrap();
+                std::fs::write(served.join("pack.toml"), pack).unwrap();
+            }
+            let profile = format!("policies = [\"policy.dw\"]\n{rest}");
+            std::fs::write(folder.join("profile.toml"), profile).unwrap();
             std::fs::write(folder.join("policy.dw"), "").unwrap();
             let launcher = Launcher::from_host()
                 .home(home)
@@ -454,53 +469,6 @@ pub(super) mod tests {
                 .search_path("/usr/bin:/bin");
             let file = folder.join("profile.toml").display().to_string();
             let launch = launcher.prepare(&file, &workspace, None).unwrap();
-            Self {
-                _root: root,
-                folder,
-                profile: launch.policy,
-                _own_port: launch._own_port,
-            }
-        }
-
-        /// A run of a profile whose agent starts its own server.
-        fn own_server() -> Self {
-            let root = tempfile::Builder::new()
-                .prefix("bx")
-                .tempdir_in("/tmp")
-                .unwrap();
-            let home = root.path().canonicalize().unwrap().join("home");
-            let workspace = home.join("project");
-            let folder = home.join(".strands/box/profiles/served");
-            let pack = home.join(".strands/box/packs/served/pack.toml");
-            let bin = home.join("bin");
-            for dir in [
-                &workspace,
-                &folder,
-                &bin,
-                &pack.parent().unwrap().to_path_buf(),
-            ] {
-                std::fs::create_dir_all(dir).unwrap();
-            }
-            std::fs::copy("/usr/bin/true", bin.join("agent")).unwrap();
-            std::fs::write(
-                &pack,
-                "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
-                 [inputs.agent.path]\ntype = \"program\"\nprogram = \"agent\"\n\
-                 search = [\"${{ home }}/bin\"]\n[run]\ncommand = [\"${{ inputs.agent.path }}\"]\n\
-                 [own-server]\nport-variable = \"ACME_PORT\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                folder.join("profile.toml"),
-                "packs = [\"served\"]\npolicies = [\"policy.dw\"]\n",
-            )
-            .unwrap();
-            std::fs::write(folder.join("policy.dw"), "").unwrap();
-            let launcher = Launcher::from_host()
-                .home(home)
-                .environment(&[])
-                .search_path("/usr/bin:/bin");
-            let launch = launcher.prepare("served", &workspace, None).unwrap();
             Self {
                 _root: root,
                 folder,

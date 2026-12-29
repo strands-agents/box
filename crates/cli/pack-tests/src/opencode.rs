@@ -5,7 +5,9 @@ use crate::support::*;
 /// to read the managed preferences.
 #[test]
 fn an_opencode_box_reads_an_organizations_managed_settings_folder() {
-    let host = opencode_host();
+    let host = FakeHost::new();
+    binary(&host.brew().join("bin/opencode"));
+    binary(&host.home().join(".cargo/bin/rg"));
     let fake = host.home().join("org-managed");
     let managed = fake.join("opencode");
     std::fs::create_dir_all(&managed).expect("a managed folder");
@@ -60,12 +62,4 @@ fn an_opencode_box_reads_an_organizations_managed_settings_folder() {
             generated.box_toml()
         );
     }
-}
-
-/// A host with OpenCode installed by Homebrew and the rg that `@box/rg` finds.
-fn opencode_host() -> FakeHost {
-    let host = FakeHost::new();
-    binary(&host.brew().join("bin/opencode"));
-    binary(&host.home().join(".cargo/bin/rg"));
-    host
 }
