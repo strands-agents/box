@@ -42,7 +42,7 @@ and MCP call. So what the box allows is what the agent does. Keep that small:
 With the activity banner on, **Ctrl+\\** turns off what you add to the policy until you press it
 again: the rules in your policy files, and the shell and Python limits of your profile's
 `[filesystem] deny` and `deny_write`. Then the box allows every operation except what `box` forbids
-for every box, such as changes to the box home, your profile, and `.box`
+for every box, such as changes to the box home, your profile, and the project's `.box`
 ([Generated policy](policies-reference.md#generated-policy)). A `deny_write` folder is then open to
 the box's shell and Python, so they can change a program in it that a later run runs. The folders
 and programs set when the run started still limit the agent.

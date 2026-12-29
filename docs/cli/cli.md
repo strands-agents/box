@@ -133,14 +133,19 @@ This folder is part of a repository. What does the agent get?
 With only this folder, the agent doesn't get the rest of the repository. With all of it, the agent still
 starts in the folder you're in, and it has the branch, the history, and the repository's own settings.
 It can also change every part of the repository that your profile lets it change, its git hooks
-included.
+included. It can't move or delete the folder it starts in, or a folder above it: in `packages/web`,
+`git mv packages pkgs` fails, and a checkout of a branch that renamed `packages` leaves both names.
 
 `box` keeps the answer for that folder, that profile, and that repository, and
 [`box profile show`](#box-profile-show) shows it. The answer also counts where nobody can answer, as in a
-script or a pipe. To change it, start once at a terminal with `--project` and the other folder:
-`--project .` for only this folder, or the repository's folder for all of it. `box` asks again when
-another repository holds the folder, and when the folder or its repository is a new one on the disk, as
-after you restore it from a backup.
+script or a pipe. It stays when `box profile create <name> --force` replaces the profile, and
+[`box profile reset`](#box-profile-reset) removes it. To change it, start once at a terminal with
+`--project` and the other folder: `--project .` for only this folder, or the repository's folder for
+all of it.
+
+`box` asks again when another repository holds the folder. It usually asks again too when you make the
+folder or its repository again at the same path, or restore it from a backup. But some file systems give
+a new folder the inode number of a deleted one, and then your old answer still counts.
 
 `--project` names any folder, from wherever you are:
 
