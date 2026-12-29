@@ -200,6 +200,10 @@ permits them. Press **Ctrl+]** again and check that the agent's screen comes bac
 any output the agent wrote meanwhile. Repeat with the agent busy, with a full-screen program such
 as `vim` in the agent's shell, and while resizing the terminal. Check that keys typed while the
 view is open never reach the agent, and that a paste into the open view is dropped.
+Press **Ctrl+Z**, also from the open view, and check that the shell's prompt comes back, that `jobs`
+shows a stopped run, and that another full-screen program works. Run `fg` and check the agent's screen,
+its cursor and its keys. Then end a paused run with `kill %1`, and another by closing its window, and
+check that no process of either is left.
 In the view, press **Ctrl+\\** to turn policy off, then click `Ctrl+\ policy on/off` to restore it
 without restarting the agent. Check that `POLICY OFF` stays visible and `POLICY ON` disappears
 after five seconds. With policy off, run
