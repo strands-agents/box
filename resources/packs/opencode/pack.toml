@@ -18,6 +18,18 @@ program = "opencode"
 search = [{ env = "PATH" }]
 installation = ["npm"]
 
+# OpenCode's own free models need no key, and they are ready before a provider that a settings file
+# describes. OpenCode sends `--prompt`, and a prompt typed early, to the first model that is ready
+# (tui/src/context/local.tsx fallbackModel), so with them on, that prompt can go to opencode.ai.
+[inputs.opencode.free-models]
+description = "Offer OpenCode's own free models. A prompt to one of them goes to opencode.ai."
+type = "bool"
+default = false
+
+[egress.opencode-free]
+destinations = ["opencode.ai"]
+when = { variable = "inputs.opencode.free-models", equals = "true" }
+
 # OpenCode keeps config, data (sessions, sqlite db, logs) and state in these folders; even `--version`
 # creates them. Its cache is below.
 [storage]
@@ -37,6 +49,7 @@ HOME = "${{ storage.home }}"
 SHELL = "${{ box }}/bin/bash"
 PATH = "${{ tool.git.root }}:/usr/bin:/bin"
 OPENCODE_DISABLE_AUTOUPDATE = "1"
+OPENCODE_DISABLE_FREE_MODELS = { value = "1", when = { variable = "inputs.opencode.free-models", equals = "false" } }
 # Machines run the model's shell and file tools on other computers, outside the box.
 OPENCODE_FLAGS = "-machines"
 # A box refuses macOS's file watching, and OpenCode's watcher library sometimes crashes the server
