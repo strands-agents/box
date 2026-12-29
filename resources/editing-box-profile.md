@@ -816,7 +816,7 @@ the host. `box profile show` prints an `optional` line for each provider, with t
 | `files`, `key` | Settings files, in the format of the target's row, and the key path to the table of providers |
 | `target` | Target of a `[[storage.files]]` row with a `kind`; each run writes the table there again |
 | `address` | List of key paths where the URL can stand, first match first |
-| `variables` | Key path to a provider's list of variables for its key; a saved key needs it |
+| `variables` | Key path to a provider's list of variables for its key; a saved key needs it, and any other shape keeps the provider out |
 | `api-key` | Key path to the text of the key, which must name a variable |
 | `headers` | Key path to the provider's headers; each one must name a variable unless `plain` lists it |
 | `package`, `key-headers` | Key path to the field that picks the API, and a map from its values to the header that takes the key; `Authorization` without them |

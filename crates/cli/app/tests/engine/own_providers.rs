@@ -483,6 +483,13 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
             with("more", json!([{"deep": ["made-up"]}])),
             unknown("deep"),
         ),
+        (with("names", json!({"KEY": "made-up"})), unknown("names")),
+        (with("names", json!(["KEY", ["made-up"]])), unknown("names")),
+        (with("names", json!("KEY")), unknown("names")),
+        (
+            at(json!({"url": "https://own.example", "headers": {"X-Title": {"a": "made-up"}}})),
+            text("X-Title"),
+        ),
         (json!(true), "it is not a table of settings".into()),
         (
             json!({"api": "bearer-api", "names": ["MADE-UP"], "at": {"url": "https://own.example"}}),

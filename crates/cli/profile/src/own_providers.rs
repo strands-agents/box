@@ -70,10 +70,8 @@ impl Row {
 
     /// The names in the list of variables of a provider, when it has one.
     fn listed<'a>(&self, written: &'a Value) -> Option<Vec<&'a str>> {
-        match at(written, &self.variables).filter(|_| !self.variables.is_empty())? {
-            Value::Array(names) => Some(names.iter().filter_map(Value::as_str).collect()),
-            one => Some(one.as_str().into_iter().collect()),
-        }
+        let names = at(written, &self.variables)?.as_array()?;
+        Some(names.iter().filter_map(Value::as_str).collect())
     }
 
     /// Whether a provider names its key itself, and not only by its name.
@@ -101,16 +99,22 @@ impl Row {
         Ok(is_known.then(|| shipped_header.unwrap_or("Authorization")))
     }
 
-    /// The first field of `value`, which is at `path` of a provider, that holds a text `box` does not know.
+    /// The first field of `value`, which is at `path` of a provider, that holds a text `box` does not know,
+    /// or that is no list of names where the row says that one is.
     fn unknown<'a>(&self, value: &'a Value, path: &mut Vec<&'a str>) -> Option<&'a str> {
-        let mut own = vec![&self.variables, &self.api_key, &self.headers];
+        let field = path.last().copied().unwrap_or_default();
+        let is_here = |own: &KeyPath| !own.is_empty() && own.iter().eq(path.iter());
+        if is_here(&self.variables) {
+            let names = value.as_array();
+            let is_list = names.is_some_and(|names| names.iter().all(Value::is_string));
+            return (!is_list).then_some(field);
+        }
+        let mut own = vec![&self.api_key, &self.headers];
         own.extend(&self.address);
         own.extend((!self.key_headers.is_empty()).then_some(&self.package));
-        let is_here = |own: &KeyPath| !own.is_empty() && own.iter().eq(path.iter());
         if own.into_iter().any(is_here) {
             return None;
         }
-        let field = path.last().copied().unwrap_or_default();
         match value {
             Value::String(text) => (!text.is_empty() && !self.is_plain(field)).then_some(field),
             Value::Array(items) => items.iter().find_map(|item| self.unknown(item, path)),
@@ -393,7 +397,8 @@ impl<S: Sources> Split<'_, S> {
         let headers = headers.map(|headers| headers.as_object().ok_or(last(&row.headers)));
         let headers = headers.transpose().map_err(is_a_key)?;
         let headers = headers.into_iter().flatten();
-        let keys = headers.filter(|(header, _)| !row.is_plain(header));
+        let is_shape = |held: &Value| held.is_object() || held.is_array();
+        let keys = headers.filter(|(header, held)| !row.is_plain(header) || is_shape(held));
         let secrets = keys.map(|(header, text)| {
             let variable = row.variable(text).filter(|_| mcp::allowed_name(header));
             let (before, name) = variable.ok_or_else(|| is_a_key(header))?;

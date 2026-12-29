@@ -362,12 +362,12 @@ plain = ["name", "X-Title"]            # fields and headers that never hold a ke
 | `key` | Required. The keys that lead to the table of providers, one for each level. Each run writes this table in `target` again, as a whole. |
 | `target` | Required. The target of a [`[[storage.files]]`](#copy-files-into-storage) row that has a `kind`. The files have that format too, and JSON can hold comments. |
 | `address` | Required. Each place where a provider can have its URL, as a list of key lists. The first one that is there counts. |
-| `variables` | The keys that lead to the provider's list of variables that can hold the key. The first one that your shell sets counts, before `api-key`. A key that you [saved in the agent](#the-keys-saved-in-the-agent) comes before both, when the row has `variables`: `box` then puts a variable of its own there. |
+| `variables` | The keys that lead to the provider's list of variables that can hold the key. Anything but a list of names there keeps the provider out. The first one that your shell sets counts, before `api-key`. A key that you [saved in the agent](#the-keys-saved-in-the-agent) comes before both, when the row has `variables`: `box` then puts a variable of its own there. |
 | `api-key` | Required. The keys that lead to the text of the key, which must name a variable. |
 | `headers` | The keys that lead to the provider's table of headers. The text of each header must name a variable, after `Bearer`, `Basic`, or `Token` if you like, unless `plain` lists the header. |
 | `package`, `key-headers` | For an agent that sends the key in a header of the provider's API. `package` leads to the field that picks the API, and `key-headers` maps each of its values to a header, such as `{ "claude-api" = "x-api-key" }`. A provider without the field takes the header of the route that `box` ships for a provider of its name. Without `key-headers`, the key goes in `Authorization`, after `Bearer`. |
 | `env-var-syntax` | How a text in the settings names a variable, with `NAME` where the name goes, such as `"{env:NAME}"`. Without it, each key and header is the name of a variable. |
-| `plain` | The fields and headers whose text is never a key. |
+| `plain` | The fields and headers whose text is never a key. A header with a list or a table in it still keeps the provider out. |
 | `when` | Read the files only when the condition holds, as in [`when`](profiles-reference.md#when). |
 
 A provider without an address and without a key comes in as it is. A provider with an address and no key

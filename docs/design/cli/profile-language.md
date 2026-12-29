@@ -1166,7 +1166,8 @@ route that `box` ships for its provider.
 
 `box` never looks for a key in the text of a block, so it cannot let one through. The text of a key that the
 agent would use must be the name of a variable, and one that it would pass over is taken out. A text in any
-other field or header that `plain` does not list keeps the whole block out (`Row::unknown`).
+other field or header that `plain` does not list keeps the whole block out (`Row::unknown`). So does a list of
+variables that is anything but a list of texts.
 
 What keeps a key where the operator put it:
 
