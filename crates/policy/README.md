@@ -159,16 +159,18 @@ and `when temporal { … }` is available on top of it.
 
 `PolicyEngine::open_staged_file_with_grammars` recovers the monitor state of the supplied redb
 file, which can be empty. It then composes and validates the supplied sources, and durably
-installs them. Unchanged temporal formulas retain their state.
-New or changed formulas start with empty state.
+installs them. Unchanged temporal formulas retain their state, except in a `Box`-headed rule that
+reads tool history: that rule starts with empty state, as a new or changed formula does.
 
 Place the file in a daemon-only directory.
 
 No compiled-in policy loads before the sources. The Box runtime protects the configuration
 and policy files that it loads by filesystem identity, beneath policy.
 
-`PolicyEngine::validate` accepts the same sources and reports the same errors, and
-produces no authority.
+To check a source without an authority, `PolicyEngine::validate_staged` refuses what the opener
+refuses without an action schema, and leaves the rest to the opener. `PolicyEngine::validate` is
+stricter: it also refuses a rule for an MCP action that no schema declares yet, which the opener
+holds pending. Use it only for a box that declares no MCP server.
 
 An empty source vector creates a deny-by-default authority.
 
