@@ -375,7 +375,9 @@ gets a route that adds no key.
 
 `box` can't tell a key from any other text, so it guesses nothing: when a provider holds text in a field
 that `plain` doesn't list and that no key of the row names, the whole provider stays out. So does one whose
-key is text. The run prints one line for it, with the field and never its text.
+key is text. A number counts as text in a header and in the fields that `api-key` and `variables` name. In any
+other field it comes in, because limits and prices are numbers. The run prints one line for a provider that
+stays out, with the field and never its text.
 [A provider in the agent's settings](credentials.md#a-provider-in-the-agents-settings) lists the other
 reasons. `box` reads the files of a row by the rules for
 [`[[mcp-servers]]`](#mcp-servers-in-a-pack): none in your project, or anywhere else that a box can write.

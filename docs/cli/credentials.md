@@ -88,8 +88,8 @@ front of the Anthropic API. It takes the key that the provider has in the agent.
 Some providers stay out, and the run says which ones and why. The agent then doesn't know that provider, and
 it can start with another model. These are the reasons to look for:
 
-- **Its key stands in the settings as text, or in a file.** Save the key in the agent, or put it in a
-  variable and name that. The line names the field. The text can stay where the agent has another key that
+- **Its key stands in the settings as text or a number, or in a file.** Save the key in the agent, or put it
+  in a variable and name that. The line names the field. The text can stay where the agent has another key that
   comes first. Any other text that the box doesn't know, such as a second token, keeps the provider out too.
 - **None of its variables is set in this terminal**, and the agent saved no key for it.
 - **Its address starts with `http://`.** The box sends a key only over `https://`. A provider with an

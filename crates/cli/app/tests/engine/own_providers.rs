@@ -486,6 +486,17 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
         (with("names", json!({"KEY": "made-up"})), unknown("names")),
         (with("names", json!(["KEY", ["made-up"]])), unknown("names")),
         (with("names", json!("KEY")), unknown("names")),
+        // a number can be a key too
+        (with("names", json!([1234])), unknown("names")),
+        (
+            at(json!({"url": "https://own.example", "key": 1234})),
+            text("key"),
+        ),
+        (at(json!({"key": 1234})), text("key")),
+        (
+            at(json!({"url": "https://own.example", "headers": {"X-Team": 1234}})),
+            text("X-Team"),
+        ),
         (
             at(json!({"url": "https://own.example", "headers": {"X-Title": {"a": "made-up"}}})),
             text("X-Title"),
