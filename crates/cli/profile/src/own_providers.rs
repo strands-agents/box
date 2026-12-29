@@ -104,7 +104,7 @@ impl Row {
     }
 
     /// The first field of `value`, which is at `path` of a provider, that holds a text `box` does not know,
-    /// or that is no list of names where the row says that one is.
+    /// or that is no list of names or no table where the row says that one is.
     fn unknown<'a>(&self, value: &'a Value, path: &mut Vec<&'a str>) -> Option<&'a str> {
         let field = path.last().copied().unwrap_or_default();
         let is_here = |own: &KeyPath| !own.is_empty() && own.iter().eq(path.iter());
@@ -116,8 +116,15 @@ impl Row {
         let mut own = vec![&self.api_key, &self.headers];
         own.extend(&self.address);
         own.extend((!self.key_headers.is_empty()).then_some(&self.package));
-        if own.into_iter().any(is_here) {
+        if own.iter().any(|own| is_here(own)) {
             return None;
+        }
+        own.push(&self.variables);
+        let is_below = |own: &&KeyPath| {
+            own.len() > path.len() && own.iter().zip(&*path).all(|(own, key)| own == key)
+        };
+        if !value.is_object() && own.iter().any(is_below) {
+            return Some(field);
         }
         match value {
             Value::String(text) => (!text.is_empty() && !self.is_plain(field)).then_some(field),

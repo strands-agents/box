@@ -548,6 +548,12 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
         (with("names", json!({"KEY": "made-up"})), unknown("names")),
         (with("names", json!(["KEY", ["made-up"]])), unknown("names")),
         (with("names", json!("KEY")), unknown("names")),
+        // no table where the way to a field of the row leads
+        (
+            json!({"at": [{"url": "https://own.example", "key": "made-up"}]}),
+            unknown("at"),
+        ),
+        (json!({"at": 1234}), unknown("at")),
         // a number can be a key too
         (with("names", json!([1234])), unknown("names")),
         (
@@ -660,6 +666,14 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
     own.save(json!({"odd": of_key("{env:COPIED}")}));
     own.profile("[agent.env]\nCOPY = { from = \"env:COPIED\" }\n");
     let said = format!("not in the box: your provider odd: {unset}");
+    assert_eq!(lines(&own.shown()), [said]);
+    // a list on the way to the list of variables alone
+    own.pack(&TABLE.replace("[\"names\"]", "[\"auth\", \"names\"]"));
+    let auth = json!([{"names": ["made-up"]}]);
+    own.save(
+        json!({"odd": {"api": "bearer-api", "auth": auth, "at": {"url": "https://own.example"}}}),
+    );
+    let said = format!("not in the box: your provider odd: {}", unknown("auth"));
     assert_eq!(lines(&own.shown()), [said]);
 }
 
