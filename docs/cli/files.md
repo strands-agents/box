@@ -136,7 +136,8 @@ settings and sessions in its `agent/` folder there between runs. Every project t
 shares it, and some agents keep their sign-in there too, so give it the same care as the agent's
 own settings folder. The agent can write to the folders in `agent/` and nowhere else in
 `~/.strands/box`. The rest of the storage folder holds what `box` keeps for the tools and MCP
-servers the agent runs.
+servers the agent runs. `.repositories/` beside `default/` keeps
+[your answers about each repository](cli.md#work-on-a-repository-from-a-folder-of-it).
 
 A box in one project can read and change what the profile keeps for every other project, so give a
 project that needs to stay apart its own profile

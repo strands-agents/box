@@ -88,6 +88,9 @@ pub(super) fn run(
             .display()
             .to_string(),
     );
+    if let Some(project) = &launch.policy.launcher.named_project {
+        banner.cwd = super::banner::clean(&crate::host::tilde(&launch.home, project));
+    }
     banner.history = Some(HistoryCommands {
         all: launch.history_command(false),
         denials: launch.history_command(true),

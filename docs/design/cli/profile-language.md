@@ -1677,8 +1677,9 @@ The output contains these parts, in order:
    home, and quoted by `render::literal`.
 6. The `project_*` permits for the workspace that `[project] access` declares: `project_read` for
    `"read"`, all four for `"write"`, and none for `"none"` or no `[project]`.
-7. The `forbid` rules for `<workspace>/.box`, and on moving or deleting the workspace and each
-   folder above it, up to but not including the home or `/`, so `.box` stays at its path.
+7. The `forbid` rules for the `.box` of the workspace and of the folder that the agent starts in, and
+   on moving or deleting that folder and each folder above it, up to but not including the home or
+   `/`, so each `.box` stays at its path.
 
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the

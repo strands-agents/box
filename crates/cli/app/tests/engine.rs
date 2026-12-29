@@ -183,6 +183,154 @@ fn box_core_accepts_the_shell_size_limits_a_profile_sets() {
     }
 }
 
+/// **`--project` gives the agent a whole repository from a folder of it**: the agent and the box's
+/// shell start in that folder and reach the rest, and neither can write the `.box` that a later run
+/// from either folder reads.
+#[test]
+fn a_run_in_a_folder_of_a_repository_works_on_all_of_it_with_the_project_flag() {
+    let scene = Scene::new();
+    let repository = scene.workspace();
+    let folder = repository.join("packages/one two");
+    std::fs::create_dir_all(&folder).expect("a folder of the repository");
+    std::fs::create_dir(repository.join(".git")).expect("a repository");
+    let script = r#"pwd; printf '%s\n' "$PWD"; bash -c pwd; python3 -c 'import os; print(os.getcwd())'
+        echo agent > ../../top.txt; bash -c 'echo shell >> ../../top.txt'
+        plant='mkdir -p .box ../../.box; echo x > .box/profile.toml; echo x > ../../.box/profile.toml'
+        eval "$plant"; bash -c "$plant"; true"#;
+    let run = |from: &Path, flags: &[&str]| {
+        scene
+            .command_with(from, "probe", flags, &["-c", script])
+            .output()
+            .expect("box runs")
+    };
+    let configurations = [&repository, &folder].map(|folder| folder.join(".box/profile.toml"));
+
+    let whole = run(&folder, &["--project", "../.."]);
+    succeeded(&whole);
+    let start = format!("{}\n", folder.display());
+    assert_eq!(stdout(&whole), start.repeat(4));
+    let top = std::fs::read_to_string(repository.join("top.txt")).expect("a file at the top");
+    assert_eq!(top, "agent\nshell\n");
+    for configuration in &configurations {
+        assert!(!configuration.exists(), "{}", configuration.display());
+    }
+    let named = format!("box run probe --project {} --box-id ", repository.display());
+    assert!(stderr(&whole).contains(&named), "{}", stderr(&whole));
+
+    // a shell corrects a wrong `PWD`, and an agent such as OpenCode reads it as it is
+    scene.profile(
+        "where",
+        "[agent]\ncommand = [\"/usr/bin/printenv\", \"PWD\"]\n",
+        PROBE_POLICY,
+    );
+    let told = scene
+        .command_with(&folder, "where", &["--project", "../.."], &[])
+        .output()
+        .expect("box runs");
+    succeeded(&told);
+    assert_eq!(stdout(&told), start);
+
+    let elsewhere = run(
+        &scene.outside(),
+        &["--project", repository.to_str().unwrap()],
+    );
+    succeeded(&elsewhere);
+    let start = format!("{}\n", repository.display());
+    assert_eq!(stdout(&elsewhere), start.repeat(4));
+
+    // the box's shell reaches the home, and no more of a project outside it than where it starts
+    let part = scene.outside().join("part");
+    std::fs::create_dir(&part).expect("a folder of the project");
+    let away = run(&part, &["--project", ".."]);
+    succeeded(&away);
+    let start = format!("{}\n", scene.outside().display());
+    assert_eq!(stdout(&away), start.repeat(4));
+    let why = "and not in this folder, because the project is outside your home folder";
+    assert!(stderr(&away).contains(why), "{}", stderr(&away));
+}
+
+/// **A run in a folder of a repository asks once whether the agent gets all of it**, and Enter gives the
+/// folder alone. The answer holds with nobody to ask, and not for another repository that comes to be
+/// above the folder or at the same path.
+#[test]
+fn a_run_in_a_folder_of_a_repository_asks_once_for_all_of_it() {
+    const QUESTION: &str = "This folder is part of a repository. What does the agent get?";
+    let scene = Scene::new();
+    let repository = scene.workspace();
+    let folder = repository.join("packages/web");
+    let make = || {
+        std::fs::create_dir_all(&folder).expect("a folder of the repository");
+        std::fs::create_dir(repository.join(".git")).expect("a repository");
+    };
+    let script = "echo agent > ../../top.txt; echo STARTED; IFS= read -r done; true";
+    let run = |flags: &[&str]| scene.command_with(&folder, "probe", flags, &["-c", script]);
+    // the banner clears the question from the screen when the box starts
+    let typed = |flags: &[&str], keys: &[(&str, &str)]| {
+        let command = run(&[&["--no-banner"], flags].concat());
+        let screen = typed_run(command, &[keys, &[("STARTED", "done\n")]].concat());
+        assert_eq!(screen.contains(QUESTION), !keys.is_empty(), "{screen}");
+    };
+    let reached = || std::fs::remove_file(repository.join("top.txt")).is_ok();
+    // whether a run with nobody to ask says that it gives the folder alone
+    let unanswered = || {
+        let output = run(&[]).output().expect("box runs");
+        succeeded(&output);
+        stderr(&output).contains("not the rest of its repository")
+    };
+    let shows = |answer: &str| {
+        let mut show = scene.process(Path::new(env!("CARGO_BIN_EXE_box")));
+        show.args(["profile", "show", "probe"]).current_dir(&folder);
+        let shown = stdout(&show.output().expect("box shows the profile"));
+        let row = format!("project   {answer}, as you answered here\n");
+        assert!(shown.contains(&row), "{shown}");
+    };
+
+    make();
+    assert!(unanswered() && !reached());
+    typed(&[], &[(QUESTION, "\r")]);
+    assert!(!reached() && !unanswered() && !reached());
+    typed(&["--project", "../.."], &[]);
+    assert!(reached() && !unanswered() && reached());
+    typed(&["--project", "."], &[]);
+    assert!(!reached() && !unanswered() && !reached());
+    shows("only this folder");
+
+    let answers = scene
+        .home()
+        .join(".strands/box/storage/probe/.repositories");
+    let mut saved = std::fs::read_dir(&answers).expect("the answers");
+    let answer = saved.next().expect("an answer").expect("a file").path();
+    std::fs::write(answer, "[{").expect("a damaged answer");
+    let alone = stderr(&run(&[]).output().expect("box runs"));
+    let flag = format!("add --project {} before any --\n", repository.display());
+    assert!(alone.contains(&flag), "{alone}");
+    typed(&[], &[(QUESTION, "\x1b[B\r")]);
+    assert!(reached() && !unanswered() && reached());
+    typed(&[], &[]);
+    assert!(reached());
+    shows(&format!("all of {}", repository.display()));
+
+    std::fs::rename(&folder, scene.home().join("web")).expect("the folder moves");
+    std::fs::create_dir(&folder).expect("another folder");
+    assert!(unanswered() && !reached());
+    typed(&["--project", "../.."], &[]);
+    assert!(reached() && !unanswered() && reached());
+
+    let between = repository.join("packages/.git");
+    std::fs::create_dir(&between).expect("a repository between");
+    assert!(unanswered() && !reached());
+    std::fs::remove_dir(&between).expect("the repository between");
+    std::fs::rename(&repository, scene.home().join("earlier")).expect("the repository moves");
+    make();
+    assert!(unanswered() && !reached());
+
+    std::fs::remove_dir_all(&answers).expect("the answers");
+    std::fs::write(&answers, "").expect("a file in their place");
+    let warning = "box: warning: box asks for this folder again next time: ";
+    typed(&[], &[(QUESTION, "\r"), (warning, "")]);
+    assert!(!reached());
+}
+
 #[test]
 fn an_npm_tool_with_installation_layouts_passes_core_validation() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -610,10 +758,20 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
 /// for each of `needles` in order on the screen, then send a line so the script can finish. Return
 /// the screen as it was when the last needle appeared.
 fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> String {
+    let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
+    let mut steps: Vec<(&str, &str)> = needles.iter().map(|needle| (*needle, "")).collect();
+    if let Some((_, keys)) = steps.last_mut() {
+        *keys = "done\n";
+    }
+    typed_run(command, &steps)
+}
+
+/// Run `command` at a 40x200 pseudo-terminal, and type the keys of each step once its text is on the
+/// screen. Return the screen as it was when the text of the last step appeared.
+fn typed_run(command: Command, steps: &[(&str, &str)]) -> String {
     use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
 
-    let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
     let (child, mut input) = spawn_at_terminal(command);
     let mut output = input.try_clone().unwrap();
     let (send, received) = mpsc::channel();
@@ -627,22 +785,26 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 200, 0);
-        for needle in needles {
+        let mut shown = String::new();
+        for (needle, keys) in steps {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
-                let text = screen.screen().contents();
-                if text.contains(needle) {
+                shown = screen.screen().contents();
+                if shown.contains(needle) {
                     break;
                 }
                 let bytes = received
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
+                    .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{shown}"));
                 screen.process(&bytes);
             }
+            input.write_all(keys.as_bytes()).expect("the keys");
         }
-        screen.screen().contents()
+        shown
     }));
-    let _ = input.write_all(b"done\n");
+    if result.is_err() {
+        let _ = input.write_all(b"done\n");
+    }
     let output = wait_for_output(child);
     match result {
         Ok(screen) => {
@@ -1819,6 +1981,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "policies",
         "storage",
         "project",
+        "repository",
         "inputs",
         "skipped",
         "dropped",

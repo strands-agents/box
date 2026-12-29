@@ -19,7 +19,7 @@ const RESTART: &str = "profile changes need a restart (configuration changed); p
 
 #[derive(Debug, Clone)]
 pub(super) struct ProfilePolicy {
-    launcher: Launcher,
+    pub(super) launcher: Launcher,
     /// What `box run` was given: a profile name, or the path of a profile file.
     pub(super) argument: String,
     /// The folder that holds the profile and its policy files.
@@ -114,6 +114,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                start: self.launcher.start.as_deref(),
             },
         )
         .map_err(|error| error.to_string())?;

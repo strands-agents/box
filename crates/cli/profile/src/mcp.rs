@@ -2972,7 +2972,11 @@ fn stdio(
         .chain(&chain.interpreters)
         .flat_map(|script| crate::program::line_paths(script))
     {
-        let path = context.workspace.join(path);
+        // from the workspace, or from a folder of it that the server starts in
+        let path = match path.file_name() {
+            Some(name) if path.is_relative() => context.workspace.join(name),
+            _ => path,
+        };
         let mut roots = context.refusals.roots.iter();
         if let Some((_, what)) = roots.find(|(root, _)| lang::lies_under(&path, root)) {
             return Err(format!(

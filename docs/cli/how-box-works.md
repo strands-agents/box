@@ -13,7 +13,7 @@ box run claude
 The first time, `box` asks a few questions and writes a profile. After that, the same command
 starts the agent in a box.
 
-Your project is the folder you start `box` from, here `~/src/my-app`. The agent works in it, and
+Your project is the folder you start `box` from, or the repository that holds it, here `~/src/my-app`. The agent works in it, and
 each run can start in a different project with the same profile.
 
 ## The box

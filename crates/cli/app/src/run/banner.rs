@@ -62,7 +62,7 @@ pub(super) struct HistoryCommands {
 
 pub(super) struct Banner {
     profile: String,
-    cwd: String,
+    pub(super) cwd: String,
     denial_at: Option<Instant>,
     pub(super) box_label: String,
     pub(super) policy_label: String,

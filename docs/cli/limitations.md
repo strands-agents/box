@@ -235,10 +235,11 @@ already watch files.
 
 ## The project is open to the agent by default
 
-The project is the folder you start `box` from, and a new profile lets the agent read the files in
-it, keys and `.env` files included, and usually change them too. `[project] access` limits what
-`box` adds by default, but a pack can still give the agent more of the project
-([Project access](profiles-reference.md#project-access)), so don't count on it to hide a key.
+The project is the folder you start `box` from, or [the repository that holds it](cli.md#work-on-a-repository-from-a-folder-of-it), and a new profile
+lets the agent read the files in it, keys and `.env` files included, and usually change them too.
+`[project] access` limits what `box` adds by default, but a pack can still give the agent more of
+the project ([Project access](profiles-reference.md#project-access)), so don't count on it to hide a
+key.
 
 So start `box` in the project itself, never in a folder such as `~/.aws` or `~/.ssh`. `box`
 refuses to start in your home folder, because it holds every other folder. If your project keeps

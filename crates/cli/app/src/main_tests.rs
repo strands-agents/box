@@ -24,7 +24,7 @@ fn captured(
         name,
         None,
         launcher,
-        Ok(workspace),
+        Folder::at(&workspace),
         Instant::now() - Duration::from_secs(1),
         |_| panic!("an existing or invalid profile does not need creation"),
         capture(move |event| {
@@ -170,7 +170,7 @@ fn startup_after_profile_setup(existing_profile: bool) {
         "claude",
         None,
         &launcher,
-        Ok(host.project()),
+        Folder::at(&host.project()),
         started,
         |name| {
             assert_eq!(name, "claude");
@@ -305,7 +305,7 @@ fn profile_creation_failure_preserves_its_error_and_emits_null_latency() {
         "claude",
         None,
         &launcher,
-        Ok(host.project()),
+        Folder::at(&host.project()),
         Instant::now() - Duration::from_secs(1),
         |name| {
             assert_eq!(name, "claude");
@@ -339,7 +339,7 @@ fn a_home_workspace_is_refused_before_the_starter_asks_anything() {
             "claude",
             None,
             &launcher,
-            Ok(workspace.clone()),
+            Folder::at(&workspace),
             Instant::now(),
             |_| panic!("no setup guide for {}", workspace.display()),
             |_, _| None,
@@ -351,6 +351,38 @@ fn a_home_workspace_is_refused_before_the_starter_asks_anything() {
         );
     }
     assert!(!launcher.profiles().contains("claude").unwrap());
+}
+
+/// **A run works in the folder that it asked about**, and not in one that another box puts at its path
+/// while the operator answers.
+#[test]
+fn a_folder_that_another_one_replaced_during_a_question_is_refused() {
+    let host = FakeHost::new();
+    let (project, private) = (host.project(), host.home().join("private"));
+    let replacements: [fn(&Path, &Path) -> std::io::Result<()>; 2] = [
+        |private, project| std::os::unix::fs::symlink(private, project),
+        |private, project| std::fs::rename(private, project),
+    ];
+    for (round, replace) in replacements.into_iter().enumerate() {
+        std::fs::create_dir_all(&private).unwrap();
+        let result = prepare_run(
+            "claude",
+            None,
+            &host.launcher(),
+            Folder::at(&project),
+            Instant::now(),
+            |_| {
+                std::fs::rename(&project, host.home().join(format!("moved-{round}"))).unwrap();
+                replace(&private, &project).unwrap();
+                Ok(())
+            },
+            |_, _| None,
+        );
+        let error = result.err().expect("a refusal").to_string();
+        assert!(error.contains("it was moved or replaced"), "{error}");
+        std::fs::remove_file(&project).ok();
+        std::fs::create_dir_all(&project).unwrap();
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
