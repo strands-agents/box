@@ -182,9 +182,10 @@ name = "weather-agent"
 
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
 run in, or in the `.box` folder of the project or of the folder in it that the agent starts in, and
-outside every write grant. `box` also refuses a file
-in `~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own.
-With `BOX_HOME` set, it checks those two folders in both places.
+outside every write grant. Until you first run the file, an agent that works on a folder above that one
+can still change it, so read it before its first run. `box` also refuses a file in
+`~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own. With
+`BOX_HOME` set, it checks those two folders in both places.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
 
