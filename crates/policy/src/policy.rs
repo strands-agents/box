@@ -250,7 +250,7 @@ impl PolicyEngine {
 
     /// Strict-validate a candidate source set **without** producing an authority.
     ///
-    /// Answers "would a box accept this text", and nothing else. There is no value to hold, so
+    /// Answers "does each rule load with no MCP schema", and nothing else. There is no value to hold, so
     /// no history to accumulate and no `decide` to reach.
     ///
     /// This exists so a caller that must refuse bad text *before* writing it does not have to

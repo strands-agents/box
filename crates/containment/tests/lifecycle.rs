@@ -31,7 +31,7 @@ fn apply_failure_is_propagated() {
     assert_eq!(containment.calls(), vec![RecordedCall::Apply]);
 }
 
-/// However much a request carries — grants, socket scopes, every reach mode —
+/// However much a request carries — grants, socket scopes, a network mode —
 /// it is enforced by one irreversible `apply`. There is no second entry point a
 /// caller could reach for, and no mode that splits the pipeline in two.
 #[test]

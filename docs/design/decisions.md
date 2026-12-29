@@ -1265,9 +1265,9 @@ startup warning.
 ### The policy crate exposes one facade
 
 `PolicyEngine` is the one public authority, with the lifecycle `open_staged_file_with_grammars`,
-`decide`, `record`, and `effective`. The engine, the event mapping, the request gate, the staged-authority transition, and
-every engine-library type stay private, so an enforcement adapter cannot skip parsing, composition,
-or strict validation. The authorizer moved from Cedar to Dogwood without changing a consumer
+`decide`, `record`, and `effective`. The engine, the event mapping, the request gate, the
+staged-authority transition, and every engine-library type stay private, so an enforcement adapter
+cannot skip parsing, composition, or strict validation. The authorizer moved from Cedar to Dogwood without changing a consumer
 signature. An adapter may narrow a verdict and must never manufacture an allow. A new engine or
 loading profile needs a change inside the crate, and a public extension point needs a named external
 consumer before it is added.
@@ -1475,8 +1475,7 @@ contract also leaves unspecified what happens if a mechanism detaches while the 
 ### An omitted field keeps the closed default
 
 A new set of sandbox grants carries no filesystem grants, no socket grants, and blocked network. An
-omitted field keeps that baseline. No field loosens how a sandbox isolates signals, process
-information, and inter-process communication. Forgetting a field therefore cannot widen access.
+omitted field keeps that baseline. Forgetting a field therefore cannot widen access.
 
 <a id="every-failed-or-unsupported-apply-refuses-the-workload"></a>
 ### Every unsupported or failed apply refuses the workload
@@ -2770,20 +2769,19 @@ broken config after the box starts. Do not delete one because the other exists.
 ### Both aws:// forms resolve through the AWS SDK and share one risk
 
 `aws://PROFILE` and a bare `aws://` both resolve through the AWS SDK credential providers, so they
-share one capability, but through different providers so the audit never lies. `aws://PROFILE`
-resolves only the named profile, through a profile provider: it reads that profile's static keys,
-`credential_process`, assume-role, or web identity, never the ambient `AWS_*` keys or instance
-metadata, and a missing profile is refused rather than falling through to the ambient identity. A
-bare `aws://` resolves the default credential provider chain: the environment, the profile files,
-web identity, the container endpoint, then instance metadata. A named profile records its own
-acquisition and a bare form records the default chain, so the audit names what actually signed.
+share one capability, but through different providers. `aws://PROFILE` resolves only the named
+profile, through a profile provider: it reads that profile's static keys, `credential_process`,
+assume-role, or web identity, never the ambient `AWS_*` keys or instance metadata, and a missing
+profile is refused rather than falling through to the ambient identity. A bare `aws://` resolves the
+default credential provider chain: the environment, the profile files, web identity, the container
+endpoint, then instance metadata. The start warns of each route that uses it, because the machine
+and not the configuration chooses that identity. The audit masks the reference of both forms.
 Building the named form from the default chain with a pinned profile name was rejected, because that
 chain keeps the environment provider in front of the profile and falls through a missing profile to
-instance metadata, so a named route could sign as the ambient identity while the audit still claimed
-the profile. The earlier split, where `aws://PROFILE` read static keys only and refused
-`credential_process` as a boundary, is also gone: it made the named form weaker than the unscoped one
-and drove operators to set `AWS_PROFILE` and use a bare `aws://`, which signed as the profile but
-mislabelled the audit as the default chain.
+instance metadata, so a named route could sign as the ambient identity. The earlier split, where
+`aws://PROFILE` read static keys only and refused `credential_process` as a boundary, is also gone:
+it made the named form weaker than the unscoped one and drove operators to set `AWS_PROFILE` and use
+a bare `aws://`, which does not say which identity signs.
 
 The credentials crate owns the SDK (`aws-config`, an HTTP/TLS stack, and a current-thread runtime on
 a dedicated worker thread), because the crate that already resolves AWS routes owns every AWS

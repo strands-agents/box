@@ -71,7 +71,8 @@ A token remains valid across reload in the same engine. A separately opened engi
 example after the clock steps back. The outcome is kept and recorded before the next decision, so
 treat it as recorded: record a tool call's own response after it too.
 `open_staged_file_with_grammars` recovers the store from the open file, validates the sources, and
-installs them. The path names that file in messages. `validate` checks source text in memory. `effective` returns the engine and source identity.
+installs them. The path names that file in messages. `validate` checks source text in memory.
+`effective` returns the engine and source identity.
 
 `PolicyEngine::log_only()` returns the same engine in log-only mode, for its whole life. A
 `Forbidden` or `NoMatch` denial for a request that has a `RequestId` (or, for a per-tool call, a
@@ -591,12 +592,12 @@ history. Enabling the timer does not protect unflushed events from a process cra
 | `Evaluation` | The durable engine could not submit an event or flush history. |
 
 The opener returns `PolicyStagingError`: `Policy` holds the `PolicyError` of a refused source, and
-`Durable` means that the history could not be recovered or written, or that a reload could not install the sources. `record` returns `Evaluation` if
-durable submission fails after the effect.
+`Durable` means that the history could not be recovered or written, or that a reload could not
+install the sources. `record` returns `Evaluation` if durable submission fails after the effect.
 
 An information-provider invocation aborts startup with `Parse`.
 
-`PolicyEngine::validate` reports the same three load errors and never reports `Evaluation`.
+`PolicyEngine::validate` reports the same load errors and never reports `Evaluation`.
 
 ## Egress Effect Interceptor
 

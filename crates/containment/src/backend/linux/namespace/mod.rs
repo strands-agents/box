@@ -622,8 +622,6 @@ mod tests {
     /// The most `/proc` entries a fresh PID namespace shows before host processes count as visible.
     const MAX_VISIBLE_PIDS_IN_FRESH_NAMESPACE: usize = 8;
 
-    /// The default request shape this backend accepts: every reach mode isolated,
-    /// which is also `ContainmentConfig::new`'s default.
     #[test]
     fn receiving_mounts_refuse_a_native_filesystem_handoff_before_setup() {
         let temporary = tempfile::tempdir().unwrap();
