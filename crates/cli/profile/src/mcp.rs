@@ -549,7 +549,8 @@ pub struct Servers {
     pub targets: Vec<Target>,
     pub configs: Vec<Config>,
     pub sources: Vec<(PathBuf, Reading)>,
-    /// Each file that a run imports servers from, existing or not, and each link on the way to it.
+    /// Each file that a run imports servers or model providers from, existing or not, and each link on the
+    /// way to it.
     pub settings: Vec<PathBuf>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
@@ -559,6 +560,16 @@ pub struct Servers {
 }
 
 impl Servers {
+    /// Keep the settings file `file`, and each link on the way to it, from the Shell and Monty.
+    pub(crate) fn protect(&mut self, file: &Path) {
+        let links = lang::links(file).into_iter().map(|(link, _)| link);
+        for name in links.chain([resolved(file)]) {
+            if !self.settings.contains(&name) {
+                self.settings.push(name);
+            }
+        }
+    }
+
     /// The program path of the detected stdio server `name`.
     pub(crate) fn program_path(&self, name: &str) -> Option<&Path> {
         self.detected
@@ -1157,15 +1168,13 @@ pub(crate) fn detect(
             servers.sources.push(entry);
         }
         if row.refused.is_none() {
-            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
-            servers.settings.extend(links.chain([resolved(&row.file)]));
+            servers.protect(&row.file);
         }
     }
     // An outer table first: once an inner one is written, its outer key is there and stays as it is.
     servers
         .configs
         .sort_by_key(|config| config.target.key.len());
-    servers.settings = unique(servers.settings);
     let path_reach = sources
         .search_path()
         .into_iter()

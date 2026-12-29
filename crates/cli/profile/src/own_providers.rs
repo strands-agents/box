@@ -216,6 +216,14 @@ pub fn bring_in(
             }
         }
     }
+    // a run reads nothing from a refused file
+    let files = resolved
+        .provider_tables
+        .iter()
+        .flat_map(|table| &table.files);
+    for (file, _) in files.filter(|(_, refused)| refused.is_none()) {
+        resolved.servers.protect(file);
+    }
     let declared = resolved.secret_source.clone().into();
     let declared = toml::Table::from_iter([(SECRET_SOURCE.to_string(), declared)]);
     let mut split = Split {
