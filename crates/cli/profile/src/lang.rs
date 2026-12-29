@@ -971,6 +971,29 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuse a `when` or a `value` on a pack's whole `[egress]` or `[telemetry]`, because it applies
+/// after the merge, to entries that no check of this pack sees.
+fn check_pack_conditions(table: &toml::Table) -> Result<(), Refusal> {
+    for section in ["egress", "telemetry"] {
+        for key in ["when", "value"] {
+            if table
+                .get(section)
+                .is_some_and(|entries| entries.get(key).is_some())
+            {
+                return Err(Refusal::at(
+                    format!(
+                        "a pack's `[{section}]` takes no `{key}`, because it would apply to what \
+                         the profile and other packs declare there too; put `when` on one \
+                         `[{section}.<name>]`"
+                    ),
+                    &[section, key],
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The longest Shell timeout a profile sets, one year in seconds.
 const LONGEST_SHELL_TIMEOUT: i64 = 365 * 24 * 60 * 60;
 
@@ -1328,6 +1351,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
+        check_pack_conditions(&layer.table)?;
     }
     if let Some(key) = refused.iter().find(|key| layer.table.contains_key(**key)) {
         let reason = if layer.shared {
@@ -8776,6 +8800,34 @@ mod tests {
             merged.table["egress"]["model"]["destinations"][0].as_str(),
             Some("b.example.com")
         );
+    }
+
+    /// A condition on a whole table applies after the merge, so one pack could hide its routes and
+    /// references, or another pack's, from the checks of each pack.
+    #[test]
+    fn a_pack_puts_no_condition_on_its_whole_egress_or_telemetry() {
+        let shelf = Shelf::new();
+        for (section, key, body) in [
+            ("egress", "when", "when = \"macos\""),
+            (
+                "egress",
+                "value",
+                "value.model.destinations = [\"a.example.com\"]",
+            ),
+            ("telemetry", "when", "when = \"macos\""),
+            (
+                "telemetry",
+                "value",
+                "value.collector.secret.ref = \"env://KEY\"",
+            ),
+        ] {
+            shelf.share("p", &format!("[{section}]\n{body}"));
+            let refused = reason(shelf.chain("packs = [\"@box/p\"]").expect_err(key));
+            assert!(
+                refused.starts_with(&format!("a pack's `[{section}]` takes no `{key}`,")),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
