@@ -303,9 +303,9 @@ impl Reach {
         commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     ) -> Self {
         self.unchangeable.push(Unchangeable::new(
-            &[],
-            &commands.server_places(),
-            SERVER_PROGRAM,
+            &commands.on_demand_folders(),
+            &commands.on_demand_places(),
+            ON_DEMAND_PROGRAM,
         ));
         self.commands = commands;
         self
@@ -619,8 +619,9 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
 const SEARCH_DIRECTORY: &str = "holds, or is in, a directory on the search path where this box finds the \
      program of an MCP server or of an AWS `credential_process`, which no policy may change";
 
-const SERVER_PROGRAM: &str = "is or holds the program of a stdio MCP server, or a link on the way to \
-     it, which no policy may change";
+const ON_DEMAND_PROGRAM: &str = "is or holds the program of a stdio MCP server, a file that an AWS \
+     `credential_process` or the `command` of a secret source runs, or a link on the way to one, or is \
+     in a folder that one of them names, which no policy may change";
 
 const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
      the egress gateway, which no policy may change";
@@ -765,7 +766,6 @@ mod tests {
 
     /// A symlink is refused, because the path policy judged is not the path the effect would
     /// touch.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_whose_spelling_is_not_its_identity_is_refused() {
         let (root, reach) = fixture();
@@ -825,7 +825,6 @@ mod tests {
     }
 
     /// An ancestor symlink may spell the visible home, while effects use its canonical identity.
-    #[cfg(unix)]
     #[test]
     fn an_ancestor_symlink_spelling_binds_to_the_canonical_home_identity() {
         let root = tempfile::tempdir().expect("a fixture root");
@@ -860,7 +859,6 @@ mod tests {
     /// A non-canonical spelling of the box home, offered as the workspace, is
     /// refused rather than silently corrected, so the interpreters cannot name one directory two
     /// ways.
-    #[cfg(unix)]
     #[test]
     fn a_non_canonical_workspace_spelling_of_the_home_is_refused() {
         let root = tempfile::tempdir().expect("a fixture root");
@@ -1295,7 +1293,6 @@ mod private_tree_mutation_tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn ancestor_mutation_through_a_second_spelling_is_refused() {
         let (temporary, reach, box_root) = fixture();
@@ -1457,7 +1454,7 @@ mod linked_command_mutation_tests {
         .into_iter()
         .chain(other_case)
         {
-            mutation_refused_for(&reach, &home.join(relative), relative, SERVER_PROGRAM);
+            mutation_refused_for(&reach, &home.join(relative), relative, ON_DEMAND_PROGRAM);
         }
         for relative in ["servers/beside", "search/beside"] {
             reach
@@ -1511,7 +1508,6 @@ mod linked_command_mutation_tests {
         let reach = reach.with_search_path(&SearchPath {
             names: vec![home.join("left/inner"), home.join("entry")],
             directories: vec![home.join("project/bin"), home.join("absent/bin")],
-            programs: String::new(),
         });
         // a Mac's disk finds a missing directory under each letter case
         let other_case: &[&str] = if cfg!(target_os = "macos") {

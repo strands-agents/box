@@ -81,7 +81,9 @@ to do. These don't:
   doesn't have it. The line for `node` says why it was skipped.
 - `lies in the workspace, which a box can write`: the toolchain is installed inside your project,
   where the agent could swap it out. Install it outside the project, or take it out of the
-  profile. The same goes for `the run's storage` and `the box home`.
+  profile. The same goes for `the run's storage` and `the box home`. When the path is not the
+  toolchain's own, a script outside the project names it in its first line, as a script installed
+  from the project's `.venv` does. Install that script with a Python or Node.js outside the project.
 - `which is the command of no tool table`: the toolchain is a script whose first line names a
   program that no toolchain in the profile runs, such as an npm from one Node.js install and a
   `node` from another. Put the two in the same install first on your `PATH`.
@@ -343,6 +345,7 @@ a line number. Check the end of each listed file. A message that says
 | `` `[secret-source.vault]` reads `inputs.vault.path`, an input of a pack or a plugin `` | A source in your profile takes no input, so no pack or plugin can choose the program it runs. Write the full path of the program, and each other value of `command`, in your profile's `[secret-source.vault]`. |
 | `` team writes `[egress.github] secret.ref = "op://Personal/GitHub/token"`, a reference in `op://`, which @box/1password declares `` | A pack names an item of your vault, and only your profile can. Ask the pack's author to remove the reference, and set it on the route in your profile instead, as [Use a plugin](plugins.md#use-a-plugin) shows. |
 | `` `storage.files[0] source`: ~/.config holds ~/.config/op, a path that the plugin @box/1password lists in `[protect] paths`, which the box keeps from every workload; box copies no file from there `` | The row copies a folder that a [plugin](plugins.md) keeps on your machine, or a folder that holds one. Copy a narrower folder that doesn't hold it. If a pack's row does it, turn that copy off with the option the pack offers, which `box profile show` lists. A tool's link row stops the same way, with `box links nothing from there`. |
+| `` `storage.files[0] source`: ~/notes.md passes through the workspace, ~/my-app; box copies nothing through there; to bring it in, link straight to a place outside it `` | The file, or a folder above it, is a link that leads through your project, `~/.strands/box`, or a folder the agent can write (`a write grant` in the message), so the agent could change where it goes. Point the link, or the row's `source`, straight at the real file. With `optional = true` on the row, `box` leaves the file out and starts the run. |
 | `` `[[storage.files]] target = "config/CLAUDE.md"` is in both @box/claude and the profile `` | Your profile copies to a target that a pack already copies to. Pick another target. To turn off the pack's copy, set the input its `when` reads, if it has one. |
 | Box Core: `` filesystem entry "/Users/you/.config/tool" is refused: /Users/you/.config/tool is not there: ... `` | A filesystem entry names a path that this machine doesn't have. Mark it `optional = true` ([Entry tables](profiles-reference.md#entry-tables)), or remove it. This one shows up only when the run starts, not in `box profile show`. |
 
@@ -569,9 +572,11 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], 
 when { context.input.path == "/dev/null" };
 ```
 
-An earlier `box` also blocked the cloud metadata service for every profile. Today only the Open
-policy blocks its common address. On a cloud machine, whether you recreate the profile or fix it
-by hand, read the **Limitations** of your policy first, which
+An earlier `box` also blocked the cloud metadata service for every profile. Today each policy that
+`box` ships blocks its common address, in a rule whose name ends in `_link_local`. If you fix the
+profile by hand, copy that rule too, such as from
+`~/.strands/box/packages/current/resources/policies/scoped/policy.dw`. On a cloud machine, read the
+**Limitations** of your policy first, which
 [Pick the agent's policy](starters.md#pick-the-agents-policy) links.
 
 ## If nothing here matches

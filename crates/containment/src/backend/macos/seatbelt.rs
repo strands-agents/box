@@ -196,18 +196,6 @@ fn require_expressible(config: &ContainmentConfig) -> Result<()> {
             "configuration outside the fixed macOS Agent profile",
         ));
     }
-    match config.network() {
-        // Localhost, with or without inbound ports, or AllowAll (operator-declared native egress,
-        // contain_egress = false).
-        Network::Localhost { .. } => {}
-        Network::AllowAll => {}
-        _ => {
-            return Err(unsupported(
-                "network access other than localhost ports or native (allow-all) egress",
-            ));
-        }
-    }
-
     // Grouping is validation only. The renderer walks the grants themselves.
     let grouped = group_by_path(config)?;
     let with = |operation: Operation, scope: Scope| -> Vec<&PathGrant> {
@@ -602,7 +590,7 @@ pub(crate) fn render_profile_with_streams(
         }
     }
 
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(config, MECHANISM)?;
     let write_roots = config.grants_in(Operation::Write, Scope::Root);
     let mut fixed_ancestors = BTreeSet::new();
     for protected in config.write_protections() {

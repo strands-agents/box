@@ -49,8 +49,8 @@ stops a box by ending the `run` process and deletes one by removing the director
 descriptions. It writes `actions.cedarschema`, with the Box action schema, the actions of each tool
 grammar the configuration installs, and each generated server schema, and `events.dwschema`, with the event kinds available to temporal policy, into
 `--output-dir`. A configuration with zero declared servers receives both canonical files. It starts
-each `stdio` server outside containment, from the trusted process, which `run` never does. Runtime
-policy staging uses live server discovery.
+each `stdio` server in that server's own sandbox, as `run` does, but with no network and from a
+temporary box that it removes. Runtime policy staging uses live server discovery.
 
 Authority reaches a box through the exact configuration and policy sources that `run` loads. A
 relative policy path resolves beside the selected configuration. The policy governs **that box

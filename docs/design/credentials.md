@@ -72,9 +72,9 @@ Between two runs, a workload must not replace the program. So Box treats the pro
 a configured tool command. It refuses a write grant that covers the path in `command`, the file
 that the path resolves to, a symbolic link on the way, or a folder that holds one of them. The
 interpreters refuse a change to them. Box makes that check before the program starts for the
-first time, so a box that it refuses never runs the program. The check covers that one file and
-its path. It doesn't cover a file that the program loads or that an argument names, so a script
-must be the program itself.
+first time, so a box that it refuses never runs the program. The check also covers each file that an
+argument names and each interpreter in a `#!` line. It doesn't cover a file that the program loads by
+itself.
 
 A workload must not reach the vault around Box either. The table lists the vault's own paths in
 `reads` and `deny`, and the variables that hold the vault's credential in `pass-secret-env`. In
@@ -420,10 +420,27 @@ is in [the egress guide](../user/egress.md#credential-sources).
 **Box runs each `credential_process` helper itself**, with the runner of a
 [declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
 `sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
-project that the workload can write. Box starts `/bin/sh` in `/`, with the full paths of the operator's
-`PATH` and the operator's other variables. The box crate refuses a write grant over a folder on that
-`PATH`, as it does for a box with a stdio MCP server, before the first vault opens. It does not know
-which file a profile names, so it can't refuse a grant over a helper file outside those folders.
+project that the workload can write. Box starts `/bin/sh` in `/`, with the operator's variables and with
+the folders of the operator's `PATH` that no process of the box can write.
+
+Before the first vault opens, the box crate judges each folder of that `PATH` against the write grants of
+every process table (`HelperPath::judge`). It leaves out a folder that one meets. `deny_write` doesn't
+keep a folder in: it holds for one run, and the folder can hold a file that a process of an earlier run
+left there. A box with an active `.venv` in a writable project so starts without a change, and the helper
+comes from the next folder. Box also leaves out a folder that is missing. The next run finds it when it
+exists by then, so the Shell and Monty can't make it, as they can't change a folder that is left. They can
+change a folder that a write grant meets, because the next run of the same configuration leaves it out
+again.
+
+`aws_helper_files` then takes the folders that are left, and answers which profile's helper runs for an
+`aws://` reference and which files its line names. The runner starts that helper with the same folders. The
+box crate refuses a write grant over one of those files, as over the program of a declared secret source.
+The line can only be a program with its arguments. Shell syntax stops the box, also inside quotes, because
+`sh -c` reads a quoted word again. So Box needs no shell parser of its own, and what it reads is what
+`/bin/sh` runs. AWS documents the setting as a program with its arguments too, and a script holds the rest.
+The AWS configuration can still gain a helper during the run, so the runner starts a
+helper only when `aws_helper_files` answered for its profile and its line. The refusal sits there because
+the AWS files are read again on each resolve, long after the write grants were judged.
 
 When a helper outlasts the timeout, the resolve fails and the helper runs on, as it did under the SDK. A
 sign-in that takes longer than the timeout can then finish, and the next resolve uses it. A declared
