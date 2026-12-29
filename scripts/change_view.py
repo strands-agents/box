@@ -440,16 +440,13 @@ def pr_url(model: Dict) -> str:
     return f"https://github.com/{model['pr']['repo']}/pull/{model['pr']['number']}"
 
 
-def totals(model: Dict) -> Tuple[int, int]:
-    return sum(f["added"] for f in model["files"]), sum(f["removed"] for f in model["files"])
-
-
 def count(n: int, noun: str, plural: str = "") -> str:
     return f"{n} {noun if n == 1 else plural or noun + 's'}"
 
 
 def files_line(model: Dict) -> str:
-    added, removed = totals(model)
+    added = sum(f["added"] for f in model["files"])
+    removed = sum(f["removed"] for f in model["files"])
     return f"{count(len(model['files']), 'file')}, +{added} \u2212{removed}"
 
 
@@ -738,10 +735,6 @@ def _md(text: str) -> str:
     return text
 
 
-def _md_link(text_markdown: str, url: str) -> str:
-    return f"[{text_markdown}]({url})"
-
-
 def _mermaid(text: str) -> str:
     """Make text safe in a Mermaid sequence label; entity codes keep it readable."""
     codes = {"#": "#35;", '"': "#quot;", ";": "#59;", "<": "#lt;", ">": "#gt;", "%": "#37;",
@@ -788,7 +781,7 @@ def visible_length(text: str) -> int:
     return len(re.sub(r"(?<!\\)\]\(https://[^)\s]*\)", "]", text))
 
 
-def _boundary_md(model: Dict, b: Dict, diagrams: bool, outputs: bool) -> List[str]:
+def _boundary_md(b: Dict, diagrams: bool, outputs: bool) -> List[str]:
     out = [f"**{_md(b['title'])}**{_outcomes(b)}: {_md(b['before']['summary'])} \u2192 "
            f"{_md(b['after']['summary'])}", ""]
     for side in ("before", "after"):
@@ -808,7 +801,7 @@ def _compose(model: Dict, html_link: Optional[str], diagrams: bool, outputs: boo
                    f"\u00b7 {files_line(model)}", "", _md(model["summary"]), ""]
     out += ["<details><summary>Before \u2192 after at each boundary</summary>", ""]
     for b in boundaries[:shown]:
-        out += _boundary_md(model, b, diagrams, outputs)
+        out += _boundary_md(b, diagrams, outputs)
     sides = [b[side] for b in boundaries for side in ("before", "after")]
     cut = [count(len(boundaries) - shown, "more boundary", "more boundaries")] if shown < len(boundaries) else []
     cut += [] if diagrams or not any("sequence" in state for state in sides) else ["the diagrams"]
@@ -821,7 +814,7 @@ def _compose(model: Dict, html_link: Optional[str], diagrams: bool, outputs: boo
     out += ["", "</details>", ""]
     footer = (f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Its citations are on the full page; "
               f"check the code before you approve.</sub>")
-    out += [(_md_link("Full page", html_link) + " \u00b7 " if html_link else "") + footer, ""]
+    out += [(f"[Full page]({html_link}) \u00b7 " if html_link else "") + footer, ""]
     return "\n".join(out)
 
 

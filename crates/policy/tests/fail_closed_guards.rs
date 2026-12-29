@@ -12,8 +12,6 @@ mod support;
 
 use std::path::PathBuf;
 
-// `Decision` and `DenyReason` came off with the removed guardrails test, which was the only
-// consumer of a full decision here. What is left asserts on load errors and on `is_allow`.
 use policy::{GovernedBox, Policy, PolicyError, Principal, Request};
 
 fn src(text: &str) -> Policy {
@@ -116,32 +114,10 @@ fn an_information_provider_aborts_startup() {
     );
 }
 
-// REMOVED 2026-08-20: `a_provider_free_guardrails_tag_enforces_its_cedar_body`.
-//
-// **It had not compiled since the two features it tested were deleted, so it was not running.** It
-// asserted that a `when guardrails { … }` tag preserved its Cedar condition, using the principal
-// `AgentGateway::"self"` and `Principal::agent_gateway()`.
-//
-// Both are gone. `guardrails` handling was removed in `206ecb8`, and a later change collapsed the
-// principals to one `Agent` — `Principal` now offers `agent()` alone. So the test could not be
-// repaired by renaming the principal: its policy text names a tag the parser no longer accepts.
-//
-// This is worse than dead code. `cargo test -p strands-box-policy` failed to build this target, so
-// every OTHER test in this file was skipped too, silently, while the crate reported a compile error
-// that read as a known-migration artifact.
-
 #[test]
 fn an_undefined_function_is_a_hard_load_error() {
     // What this actually proves: the engine refuses a function it does not define. That is
     // worth pinning — it is the "silent no-match" the strict gate exists to prevent.
-    //
-    // **It was named `temporal_fact_aborts_startup` until 2026-08-08, and
-    // it never tested that.** `spent_today()` is a *Cedar-shaped* stateful fact, a spelling
-    // the Dogwood engine never sees; it fails as `unknown function or macro`, which it would
-    // do whether or not temporal were supported. The engine's real spelling —
-    // `when temporal { … }` — loads and enforces, so the requirement the old name claimed
-    // to hold was contradicted by the code while this test passed. See
-    // `a_temporal_clause_loads_and_enforces` below.
     let e = expect_load_error(
         r#"permit(principal, action == Box::Action::"net:connect", resource)
            when { spent_today() < 100 };"#,

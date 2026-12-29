@@ -165,7 +165,7 @@ def workload(command, home, workspace, env):
     assert (pack["name"], str(pack["version"])) in zip(words, words[1:]), "shipped base pack"
     runs = home / ".strands/box/r"
     before = set(runs.iterdir()) if runs.exists() else set()
-    result = run([command, "run", "probe", "--no-banner", "--", "-c", PROBE], workspace, env)
+    result = run([command, "run", "probe", "--", "-c", PROBE], workspace, env)
     assert result.returncode == 0 and result.stdout == "package-ok\n", "contained workload"
     assert (workspace / "direct.txt").read_text() == "direct\n", "native workspace write"
     assert (workspace / "broker.txt").read_text() == "broker\n", "broker workspace write"
@@ -258,7 +258,7 @@ def verify(archive, commit):
             print(f"PASS: {command}: help agent names the shipped guide {guide}", flush=True)
             workload(command, home, workspace, env)
         print("Checking arguments and workload exit status:", flush=True)
-        result = run([public, "run", "probe", "--no-banner", "--", "-c",
+        result = run([public, "run", "probe", "--", "-c",
                       'printf "%s\\n" "$@"; exit 7', "probe", "two words", "*", ""], workspace, env)
         assert result.returncode == 7 and result.stdout == "two words\n*\n\n", "arguments and exit status"
         print("PASS: direct command preserves arguments and workload exit status", flush=True)
@@ -268,7 +268,7 @@ def verify(archive, commit):
             path.rename(hidden)
             try:
                 print(f"Checking refusal without {name}:", flush=True)
-                result = run([public, "run", "probe", "--no-banner", "--", "-c", PROBE], workspace, env)
+                result = run([public, "run", "probe", "--", "-c", PROBE], workspace, env)
                 assert result.returncode != 0, f"workload passed without {name}"
             finally:
                 hidden.rename(path)

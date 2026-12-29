@@ -28,7 +28,9 @@ async-trait = { version = "0.1", optional = true }
 # The policy engine (docs/design/decisions.md#the-engine-is-dogwood). Pinned to
 # EXACTLY 4.11.0 — a *security* pin: schema-directed context parsing differs across
 # 4.x minors, so the pin is part of the fail-closed contract, not a convenience floor.
-cedar-policy = "=4.11.0"
+cedar-policy = { version = "=4.11.0", features = ["partial-eval"] }
+# Inspect the residual Boolean expressions produced by the pinned partial evaluator.
+cedar-policy-core = "=4.11.0"
 # Generates typed Cedar action schemas from raw MCP tools/list responses.
 cedar-policy-mcp-schema-generator = "=0.6.1"
 # Parses raw MCP tools/list responses into the generator's server description.
@@ -39,9 +41,8 @@ chrono = { version = "0.4.42", default-features = false, features = ["std"] }
 iso8601 = "0.6.3"
 # The policy engine. The ONLY decision engine. 1.1.3 builds a Cedar extension value from its
 # `__extn` escape, which is how a typed MCP `datetime` or `duration` argument reaches a rule.
-# NOTE: `cedar-policy` above stays a DIRECT exact pin even though the Cedar authorizer is
-# gone — the schema and the request gate are Cedar types, and Dogwood's own constraint on
-# cedar is a caret range, so removing our pin would silently widen it.
+# Dogwood records authorization. The Cedar schema, request gate and read-only path check
+# use the same exact version rather than widening to Dogwood's caret range.
 dogwood-language = "=1.1.3"
 # The single-machine temporal engine. Its durable assembly appends each event before
 # evaluation and recovers monitor state from the box's private history file.
@@ -61,12 +62,12 @@ box-shell = { package = "strands-box-shell", path = "../shell", optional = true 
 # crates, not vendored: the integration needs no interpreter change, so there is nothing
 # to carry a fork for. `monty` drives the run loop; `monty-types` carries the OS-call
 # vocabulary the loop hands over (upstream split the two at 0.0.19).
-monty = { version = "1.0.0", optional = true }
-monty-types = { version = "1.0.0", optional = true }
+monty = { version = "1.7.0", optional = true }
+monty-types = { version = "1.7.0", optional = true }
 
 [dev-dependencies]
 # The Shell the `fs:*` end-to-end tests drive over `box-shell`'s kernel.
-strands-shell = { git = "https://github.com/strands-agents/shell", rev = "a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb", default-features = false }
+strands-shell = { version = "=0.8.0", default-features = false }
 tokio = { version = "1", features = ["macros", "rt"] }
 dogwood-local-engine = { version = "=1.1.2", features = ["fault-injection"] }
 # Real directories for the script end-to-end tests: a rule that guards a path is only
@@ -79,7 +80,6 @@ tempfile = "3"
 strands-box-egress-gateway = { path = "../egress-gateway" }
 # The test harness's TLS upstream and permissive client are built from these directly.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The shell parser fuzz tests: a random engine under `cargo test`, and libFuzzer in the long
 # run that docs/dev/fuzzing.md gives. The lock holds 0.13.4: a later bolero needs a derive crate that pins

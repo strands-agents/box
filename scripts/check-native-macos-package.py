@@ -400,7 +400,7 @@ def startup(package, folder):
         + '\n[agent.env]\nPATH = "/usr/bin:/bin"\n'
     )
     (probe / "policy.dw").write_text('permit(principal, action == Box::Action::"shell:exec", resource);\n')
-    code, output, error = command([binary, "run", "helper-probe", "--no-banner"],
+    code, output, error = command([binary, "run", "helper-probe"],
                                   folder / "helpers", workspace, env)
     require(code == 0 and output.strip() == "PACKAGE_BROKER_OK", f"installed helper startup failed: {error}")
 
@@ -461,7 +461,7 @@ def run_case(package, case, fixtures, root, folder, prerequisite=None):
         require(code != 0 and "requires a supported" in " ".join(error.split()), "baseline profile preview did not refuse native selection")
     else:
         require(code == 0, f"profile preview failed: {error}")
-    code, output, error = command([str(binary), "run", "probe", "--no-banner"], folder / "run", state["workspace"], env)
+    code, output, error = command([str(binary), "run", "probe"], folder / "run", state["workspace"], env)
     try:
         raw, public = collect_history(binary, case, state, folder, prerequisite)
     except (OSError, ValueError, KeyError, TypeError) as history_error:

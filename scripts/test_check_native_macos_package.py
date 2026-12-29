@@ -47,7 +47,7 @@ class NativeStartupTests(unittest.TestCase):
             with patch.object(native, "command", side_effect=run), \
                     patch.object(native, "prepare_installation"):
                 native.startup(package, evidence)
-            self.assertEqual(calls[-1], ["run", "helper-probe", "--no-banner"])
+            self.assertEqual(calls[-1], ["run", "helper-probe"])
             self.assertEqual(len(calls), 4)
 
 
