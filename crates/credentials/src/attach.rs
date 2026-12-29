@@ -170,25 +170,15 @@ pub(crate) fn mask_in_str<'a>(
     value: &str,
     forms: impl IntoIterator<Item = (&'a str, usize)>,
 ) -> Option<String> {
-    // A form is whole characters and only its ASCII hex digits match in either case, so each
-    // covered stretch is whole characters too.
-    let forms = forms.into_iter().map(|(form, hex)| (form.as_bytes(), hex));
-    mask_in_bytes(value.as_bytes(), forms)
-        .map(|masked| String::from_utf8_lossy(&masked).into_owned())
-}
-
-/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
-/// against the original bytes, returning `None` when none appears.
-pub(crate) fn mask_in_bytes<'a>(
-    value: &[u8],
-    forms: impl IntoIterator<Item = (&'a [u8], usize)>,
-) -> Option<Vec<u8>> {
     // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of
-    // one form all count.
+    // one form all count. A form is whole characters and only its ASCII hex digits match in either
+    // case, so each covered stretch is whole characters too.
     let mut covered: Vec<(usize, usize)> = Vec::new();
     for (form, hex_after_percent) in forms.into_iter().filter(|(form, _)| !form.is_empty()) {
+        let form = form.as_bytes();
         covered.extend(
             value
+                .as_bytes()
                 .windows(form.len())
                 .enumerate()
                 .filter(|(_, window)| {
@@ -201,7 +191,7 @@ pub(crate) fn mask_in_bytes<'a>(
         return None;
     }
     covered.sort_unstable();
-    let mut masked = Vec::with_capacity(value.len());
+    let mut masked = String::with_capacity(value.len());
     let mut written = 0;
     let mut covered = covered.into_iter().peekable();
     while let Some((start, mut end)) = covered.next() {
@@ -210,11 +200,11 @@ pub(crate) fn mask_in_bytes<'a>(
         while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
             end = end.max(next_end);
         }
-        masked.extend_from_slice(&value[written..start]);
-        masked.extend_from_slice(REDACTION.as_bytes());
+        masked.push_str(&value[written..start]);
+        masked.push_str(REDACTION);
         written = end;
     }
-    masked.extend_from_slice(&value[written..]);
+    masked.push_str(&value[written..]);
     Some(masked)
 }
 

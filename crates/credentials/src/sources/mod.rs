@@ -59,8 +59,8 @@ pub(crate) mod test_env {
 }
 
 pub(crate) use aws::{
-    AWS_SCHEME, AwsAcquisition, AwsCredentialProvider, AwsResolution, AwsSource,
-    credsd_session_credentials, default_aws_provider, is_bare_aws_default_chain, sign_request,
+    AWS_SCHEME, AwsCredentialProvider, aws_credentials, credsd_session_credentials,
+    default_aws_provider, is_bare_aws_default_chain, sign_request,
 };
 pub(crate) use command::CommandSource;
 pub use credential_process::aws_helper_files;

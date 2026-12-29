@@ -711,7 +711,6 @@ impl fmt::Debug for ResponseRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attach::mask_in_bytes;
 
     fn secret(value: &str) -> Secret {
         Secret::new(Zeroizing::new(value.to_owned()), "test://redaction").unwrap()
@@ -726,10 +725,9 @@ mod tests {
     fn whole_body(secret: &Secret, inject: &InjectMode, body: &[u8]) -> Vec<u8> {
         let forms = crate::legs::spellings(inject, secret.as_str());
         if crate::legs::scans_forms_together(inject) {
-            let forms = forms
-                .iter()
-                .map(|form| (form.text.as_bytes(), form.hex_after_percent));
-            return mask_in_bytes(body, forms).unwrap_or_else(|| body.to_vec());
+            let body = std::str::from_utf8(body).unwrap();
+            let masked = mask_in_str(body, forms.iter().map(Spelling::parts));
+            return masked.map_or_else(|| body.into(), String::into_bytes);
         }
         // Each form is scanned over the output of the pass before it.
         forms.iter().fold(body.to_vec(), |scanned, form| {

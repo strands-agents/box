@@ -7,10 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
 use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_names, query_value};
-use crate::sources::{
-    AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
-    credsd_session_credentials,
-};
+use crate::sources::{CREDSD_SCHEME, CredsdClient, aws_credentials, credsd_session_credentials};
 use crate::vault::{OpaqueBinding, StripBinding};
 use crate::{
     AwsSessionCredentials, CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result,
@@ -130,10 +127,7 @@ impl Vault {
         // Session credentials expire, so this resolve happens per request — and therefore gets its own
         // audit record, exactly like a load-time one. A signed route resolves nothing at open,
         // so without this an AWS credential acquisition would never be audited at all.
-        let resolution = self.audit_aws_resolve(config)?;
-        // The source's return type is the credentials themselves, so there is no "wrong material kind"
-        // branch left to get wrong here.
-        let credentials = &*resolution.credentials;
+        let credentials = &*self.audit_aws_resolve(config)?;
 
         // Strip-then-sign: assemble the cleaned header set. The signer signs these headers, but not
         // the headers in `UNSIGNED_HEADERS`.
@@ -185,7 +179,10 @@ impl Vault {
     /// A `credsd://` locator routes to the credsd client and the AWS delivery adapter; every other
     /// signed locator is the ambient/scoped AWS source. The record names the credsd credential and
     /// redacts an AWS profile.
-    pub(crate) fn audit_aws_resolve(&self, config: &Locator) -> Result<AwsResolution> {
+    pub(crate) fn audit_aws_resolve(
+        &self,
+        config: &Locator,
+    ) -> Result<Zeroizing<AwsSessionCredentials>> {
         let request_id = RequestId::new(SIGN_CORRELATION);
         crate::audit_resolve(
             self.emitter(),
@@ -198,18 +195,15 @@ impl Vault {
     }
 
     /// Resolve one signed route's credentials, dispatching on the locator scheme.
-    fn resolve_signed(&self, config: &Locator) -> Result<AwsResolution> {
+    fn resolve_signed(&self, config: &Locator) -> Result<Zeroizing<AwsSessionCredentials>> {
         if config.scheme() == CREDSD_SCHEME {
             return self.resolve_credsd(config);
         }
-        AwsSource::new(self.aws_provider()).resolve(config)
+        aws_credentials(self.aws_provider(), config)
     }
 
     /// Resolve a `credsd://<credential>` locator to AWS session credentials.
-    ///
-    /// A `credsd` route always names a credential, so there is no unscoped case and no ambient
-    /// fallback — the acquisition carries no warning.
-    fn resolve_credsd(&self, config: &Locator) -> Result<AwsResolution> {
+    fn resolve_credsd(&self, config: &Locator) -> Result<Zeroizing<AwsSessionCredentials>> {
         let credential = credsd_credential(config)?;
         let socket = self.credsd_socket().ok_or_else(|| {
             CredentialError::KeystoreAccess(format!(
@@ -217,11 +211,7 @@ impl Vault {
             ))
         })?;
         let client = CredsdClient::new(socket.to_path_buf());
-        let credentials = credsd_session_credentials(&client, credential)?;
-        Ok(AwsResolution {
-            credentials: zeroize::Zeroizing::new(credentials),
-            acquisition: AwsAcquisition::Credsd(credential.to_string()),
-        })
+        credsd_session_credentials(&client, credential).map(Zeroizing::new)
     }
 }
 

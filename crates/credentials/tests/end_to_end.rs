@@ -1482,7 +1482,7 @@ fn the_backend_door_dereferences_one_locator() {
 ///
 /// This is the audit's C1, live through two audits. An empty value resolved `Ok`, bound as a
 /// credential, reached the wire as `Authorization: Bearer ` with nothing after it, and — because
-/// `Redactions::scan` returns `None` for an empty needle — silently disabled that route's
+/// a scan for an empty needle finds nothing — silently disabled that route's
 /// leak-back scan for the vault's lifetime. `require_every_route()`, the strictest posture the
 /// crate offers, did not catch it: it branches on `is_soft()`, and an empty secret was `Ok`.
 #[test]

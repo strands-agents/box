@@ -68,12 +68,6 @@ impl BoundSecret {
     }
 }
 
-/// The secret a response to a destination is scanned for.
-enum Held<'a> {
-    Fixed(&'a Secret),
-    Rotating(&'a Arc<RotatingToken>),
-}
-
 /// Attach `secret`, with a scrubber for it when the caller keeps one.
 fn attach_fixed(
     secret: &Secret,
@@ -414,15 +408,13 @@ impl Vault {
             .iter()
             .find_map(|(_, (loc, _))| is_bare_aws_default_chain(loc).then(|| loc.clone()))
         {
-            let resolution = vault.audit_aws_resolve(&locator)?;
-            if let Some(warning) = resolution.acquisition.warning() {
-                for (pattern, (route, _)) in &vault.signed_aws {
-                    if is_bare_aws_default_chain(route) {
-                        vault.warn_at_open(&format!(
-                            "aws:// for {} {warning}",
-                            pattern.as_written()
-                        ));
-                    }
+            vault.audit_aws_resolve(&locator)?;
+            for (pattern, (route, _)) in &vault.signed_aws {
+                if is_bare_aws_default_chain(route) {
+                    vault.warn_at_open(&format!(
+                        "aws:// for {} signs with this machine's AWS identity",
+                        pattern.as_written()
+                    ));
                 }
             }
         }
@@ -569,9 +561,9 @@ impl Vault {
     }
 
     /// The AWS provider a signed route resolves through, for the per-request signing resolve in
-    /// `legs`. A cheap `Arc` clone of the shared provider (or a test's injected fake).
-    pub(crate) fn aws_provider(&self) -> Arc<dyn AwsCredentialProvider> {
-        self.aws_provider.clone()
+    /// `legs`.
+    pub(crate) fn aws_provider(&self) -> &dyn AwsCredentialProvider {
+        self.aws_provider.as_ref()
     }
 
     /// The resolved `credsd` socket, for the per-request credsd resolve in `legs`. `Some` whenever a
@@ -703,25 +695,16 @@ impl Vault {
     /// Create a scrubber for the secret bound to `destination`, which for a rotating token covers
     /// each token it still redacts and each one read later, without reading a new one itself.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
-        match self.response_secret(&destination)? {
-            (Held::Fixed(secret), inject) => Some(ResponseRedactor::new(secret, inject)),
-            (Held::Rotating(token), inject) => {
-                Some(ResponseRedactor::rotating(token, inject, None))
+        if let Some(owner) = Self::first_match(&self.box_owned, &destination) {
+            return Some(ResponseRedactor::new(&owner.secret, &owner.inject));
+        }
+        let binding = self.resolve_opaque(&destination).ok()??;
+        Some(match &binding.secret {
+            BoundSecret::Fixed(secret) => ResponseRedactor::new(secret, &binding.inject),
+            BoundSecret::Rotating(token) => {
+                ResponseRedactor::rotating(token, &binding.inject, None)
             }
-        }
-    }
-
-    /// Return the secret bound to `destination` and the placement that puts it on the wire.
-    fn response_secret(&self, destination: &Destination<'_>) -> Option<(Held<'_>, &InjectMode)> {
-        if let Some(owner) = Self::first_match(&self.box_owned, destination) {
-            return Some((Held::Fixed(&owner.secret), &owner.inject));
-        }
-        let binding = self.resolve_opaque(destination).ok()??;
-        let held = match &binding.secret {
-            BoundSecret::Fixed(secret) => Held::Fixed(secret),
-            BoundSecret::Rotating(token) => Held::Rotating(token),
-        };
-        Some((held, &binding.inject))
+        })
     }
 
     /// Resolve the opaque binding for `dest`, failing closed on ambiguity.

@@ -5,49 +5,24 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use crate::sources::{
-    AWS_SCHEME, CommandSource, EnvSource, FileSource, SecretSource, SourceRegistry,
-};
+#[cfg(test)]
+use crate::sources::SecretSource;
+use crate::sources::{AWS_SCHEME, CommandSource, EnvSource, FileSource, SourceRegistry};
 use crate::{CredentialError, Locator, Result, Secret, SecretSourceCommand};
-
-/// Which compiled source set a [`Backend`] is.
-#[derive(Debug)]
-enum Profile {
-    /// The local source set (`env://` / `file://`), plus structured AWS.
-    Local {
-        /// The opaque-secret sources, routed by [`Locator::scheme`].
-        registry: SourceRegistry,
-    },
-    /// The local source set plus one command source for each declared scheme.
-    Declared {
-        /// The opaque-secret sources, routed by [`Locator::scheme`].
-        registry: SourceRegistry,
-    },
-}
 
 /// Where secrets are fetched from — the compiled swap point, chosen by a named constructor.
 #[derive(Debug, Clone)]
 pub struct Backend {
-    /// Shared by every clone, so every clone of a declared backend shares each fetched secret.
-    profile: Arc<Profile>,
+    /// The opaque-secret sources, routed by [`Locator::scheme`]. Shared by every clone, so every
+    /// clone of a declared backend shares each fetched secret.
+    registry: Arc<SourceRegistry>,
 }
 
 impl Backend {
     /// The local source set: `env://` and `file://`.
     #[must_use]
     pub fn local() -> Self {
-        let mut registry = SourceRegistry::new();
-        for source in [
-            Box::new(EnvSource::new()) as Box<dyn SecretSource>,
-            Box::new(FileSource::new()),
-        ] {
-            registry
-                .register(source)
-                .expect("the local sources use distinct schemes");
-        }
-        Self {
-            profile: Arc::new(Profile::Local { registry }),
-        }
+        Self::with_command_sources([]).expect("the local sources use distinct schemes")
     }
 
     /// The local source set plus one source for each declaration and the opened program file that
@@ -64,9 +39,7 @@ impl Backend {
 
     /// Wipe each secret that a declared source holds, and refuse each later read through one.
     pub fn close_declared(&self) {
-        match &*self.profile {
-            Profile::Local { registry } | Profile::Declared { registry } => registry.close(),
-        }
+        self.registry.close();
     }
 
     /// [`declared`](Self::declared) over built sources, so a test supplies the environment.
@@ -80,34 +53,20 @@ impl Backend {
             registry.register(Box::new(source))?;
         }
         Ok(Self {
-            profile: Arc::new(Profile::Declared { registry }),
+            registry: Arc::new(registry),
         })
     }
 
     /// Register an additional [`SecretSource`], returning the backend for chaining.
     #[cfg(test)]
     pub(crate) fn with_source(mut self, source: Box<dyn SecretSource>) -> Result<Self> {
-        let profile = Arc::get_mut(&mut self.profile).expect("a new backend has one owner");
-        match profile {
-            Profile::Local { registry } | Profile::Declared { registry } => {
-                registry.register(source)?;
-            }
-        }
+        let registry = Arc::get_mut(&mut self.registry).expect("a new backend has one owner");
+        registry.register(source)?;
         Ok(self)
     }
 
     /// Dereference `locator` to its plaintext secret, wiped on drop.
     pub fn resolve(&self, locator: &Locator) -> Result<Zeroizing<String>> {
-        // Structured material cannot be a single secret string. Refuse before routing, so the caller
-        // needs no knowledge of `CredentialMaterial` to be protected from the confusion.
-        if locator.scheme() == AWS_SCHEME {
-            return Err(CredentialError::Credential(
-                "an aws:// reference resolves to structured session credentials for SigV4 signing, \
-                 not a single secret; declare it as a signed route instead"
-                    .to_string(),
-            ));
-        }
-
         // The value has passed `Secret::new`, so this caller gets the content refusal without
         // holding the crate-internal type: `resolve` is `pub` and has an out-of-crate consumer (the
         // ingress front door), so it cannot return one
@@ -118,6 +77,7 @@ impl Backend {
     /// The same dereference, keeping the [`Secret`] wrapper — the vault's own load path
     /// (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
     pub(crate) fn resolve_secret(&self, locator: &Locator) -> Result<Secret> {
+        // Structured material cannot be a single secret string, so it is refused before routing.
         if locator.scheme() == AWS_SCHEME {
             return Err(CredentialError::Credential(
                 "an aws:// reference resolves to structured session credentials for SigV4 signing, \
@@ -126,9 +86,7 @@ impl Backend {
             ));
         }
 
-        match &*self.profile {
-            Profile::Local { registry } | Profile::Declared { registry } => registry.fetch(locator),
-        }
+        self.registry.fetch(locator)
     }
 }
 
@@ -191,12 +149,12 @@ mod tests {
         assert!(err.is_soft(), "a genuinely absent secret is the soft miss");
     }
 
-    /// The local profile holds the `env` and `file` schemes, and nothing else.
+    /// The local backend holds the `env` and `file` schemes, and nothing else.
     #[test]
     fn local_holds_the_env_and_file_schemes() {
         assert_eq!(
             format!("{:?}", Backend::local()),
-            "Backend { profile: Local { registry: SourceRegistry { schemes: [\"env\", \"file\"] } } }"
+            "Backend { registry: SourceRegistry { schemes: [\"env\", \"file\"] } }"
         );
     }
 

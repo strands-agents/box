@@ -863,8 +863,8 @@ fn a_declared_op_reads_through_its_program() {
     assert_eq!(secret(&backend, "op://vault/item"), "declared:vault/item");
     assert_eq!(
         format!("{backend:?}"),
-        "Backend { profile: Declared { registry: SourceRegistry { schemes: [\"env\", \"file\", \
-         \"op\"] } } }"
+        "Backend { registry: SourceRegistry { schemes: [\"env\", \"file\", \
+         \"op\"] } }"
     );
 }
 
@@ -878,8 +878,8 @@ fn an_op_reference_is_refused_when_no_declaration_names_op() {
     );
     assert_eq!(
         format!("{backend:?}"),
-        "Backend { profile: Declared { registry: SourceRegistry { schemes: [\"env\", \"file\", \
-         \"vault\"] } } }"
+        "Backend { registry: SourceRegistry { schemes: [\"env\", \"file\", \
+         \"vault\"] } }"
     );
 }
 
