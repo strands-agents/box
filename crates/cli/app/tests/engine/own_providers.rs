@@ -255,6 +255,58 @@ fn a_key_goes_only_to_the_host_beside_it_in_the_operators_own_settings() {
     }
 }
 
+/// **The operator's own settings give no provider where a box could change them**: in a write grant, through a
+/// link into the project, and through a link in the project that leads out again. Each reason says which.
+#[test]
+fn settings_that_a_box_could_change_give_no_provider() {
+    let own = Own::new(json!({
+        "a": {"api": "bearer-api", "names": ["KEY"], "at": {"url": "https://own.example"}},
+    }));
+    // a folder that a variable names is checked before its files, and a copy from a grant stops the run
+    let table = TABLE.replace("${{ inputs.mine.config }}", "~/.mine");
+    own.pack(&table.replace("/.mine/absent.json", "/absent.json"));
+    let (home, project) = (own.scene.home(), own.scene.workspace());
+    let out = |why: &str| format!("not in the box: your providers in ~/.mine/settings.json: {why}");
+    let refused = |why: &str| {
+        let shown = own.shown();
+        assert_eq!(lines(&shown), [out(why)]);
+        assert!(!shown.to_string().contains("own.example"), "{shown}");
+    };
+    own.profile("[agent.filesystem]\nwrite = [\"~/.mine\"]\n");
+    refused(
+        "~/.mine/settings.json lies in a write grant, ~/.mine; box reads no provider from there",
+    );
+    own.profile("");
+    assert_eq!(
+        lines(&own.shown()),
+        ["your provider a (KEY) at own.example"]
+    );
+    let settings = home.join(".mine/settings.json");
+    let link = |to: &Path| {
+        std::fs::remove_file(&settings).expect("the settings");
+        std::os::unix::fs::symlink(to, &settings).expect("a link");
+    };
+    std::fs::rename(&settings, project.join("settings.json")).expect("settings in the project");
+    std::fs::write(&settings, "").expect("a file");
+    link(&project.join("settings.json"));
+    refused(
+        "~/.mine/settings.json (a link to ~/project/settings.json) lies in the workspace, ~/project; box \
+         reads no provider from there",
+    );
+    std::fs::rename(project.join("settings.json"), home.join("real.json")).expect("the settings");
+    std::os::unix::fs::symlink(home.join("real.json"), project.join("step.json")).expect("a link");
+    link(&project.join("step.json"));
+    refused(
+        "~/.mine/settings.json passes through the workspace, ~/project; box reads no provider through \
+         there; to have it read, link straight to a place outside it",
+    );
+    link(&home.join("real.json"));
+    assert_eq!(
+        lines(&own.shown()),
+        ["your provider a (KEY) at own.example"]
+    );
+}
+
 /// The scene of the saved logins, whose agent's settings hold `providers`, and one more login, `company`.
 fn with_saved(providers: Value) -> Option<SavedLogins> {
     let saved = SavedLogins::new(SAVED_KEY)?;
