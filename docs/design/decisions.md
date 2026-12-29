@@ -1071,9 +1071,9 @@ The token uses the durable log offset and belongs to one opened engine; reload p
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
 A Shell write is the one effect that records two results under its token. A write that writes a
 file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
-so a rule about a write sees it while it is open and a budget counts it once it ends. An append
-that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
-filesystem record only `descriptor_issued`. Every other effect records one result.
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append or
+a `<>` open that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the
+Shell's own filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
 
 **Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
@@ -1111,8 +1111,9 @@ thresholds. Box accepts the loss of requests and outcomes since the last success
 restart, a rule can admit requests that those missing events would have denied. After successful
 startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
-the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
-workers after their existing outcome handling finishes. Recorded timer
+the timer and performing its final flush. Gateway shutdown interrupts client sockets, and each
+upstream socket whose response head has arrived, and joins workers after their existing outcome
+handling finishes. Recorded timer
 failures stop the workload; final-flush failures make the run fail. Each flush retries completed
 outcomes retained after a recording failure, then persists events the engine has already accepted.
 Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
@@ -2094,7 +2095,8 @@ rule. Admission also happens after parsing, expansion, and resolution of the fir
 only then is the real program known. A nested command is its own decision, so `find -exec` over N
 matches raises N decisions plus the outer one. Do not add a second admission call at an entry point,
 because it counts one submission twice. A `forbid` on command text is a weak control because one
-effect has many spellings. Write a rule on the resolved `program` or use path-scoped `fs:*` rules.
+effect has many spellings. Write a rule on the resolved program, which is `program` on `shell:exec`
+and `program_path` on `shell:spawn`, or use path-scoped `fs:*` rules.
 
 <a id="a-resolved-token-binds-the-object-it-names"></a>
 ### A resolved token binds the object it names, so a symlink swap cannot divert an effect

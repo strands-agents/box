@@ -19,12 +19,18 @@ proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the p
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
 On Linux, a tool reads these paths where the machine has them, and nothing else under `/etc/ssl`:
 
-- the files `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf`. Where one is a link, the tool also
-  reads the one file it points to.
+- the files `/etc/ssl/cert.pem`, `/etc/ssl/openssl.cnf` and
+  `/etc/crypto-policies/back-ends/opensslcnf.config`. Where one is a link, the tool also reads the one
+  file it points to.
 - the folders `/etc/ssl/openssl.conf.d`, `/etc/ssl/engines3.d` and `/etc/ssl/engdef3.d`.
+- the folder `/etc/pki/tls/openssl.d`, only where it is a folder of its own.
 - the folder `/etc/ssl/certs`, only where it is a folder of its own. Where it is a link, as on
   Fedora, Red Hat Enterprise Linux, Amazon Linux and openSUSE, a tool reads neither the link nor
   the folder it points to.
+
+So on Fedora, Red Hat Enterprise Linux and Amazon Linux, a tool follows the system's crypto policy, also
+when it uses the gateway. A strict policy can refuse the gateway: under `FUTURE` on Red Hat Enterprise
+Linux 10, `curl` in such a tool stops with `alert handshake failure`.
 
 If the program reads its certificates from another path, add an entry for it: a `read_file` entry
 for a file such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, or a `read` entry
@@ -1004,10 +1010,11 @@ The later telemetry drain has a separate ten-second timeout and runs after Box r
 the signal handlers saved before these stages.
 
 Without forced termination, Box waits for active upstream exchanges and other work that
-produces policy records to finish before its final history flush. An unfinished response can keep cleanup waiting until the remaining part
-of the 300-second exchange deadline expires. That deadline limits the upstream exchange,
-not the whole shutdown: policy callbacks, history writes, and other shutdown work have no
-shared completion deadline.
+produces policy records to finish before its final history flush. Box ends a response that is
+still arriving, such as an event stream the agent left open, and records its outcome. A request
+that has no response yet can keep cleanup waiting until the remaining part of the 300-second
+exchange deadline expires. That deadline limits the upstream exchange, not the whole shutdown:
+policy callbacks, history writes, and other shutdown work have no shared completion deadline.
 
 ## See also
 
