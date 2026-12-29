@@ -1649,6 +1649,82 @@ fn a_profile_deny_folder_is_out_of_reach() {
     );
 }
 
+/// **An agent runs a program that it writes in its `run.code` folder, which each start of a run
+/// makes new and each end removes**, and the box's Shell neither reads it nor runs from it, whatever
+/// policy permits.
+#[test]
+fn an_agent_runs_what_it_writes_in_a_folder_that_no_later_start_sees() {
+    let scene = Scene::new();
+    let programs = scene.home().join("programs");
+    std::fs::create_dir_all(&programs).expect("a folder");
+    std::fs::copy("/usr/bin/true", programs.join("true")).expect("a program");
+    let cp = Path::new("/bin/cp").canonicalize().expect("cp");
+    scene.pack(
+        "unpacks",
+        &format!(
+            r#"
+[pack]
+name = "unpacks"
+version = 1
+kind = "agent"
+
+[run]
+command = ["/bin/bash", "--noprofile", "--norc"]
+
+[env]
+PATH = "/usr/bin:/bin"
+CODE = "${{{{ run.code }}}}"
+
+[filesystem]
+read = [{programs:?}]
+exec = [{cp:?}]
+"#
+        ),
+    );
+    scene.profile(
+        "unpacks",
+        "packs = [\"unpacks\"]\n",
+        r#"@id("all") permit (principal, action, resource);"#,
+    );
+    let script = [
+        check("empty", r#"! compgen -G "$CODE/*" >/dev/null"#),
+        check(
+            "runs",
+            &format!(r#"cp {}/true "$CODE" && "$CODE/true""#, programs.display()),
+        ),
+        check("shell reads", r#"bash -c "cat $CODE/true >/dev/null""#),
+        check("shell runs", r#"bash -c "$CODE/true""#),
+    ]
+    .concat();
+    let run = |flags: &[&str]| {
+        let output = scene
+            .command_with(&scene.workspace(), "unpacks", flags, &["-c", &script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        assert_eq!(
+            stdout(&output),
+            "empty: yes\nruns: yes\nshell reads: no\nshell runs: no\n",
+            "{flags:?}: {}",
+            stderr(&output)
+        );
+        let [directory] = scene.runs().try_into().expect("one run");
+        assert!(!directory.join("code").exists(), "{flags:?}: it is removed");
+        directory
+    };
+    let directory = run(&[]);
+    let config = directory.join("box.toml");
+    let first = std::fs::read_to_string(&config).expect("a config");
+    // A killed run leaves its folder, which its agent can close.
+    let code = directory.join("code/1");
+    std::fs::create_dir_all(code.join("left")).expect("a folder");
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+    std::fs::set_permissions(&code, closed).expect("a mode");
+    run(&["--box-id", &box_id(&directory)]);
+    // A process that the first start left has a grant on the folder of that start only.
+    assert_ne!(std::fs::read_to_string(&config).expect("a config"), first);
+}
+
 /// `[tool.git.network] contain_egress = false` reaches Box Core, which runs git with native egress.
 #[test]
 fn a_tool_with_native_egress_runs_and_box_core_records_it() {

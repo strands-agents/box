@@ -18,7 +18,9 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, read_regular, remove_if_present};
+use crate::files::{
+    create_real_directory, io_error, read_regular, remove_box_written, remove_if_present,
+};
 use crate::host::{
     Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
 };
@@ -1282,6 +1284,9 @@ impl Launcher {
                 self.claim_name(name, file)?;
             }
             prepare_tool_scratch(&resolved, &instance.directory)?;
+            if let Some(folder) = &compiled.storage.run_code {
+                create_real_directory(folder, &instance.directory)?;
+            }
             let Copied { not_copied, synced } =
                 copy_files(&compiled.storage, &instance.directory, home, base)?;
             let hooks = apply_hooks(&compiled.storage, &hooks, home)?;
@@ -2299,6 +2304,7 @@ enum Hold {
 
 /// Remove the run folder `path` while `_held` holds its lock, so no box starts in it meanwhile.
 fn remove_held(path: &Path, _held: &Option<std::fs::File>) -> Result<bool, Error> {
+    remove_box_written(&path.join(lang::CODE))?;
     remove_if_present(path)
 }
 
@@ -2751,6 +2757,9 @@ impl Launch {
                 },
             ))
         };
+        if let Err(error) = remove_box_written(&self.config.with_file_name(lang::CODE)) {
+            eprintln!("box: could not remove the code that the agent ran: {error}");
+        }
         if self.unused(*result.as_ref().unwrap_or(&ExitCode::FAILURE))
             && let Some(directory) = self.config.parent()
             && std::fs::remove_dir(directory.join("box")).is_ok()

@@ -5,6 +5,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as 
 use std::path::{Component, Path};
 
 use nix::libc;
+use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
 
 use crate::error::Error;
 
@@ -131,6 +132,31 @@ pub fn remove_if_present(path: &Path) -> Result<bool, Error> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(io_error("remove", path, source)),
     }
+}
+
+/// [`remove_if_present`] for a folder that a box wrote, which can hold folders closed to their owner.
+pub fn remove_box_written(path: &Path) -> Result<bool, Error> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = open_directory(parent)
+    {
+        // The removal below reports what stays closed.
+        let _ = unlock_at(&parent, name);
+    }
+    remove_if_present(path)
+}
+
+/// Let the owner change the folder `name` in `directory` and each folder below it, never through a
+/// link.
+fn unlock_at(directory: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
+    let parent = Some(directory.as_raw_fd());
+    fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
+    let folder = open_at(directory, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    for name in list_at(&folder, usize::MAX)?.unwrap_or_default() {
+        if metadata_at(&folder, &name)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            unlock_at(&folder, OsStr::new(&name))?;
+        }
+    }
+    Ok(())
 }
 
 /// The result of a call that returns zero on success and sets `errno` on failure.
@@ -429,6 +455,29 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let root = directory.path().canonicalize().expect("canonical");
         (directory, root)
+    }
+
+    #[test]
+    fn a_folder_that_a_box_closed_is_removed_and_a_links_target_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_directory, root) = root();
+        let close = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("a mode");
+        };
+        let (left, outside) = (root.join("left"), root.join("outside"));
+        std::fs::create_dir_all(left.join("a/b")).expect("folders");
+        std::fs::write(left.join("a/b/file"), "").expect("a file");
+        std::fs::create_dir(&outside).expect("a folder");
+        symlink(&outside, left.join("a/link")).expect("a link");
+        close(&outside, 0o500);
+        close(&left.join("a/b"), 0);
+        close(&left.join("a"), 0o500);
+        close(&left, 0);
+        assert!(remove_box_written(&left).expect("a removal"));
+        assert!(!left.exists());
+        let mode = std::fs::metadata(&outside).expect("the target").mode();
+        close(&outside, 0o700);
+        assert_eq!(mode & 0o777, 0o500);
     }
 
     #[test]

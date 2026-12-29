@@ -143,6 +143,9 @@ const REFUSED_WITH_A_REASON: &[&str] = &[
 /// The table of an agent pack or a tool pack that holds how its program starts.
 const RUN: &str = "run";
 
+/// The placeholder for the folder that [`run_code`] names.
+const RUN_CODE: &str = "run.code";
+
 /// The keys of an agent pack's `[run]`.
 const AGENT_RUN_KEYS: &[&str] = &["command", "dependency", "file-watching", "when"];
 
@@ -4086,6 +4089,20 @@ pub(crate) fn tool_storage(storage: &Path, tool: &str, directory: &str) -> PathB
     storage.join(TOOL_STORAGE).join(tool).join(directory)
 }
 
+/// The folder in the run's directory that holds [`run_code`].
+pub const CODE: &str = "code";
+
+/// The folder in [`CODE`], beside `box.toml` in the run's directory, that the agent writes code to
+/// and runs it from. No other process reaches it.
+pub fn run_code(beside: &Path) -> PathBuf {
+    // new at each start: on macOS a process of a killed run lives on, with its grants
+    static START: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        now.as_nanos().to_string()
+    });
+    beside.with_file_name(CODE).join(&*START)
+}
+
 /// The storage folder that holds each tool's own storage.
 const TOOL_STORAGE: &str = "tool";
 
@@ -4138,6 +4155,8 @@ pub struct Storage {
     /// Each script that an imported hook runs, by its real path, which the policy permits the box
     /// to read.
     pub hook_scripts: Vec<PathBuf>,
+    /// The folder that [`run_code`] names, when a variable of the agent's `env` holds it.
+    pub run_code: Option<PathBuf>,
     pub refusals: Refusals,
 }
 
@@ -4313,6 +4332,8 @@ struct Resolver<'a, S> {
     telemetry_kind: Option<String>,
     /// Each tool's own storage directories, by tool and then by name.
     tool_storage: BTreeMap<String, BTreeMap<String, PathBuf>>,
+    /// The [`run_code`] folder, once a value names it.
+    run_code: Option<PathBuf>,
     /// Each tool storage directory, which the run creates and only its tool reaches.
     states: Vec<PathBuf>,
     failed: Option<(String, String)>,
@@ -4447,6 +4468,7 @@ pub(crate) fn expand(
             .flat_map(|dirs| dirs.values().cloned())
             .collect(),
         tool_storage,
+        run_code: None,
         failed: None,
         developer_dir: None,
         field: "command",
@@ -4543,6 +4565,7 @@ pub(crate) fn expand(
         links,
         hooks,
         hook_scripts: Vec::new(),
+        run_code: resolver.run_code,
         refusals,
     };
     Ok(Expanded {
@@ -6615,6 +6638,11 @@ impl<S: Sources> Resolver<'_, S> {
                 }
                 Piece::Text(literal) => out.push_str(&literal),
                 Piece::Name(name) => {
+                    if name == RUN_CODE && !at.starts_with("agent.env.") {
+                        return Err(format!(
+                            "`{at}` names `{RUN_CODE}`, which is valid only in the agent's `env`"
+                        ));
+                    }
                     let value = self
                         .name(&name)
                         .map_err(|reason| format!("`{at}`: {reason}"))?;
@@ -6655,6 +6683,7 @@ impl<S: Sources> Resolver<'_, S> {
             ("profile", "") => path_text(self.inputs.profile),
             ("profile", "file") => path_text(self.inputs.profile_file),
             ("box", "") => path_text(self.inputs.box_dir),
+            ("run", "code") => path_text(self.run_code.insert(run_code(self.inputs.box_dir))),
             ("storage", directory) if !directory.is_empty() => {
                 let own = self
                     .tool
@@ -6687,7 +6716,7 @@ impl<S: Sources> Resolver<'_, S> {
             }
             _ => Err(format!(
                 "`{name}` is not a name; use workspace, workspace.dashed, home, pack, profile, profile.file, box, \
-                 storage.<dir>, inputs.<name>, root, tool.<name>.root, macos.developer_dir, \
+                 {RUN_CODE}, storage.<dir>, inputs.<name>, root, tool.<name>.root, macos.developer_dir, \
                  macos.sdk_root, or macos.toolchain"
             )),
         }
