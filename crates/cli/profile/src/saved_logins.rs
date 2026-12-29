@@ -334,7 +334,7 @@ impl SavedLogins {
     }
 
     /// The folder of the database, as written and with each link followed.
-    fn folders(&self) -> Vec<String> {
+    pub fn folders(&self) -> Vec<String> {
         let files = [self.database.clone(), resolved(&self.database)];
         let folders = files.iter().filter_map(|file| file.parent());
         let mut folders: Vec<String> = folders.map(|one| one.display().to_string()).collect();

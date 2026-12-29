@@ -2419,6 +2419,55 @@ fn policy_off_still_keeps_the_shell_from_the_saved_logins() {
     });
 }
 
+/// **The box's shell stays out of the folder of the saved logins in a run that takes no saved key too**,
+/// because the next run reads it: with no key there, with a grant on the folder, and before the folder or
+/// one above it exists. A project in the folder stays open.
+#[test]
+fn the_shell_stays_out_of_the_saved_logins_in_each_run() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let (home, policy) = (scene.home(), "permit (principal, action, resource);");
+    let run = |profile: &str, workspace: &Path, script: &str| {
+        scene.profile(
+            "saved",
+            &format!("packs = [\"@box/saved\"]\n{profile}"),
+            policy,
+        );
+        let script = script.replace("HOME", &home.display().to_string());
+        let mut command = scene.command(workspace, "saved", &["-c", &script]);
+        let output = command.env("BOX_RESOURCES", &saved.resources).output();
+        let output = output.expect("box runs");
+        succeeded(&output);
+        assert!(!stderr(&output).contains("(saved login)"), "{output:?}");
+        stdout(&output)
+    };
+    let change = "bash -c 'cat HOME/data/logins.db' >/dev/null || echo unread\n\
+                  bash -c 'echo > HOME/data/logins.db-wal' || echo unwritten\n\
+                  bash -c 'mv HOME/data HOME/moved' || echo unmoved\n";
+    let grant = "[agent.filesystem]\nread = [\"~/data\"]\n";
+    let refused = "unread\nunwritten\nunmoved\n";
+    assert_eq!(run(grant, &scene.workspace(), change), refused);
+    let inside = home.join("data/project");
+    std::fs::create_dir(&inside).expect("a project");
+    let own = format!(
+        "{change}bash -c 'echo mine > file; cat file; rm file; mv . ../other' || echo kept"
+    );
+    assert_eq!(run("", &inside, &own), format!("{refused}mine\nkept\n"));
+    assert!(saved.sqlite("delete from login").success(), "no key");
+    assert_eq!(run("", &scene.workspace(), change), refused);
+    std::fs::rename(home.join("data"), home.join("kept")).expect("no folder of the agent");
+    let make =
+        "bash -c 'mkdir HOME/data' || echo unmade\nbash -c 'ln -s kept HOME/data' || echo unlinked";
+    assert_eq!(run("", &scene.workspace(), make), "unmade\nunlinked\n");
+    let pack = saved.resources.join("packs/saved/pack.toml");
+    let text = std::fs::read_to_string(&pack).expect("the pack");
+    std::fs::write(&pack, text.replace("~/data/", "~/above/data/")).expect("the pack");
+    let make = make.replace("/data", "/above");
+    assert_eq!(run("", &scene.workspace(), &make), "unmade\nunlinked\n");
+}
+
 /// **A saved key that Box Core cannot read stops the run**, because the agent would go on with
 /// another provider.
 #[test]

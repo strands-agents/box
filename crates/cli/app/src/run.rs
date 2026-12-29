@@ -456,6 +456,7 @@ fn compile_once(
         source
             .profile
             .resolve_layers(&logins.routed(&layers), &packs_at, &mut sources, &inputs)?;
+    resolved.login_folders = logins.folders();
     let mut roots = vec![workspace.to_path_buf(), storage.clone()];
     roots.extend(host.box_homes());
     logins

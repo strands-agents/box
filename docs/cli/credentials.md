@@ -51,8 +51,9 @@ The agent in the box gets a placeholder, as for a variable. A saved key wins ove
 same provider. A key that you save while a box runs comes in with the next run.
 
 `box` only reads the agent's database, with `/usr/bin/sqlite3`, version 3.31 or later. macOS has that
-program; on Linux, install the `sqlite3` package. When a saved key comes in, nothing in the box can read
-the database, also while policy is off.
+program; on Linux, install the `sqlite3` package. In each run of that agent, the box's shell and Python can't
+read or change the database's folder, also while policy is off. Only a project of yours in that folder stays
+open. When a saved key comes in, nothing else in the box can read the database either.
 
 Some logins stay out, and the run says which ones and why:
 
