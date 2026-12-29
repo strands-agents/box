@@ -1132,11 +1132,10 @@ mod tests {
         source.command.push("--key=~//absent/key".into());
         source.command.push("--cache=/tmp".into());
         source.command.push("etc".into());
-        let home = operator_home_directory().expect("a home");
-        let home = home.canonicalize().expect("a real path");
-        let commands = ConfiguredCommands::load(&record).expect("the program loads");
+        let load = || ConfiguredCommands::load(&record).expect("the program loads");
+        let commands = crate::test_support::with_operator_home(&directory, load);
         let places = commands.on_demand_places();
-        for file in [&script, &missing, &home.join("absent/key")] {
+        for file in [&script, &missing, &directory.join("absent/key")] {
             assert!(places.contains(file), "{file:?}");
         }
         assert!(!places.contains(&directory.join("my")), "a part of a path");
