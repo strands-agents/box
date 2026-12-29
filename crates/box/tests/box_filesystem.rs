@@ -706,12 +706,6 @@ fn running_an_uncreated_box_is_refused() {
 ///
 /// **`$HOME` is the box home.** Each box receives a different read-write directory, so one box
 /// cannot read another box's marker.
-///
-/// This test used to write to `$HOME` and pass, for a reason that had nothing to do with the
-/// property: the fixture home sat under `/tmp`, the Linux view mounts a fresh writable tmpfs there,
-/// and each box got its own. So the write succeeded and the second box saw nothing — the right
-/// answer from the wrong mechanism. Moving the fixture home to `/var/tmp` made the write fail, which
-/// is what surfaced it.
 #[test]
 fn distinct_names_do_not_share_state() {
     if !fixture::namespace_launcher_is_usable() {

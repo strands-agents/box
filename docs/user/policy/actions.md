@@ -111,7 +111,7 @@ Each outbound call is two decisions, both of which must permit.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `host` | String | The destination host. |
+| `host` | String | The destination host as the client wrote it, in lowercase and without a final dot. To forbid an address, [use `ip4` and `ip6`](../policy.md#which-field-matches-what). |
 | `port` | Long | The destination port. |
 | `ip4?` | String | The IPv4 address the gateway connects to, as a dotted quad, such as `"203.0.113.7"`. Present for an IPv4 destination, and for an IPv6 destination that carries an IPv4 address in a wrapping Box recognises. |
 | `ip6?` | String | The IPv6 address the gateway connects to, as text, compressed and in lowercase, such as `"64:ff9b::cb00:7107"`. Present for every IPv6 destination, and absent for an IPv4 one. |
@@ -129,14 +129,15 @@ with `expected ipaddr but saw String`.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `host` | String | The destination host. |
+| `host` | String | The destination host, spelled as in `net:connect`. |
 | `port` | Long | The destination port. |
 | `method` | String | `GET`, `POST`, and so on. |
-| `path` | String | The URL path in canonical form, without the query. |
+| `path` | String | The URL path in canonical form, without the query. It holds a character such as `@` or `:` as itself, never as its percent-escape. |
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
 
-A rule on `path` has caveats for repeated slashes and `%2F`.
+Where a decision depends on `path`, Box refuses a path that servers split in more than one way, such
+as one with `//`, `%2F`, or `;`.
 [Forbid one URL path on a host](../policy.md#forbid-one-url-path-on-a-host) lists them.
 
 `host.box.internal` is your machine's loopback, decided as `ip4 = "127.0.0.1"`; see
@@ -354,9 +355,10 @@ write failed partway. A rule that counts content writes names
 redirect onto a file records `completed`, even when it writes no bytes; a write to a device such as
 `/dev/null` records only its `descriptor_issued`. An append that writes nothing, such as
 the open by which `touch` creates a file, records only its `descriptor_issued`, and so does an open
-to read. A read-write open (`<>`) of a file outside every
-host folder records `descriptor_issued` too, and nothing when it closes. A time change from
-`touch` records `completed`.
+to read. A read-write open (`<>`) of a file in a host folder records `descriptor_issued` when it
+opens, and `completed` when it closes only if it wrote bytes. One of a file outside every host folder
+records `descriptor_issued`, and nothing when it closes. A time change from `touch` records
+`completed`.
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 

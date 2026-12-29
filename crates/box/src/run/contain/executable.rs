@@ -3,7 +3,6 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 
 use containment::{ContainmentConfig, PreparedFilesystemPath};
@@ -87,21 +86,32 @@ impl Resolver<'_> {
                 program: program.to_path_buf(),
             });
         }
-        for directory in std::env::split_paths(self.search_path) {
-            // A non-absolute entry means "the current directory", which a process does not have.
-            if !directory.is_absolute() {
-                continue;
-            }
-            let candidate = directory.join(program);
-            if is_executable(&candidate) {
-                return Ok(candidate);
-            }
-        }
-
-        Err(ExecutableError::NotOnPath {
-            program: program.to_path_buf(),
-        })
+        candidates(program, self.search_path)
+            .pop()
+            .filter(|candidate| is_executable(candidate))
+            .ok_or_else(|| ExecutableError::NotOnPath {
+                program: program.to_path_buf(),
+            })
     }
+}
+
+/// Each path that a start of `program` tries, in order, up to the first one that can run.
+pub(crate) fn candidates(program: &Path, search_path: &OsStr) -> Vec<PathBuf> {
+    if program.is_absolute() {
+        return vec![program.to_path_buf()];
+    }
+    let mut tried = Vec::new();
+    // A non-absolute entry means "the current directory", which a process does not have.
+    for directory in std::env::split_paths(search_path).filter(|entry| entry.is_absolute()) {
+        tried.push(directory.join(program));
+        if tried
+            .last()
+            .is_some_and(|candidate| is_executable(candidate))
+        {
+            break;
+        }
+    }
+    tried
 }
 
 /// Whether `program` is not installed: nothing exists, after every symbolic link is followed, at an
@@ -151,14 +161,7 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        metadata.mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.mode() & 0o111 != 0
 }
 
 fn utf8(value: &OsStr, description: &'static str) -> Result<String, ExecutableError> {
@@ -336,12 +339,9 @@ mod tests {
 
     /// An executable file at `path`, created with mode 0700.
     fn executable_at(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
         std::fs::write(path, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A search path naming `directory` and nothing else.
@@ -582,7 +582,6 @@ mod tests {
 
     /// **An `env` shebang grants `env` and the interpreter it resolves**, because the kernel runs
     /// `env` first and `env` then execs the interpreter.
-    #[cfg(unix)]
     #[test]
     fn an_env_shebang_chain_names_env_and_the_interpreter() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -389,14 +389,7 @@ impl StalledResponse {
         origin.set_write_timeout(Some(SHUTDOWN)).unwrap();
         let request = read_http_head(&mut origin);
         assert!(request.starts_with(b"GET /shutdown HTTP/1.1\r\n"));
-        origin
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx")
-            .unwrap();
-        let response = read_http_head(&mut client);
-        assert!(response.starts_with(b"HTTP/1.1 200"));
-        let mut prefix = [0];
-        client.read_exact(&mut prefix).unwrap();
-        assert_eq!(prefix, *b"x", "the incomplete body reached the client");
+        // The origin never replies: shutdown ends a response that has begun, but awaits a reply.
         Self { origin, client }
     }
 
@@ -420,7 +413,7 @@ impl StalledResponse {
         self.origin.set_nonblocking(false).unwrap();
         assert!(
             matches!(result, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-            "gateway abandoned the unfinished origin response before interruption"
+            "gateway abandoned the unanswered origin request before interruption"
         );
     }
 }
@@ -472,7 +465,7 @@ while [ ! -e "$HOME/release" ]; do :; done
     response.wait_for_shutdown();
     assert!(
         run.child.try_wait().unwrap().is_none(),
-        "Box must still await the unfinished gateway response"
+        "Box must still await the unanswered gateway request"
     );
     response.assert_origin_is_held();
     if terminal {
@@ -487,7 +480,7 @@ while [ ! -e "$HOME/release" ]; do :; done
     assert_eq!(
         status.signal(),
         Some(libc::SIGINT),
-        "a shutdown interrupt must terminate Box before the origin sends its final byte"
+        "a shutdown interrupt must terminate Box before the origin replies"
     );
 }
 

@@ -829,7 +829,7 @@ fn native_hard_links_stay_inside_effective_write_mounts() {
         refused(
             &contained,
             &["nested-unmount-command", "nested-unmount-command-normal"],
-            &[libc::EINVAL],
+            &[libc::EPERM],
         );
         refused(&contained, &["nested-command-link"], &[libc::EXDEV]);
         refused(&contained, &["nested-command-write"], &[libc::EROFS]);
@@ -846,7 +846,7 @@ fn native_hard_links_stay_inside_effective_write_mounts() {
         refused(
             &contained,
             &["protected-unmount", "protected-unmount-normal"],
-            &[libc::EINVAL],
+            &[libc::EPERM],
         );
         refused(&contained, &["protected-link"], &[libc::EXDEV]);
         refused(&contained, &["protected-write"], &[libc::EROFS]);

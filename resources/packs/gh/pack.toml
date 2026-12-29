@@ -11,7 +11,7 @@
 name = "@box/gh"
 version = 1
 kind = "tool"
-extend = ["@box/git"]
+extend = ["@box/git", "@box/gh-denials"]
 
 [inputs.gh.path]
 description = "The gh program."

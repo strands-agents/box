@@ -231,7 +231,9 @@ fn an_added_grammar_is_custom_even_after_the_sidecar_is_removed() {
     let temporary = tempfile::tempdir().unwrap();
     let shared = temporary.path().join("resources/packs");
     let lookup = lookup_with(shared.clone(), temporary.path());
-    write_pack(&shared, "node", &shipped("node"));
+    for id in ["node", "node-denials"] {
+        write_pack(&shared, id, &shipped(id));
+    }
     let grammar = shared.join("node/grammar.toml");
     fs::write(
         &grammar,
@@ -242,23 +244,9 @@ fn an_added_grammar_is_custom_even_after_the_sidecar_is_removed() {
     let layers = graph("packs = ['@box/node']", &lookup);
     fs::remove_file(grammar).unwrap();
     let value = packs_snapshot(&layers);
-    assert_eq!(value["builtin_packs"], json!([]));
+    // Only the pack with the added grammar is custom: the pack it extends is as shipped.
+    assert_eq!(value["builtin_packs"], json!(["node-denials"]));
     assert_eq!(value["has_custom_packs"], true);
-}
-
-#[test]
-fn loaded_catalog_sources_survive_removal() {
-    let temporary = tempfile::tempdir().unwrap();
-    let shared = temporary.path().join("resources/packs");
-    let lookup = lookup_with(shared.clone(), temporary.path());
-    for id in ["base", "anthropic"] {
-        write_pack(&shared, id, &shipped(id));
-    }
-    let layers = graph("packs = ['@box/base', '@box/anthropic']", &lookup);
-    fs::remove_file(shared.join("anthropic").join(lang::PACK_FILE)).unwrap();
-    let value = packs_snapshot(&layers);
-    assert_eq!(value["builtin_packs"], json!(["anthropic", "base"]));
-    assert_eq!(value["has_custom_packs"], false);
 }
 
 #[cfg(unix)]

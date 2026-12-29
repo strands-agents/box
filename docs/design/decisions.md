@@ -373,11 +373,14 @@ Box keeps automatic dependency discovery and derives bounded runtime read roots.
 change a dependency branch, that branch requires existing content-read authority or trusted
 system-library allowances. The floors still apply. That restriction includes replaceable resolution
 paths and follows indirect dependencies. With a writable directory, Box also restricts multiply
-linked files because path checks cannot exclude a writable alias. Other chains outside the
-workload's write reach retain automatic derived reads. Box derives no exec permission from a
+linked files because path checks cannot exclude a writable alias. The workload's write reach is
+every process table's write grants: the agent, its tools, and its local MCP servers are one
+workload, and each can start after another has written. Other chains outside the
+workload's write reach retain automatic derived reads of shared libraries. On every chain, Box
+refuses a dependency that is not a shared library. Box derives no exec permission from a
 dependency graph because it could authorize general-purpose helpers without an operator decision.
-The cost is additional Read entries for writable programs and for hard-linked files whose other
-names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
+The cost is additional Read entries for writable programs, for a process whose libraries another
+table can write, and for hard-linked files whose other names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
 remain outside this restriction. The [dependency startup
 design](containment.md#dependency-read-startup-design) states the operator experience and the limits
 of static discovery.
@@ -490,14 +493,17 @@ the file the link resolves to, and the box also shows that file at the link's na
 program runs a helper by the name `PATH` finds. Granting only the target left that name missing,
 so cargo failed with `linker 'cc' not found` on Linux. The links in between, such as
 `/etc/alternatives/cc`, are not granted: Linux binds the file at the named path, and macOS allows
-reading the metadata of each link on the way, linked folders included. For a linked folder below
-the link's own folder, such as `current` in `helper -> current/file`, the path asked for through it,
-`current/file`, is granted the same way, because macOS tests that path's existence before it
-follows `current`. A linked folder anywhere else, such as `current` in
+reading the metadata of each link on the way, linked folders included. macOS also shows that the
+folder of each link exists, because a target such as `../lib/cli` leads the lookup back through it.
+For a linked folder below the link's own folder, such as `current` in `helper -> current/file`, the
+path asked for through it, `current/file`, is granted the same way, because macOS tests that path's
+existence before it follows `current`. A linked folder anywhere else, such as `current` in
 `~/.local/bin/java -> ~/.sdkman/candidates/java/current/bin/java` or `/tmp` in a link to
-`/tmp/build/out`, gets no such path, so on macOS the link's own name may still fail to open. The grant is built from one lookup of the link, compared
-with the file the run approved, so a hop swapped after the spawn check is refused rather than
-granted. We rejected granting the folders that hold the links, such as
+`/tmp/build/out`, gets no such path, so on macOS the link's own name may still fail to open. The same
+goes for a target that names a folder that holds no link and is not above the file, such as `sub` in
+`../lib/sub/../cli`. The grant is built from one lookup of the link, compared with the file the run
+approved, so a hop swapped after the spawn check is refused rather than granted. We rejected granting
+the folders that hold the links, such as
 `/usr/bin` or `/etc/alternatives`, because that grants every file in them. The link must sit in its
 own real folder, and every other list still refuses a link. A link inside a credential store is
 refused, because the store exception resolves the entry again at each spawn, and the link could be
@@ -529,7 +535,9 @@ device, which `os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_wr
 `os_paths.rs::only_the_null_device_is_written` pin.
 
 Box refuses a list entry that encloses a credential store, such as `~/.aws`, `~/.ssh`, a keychain, or
-a browser profile, and the box does not start. A read or write entry that names the store itself or
+a browser profile, and the box does not start. The stores are a fixed list, not every sensitive file
+that a program keeps, and a grant on a folder that holds such a file is the operator's to check
+([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)). A read or write entry that names the store itself or
 a path inside it grants access with a disclosure. The named path states deliberate access, while an
 enclosing tree can include the store by accident. **That floor covers the process's own syscalls and
 nothing else.** A read through an interpreter is a policy decision, and no credential floor sits
@@ -691,7 +699,23 @@ through the credentials backend at generation time, not through the runtime vaul
 because generation has no workload to protect and the egress gateway is not running. Generation
 makes a real network call to each remote server. Each server must be reachable and have credentials
 available at generation time. A credential placement that the discovery path does not support
-produces a named error.
+produces a named error. Generation sends a credential only where `box run` would carry it, under
+[a secret rides only TLS](#a-secret-rides-only-tls): over HTTPS, or over plain HTTP to
+[`host.box.internal`](#host-box-internal-names-the-surrounding-oss-loopback) alone, and never on to
+another scheme, host, or port that a redirect names. A request with a credential follows a 307 or
+308 that keeps all three, which `box run` also carries. A server with no credential keeps its
+scheme and its proxy, and follows redirects.
+
+**Rejected.** Following a redirect and dropping the credential on the way: the HTTP client removes
+only its own credential headers on a cross-host redirect, not a custom header such as `x-api-key`,
+and a redirect target is a host the operator did not name. Rewriting a server with a credential at
+`127.0.0.1:<port>` to `host.box.internal:<port>` quietly: the operator would not learn that
+`box run` refuses the entry as written.
+
+**Cost.** A server with a credential that serves plain HTTP on a custom port of another host, or
+that answers `/mcp` with a redirect to another scheme, host, or port, or with a 301, 302, or 303,
+stops generation. A server on this machine written `127.0.0.1:<port>` or `localhost:<port>` on a
+plain-HTTP port must be rewritten `host.box.internal:<port>`.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing
@@ -1047,9 +1071,9 @@ The token uses the durable log offset and belongs to one opened engine; reload p
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
 A Shell write is the one effect that records two results under its token. A write that writes a
 file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
-so a rule about a write sees it while it is open and a budget counts it once it ends. An append
-that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
-filesystem record only `descriptor_issued`. Every other effect records one result.
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append or
+a `<>` open that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the
+Shell's own filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
 
 **Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
@@ -1087,8 +1111,9 @@ thresholds. Box accepts the loss of requests and outcomes since the last success
 restart, a rule can admit requests that those missing events would have denied. After successful
 startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
-the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
-workers after their existing outcome handling finishes. Recorded timer
+the timer and performing its final flush. Gateway shutdown interrupts client sockets, and each
+upstream socket whose response head has arrived, and joins workers after their existing outcome
+handling finishes. Recorded timer
 failures stop the workload; final-flush failures make the run fail. Each flush retries completed
 outcomes retained after a recording failure, then persists events the engine has already accepted.
 Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
@@ -1865,8 +1890,9 @@ in workload output. The workload controls those bytes.
 
 Box starts a separate sandbox for each operator-declared host program: a toolchain binary that a
 `shell:spawn` permit admits, or a stdio MCP server. Each is contained separately from the agent's
-sandbox, and each exception below applies to that sandbox alone. The configuration and rendered
-profile of the agent's sandbox stay byte-identical whether or not any such sandbox exists.
+sandbox, and each exception below applies to that sandbox alone. The agent's sandbox gains no
+grant from any such sandbox: its configuration differs only by stating what those tables may
+write, which can restrict the agent's automatic dependency reads and can grant nothing.
 
 <a id="a-leaf-discovers-existence-and-metadata-content-stays-gated"></a>
 #### A tool or MCP server discovers existence and metadata across the operator home, and content stays gated
@@ -1959,8 +1985,11 @@ On macOS, `/private/etc/ssl/cert.pem` holds only Apple's shipped roots, and a cl
 administrator added to the keychain, such as a TLS-inspection root, and fails inside the box where it
 works on the host. On Linux, each distribution keeps its bundle in a different place, so one fixed
 path would be wrong on some. A tool pack that knows a client reads only a file sets that file in
-the table's `env`. A distribution whose bundle under `/etc/ssl` is a link into another tree, such as
-`/etc/pki` on Amazon Linux and Fedora, needs a `read` entry for that tree.
+the table's `env`. On Linux, under `/etc/ssl`, a tool reads only the certificate and OpenSSL
+configuration paths that [the user guide lists](../user/egress.md). Where one of the files is a link,
+the tool also reads the file it points to, and where `/etc/ssl/certs` is a link, the tool reads
+neither the link nor its target. A client that reads its bundle from another path, such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and
+Fedora, needs a `read_file` entry for that path.
 
 On macOS, many clients verify a certificate through Apple's trust check, which asks the
 `com.apple.trustd.agent` and `com.apple.SecurityServer` services. The sandbox denied both, so Go
@@ -2768,12 +2797,15 @@ profile is refused, and the refusal names the missing provider.
 
 The cost: the SDK, a runtime, and a TLS stack link into the one process that holds every resolved
 plaintext; and a workload with write access to `~/.aws` can name a `credential_process` program the
-trusted process runs outside the sandbox, which is remote code execution
+trusted process runs outside the sandbox at the next start, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
-the bare form, but it does not gate a named profile that declares `credential_process`. The one
-mitigation that covers both is keeping `~/.aws` unwritable by the workload.
+the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
+operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
+`credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
+that no process of the box can write. Box starts no helper that the configuration gained after the box
+started.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom

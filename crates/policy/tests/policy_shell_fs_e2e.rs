@@ -302,25 +302,6 @@ fn ordinary_filenames_follow_the_shells_authored_policy() {
     }
 }
 
-// Removed: `a_host_rule_survives_url_respelling` and `an_unreadable_url_is_denied`.
-//
-// Both exercised this adapter parsing a request URL into host, port, and path. The
-// Shell no longer raises a network attempt, so there is no URL here to parse and no
-// respelling to defend against.
-//
-// The class does not reappear at the egress boundary: `EgressEffectAttempt::HttpRequest`
-// arrives with `host` and `port` already separated by the proxy that terminated the
-// connection, so no policy decision is made from a URL string. Egress request
-// authorization is covered by `tests/policy_egress_e2e.rs`.
-
-// Removed: `credential_use_is_authorized_against_the_egress_principal`.
-//
-// It exercised a Shell-side `cred:inject` decision. The Shell now holds no
-// credentials and raises no credential attempt — injection is wholly the egress
-// boundary's action, covered by `tests/policy_credential_e2e.rs` against
-// `EgressPolicyInterceptor`. Keeping a Shell-principal version would assert a
-// control this crate no longer provides.
-
 /// An authored path rule holds against every mutating operation, not just writes.
 ///
 /// The seam's headline fix, proven against real Cedar rather than a test double. Two

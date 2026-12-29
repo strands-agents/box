@@ -18,7 +18,6 @@ path = "src/lib.rs"
 default = ["tls-intercept"]
 tls-intercept = [
     "dep:rustls",
-    "dep:rustls-pki-types",
     "dep:webpki-roots",
     "dep:rustls-native-certs",
     "dep:ring",
@@ -61,7 +60,6 @@ fluent-uri = { version = "=0.4.1", default-features = false, features = ["alloc"
 # ------------------------------------------------------------------------------
 # The TLS terminator (server side to the workload, client side to the upstream).
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
-rustls-pki-types = { version = "1", optional = true }
 # System-root trust anchors for the upstream (client) side of interception.
 webpki-roots = { version = "1", optional = true }
 # The host's own trusted roots (the macOS keychain, or the Linux bundle), added to the upstream trust.
@@ -82,7 +80,6 @@ http-body-util = { version = "0.1", optional = true }
 # The full-interception E2E stands up a real TLS upstream and a real TLS workload client (both
 # trusting the ephemeral CA) so a request is genuinely intercepted end-to-end over TLS.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The unit tests drive both sockets of one exchange in memory.
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }

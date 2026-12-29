@@ -11,6 +11,9 @@ use super::{PermitAll, backend, limited, run as on_shell_runtime};
 use crate::run::broker::kernel::GatewayNetwork;
 use crate::run::broker::shell::EgressRouting;
 
+#[path = "../../../../../tests/support/refusing_port.rs"]
+mod refusing_port;
+
 fn read_head(stream: &mut impl std::io::Read) -> Vec<u8> {
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
@@ -231,13 +234,9 @@ fn curl_presents_the_gateway_credentials_on_both_routes() {
 /// A failure to reach the gateway prints no credentials of its URL, on either route.
 #[test]
 fn an_unreachable_gateway_error_holds_no_credentials() {
-    // The listener closes at once, so nothing accepts on its port.
-    let address = TcpListener::bind("127.0.0.1:0")
-        .expect("bind a port")
-        .local_addr()
-        .expect("the port has an address");
+    let (port, _held) = refusing_port::refusing_port();
     for url in ["http://a.example/", "https://a.example/"] {
-        let mut routing = routing(address);
+        let mut routing = routing(([127, 0, 0, 1], port).into());
         routing.proxy_target =
             routing
                 .proxy_target
