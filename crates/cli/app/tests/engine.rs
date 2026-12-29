@@ -1657,7 +1657,13 @@ fn an_agent_runs_what_it_writes_in_a_folder_that_no_later_start_sees() {
     let scene = Scene::new();
     let programs = scene.home().join("programs");
     std::fs::create_dir_all(&programs).expect("a folder");
-    std::fs::copy("/usr/bin/true", programs.join("true")).expect("a program");
+    // a copy of macOS's bash is killed, and on Linux only bash is sure to find its libraries here
+    let program = if cfg!(target_os = "macos") {
+        "/usr/bin/true"
+    } else {
+        "/bin/bash"
+    };
+    std::fs::copy(program, programs.join("program")).expect("a program");
     let cp = Path::new("/bin/cp").canonicalize().expect("cp");
     scene.pack(
         "unpacks",
@@ -1690,10 +1696,14 @@ exec = [{cp:?}]
         check("empty", r#"! compgen -G "$CODE/*" >/dev/null"#),
         check(
             "runs",
-            &format!(r#"cp {}/true "$CODE" && "$CODE/true""#, programs.display()),
+            &format!(
+                r#"{} {}/program "$CODE" && "$CODE/program" -c true"#,
+                cp.display(),
+                programs.display()
+            ),
         ),
-        check("shell reads", r#"bash -c "cat $CODE/true >/dev/null""#),
-        check("shell runs", r#"bash -c "$CODE/true""#),
+        check("shell reads", r#"bash -c "cat $CODE/program >/dev/null""#),
+        check("shell runs", r#"bash -c "$CODE/program -c true""#),
     ]
     .concat();
     let run = |flags: &[&str]| {
