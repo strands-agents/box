@@ -479,12 +479,11 @@ pub(crate) fn entry(bytes: &[u8]) -> Entry {
     }
 }
 
-/// The SHA-256 and size of `value` as JSON with the keys of each table in order, so neither key
-/// order nor layout counts as a change.
+/// The SHA-256 and size of `value` as JSON in its key order, so a new order counts as a change and
+/// layout does not.
 pub(crate) fn value_entry(value: &serde_json::Value) -> Entry {
-    let mut sorted = value.clone();
-    sorted.sort_all_objects();
-    entry(sorted.to_string().as_bytes())
+    // the last rule that matches wins in some agents' permission tables
+    entry(value.to_string().as_bytes())
 }
 
 /// The record of a first copy, from what [`crate::storage_files::copy`] wrote.
@@ -1334,16 +1333,26 @@ mod tests {
         );
     }
 
-    /// Another order of the keys in a kept value is no change.
+    /// **A new order of the keys in a kept value comes in**: the last rule that matches wins in some
+    /// agents' permission tables. Another layout is no change.
     #[test]
-    fn a_kept_value_with_its_keys_in_another_order_is_the_same() {
+    fn a_new_key_order_in_a_kept_value_comes_in_and_a_new_layout_does_not() {
         let fixture = Fixture::new();
-        fixture.write("s.json", r#"{"a": {"x": 1, "y": 2}}"#);
         let file = fixture.keeping(&["a"]);
-        let copy = r#"{"a": {"y": 2, "x": 1}}"#;
-        std::fs::write(&file.target, copy).expect("an earlier copy");
+        fixture.write("s.json", r#"{"a": {"git push": "deny", "git *": "allow"}}"#);
+        fixture.run(&file);
+        fixture.write(
+            "s.json",
+            "{\"a\": {\"git push\":\"deny\",\n\"git *\":\"allow\"}}",
+        );
         assert!(fixture.run(&file).synced.is_empty());
-        assert_eq!(fixture.read("config/s.json"), copy);
+        fixture.write("s.json", r#"{"a": {"git *": "allow", "git push": "deny"}}"#);
+        assert_eq!(
+            fixture.run(&file).synced,
+            ["updated a in config/s.json from ~/s.json"]
+        );
+        let copy = fixture.read("config/s.json");
+        assert!(copy.find("git *") < copy.find("git push"), "{copy}");
     }
 
     /// A value that has no place in the copy is named, and comes in once the copy has a place.

@@ -1354,8 +1354,9 @@ record, `copies.json` in the storage root, and compares the host file and the co
 - If the box deletes the whole copy, the next run copies it again, as for every row.
 
 A `sync` row with `keep` compares each kept value, not the file. The record holds, for the file and
-each kept key path, the SHA-256 of the value as JSON with sorted keys, or `null` when the host
-lacked the value, so key order and layout are not a change. The table above applies to each value: a
+each kept key path, the SHA-256 of the value as JSON, or `null` when the host lacked the value. Layout
+is not a change. A new key order is one in a JSON file, because some agents let the last permission rule
+that matches win, and none in a TOML file, which gives its keys no order. The table above applies to each value: a
 value the host changed comes in, over a box edit too; a value only the box changed, or removed,
 stays; a value the host removed is removed from the copy, over a box edit too. A path with no
 record, such as in a copy made before the row had `sync`, takes the host's value, over one that
