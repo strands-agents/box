@@ -152,13 +152,10 @@
 ; walks, then every credential store denied last. A machine-wide deny is unavailable, because it
 ; refuses the workload's own exec.
 (deny file-test-existence (subpath "{PASSWD_HOME}"))
-(deny file-test-existence (require-all (subpath "{PASSWD_HOME}") (regex #"/\.(git|hg)$")) (with errno 2))
 (deny file-test-existence (subpath "/System/Volumes/Data{PASSWD_HOME}"))
-(deny file-test-existence (require-all (subpath "/System/Volumes/Data{PASSWD_HOME}") (regex #"/\.(git|hg)$")) (with errno 2))
 (deny file-test-existence (subpath "{ROOT}/operator"))
-(deny file-test-existence (require-all (subpath "{ROOT}/operator") (regex #"/\.(git|hg)$")) (with errno 2))
 (deny file-test-existence (subpath "/System/Volumes/Data{ROOT}/operator"))
-(deny file-test-existence (require-all (subpath "/System/Volumes/Data{ROOT}/operator") (regex #"/\.(git|hg)$")) (with errno 2))
+(deny file-test-existence (regex #"/\.(git|hg)$") (with errno 2))
 (allow file-test-existence (path-ancestors "{ROOT}/tools/codex"))
 (allow file-test-existence (literal "{ROOT}/tools/codex"))
 (allow file-test-existence (path-ancestors "{ROOT}/operator/.strands-box/b/box-0123/home"))

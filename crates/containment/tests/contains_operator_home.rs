@@ -217,13 +217,18 @@ fn a_repository_above_the_project_is_absent_and_every_other_name_is_refused() {
             project.join(name).display()
         ));
     }
-    for directory in [home, &root] {
+    let outside = tempfile::tempdir().expect("a folder outside the operator home");
+    let outside = outside.path().canonicalize().expect("canonical");
+    std::fs::create_dir_all(outside.join(".git")).expect("a repository outside the home");
+    for directory in [home, &root, &outside] {
         for name in [".git", ".hg", "elsewhere/.git"] {
             probes.push(format!(
                 "expect-deny:exists-stat:{}",
                 directory.join(name).display()
             ));
         }
+    }
+    for directory in [home, &root] {
         for name in [
             ".npm",
             ".npm/_logs",
