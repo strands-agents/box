@@ -1898,8 +1898,11 @@ folder in the run's directory to write and run from. What runs there has the age
 The folder has another name at each start, because on macOS a process of a killed run can live on, with
 its grants.
 Every tool and MCP server gets a `deny` on the folder, forbids that policy off keeps close it to the
-Shell and Monty, and the folder goes when the run ends. So no tool, no server, and no later run starts
-what the agent wrote there.
+Shell and Monty, and the folder goes when the run ends. So no tool and no server of the run starts what
+the agent wrote there, and a later run finds nothing. A run that is killed leaves its folder until the
+same box runs again or `box profile clean`, and so does a program on macOS that outlives the run and
+still writes there. A later run's agent, Shell and Monty get nothing in it. A tool that can start any
+program, such as git, can start one from it, in the tool's own sandbox, as it can from the project.
 
 **Rejected.** A storage folder that the agent can run from: what one run leaves there, each later run
 can start, in every project of the profile. A folder that a first start fills and later runs only
