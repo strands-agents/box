@@ -2818,7 +2818,8 @@ fn a_key_that_the_host_names_and_that_fails_stops_the_run() {
             .output()
             .expect("box runs")
     };
-    let without = run(&[]);
+    // Box Core takes a value of only spaces as unset
+    let without = run(&[("AWS_PROFILE", " ")]);
     succeeded(&without);
     assert_eq!(stdout(&without), "started\n");
     assert!(
