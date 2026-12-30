@@ -700,7 +700,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
-can change it; name the real path. A missing required path can resolve but
+can change it; name the real path. For a profile file that runs by its path, a path through a link that can
+have come with its project fails too. A missing required path can resolve but
 Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
 with its text. Use an entry table for a path that is optional or
 conditional:
@@ -872,11 +873,20 @@ Box generates policy for the project (as `[project] access` allows), declared st
 servers. It also forbids writes to protected Box configuration and `~/.local/bin`, and additional permits cannot
 override those forbids. The copied `policy.dw` holds the rules Box does not generate: the shell's
 `shell_commands` permit and the `/dev/null` permit. Keep them unless the operator asks otherwise;
-without `shell_commands` the shell runs no command. Box generates no cloud metadata block. A
-`@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
-metadata `forbid` is the operator's to add. Box refuses write grants to trusted
+without `shell_commands` the shell runs no command. Box generates no cloud metadata block. Each
+shipped policy forbids link-local addresses, which covers the common metadata address, in a rule
+whose `@id` ends in `_link_local`; keep it. A Scoped or Locked copy made by an earlier `box` lacks
+that rule, so check, and offer to add it. Any other metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
+
+When an earlier box could write a program, a file in a command, an MCP settings file, or the profile
+file that a run uses, `box run` asks the operator, and stops without a terminal. Do not answer for the
+operator. To avoid the question in later runs, keep such files outside the writable locations of every
+profile. `box run <path>` also asks about each new version of that profile file, its rule files, and the hooks and MCP
+settings files that can have come with it,
+and stops without a terminal. That answer is the operator's too, so do not add `--no-ask`, which skips
+this question, unless the operator tells you to.
 
 When investigating a runtime denial, use the action and resource in the run's `records.jsonl`:
 `fs:*` may need the relevant filesystem grant and shell rule, network calls need a route, and
@@ -1004,8 +1014,9 @@ Active rows cannot have equal or nested targets. A profile row does not replace 
 row. Disable the pack's copy through its controlling input before adding your own for that
 target. For example, `claude.import-settings = false` disables the shipped Claude settings copy.
 
-Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A folder's links
-are followed only when their targets pass the same checks; unreadable entries are omitted and
+Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A source reached
+through a link there counts as absent when `optional = true`, and is an error otherwise, unless storage
+already holds a copy and the row has no `sync` or `fill`. A folder's links are followed only when their targets and each step on the way pass the same checks; unreadable entries are omitted and
 reported. Box does not inspect files for credentials. Copy selected safe keys from mixed
 settings files rather than copying credential files or entire credential-bearing folders.
 
@@ -1172,7 +1183,9 @@ An exact command takes precedence when a call also matches a wildcard command.
 
 ### Refresh saved MCP configuration
 
-The host configuration is read on every run to decide permissions. Editing the saved agent
+The host configuration is read on every run to decide permissions. A host file reached through a link
+in the project or in a location writable by the workload is not read, and the run reports why.
+Editing the saved agent
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 

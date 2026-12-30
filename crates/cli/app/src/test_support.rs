@@ -408,6 +408,7 @@ mod trial {
                     resources: None,
                     install: None,
                     start: None,
+                    shared: None,
                 },
             )?;
             let _ = discovery;

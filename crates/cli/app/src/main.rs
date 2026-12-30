@@ -8,9 +8,11 @@ use std::time::{Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use nix::sys::termios::{FlushArg, tcflush};
 use strands_box_cli::{
     CreatedProfile, Error, Folder, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Part,
-    Preparation, RecordsOptions, Report, Terminal, is_profile_path, json_line, validate_name,
+    Preparation, RecordsOptions, Report, SharedFiles, Terminal, is_profile_path, json_line,
+    validate_name,
 };
 use strands_box_cli_telemetry::{
     COMPLETION_BUDGET, ExitOutcome, Invocation, LaunchOutcome, Session,
@@ -64,6 +66,11 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Without this, start with fresh history. Does not resume an agent conversation.
         #[arg(long, value_name = "BOX_ID")]
         box_id: Option<String>,
+        /// Run a profile file that you name by its path without asking first, for a script or CI where
+        /// you trust it. A file that an earlier box could write still stops the run, unless you said
+        /// yes to its contents.
+        #[arg(long)]
+        no_ask: bool,
         /// Show the activity banner, even when the profile or `~/.strands/box/config.toml` turns it off.
         #[arg(long, overrides_with = "no_banner")]
         banner: bool,
@@ -494,6 +501,7 @@ fn main() -> ExitCode {
             project,
             box_id,
             args,
+            no_ask,
             banner,
             no_banner,
         } => {
@@ -502,7 +510,7 @@ fn main() -> ExitCode {
             return finish(
                 profile
                     .map_or_else(|| choose_profile(project, box_id, context), Ok)
-                    .and_then(|profile| run(&profile, project, box_id, &args, banner)),
+                    .and_then(|profile| run(&profile, project, box_id, &args, no_ask, banner)),
                 context,
             );
         }
@@ -544,7 +552,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(Some(name)) => finish(
-            run(&name, None, None, &[], None),
+            run(&name, None, None, &[], false, None),
             command.find_subcommand_mut("run").expect("run command"),
         ),
         result => finish(result.map(|_| ExitCode::SUCCESS), context),
@@ -933,10 +941,11 @@ fn run(
     project: Option<&Path>,
     box_id: Option<&str>,
     args: &[OsString],
+    no_ask: bool,
     banner: Option<bool>,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let mut launcher = run_launcher(banner);
+    let mut launcher = run_launcher(banner).agent_arguments(args).no_ask(no_ask);
     let mut answered = None;
     let workspace = current_dir().and_then(|current| {
         let current = Folder::at(&current)?;
@@ -976,7 +985,7 @@ fn run(
     {
         eprintln!("box: warning: box asks for this folder again next time: {error}");
     }
-    launch.run_with_telemetry(args, session)
+    launch.run_with_telemetry(session)
 }
 
 /// Ask whether the agent gets all of the repository that the current folder is part of.
@@ -1056,12 +1065,31 @@ fn prepare_run(
     capture_preparation(
         || {
             workspace
-                .map(|workspace| launcher.prepare_with_context(name, &workspace, box_id))
+                .map(|workspace| launcher.prepare_asking(name, &workspace, box_id, ask_shared))
                 .unwrap_or_else(|error| launcher.failed_preparation(error))
         },
         started,
         capture,
     )
+}
+
+/// Ask at a terminal whether a run uses the files of `shared`, and refuse without one.
+fn ask_shared(shared: &SharedFiles) -> Result<(), Error> {
+    if !interactive() {
+        return Err(Error::SharedFiles(shared.clone()));
+    }
+    let question = format!(
+        "{}\nCheck each file first, and what it loads: a yes covers only the files above. Run `{}` anyway?",
+        shared.text, shared.profile
+    );
+    // a key typed before the question is no answer to it
+    let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
+    let (mut input, mut output) = (std::io::stdin().lock(), std::io::stderr());
+    let mut terminal = Terminal::stdio(&mut input, &mut output);
+    match terminal.pick(&question, &["Stop", "Run"])? {
+        1 => Ok(()),
+        _ => Err(Error::StarterAborted { question }),
+    }
 }
 
 fn create_from_starter(name: &str) -> Result<(), Error> {

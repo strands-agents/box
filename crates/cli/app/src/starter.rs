@@ -877,6 +877,7 @@ impl<'a> Terminal<'a> {
             } else {
                 format!("box: {text}")
             };
+            let title = title.replace('\n', "\n  ");
             self.detail(&format!("\n  {title}\n\n"));
         } else {
             let _ = writeln!(self.output, "{text}");
@@ -949,7 +950,7 @@ impl<'a> Terminal<'a> {
 
     /// Ask the operator to pick one of `choices`, the first by default. Cancel stops with
     /// [`Error::StarterAborted`].
-    pub(crate) fn pick(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
+    pub fn pick(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
         self.question(question);
         self.pick_choice(question, choices)
     }
@@ -1687,6 +1688,7 @@ fn read_sources(
         roots: Vec::new(),
         shipped: None,
         protected: Vec::new(),
+        cloned: None,
     };
     for layer in layers(&candidates, request, saved)? {
         let mut table = layer.table;
