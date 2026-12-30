@@ -2854,8 +2854,8 @@ impl Launch {
     fn run_inner(&self, events: Option<strands_box::RunEventSender>) -> Result<ExitCode, Error> {
         let result = if terminal::attached() {
             // the report goes to the run's log
-            let out = |line: &&String| line.starts_with("not in the box: ");
-            for line in self.optional_routes.iter().filter(out) {
+            let out = |line: &String| line.starts_with("not in the box: ");
+            for line in self.optional_routes.lines().into_iter().filter(out) {
                 eprintln!("box: optional routes: {line}");
             }
             terminal::run(self, events, |options| {

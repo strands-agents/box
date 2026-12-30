@@ -75,7 +75,7 @@ pack [says where](packs-reference.md#model-providers-in-a-pack), `box run` bring
 in your own settings, and you change nothing:
 
 ```text
-box: optional routes: your provider work (WORK_KEY) at llm.example.com
+box: optional routes: groq (GROQ_API_KEY), your provider work (WORK_KEY) at llm.example.com; 327 more without a key here
 ```
 
 The key is the one that you saved in the agent for this provider, or else the variable that the settings

@@ -29,8 +29,6 @@ use crate::tool::is_host_name;
 pub(crate) const TABLE: &str = "model-providers";
 
 const ENV: &str = "env://";
-const NO_KEY: &str =
-    "it names no variable with a key that box can use; set one, or save the key in the agent";
 const NO_HEADER: &str = "box does not know which header takes its key";
 const UNREADABLE: &str = "box can't read it";
 const SHARED: &str = "it has a second name (a hard link), through which a box could change it; keep one name, or \
@@ -55,7 +53,11 @@ pub(crate) struct Row {
     headers: KeyPath,
     #[serde(default)]
     package: KeyPath,
-    /// The header of the key by package, when it is not always `Authorization`.
+    /// The name of the provider whose package one with no package takes.
+    #[serde(default)]
+    canonical: KeyPath,
+    /// The header of the key by package, when it is not always `Authorization`. For a provider with no
+    /// package and no route of `box`, by the canonical provider or its own name, else by `""`.
     #[serde(default)]
     key_headers: BTreeMap<String, String>,
     /// Each field and header whose text is no key.
@@ -85,22 +87,30 @@ impl Row {
             || at(written, &self.api_key).is_some_and(|text| text != "")
     }
 
-    /// The header of a provider's key: the one of its package, or of the route that `box` ships for it.
+    /// The header of the key of the provider `name`: the one of its package, or without one, of the route
+    /// that `box` ships for it or for its canonical provider.
     fn key_header<'a>(
         &'a self,
         written: &Value,
-        shipped: &[(&String, &'a toml::Value)],
+        name: &str,
+        layers: &'a [Layer],
     ) -> Result<Option<&'a str>, &'static str> {
         let has_packages = !self.key_headers.is_empty();
+        let by_name = |name: &str| self.key_headers.get(name).map(String::as_str);
         if let Some(package) = at(written, &self.package).filter(|_| has_packages) {
-            let header = self.key_headers.get(package.as_str().unwrap_or_default());
-            return header.map(|header| Some(header.as_str())).ok_or(NO_HEADER);
+            let header = package.as_str().and_then(by_name);
+            return header.map(Some).ok_or(NO_HEADER);
         }
-        let shipped_header = shipped
-            .first()
-            .and_then(|(_, one)| one.get("header")?.as_str());
-        let is_known = !has_packages || !shipped.is_empty();
-        Ok(is_known.then(|| shipped_header.unwrap_or("Authorization")))
+        let canonical = at(written, &self.canonical).and_then(Value::as_str);
+        let shipped = shipped_secrets(layers, canonical.unwrap_or(name));
+        if has_packages && shipped.is_empty() {
+            return Ok(match canonical {
+                Some(other) => by_name(other),
+                None => by_name(name).or(by_name("")),
+            });
+        }
+        let header = shipped.first().and_then(|(_, one)| one.get("header"));
+        Ok(header.map_or(Some("Authorization"), toml::Value::as_str))
     }
 
     /// The first field of `value`, which is at `path` of a provider, that holds a text `box` does not know,
@@ -313,7 +323,7 @@ impl<S: Sources> Split<'_, S> {
         }
         let shipped = shipped_secrets(self.layers, name);
         let key = self.key(table, name, written, &shipped, number)?;
-        let header = row.key_header(written, &shipped)?;
+        let header = row.key_header(written, name, self.layers)?;
         let mut secrets = self.header_keys(row, written)?;
 
         let mut block = written.clone();
@@ -393,24 +403,26 @@ impl<S: Sources> Split<'_, S> {
         let known = shipped.iter().filter(|_| has_list);
         let known = known.filter_map(|(_, one)| one.get("ref")?.as_str()?.strip_prefix(ENV));
         let listed = row.listed(written);
-        let mut variables = listed
-            .clone()
-            .unwrap_or_else(|| known.collect())
-            .into_iter();
-        if let Some(variable) = variables.find(|variable| self.holds_key(variable)) {
+        let variables = listed.clone().unwrap_or_else(|| known.collect());
+        let mut usable = variables.iter().filter(|variable| self.holds_key(variable));
+        if let Some(&variable) = usable.next() {
             return Ok(from(variable));
         }
+        let no_key = |field: &KeyPath, variables: &[&str]| {
+            let why = self.no_key(last(field), variables);
+            Err(format!("{why}, or save the key in the agent"))
+        };
         let Some(text) = at(written, &row.api_key).filter(|text| *text != "") else {
             return match listed.is_none_or(|listed| listed.is_empty()) {
                 true => Ok(None),
-                false => Err(NO_KEY.into()),
+                false => no_key(&row.variables, &variables),
             };
         };
         let variable = row.variable(text).filter(|(before, _)| before.is_empty());
         let (_, variable) = variable.ok_or_else(|| is_a_key(last(&row.api_key)))?;
         match self.holds_key(variable) {
             true => Ok(from(variable)),
-            false => Err(NO_KEY.into()),
+            false => no_key(&row.api_key, &[variable]),
         }
     }
 
@@ -430,10 +442,27 @@ impl<S: Sources> Split<'_, S> {
                 true => {
                     Ok(json!({ "ref": reference, "env": name, "header": header, "prefix": before }))
                 }
-                false => Err(NO_KEY.into()),
+                false => Err(self.no_key(header, &[name])),
             }
         });
         secrets.collect()
+    }
+
+    /// Why none of the `variables` in `field` of a provider gives it a key. It names none of them, because
+    /// a key can stand there by mistake.
+    fn no_key(&self, field: &str, variables: &[&str]) -> String {
+        let field = field.escape_debug();
+        let value = |name: &&str| self.sources.env(name).filter(|_| mcp::is_variable(name));
+        let mut values = variables.iter().filter_map(value);
+        match values.any(|value| !value.trim().is_empty()) {
+            true => format!(
+                "the variable that its `{field}` names is set, but the box has another use for it, or its \
+                 value has a line break; use another one"
+            ),
+            false => {
+                format!("no variable that its `{field}` names is set in this terminal; set one")
+            }
+        }
     }
 
     /// Whether the variable `name` holds a key that Box Core takes and that the agent gets no other way.

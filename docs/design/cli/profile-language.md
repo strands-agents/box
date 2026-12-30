@@ -1167,7 +1167,9 @@ these blocks and what each field is ([the keys](../../cli/packs-reference.md#mod
    the operator removed is gone, and so is a change by a box.
 
 A block that names only another address for a provider that `box` ships takes the variables and the header of
-the shipped routes for it (`saved_logins::shipped_secrets`).
+the shipped routes for it (`saved_logins::shipped_secrets`). A block that names no package but another
+provider, its `canonical`, takes that provider's header and never its variables, because the agent reads
+none of them for it.
 
 A route of the profile that has the key already serves the block (`optional_routes::served`): the block then
 names the variable of that route's stand-in, and `box` adds no route. So a block with no address uses the

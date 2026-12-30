@@ -82,6 +82,9 @@ fn shown((name, place): &(String, String)) -> String {
     }
 }
 
+/// The start of a line about what stays out of the box.
+const OUT: &str = "not in the box:";
+
 /// What a run prints for a key saved in the agent.
 const SAVED: &str = "saved login";
 
@@ -156,7 +159,10 @@ impl OptionalRoutes {
     /// What a run says of them: the ones in the box and how many have no key here, then the ones that
     /// gave way and the saved logins that stay out.
     pub fn lines(&self) -> Vec<String> {
-        let mut lines = match (list(&self.kept), self.left_out) {
+        let own = self.own_providers.iter().cloned();
+        let (own_out, own): (Vec<_>, Vec<_>) = own.partition(|line| line.starts_with(OUT));
+        let kept: Vec<String> = self.kept.iter().map(shown).chain(own).collect();
+        let mut lines = match (kept.join(", "), self.left_out) {
             (kept, 0) if kept.is_empty() => Vec::new(),
             (kept, out) if kept.is_empty() => {
                 vec![format!("none in the box; {out} without a key here")]
@@ -166,13 +172,13 @@ impl OptionalRoutes {
         };
         if !self.gave_way.is_empty() {
             lines.push(format!(
-                "not in the box: {}, because another route or an MCP server has its host or its \
+                "{OUT} {}, because another route or an MCP server has its host or its \
                  variable",
                 list(&self.gave_way)
             ));
         }
         lines.extend(self.logins_left_out.iter().cloned());
-        lines.extend(self.own_providers.iter().cloned());
+        lines.extend(own_out);
         lines
     }
 

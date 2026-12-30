@@ -31,10 +31,11 @@ address = [["at", "url"], ["address"]]
 variables = ["names"]
 api-key = ["at", "key"]
 package = ["api"]
+canonical = ["like"]
 key-headers = { bearer-api = "Authorization", header-api = "x-key" }
 headers = ["at", "headers"]
 env-var-syntax = "{env:NAME}"
-plain = ["name", "X-Title"]
+plain = ["name", "like", "X-Title"]
 "#;
 
 /// An agent, bash.
@@ -182,13 +183,9 @@ fn a_key_in_a_variable_reaches_the_agent_only_as_a_stand_in() {
         keys.lines().count() == 2 && keys.lines().all(is_stand_in),
         "{keys}"
     );
-    for line in [
-        "your provider listed (KEY) at listed.example\n",
-        "your provider header (TEAM) at header.example\n",
-    ] {
-        let line = format!("box: optional routes: {line}");
-        assert!(said.contains(&line), "{said}");
-    }
+    let line = "box: optional routes: your provider listed (KEY) at listed.example, your provider text (KEY) at \
+                text.example, your provider header (TEAM) at header.example\n";
+    assert!(said.contains(line), "{said}");
     let holding = Command::new("/usr/bin/grep")
         .args(["-rl", MARK])
         .args([&own.scene.root, &own.scene.outside])
@@ -355,6 +352,7 @@ fn a_saved_key_goes_to_the_host_in_the_operators_own_settings() {
         "third": {"at": {"url": "https://third-proxy.example", "key": "{env:TEAM}"}},
         "fourth": {"at": {"url": "https://fourth-proxy.example"}},
         "fifth": {"names": ["UNSET"], "at": {"url": "https://fifth-proxy.example"}},
+        "cousin": {"like": "other", "at": {"url": "https://cousin.example", "key": "{env:TEAM}"}},
     })) else {
         return;
     };
@@ -380,6 +378,11 @@ fn a_saved_key_goes_to_the_host_in_the_operators_own_settings() {
             "third-proxy.example",
             ["env://TEAM", "TEAM", "x-key"],
         ),
+        (
+            "own-cousin",
+            "cousin.example",
+            ["env://TEAM", "TEAM", "x-key"],
+        ),
     ] {
         let [reference, variable, header] = secret;
         let expected = json!([[host], [[reference, variable, header, null]]]);
@@ -397,14 +400,44 @@ fn a_saved_key_goes_to_the_host_in_the_operators_own_settings() {
     );
     let said = stderr(&output);
     for line in [
-        "your provider company (saved login) at company.example\n",
-        "your provider fourth (no key) at fourth-proxy.example\n",
-        "not in the box: your provider fifth: it names no variable with a key that box can use; ",
+        "your provider company (saved login) at company.example, ",
+        "your provider fourth (no key) at fourth-proxy.example, ",
+        "not in the box: your provider fifth: no variable that its `names` names is set in this terminal; ",
     ] {
         assert!(said.contains(line), "{said}");
     }
     assert!(!said.contains("the key saved in saved for"), "{said}");
     assert!(!(agent + &said).contains(SAVED_KEY));
+}
+
+/// **A provider that names no package sends its key in the header of the provider that it stands for**: the one
+/// that it names, the one of its own name, or the agent's default. A name that `box` does not know keeps it out.
+#[test]
+fn a_provider_with_no_package_takes_the_header_of_the_one_it_stands_for() {
+    let at = |url: &str| json!({"at": {"url": url, "key": "{env:KEY}"}});
+    let like = |other: &str, url: &str| {
+        let mut provider = at(url);
+        provider["like"] = json!(other);
+        provider
+    };
+    let own = Own::new(json!({
+        "default": at("https://default.example"),
+        "known": at("https://known.example"),
+        "second": like("known", "https://second.example"),
+        "stranger": like("strange", "https://stranger.example"),
+    }));
+    let headers = "key-headers = { \"\" = \"Authorization\", known = \"x-known\", ";
+    own.pack(&TABLE.replace("key-headers = { ", headers));
+    let shown = own.shown();
+    for (name, header) in [
+        ("own-default", "Authorization"),
+        ("own-known", "x-known"),
+        ("own-second", "x-known"),
+    ] {
+        assert_eq!(route(&shown, name)[1][0][2], header, "{name}");
+    }
+    let out = "not in the box: your provider stranger: box does not know which header takes its key";
+    assert!(lines(&shown).contains(&out), "{shown}");
 }
 
 /// **A provider uses a route that the profile has for its key**: it comes in with the variable of that
@@ -524,8 +557,13 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
     let unknown = |field: &str| format!("box can't tell whether its `{field}` holds a key");
     let elsewhere = "its url is not a host with an optional port and a plain path, such as /v1";
     let here = "it is a server on this machine, which box does not bring in";
-    let unset =
-        "it names no variable with a key that box can use; set one, or save the key in the agent";
+    let unset = |field: &str| {
+        format!(
+            "no variable that its `{field}` names is set in this terminal; set one, or save the key in the agent"
+        )
+    };
+    let unusable = "the variable that its `key` names is set, but the box has another use for it, or its value \
+                    has a line break; use another one, or save the key in the agent";
     let plain = "its url is http://, and box sends a key only over https://";
     let no_header = "box does not know which header takes its key";
     let two_keys = "it sends one key in two headers, or two keys in one";
@@ -572,12 +610,15 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
         (json!(true), "it is not a table of settings".into()),
         (
             json!({"api": "bearer-api", "names": ["MADE-UP"], "at": {"url": "https://own.example"}}),
-            unset.into(),
+            unset("names"),
         ),
-        (of_key("{env:BROKEN}"), unset.into()),
-        (of_key("{env:BLANK}"), unset.into()),
-        (of_key("{env:HOME}"), unset.into()),
-        (of_header("X-Team", "{env:MADE_UP}"), unset.into()),
+        (of_key("{env:BROKEN}"), unusable.into()),
+        (of_key("{env:BLANK}"), unset("key")),
+        (of_key("{env:HOME}"), unusable.into()),
+        (
+            of_header("X-Team", "{env:MADE_UP}"),
+            "no variable that its `X-Team` names is set in this terminal; set one".into(),
+        ),
         (keyed("http://own.example"), plain.into()),
         (keyed("https://localhost:8080"), here.into()),
         (keyed("https://127.0.0.2"), here.into()),
@@ -660,12 +701,12 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
     own.save(json!({"odd": of_key("{env:KEY}")}));
     for profile in [vault, "[agent.env]\nKEY = \"mine\"\n"] {
         own.profile(profile);
-        let said = format!("not in the box: your provider odd: {unset}");
+        let said = format!("not in the box: your provider odd: {unusable}");
         assert_eq!(lines(&own.shown()), [said], "{profile}");
     }
     own.save(json!({"odd": of_key("{env:COPIED}")}));
     own.profile("[agent.env]\nCOPY = { from = \"env:COPIED\" }\n");
-    let said = format!("not in the box: your provider odd: {unset}");
+    let said = format!("not in the box: your provider odd: {unusable}");
     assert_eq!(lines(&own.shown()), [said]);
     // a list on the way to the list of variables alone
     own.pack(&TABLE.replace("[\"names\"]", "[\"auth\", \"names\"]"));
