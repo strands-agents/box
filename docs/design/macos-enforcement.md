@@ -104,6 +104,7 @@ that never listen:
 | Before the agent starts | the port on each IPv4 address beyond the loopback | a conflict on each of those addresses, and so on `0.0.0.0` |
 | When an address appears, until the server listens | the port on the new address | a conflict there too |
 | Once the server listens on `127.0.0.1` | `0.0.0.0`, then the port on each address once more, with `SO_REUSEADDR` | a conflict on every address, a new one too |
+| From then on, once a second | the port on each address that has no hold | nothing new: this look finds a socket that was bound before |
 
 Three kernel rules make this work. They were measured on macOS 26:
 
@@ -114,7 +115,7 @@ Three kernel rules make this work. They were measured on macOS 26:
    and a closed connection that still waits included. With `SO_REUSEADDR`, only the same address
    conflicts. So Box binds the wildcard only after the server holds `127.0.0.1`. The wildcard then
    lets stand a bind of the agent's on an address that appeared after Box's last look, so Box binds
-   the port on each address once more, and stops the box with `B0707` when one of them is taken.
+   the port on each address once more, and stops the box when one of them is taken.
 2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
    of `127.0.0.1:<port>` reach the server.
 3. A connection attempt to a socket that does not listen gets no answer, so a caller from another
@@ -127,13 +128,25 @@ The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `S
 bind of the agent's shares a port that Box holds, and a server that sets either option fails to
 listen. A server sets the option before it binds, when its socket has no port, so the refusal covers
 every socket of the agent: a server on an ingress `workload_port` that sets either option fails too.
-When Box cannot hold the port, it refuses the start with `B0705`, or stops the box with
-`B0707` and kills its processes at once. On a Mac with no address beyond the loopback, the agent can
-bind `0.0.0.0:<port>` first; Box then cannot hold the wildcard, and stops the box. Three gaps remain.
-An address that appears before the server listens is open between a bind of the agent's there and
-Box's next look. A program that the agent starts in a session of its own leaves the box's process
-group, so it outlives the run and can bind the port once Box's holds close. When Box itself is killed
-with `SIGKILL`, its holds close and the agent lives on, as it does on macOS without an own port.
+When Box cannot hold the port, it reports `B0705`: it refuses the start, or it stops the box and
+kills the agent's process group at once. A program that left the group ends with the rest of the run,
+up to about two seconds later. On a Mac with no address beyond the loopback, the agent can bind
+`0.0.0.0:<port>` first; Box then cannot hold the wildcard, and stops the box. The holds close only after
+Box has ended the programs of the run.
+
+Four gaps remain:
+
+- **A new address is open until Box's next look** when a program of the agent's binds the port there
+  first. Box waits 20 ms between looks while the server starts, 250 ms once it has taken 10 seconds,
+  and one second after it listens; a look itself takes up to 50 ms for each port. After the server
+  listens, the gap needs an address that the program bound earlier, that went away before Box held it,
+  and that comes back. The kernel's source says that the socket keeps its address; no run has shown it.
+- **When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends Box itself**, its holds
+  close and the agent lives on, as it does on macOS without an own port.
+- **When programs remain at the end of a run**, which Box reports as `B1010`, its holds close too.
+- **`127.0.0.1:<port>` stays free for the agent's server**, so a program that takes it first gets the
+  calls of the agent's client. On a Mac with no address beyond the loopback, that can be another box
+  that names the same port, because Box then holds nothing before the server listens.
 
 <a id="how-a-leaf-boxs-profile-differs"></a>
 ### How the profile for a tool or local MCP server differs

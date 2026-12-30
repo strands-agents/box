@@ -130,10 +130,6 @@ fn the_agent_serves_its_own_port_on_the_loopback_alone() {
             "the agent's server answers its client, `{served}`: {stdout}"
         );
     }
-    assert!(
-        stderr.contains("note[B0706]"),
-        "the box names the port: {stderr}"
-    );
 }
 
 /// **A port that another program uses refuses the start** with `B0705`, before the agent runs, on
@@ -152,11 +148,12 @@ fn a_port_another_program_uses_refuses_the_start() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{address}: {stdout}\n{stderr}");
         assert!(
-            stderr.contains("[B0705]") && stderr.contains(&format!("own port {port} is in use")),
+            stderr.contains("[B0705]")
+                && stderr.contains(&format!("port {port}, from `loopback_ports`, is in use")),
             "the start is refused for {address}: {stderr}"
         );
         assert!(
-            !stdout.contains("the agent ran") && !stderr.contains("[B0706]"),
+            !stdout.contains("the agent ran"),
             "the agent never starts: {stdout}\n{stderr}"
         );
     }

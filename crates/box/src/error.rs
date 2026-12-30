@@ -97,7 +97,6 @@ impl Internal {
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
                 SuperviseError::LoopbackPort { .. } => Code::B0705.into(),
-                SuperviseError::UnheldLoopbackPort { .. } => Code::B0707.into(),
                 SuperviseError::DirectoryStream { .. } => Code::B0125.into(),
                 SuperviseError::StreamCopy { .. } => Code::B1008.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
@@ -895,12 +894,8 @@ pub(crate) enum SuperviseError {
     Ingress { reason: String },
 
     /// One of the agent's `loopback_ports` is in use, or the box could not hold it.
-    #[error("workload process control failed: {reason}")]
+    #[error("{reason}")]
     LoopbackPort { reason: String },
-
-    /// The box could not keep one of the agent's `loopback_ports` held while it ran.
-    #[error("workload process control failed: {reason}")]
-    UnheldLoopbackPort { reason: String },
 
     /// Native filesystem policy could not be set up or kept running.
     #[cfg_attr(not(feature = "native-filesystem-policy"), allow(dead_code))]
@@ -1045,7 +1040,7 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 39] = [
+        let cases: [(BoxError, Kind); 38] = [
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),
@@ -1088,19 +1083,10 @@ mod tests {
             ),
             (
                 SuperviseError::LoopbackPort {
-                    reason: "the agent's own port 50123 already has a listener at [::1]:50123"
-                        .into(),
+                    reason: "the agent's own port 50123 is in use".into(),
                 }
                 .into(),
                 Code::B0705.into(),
-            ),
-            (
-                SuperviseError::UnheldLoopbackPort {
-                    reason: "holding 192.0.2.7:50123 for the agent's own port 50123: in use"
-                        .into(),
-                }
-                .into(),
-                Code::B0707.into(),
             ),
             (
                 SuperviseError::AlsoShutdown {

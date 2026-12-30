@@ -3311,7 +3311,7 @@ while :; do :; done"#
         );
     }
 
-    /// **A box that cannot keep the workload's own port held stops with B0707 and kills the workload at
+    /// **A box that cannot keep the workload's own port held stops with B0705 and kills the workload at
     /// once**: a workload that ignores `SIGTERM` is gone well before the second of grace
     /// that a plain stop gives it.
     #[cfg(target_os = "macos")]
@@ -3353,7 +3353,7 @@ while :; do :; done"#
         .expect_err("the run reports the breach");
         assert_eq!(
             failure.code(),
-            ::diagnostics::Code::B0707.into(),
+            ::diagnostics::Code::B0705.into(),
             "{failure}"
         );
         let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone)
