@@ -1753,12 +1753,18 @@ const OTHER_CHARSETS: [&[&str]; 11] = [
 
 /// The gateway reads an MCP request's body as UTF-8, so a request that tells the server to read
 /// it in another charset is refused as any other frame the box cannot judge is: no byte reaches
-/// the server, and the record gives the reason in fixed words.
+/// the server, and the record gives the reason in fixed words. The charset is checked before
+/// the body is read, so a body that is no frame at all is refused for the charset too.
 #[test]
 fn an_mcp_request_that_names_a_charset_other_than_utf8_is_refused_and_recorded() {
     let host = "mcp-request-charset.test";
     for content_types in OTHER_CHARSETS {
-        for body in [r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, TOOL_CALL, ""] {
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            TOOL_CALL,
+            "",
+            "{",
+        ] {
             let upstream = TlsUpstream::start(host);
             let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
             let response = post_with_content_types(&handle, host, &upstream, content_types, body);
@@ -1823,12 +1829,18 @@ fn an_mcp_request_in_utf8_or_naming_no_charset_is_forwarded_as_written() {
         let written: Vec<&str> = content_types.iter().map(|value| value.trim()).collect();
         assert_eq!(forwarded, written);
         assert!(seen.raw.ends_with(TOOL_CALL), "{content_types:?}");
+        let records = emitter.records();
         assert!(
-            emitter
-                .records()
+            records
+                .iter()
+                .any(|record| record.method == "POST" && record.path == "/mcp"),
+            "{content_types:?}: {records:?}"
+        );
+        assert!(
+            records
                 .iter()
                 .all(|record| record.decision == AuditDecision::Allow),
-            "{content_types:?}"
+            "{content_types:?}: {records:?}"
         );
     }
 }

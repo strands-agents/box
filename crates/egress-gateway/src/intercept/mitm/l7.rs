@@ -232,6 +232,15 @@ async fn run_l7_legs(
             .as_bytes(),
         ));
     }
+    // A frame to a remote MCP server is read below as UTF-8. A server that reads it in another
+    // charset the request names could find another method or item in it, so that request is
+    // refused first, as a frame the classifier cannot read is, whatever its body holds.
+    if mcp && names_other_charset(&req.headers) {
+        return Ok(refuse(
+            &format!("MCP frame refused: {OTHER_CHARSET_REASON}"),
+            WorkloadResponse::refusal(403, b"MCP frame refused"),
+        ));
+    }
     // Remote MCP door: if this destination is a configured MCP server, classify the JSON-RPC frame
     // so the `mcp:call` gate can run alongside `http:request`. The `server` is config-assigned (the
     // matched host's name), never read from the body, so an agent cannot borrow another server's
@@ -239,15 +248,6 @@ async fn run_l7_legs(
     // act frame naming no item — is fail-closed here, before the request is authorized or forwarded.
     // A protocol-floor frame (`ping`, `server/discover`) yields no target and stays a plain
     // `http:request`.
-    // The frame is read here as UTF-8. A server that reads it in another charset the request
-    // names could find another method or item in it, so that request is refused as a frame the
-    // classifier cannot read is.
-    if mcp && names_other_charset(&req.headers) {
-        return Ok(refuse(
-            &format!("MCP frame refused: {OTHER_CHARSET_REASON}"),
-            WorkloadResponse::refusal(403, b"MCP frame refused"),
-        ));
-    }
     let mcp_target: Option<(&str, McpTarget)> = match state.mcp_server_for(&connect.host) {
         Some(server) => match McpTarget::of_http_request(&req.body) {
             Ok(Some(target)) => Some((server, target)),
@@ -1196,13 +1196,6 @@ mod tests {
         ] {
             assert!(!names_other_charset(&headers(utf8)), "{utf8:?}");
         }
-    }
-
-    /// The reason is fixed text, so a record never holds a charset name the workload wrote.
-    #[test]
-    fn the_reason_a_request_charset_is_refused_names_no_charset() {
-        assert!(!OTHER_CHARSET_REASON.to_ascii_lowercase().contains("utf-7"));
-        assert!(OTHER_CHARSET_REASON.contains("a charset other than UTF-8"));
     }
 
     /// An upgraded request speaks TLS to its own host; a backend still decides the leg.
