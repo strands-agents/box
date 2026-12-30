@@ -601,22 +601,17 @@ fn from_root(path: &str) -> PathBuf {
     }
 }
 
-/// Each path that `element` can name: at each `/` in a text such as the one after `sh -c`, and in each word
-/// that a shell reads in it, with its quotes and backslashes.
+/// Each path that `element` can name: at each `/` in it, and in each word that a shell reads in it, with its
+/// quotes and backslashes.
 fn paths_in(element: &str) -> Vec<String> {
-    let is_text = |next: char| next.is_whitespace() || "\"'`;|&<>()$".contains(next);
-    // `kv/app/key` alone is a key, and no path to `/app/key`
-    let inside = element.contains(is_text).then(|| paths_inside(element));
-    let mut paths = inside.unwrap_or_default();
+    let mut paths = paths_inside(element);
     let text = element.replace("${HOME}", "~").replace("$HOME", "~");
     for word in words_in(&text).iter().chain([&text]) {
-        paths.push(word.clone());
-        let value = word.split_once('=').map(|(_, value)| value);
-        for part in word.split(['=', ':', ',']).chain(value) {
-            let part = part.trim_end_matches([']', '}']);
-            paths.push(part.to_string());
-            // what an option such as `-I` stands in front of
-            if !part.starts_with(char::is_alphanumeric) {
+        let halves = word.split_once('=').map(<[&str; 2]>::from);
+        let parts = word.split(['=', ':', ',']).chain([word.as_str()]);
+        for part in parts.chain(halves.into_iter().flatten()) {
+            for part in [part, part.trim_end_matches([']', '}'])] {
+                paths.push(part.to_string());
                 paths.extend(from_slash(part).map(str::to_string));
             }
         }
@@ -1212,7 +1207,7 @@ mod tests {
         assert!(text.contains("/a\u{fffd}b"), "{text:?}");
     }
 
-    /// A text names each path that a shell reads in it, and an element that is no text only its own.
+    /// An element names a path at each `/`, and each one that a shell reads in it.
     #[test]
     fn an_element_names_each_path_that_a_shell_reads_in_it() {
         for (element, path, named) in [
@@ -1256,8 +1251,8 @@ mod tests {
             ("exec /a/x,y/run", "/a/x,y/run", true),
             ("/a/run\r-u", "/a/run", true),
             ("/dev/fd/../../../a/run", "/dev/fd/../../../a/run", true),
-            ("kv/app/key", "/app/key", false),
-            ("--id=kv/app/key", "/app/key", false),
+            ("tool@/a/run", "/a/run", true),
+            ("tool@/a/My Tools/run", "/a/My Tools/run", true),
         ] {
             let paths = paths_in(element);
             assert_eq!(paths.contains(&path.into()), named, "{element}: {paths:?}");
