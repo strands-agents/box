@@ -663,6 +663,9 @@ struct RunInAShell {
     input: std::fs::File,
     received: std::sync::mpsc::Receiver<Vec<u8>>,
     screen: vt100::Parser,
+    written: Vec<u8>,
+    /// What the terminal answers, and when: like a slow connection, a while later and in order.
+    answers: std::sync::mpsc::Sender<(Instant, String)>,
 }
 
 impl RunInAShell {
@@ -670,7 +673,7 @@ impl RunInAShell {
     /// the box, so the keys go to another group than the session's own, and that shell goes on when it sees
     /// its job stop. A Linux box refuses a shell its jobs, so there `agent` always leads its session.
     fn start(before: &str, agent: &str, nested: bool) -> Self {
-        use std::io::Read as _;
+        use std::io::{Read as _, Write as _};
 
         let scene = Scene::new();
         let file = scene.workspace().join("agent.sh");
@@ -699,12 +702,22 @@ impl RunInAShell {
                 }
             }
         });
+        let mut terminal = input.try_clone().unwrap();
+        let (answers, owed) = std::sync::mpsc::channel::<(Instant, String)>();
+        std::thread::spawn(move || {
+            for (at, answer) in owed {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                let _ = terminal.write_all(answer.as_bytes());
+            }
+        });
         let mut run = Self {
             scene,
             shell,
             input,
             received,
             screen: vt100::Parser::new(40, 200, 0),
+            written: Vec::new(),
+            answers,
         };
         run.step("", "shell> ", false);
         let line = format!("{before} \"$BOX\" run probe -- -c \"$SCRIPT\"\n");
@@ -732,7 +745,17 @@ impl RunInAShell {
                 .received
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
-            self.screen.process(&bytes);
+            for byte in bytes {
+                self.written.push(byte);
+                self.screen.process(&[byte]);
+                // where is the cursor?
+                if self.written.ends_with(b"\x1b[6n") {
+                    let (row, column) = self.screen.screen().cursor_position();
+                    let answer = format!("\x1b[{};{}R", row + 1, column + 1);
+                    let at = Instant::now() + Duration::from_millis(100);
+                    self.answers.send((at, answer)).unwrap();
+                }
+            }
         }
     }
 
@@ -838,6 +861,18 @@ fn the_shell_gets_the_keys_after_ctrl_z() {
     run.step("clear; fg\n", "RESIZED", false);
     let text = run.screen.screen().contents();
     assert!(!text.contains("REST"), "{text}");
+    run.step("hello!\n", "GOT hello", false);
+}
+
+/// **What the terminal answers the agent after Ctrl+Z is not typed at the shell's prompt.**
+#[test]
+fn the_shell_gets_no_answer_to_a_question_of_the_agent() {
+    let agent = IN_LINE.replace("echo READY", r#"printf "READY\033[6n\n""#);
+    let mut run = RunInAShell::start("", &agent, false);
+    run.step("\x1a", "Stopped", false);
+    std::thread::sleep(Duration::from_millis(300));
+    run.step("echo typed-$((40+2))\n", "typed-42", false);
+    run.step("clear; fg\n", "RESIZED", false);
     run.step("hello!\n", "GOT hello", false);
 }
 

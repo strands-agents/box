@@ -989,8 +989,7 @@ fn pause(terminal: &mut Terminal, output: &mut Vec<u8>, master: &File) -> io::Re
         &leave,
         Instant::now() + OUTPUT_DRAIN_TIMEOUT,
     );
-    termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
-    terminal.active = false;
+    terminal.hand_back()?;
     let resumed = suspend::wait_for_fg(terminal.input.as_raw_fd())?;
     if resumed {
         terminal.original = termios::tcgetattr(&terminal.input)?;

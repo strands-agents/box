@@ -284,13 +284,13 @@ left unread. It holds that input, so a large paste reaches a slow agent whole. O
 wait (`UNREAD_LIMIT`), `box` drops each new key, answer, and paste as a whole until the agent has read
 some.
 
-At the end of a run, the terminal can still owe the agent an answer, such as where the cursor is, and the
-shell would take it for typed text. When the agent asked anything in the last second that `box` read the
-terminal, `box` asks where the cursor is too, in four random columns, and reads up to that answer. A
-terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
+At the end of a run and at a pause, the terminal can still owe the agent an answer, such as where the cursor
+is, and the shell would take it for typed text. When the agent asked anything in the last second that `box`
+read the terminal, `box` asks where the cursor is too, in four random columns, and reads up to that answer.
+A terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
 the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
-nothing more, and what the user typed is for the shell. A terminal that doesn't answer holds the shell up for a
-second (`answers::WAIT`).
+nothing more, and what the user typed is for the shell. A terminal that doesn't answer holds the shell up
+for a second (`answers::WAIT`).
 
 Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an
 agent asks for itself, and `box` takes the key instead. It stops the process group that leads the agent's
