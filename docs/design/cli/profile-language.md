@@ -1633,6 +1633,11 @@ before the run, and so that npm doesn't start an install script of that package.
 characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`. A
 relative path starts at the cache for npm, so `box` doesn't know it.
 
+The same holds for a server that `uvx`, `bunx`, or `pnpx` starts (`mcp::package_by_variable`): a `*`
+skips it unless the package stands before. `box` reads only the options that take no value there, such as
+`--quiet`, and any other option may take the next word. So `uvx --from tickets *` skips the server, because
+the value could be `--with=<package>`, and `uvx --from tickets serve *` starts it.
+
 The words after the package, or after the program of `-p`, are the server's, and can have a variable. For
 `npx`, `SCRIPT_SHELL` keeps each of them one word, also when the agent's value holds `{a,b}` or `[x]`,
 which npm leaves without quotes.
