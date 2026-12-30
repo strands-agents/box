@@ -187,8 +187,10 @@ agent.
 
 End a [paused run](cli.md#pause-a-run) with `kill %1`, which ends the agent too. After `kill -9`, macOS
 leaves an agent stopped for good when it does its own cleanup for a closed terminal, because `box` is no
-longer there to continue it. That agent runs nothing, but it keeps its memory. Find its process with
-`ps -A`, and end it with `kill -9 <pid>`. On Linux, the agent ends with `box`.
+longer there to continue it. The agent then does nothing, but it keeps its memory. A program that it
+started in a process group of its own, such as a job in the background, was never stopped and goes on,
+inside its sandbox. Find both with `ps -A`, and end each with `kill -9 <pid>`. On Linux, the agent ends
+with `box`.
 
 ## File times on macOS
 
