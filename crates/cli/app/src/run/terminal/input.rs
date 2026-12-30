@@ -495,7 +495,7 @@ mod tests {
                     input.flush_escape(&mut agent);
                 }
                 assert_eq!(agent, answer);
-                assert!(!input.toggle_view, "{kind:?} {end:?}");
+                assert!(input.answered && !input.toggle_view, "{kind:?} {end:?}");
                 input.route(b"q", &mut agent);
                 assert!(input.toggle_view, "a key after the answer");
             }
