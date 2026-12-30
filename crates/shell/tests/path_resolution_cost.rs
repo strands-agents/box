@@ -1,10 +1,11 @@
-//! Checking a path takes time in proportion to its length.
+//! Checking a path allocates memory in proportion to its length.
 
 mod support;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use box_shell::{Filesystem, ShellKernel};
 use strands_shell::os::Kernel as _;
@@ -13,8 +14,34 @@ use strands_shell::vfs::{LASH_GID, LASH_UID};
 /// How many times longer the long path is than the short one.
 const GROWTH: usize = 16;
 
-/// Sixteen times the parts should take about sixteen times as long, and a quadratic walk about
-/// 256 times. Timing both lengths in one run lets the bound follow the speed of the machine.
+thread_local! {
+    static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The system's allocator, with a count of the bytes that each thread asks for.
+struct CountingAllocator;
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: the system's allocator does the work, and the count is a `const` thread-local with no
+// destructor, so reading it never allocates.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED_BYTES.set(ALLOCATED_BYTES.get() + layout.size());
+        // SAFETY: the caller's own argument.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller's own arguments, for memory that `alloc` took from the same allocator.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+/// Sixteen times the parts allocate 15 to 20 times the bytes, and a walk that copies the path so far
+/// at each part more than 100 times.
+// Blind to a walk that only reads the path again at each part, and to work on another thread.
 fn assert_grows_linearly(
     kernel: &ShellKernel,
     root: &str,
@@ -22,25 +49,20 @@ fn assert_grows_linearly(
     error: Option<ErrorKind>,
 ) {
     let proc = kernel.new_process();
-    let time_to_check = |parts: usize| {
+    let bytes_to_check = |parts: usize| {
         let path = format!("{root}{}", "/a".repeat(parts));
-        let start = Instant::now();
+        let before = ALLOCATED_BYTES.get();
         let checked = support::run(kernel.try_stat(&proc, &path));
-        let elapsed = start.elapsed();
+        let bytes = ALLOCATED_BYTES.get() - before;
         assert_eq!(checked.err().map(|error| error.kind()), error);
-        elapsed
+        bytes
     };
-    let short = time_to_check(short_parts);
-    assert!(
-        short < Duration::from_secs(5),
-        "{short_parts} parts under {root:?} took {short:?}"
-    );
+    let short = bytes_to_check(short_parts);
     let long_parts = GROWTH * short_parts;
-    let long = time_to_check(long_parts);
-    let bound = short * 32 + Duration::from_millis(500);
+    let long = bytes_to_check(long_parts);
     assert!(
-        long < bound,
-        "{long_parts} parts under {root:?} took {long:?}, {short_parts} took {short:?}"
+        long < 2 * GROWTH * short,
+        "{long_parts} parts under {root:?} allocated {long} bytes, {short_parts} allocated {short}"
     );
 }
 
@@ -54,17 +76,17 @@ fn assert_missing_grows_linearly(root: &str) {
 }
 
 #[test]
-fn a_missing_path_below_a_mount_is_checked_in_linear_time() {
+fn a_missing_path_below_a_mount_allocates_in_proportion_to_its_length() {
     assert_missing_grows_linearly("/workspace");
 }
 
 #[test]
-fn a_missing_path_in_memory_is_checked_in_linear_time() {
+fn a_missing_path_in_memory_allocates_in_proportion_to_its_length() {
     assert_missing_grows_linearly("");
 }
 
 #[test]
-fn an_existing_path_in_memory_is_checked_in_linear_time() {
+fn an_existing_path_in_memory_allocates_in_proportion_to_its_length() {
     const SHORT: usize = 500;
     let mut vfs = strands_shell::vfs_config::build_vfs(&Default::default()).expect("vfs");
     vfs.mkdir("/a", 0o755, LASH_UID, LASH_GID)
