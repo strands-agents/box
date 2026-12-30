@@ -435,9 +435,6 @@ A connection to another host is refused before TLS:
 policy denied this operation on 'example.com:443' [default-deny]: No permit policy matched this request.
 ```
 
-Write a method in upper case. The gateway reads the method of a request in upper case, so a request
-sent as `post` is decided, recorded, and sent to the server as `POST`.
-
 A `[egress.<name>]` table with no matching permit leaves the host unreachable. A permit with no
 binding sends the request with a placeholder in place of the secret, which the provider rejects.
 
@@ -880,6 +877,23 @@ Two other host spellings each get their own refusal:
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
 
+The method of an `http:request` or a `websocket:connect` reaches policy in upper case, whatever
+letter case the request wrote it in:
+
+```text
+@id("no_delete")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "delete" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_delete") compares context.input.method with "delete", and a method is spelled in upper case; write "DELETE"
+```
+
+A `like` pattern and a method in a `when temporal` clause, such as
+`Box::Action::"http:request"::response{ input.method: "post" }`, are held to the same spelling. The
+`method` of an `mcp:call` is the JSON-RPC method, such as `tools/call`, and is not checked.
+
 An MCP resource URI reaches policy in its
 [normalized form](../design/mcp.md#policy-levels), so an `mcp:call` rule spells its
 `uri` literal that way:
@@ -1295,14 +1309,12 @@ cap.
 
 ### A rule that loads and never matches
 
-The box refuses what it can prove inert. Three shapes load and decide nothing:
+The box refuses what it can prove inert. Two shapes load and decide nothing:
 
 - `context.input.operation == Box::FsWriteOperation::"write_content"` on `fs:read`. Each action
   has its own set of operation values, and a value from another action's set never matches.
 - `context has output && context.output.status == 200` outside `when temporal`. A decision carries
   no `output`; only a `::response` event does.
-- `context.input.method == "post"` on `http:request`. The gateway reads a method in upper case,
-  so write `"POST"`.
 
 ### A reused box whose history and record disagree
 
