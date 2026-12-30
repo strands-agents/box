@@ -954,6 +954,10 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
 
+The gateway reads a method in upper case, so a request written as `delete` is decided and sent as
+`DELETE`. A reply to a `head` written in lower case reaches the workload with its status, no
+body, and `Content-Length: 0` in place of the length the server named.
+
 A request body over 16 MiB (16777216 bytes) reaches the server only when it declares its
 `Content-Length`, and only to a destination that has no credential route, is not an MCP server,
 and is not re-routed to a backend. The gateway forwards such a body as the workload sends it, and
