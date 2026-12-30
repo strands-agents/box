@@ -185,10 +185,6 @@ impl Sources for LauncherSources<'_> {
         self.sources.developer_dir()
     }
 
-    fn command(&mut self, command: &[&str]) -> Result<String, String> {
-        self.sources.command(command)
-    }
-
     fn search_path(&self) -> Vec<PathBuf> {
         self.sources.search_path()
     }

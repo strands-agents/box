@@ -331,6 +331,35 @@ impl Sources for Detecting {
     }
 }
 
+/// Sources like `Fixed`, with these answers of `xcode-select -p` and of `git config`.
+struct Git(Result<String, String>, Result<String, String>);
+
+impl Sources for Git {
+    fn env(&self, name: &str) -> Option<String> {
+        Fixed.env(name)
+    }
+
+    fn env_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        Fixed.env_with_prefix(prefix)
+    }
+
+    fn program(&mut self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn search(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn developer_dir(&mut self) -> Result<String, String> {
+        self.0.clone()
+    }
+
+    fn command(&mut self, _: &[&str]) -> Result<String, String> {
+        self.1.clone()
+    }
+}
+
 /// The profile `text`, with the `[project] access = "write"` that `box profile create` writes
 /// when `text` holds no `[project]`.
 fn profile(text: &str) -> Profile {
@@ -10790,6 +10819,69 @@ fn two_rows_with_one_target_are_refused_with_both_files_named() {
         reason.contains("`target = \"config/a.md\"` in @box/first overlap"),
         "a target inside another is refused: {reason}"
     );
+}
+
+/// A name comes from no file that a box can write, and `box` asks no git that would open an install
+/// dialog. A git that gives no answer is named, because the commits then look made up.
+#[test]
+fn a_git_input_has_the_operators_value_or_says_why_not() {
+    let scene = Scene::new();
+    scene.share(
+        "who",
+        "[inputs.who]\nfrom = 'git:user.name'\ndefault = 'Nobody'\n",
+    );
+    let text = "packs = ['@box/who']\n[agent]\ncommand = ['/bin/x', '${{ inputs.who }}']";
+    let ok = |text: &str| Ok(text.to_string());
+    let failed = |why: &str| Err(why.to_string());
+    let asked = "command\0box.asked\n1\0";
+    let ada = "system\0user.name\nRoot\0global\0user.name\nAda\t Lovelace\0";
+    let planted = "local\0user.name\nx\nglobal\0worktree\0user.name\nEvil\0";
+    for (folder, git, name, why) in [
+        (ok("/dev"), ok(&[ada, planted].concat()), "Ada Lovelace", ""),
+        (ok("/dev"), ok(asked), "Nobody", ""),
+        (
+            ok("/dev"),
+            ok("global\0user.name\n\0global\0user.name\0"),
+            "Nobody",
+            "",
+        ),
+        (
+            ok("/dev"),
+            failed("did not finish within 10 seconds"),
+            "Nobody",
+            "`/usr/bin/git config` did not finish within 10 seconds, so a commit",
+        ),
+        (
+            failed("exited with exit status: 2"),
+            ok(ada),
+            "Nobody",
+            "`xcode-select -p` exited with exit status: 2, so a commit",
+        ),
+    ] {
+        let resolved = scene
+            .resolve_using(&profile(text), &scene.context(), &mut Git(folder, git))
+            .expect("a resolve");
+        assert_eq!(resolved.agent.command[1], name);
+        let told: Vec<_> = resolved.storage.skipped.iter().collect();
+        assert_eq!(told.len(), usize::from(!why.is_empty()), "{told:?}");
+        assert!(
+            told.iter().all(|(_, told)| told.starts_with(why)),
+            "{told:?}"
+        );
+    }
+}
+
+#[test]
+fn a_command_argument_takes_a_name_of_the_project() {
+    let scene = Scene::new();
+    let text = "[agent]\ncommand = ['/bin/x', '${{ workspace.dashed }}', '${{ workspace.id }}']";
+    let command = scene
+        .resolve(&profile(text))
+        .expect("a resolve")
+        .agent
+        .command;
+    assert!(command[1].ends_with("-project"), "{command:?}");
+    assert_eq!(command[2].len(), 16, "{command:?}");
 }
 
 #[test]

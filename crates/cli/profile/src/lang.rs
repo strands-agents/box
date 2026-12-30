@@ -1,7 +1,6 @@
 //! The profile language: `${{ name }}` placeholders, declarations, and `extend`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 pub use strands_box_cli_telemetry::PackLocation;
@@ -1867,9 +1866,9 @@ pub fn workspace_value(workspace: &Path, rest: &str) -> Result<String, String> {
         return text(workspace).map(|path| dashed(&path));
     }
     if rest == "id" {
-        let mut hasher = DefaultHasher::new();
-        workspace.hash(&mut hasher);
-        return Ok(format!("{:016x}", hasher.finish()));
+        let path = workspace.as_os_str().as_encoded_bytes();
+        let hash = crate::storage_sync::entry(path).sha256;
+        return Ok(hash[..16].to_string());
     }
     if rest.split('.').any(|step| step == "dashed") {
         return Err(format!(
@@ -4317,8 +4316,10 @@ struct Resolver<'a, S> {
     agent_head: Option<String>,
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
+    /// The operator's git settings, once an input asks for one.
+    git_settings: Option<BTreeMap<String, String>>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
-    /// Each optional copy source that a copy reads as absent, with the reason.
+    /// Each file that a copy reads as absent, with the reason.
     left_out: Vec<(PathBuf, String)>,
     /// Each turned-off row that [`Storage::turned_off`] holds.
     turned_off: Vec<TurnedOff>,
@@ -4452,6 +4453,7 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        git_settings: None,
         left_out: Vec::new(),
         turned_off: Vec::new(),
         entries: Vec::new(),
@@ -7045,7 +7047,7 @@ impl<S: Sources> Resolver<'_, S> {
         }
         if let Some((_, HostSource { from, .. })) = declaration.froms.first()
             && let Some(setting) = from.strip_prefix("git:")
-            && let Some(value) = self.git_setting(setting)
+            && let Some(value) = self.git_settings().get(setting).cloned()
         {
             return Ok((value.clone(), from.clone(), value));
         }
@@ -7081,17 +7083,38 @@ impl<S: Sources> Resolver<'_, S> {
         Ok((value.clone(), "default".to_string(), value))
     }
 
-    /// The operator's own value of the git `setting` in this project. git reads no value of the
-    /// repository's file here, because a box can write that file.
-    fn git_setting(&mut self, setting: &str) -> Option<String> {
+    /// The operator's own name and email address in this project, by git setting.
+    fn git_settings(&mut self) -> &BTreeMap<String, String> {
+        if self.git_settings.is_none() {
+            let printed = self.ask_git().unwrap_or_else(|why| {
+                let reason = format!(
+                    "{why}, so a commit in the box does not have your name. To see why, run \
+                     `git config user.name` here"
+                );
+                self.left_out
+                    .push((self.inputs.home.join(".gitconfig"), reason));
+                String::new()
+            });
+            self.git_settings = Some(operators_settings(&printed));
+        }
+        self.git_settings.get_or_insert_default()
+    }
+
+    /// What `git config` prints for [`GIT_SOURCES`] in the project, with the scope of each value.
+    fn ask_git(&mut self) -> Result<String, String> {
         if self.inputs.os == "macos" {
             // with no developer folder, Apple's git opens an install dialog
-            self.sources.developer_dir().ok()?;
+            let found = self.sources.developer_dir();
+            found.map_err(|why| format!("`{XCODE_SELECT}` {why}"))?;
         }
-        let project = self.inputs.workspace.to_str()?;
-        let query = ["config", "--global", "--includes", "--get", setting];
-        let command = [&[GIT, "-C", project], &query[..]].concat();
-        self.sources.command(&command).ok()
+        let project = utf8(self.inputs.workspace).map_err(|error| error.to_string())?;
+        let names = GIT_SOURCES.join("|").replace("git:", "");
+        // git fails when no setting matches, and box.asked always does
+        let query = format!("^({names}|box.asked)$");
+        let command = [GIT, "-C", &project, "-c", "box.asked=1", "config"];
+        let how = ["--show-scope", "-z", "--get-regexp", &query];
+        let printed = self.sources.command(&[&command[..], &how].concat());
+        printed.map_err(|why| format!("`{GIT} config` {why}"))
     }
 
     /// The real file of the first `program` in the folders of `search` that the box can run.
@@ -7369,6 +7392,24 @@ const GIT: &str = "/usr/bin/git";
 /// Each git setting that an input reads: none that can hold a login.
 const GIT_SOURCES: &[&str] = &["git:user.name", "git:user.email"];
 
+/// The last value of each setting that `git config --show-scope -z` printed, except the values of the
+/// project's own files, which a box can write. A control character is dropped, as git drops a line
+/// end, and an empty value is none.
+fn operators_settings(printed: &str) -> BTreeMap<String, String> {
+    let mut settings = BTreeMap::new();
+    let mut fields = printed.split('\0');
+    while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
+        if let Some((name, value)) = setting.split_once('\n')
+            && matches!(scope, "system" | "global" | "command")
+        {
+            let value: String = value.chars().filter(|c| !c.is_control()).collect();
+            settings.insert(name.to_string(), value);
+        }
+    }
+    settings.retain(|_, value| !value.is_empty());
+    settings
+}
+
 /// Refuse `macos.developer_dir` in a value that no `when = "macos"` governs.
 fn refuse_unguarded_developer_dir(
     value: &toml::Value,
@@ -7593,6 +7634,8 @@ mod tests {
         let id = |path: &str| workspace_value(Path::new(path), "id").expect("an id");
         assert_ne!(id("/work/api"), id("/work-api"));
         assert_eq!(id(&"/a".repeat(200)).len(), 16);
+        // a pack's folder keeps its name in every version of box
+        assert_eq!(id("/work/api"), "c24c3b6218aa37d3");
     }
 
     #[test]

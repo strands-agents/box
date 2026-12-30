@@ -6227,7 +6227,9 @@ fn box_git_commits_as_the_repositorys_author_else_the_operator() {
         stdout(&output)
     };
     let nobody = "Box Workload <workload@example.invalid>";
-    assert_eq!(author(commit), format!("{nobody}, {nobody}\n"));
+    let first = git(commit);
+    assert_eq!(stdout(&first), format!("{nobody}, {nobody}\n"));
+    assert!(!stderr(&first).contains(".gitconfig"), "git answered");
 
     let file = |name: &str, text: &str| std::fs::write(scene.home().join(name), text).unwrap();
     file(
@@ -6235,9 +6237,11 @@ fn box_git_commits_as_the_repositorys_author_else_the_operator() {
         "[user]\n\tname = \"Ada \\\"Ace\\\" B\\\\n ] # ; [core] pager = planted\"\n\
          \temail = ada@home.example\n\
          [includeIf \"gitdir:~/project/\"]\n\tpath = work.gitconfig\n\
+         [includeIf \"hasconfig:remote.*.url:https://client.example/**\"]\n\tpath = client.gitconfig\n\
          [http]\n\textraHeader = \"X-Token: made-up\"\n",
     );
     file("work.gitconfig", "[user]\n\temail = ada@work.example\n");
+    file("client.gitconfig", "[user]\n\temail = ada@client.example\n");
     let name = r#"Ada "Ace" B\n ] # ; [core] pager = planted"#;
     assert_eq!(
         author("bash -c 'git config --global --list'"),
@@ -6263,10 +6267,20 @@ fn box_git_commits_as_the_repositorys_author_else_the_operator() {
         "{shown}"
     );
 
+    succeeded(&git(
+        "bash -c 'git remote add origin https://client.example/x.git'",
+    ));
+    let client = "Repo <ada@client.example>";
+    assert_eq!(author(commit), format!("{client}, {client}\n"));
+
     let line_end = "[user]\n\tname = \"Ada\\n[core]\\n\\tpager = planted\"\n";
     file(".gitconfig", line_end);
-    let refused = stderr(&git(commit));
-    assert!(refused.contains("inputs.git.user.name"), "{refused}");
+    let listed = author("bash -c 'git config --global --list'");
+    let name = "user.name=Ada[core]pager = planted\n";
+    assert_eq!(
+        listed,
+        format!("{name}user.email=workload@example.invalid\n")
+    );
 }
 
 #[test]

@@ -9,8 +9,8 @@ A commit in the box has the same author as one you make yourself: the repository
 run starts, and an `includeIf` for the project counts. The rest of your git settings stay outside the
 box, such as aliases, signing keys, and logins.
 
-When `box` finds no name, the author is `Box Workload <workload@example.invalid>`. To put another name on
-the agent's commits, set it in your profile:
+When `box` finds no name, the name is `Box Workload`. When it finds no address, the address is
+`workload@example.invalid`. To put another name on the agent's commits, set it in your profile:
 
 ```toml
 [options]
@@ -81,10 +81,11 @@ The agent still types `git`.
 
 ## Limitations
 
-- `box` asks for your name and address once, for the folder you start in. If that folder holds several
-  repositories, an `includeIf` for one of them doesn't count: start in the repository.
-- `box` finds no name when it is only in `GIT_AUTHOR_NAME` or `author.name`, or when your machine has no
-  `/usr/bin/git`. With both a `~/.gitconfig` and a `~/.config/git/config`, it reads the first one.
+- `box` asks for your name and address when a run starts, for the folder you start in. An `includeIf`
+  for another repository below that folder doesn't count. One for a repository that the agent makes
+  counts from the next run.
+- `box` finds no name that is only in `GIT_AUTHOR_NAME` or `author.name`, and none when your machine has
+  no `/usr/bin/git`.
 - An SSH remote on another host than GitHub stops with `cannot run ssh`. Give the project an
   HTTPS remote for that host.
 - `[tool.git.network] contain_egress = false` in your profile does not make SSH work. `@box/git`

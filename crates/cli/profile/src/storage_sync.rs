@@ -25,7 +25,7 @@ const VERSION: u32 = 1;
 /// One file as `box` last copied it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
-    sha256: String,
+    pub(crate) sha256: String,
     size: u64,
 }
 

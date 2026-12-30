@@ -42,7 +42,9 @@ directories = ["gitconfig"]
 # or name a program. GIT_AUTHOR_NAME, or a GIT_CONFIG_KEY_<n>, would win over the repository's own. One
 # file for each project, because the operator's git can have another name for one folder (includeIf).
 [[storage.files]]
-source = "${{ pack }}/gitconfig"
+# never there, so the copy holds only what is set
+source = "/dev/null/gitconfig"
+optional = true
 target = "gitconfig/${{ workspace.id }}"
 mode = "copy"
 # git reads a TOML table of quoted strings as its own format

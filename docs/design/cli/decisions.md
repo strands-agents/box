@@ -798,7 +798,8 @@ each run, but it would then change under the operator.
 operator creates it again with `--force`. A host settings file can choose the provider pack, and so
 the route and the credential variable, of a profile that no one confirmed. A preference that its
 pack does not name does not reach the box. A receipt decides which kegs of its prefix a program
-reads.
+reads. For the two git settings, `box` starts git outside the box in a folder that the agent can write, so
+a repository can slow down each start by 10 seconds.
 
 <a id="the-agent-gets-only-the-host-variables-a-pack-names"></a>
 ### The agent gets a host variable only when a pack or the profile names it

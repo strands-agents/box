@@ -107,8 +107,8 @@ impl Host {
         tilde(&self.home, path)
     }
 
-    /// The output of `argv`, run in `/` with the operator's home and environment, with one trailing
-    /// newline trimmed.
+    /// The output of `argv`, run in `/` with the operator's environment, with one trailing newline
+    /// trimmed.
     pub fn command(&self, argv: &[String]) -> Result<String, String> {
         if let Some((_, answer)) = self.answers.iter().rev().find(|(asked, _)| asked == argv) {
             return match answer.is_empty() {
@@ -126,7 +126,6 @@ impl Host {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             Command::new(program)
                 .args(args)
-                .env("HOME", &self.home)
                 .current_dir("/")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
