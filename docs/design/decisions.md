@@ -489,9 +489,12 @@ the agent's own read work while `cat` through the Shell stays refused.
 ### A read entry may name a link to a file
 
 A `read` or `read_file` entry may name a symbolic link to a file, such as `/usr/bin/cc`. The grant is
-the file the link resolves to, and the box also shows that file at the link's name, read-only. A
-program runs a helper by the name `PATH` finds. Granting only the target left that name missing,
-so cargo failed with `linker 'cc' not found` on Linux. The links in between, such as
+the file the link resolves to, and the box also shows that file at the link's name, read-only. When
+an exec grant covers the file, the agent can start it by that name too, because macOS checks the file
+behind the name and Linux mounts that one file there. The Linux mount is the file and not a link, so
+a program that looks for its libraries from its own folder looks beside the link, and has to be
+started by its real path. A program runs a helper by the name `PATH` finds. Granting only the target
+left that name missing, so cargo failed with `linker 'cc' not found` on Linux. The links in between, such as
 `/etc/alternatives/cc`, are not granted: Linux binds the file at the named path, and macOS allows
 reading the metadata of each link on the way, linked folders included. macOS also shows that the
 folder of each link exists, because a target such as `../lib/cli` leads the lookup back through it.
@@ -510,7 +513,8 @@ refused, because the store exception resolves the entry again at each spawn, and
 pointed at another file of the store during a run. A write, exec, list or metadata grant
 through a link would act on a name the operator did not state as that file.
 `a_read_entry_naming_a_link_to_a_file_reads_by_both_names`,
-`a_read_entry_naming_a_link_through_a_linked_folder_reads_by_both_names` and
+`a_read_entry_naming_a_link_through_a_linked_folder_reads_by_both_names`,
+`a_program_with_an_exec_entry_starts_by_the_name_of_its_link` and
 `a_link_hop_swapped_after_the_spawn_check_is_refused` pin it.
 
 <a id="the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one"></a>

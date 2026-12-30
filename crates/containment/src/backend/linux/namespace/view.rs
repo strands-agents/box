@@ -398,22 +398,15 @@ impl MountView {
             {
                 entry.writable = true;
             }
-            if exec_roots
+            // By the file, so a read grant's link to it starts it too, as on macOS.
+            let explicit_exec = exec_roots
                 .iter()
                 .any(|tree| source.starts_with(&tree.resolved))
-            {
-                entry.executable = true;
-            }
-            if entry.writable
-                && entry.executable
-                && !config.broad_exec()
-                && !exec_roots
+                || explicit_exec_files
                     .iter()
-                    .any(|grant| source.starts_with(&grant.resolved))
-                && !explicit_exec_files
-                    .iter()
-                    .any(|grant| source == grant.resolved)
-            {
+                    .any(|file| source == file.resolved);
+            entry.executable |= explicit_exec;
+            if entry.writable && entry.executable && !config.broad_exec() && !explicit_exec {
                 return Err(refusal(format!(
                     "writable executable mount for '{}' has no explicit execution grant. \
                      Remove its write access or explicitly grant execution for this path.",

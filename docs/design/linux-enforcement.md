@@ -160,6 +160,7 @@ A mount that permits execution also permits reads, so the agent can read those p
 macOS [does not expose a program's contents](platform-differences.md#behavior-and-configuration).
 A shared library contains code that another program loads.
 A read grant does not make programs executable, except in the loader directories listed below.
+A `read` or `read_file` entry that names a link to a program under an `exec` grant makes the link's name executable too.
 Linux mounts those directories readable and executable so their shared libraries can load.
 This also permits execution of programs in those directories.
 
