@@ -422,6 +422,9 @@ when {
 };
 ```
 
+Write a method in upper case. The gateway reads the method of a request in upper case, so a request
+sent as `post` is decided, recorded, and sent to the server as `POST`.
+
 The agent receives a `403` response whose body is the denial, and the request never leaves the
 box:
 
