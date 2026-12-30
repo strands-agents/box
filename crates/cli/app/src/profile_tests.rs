@@ -1471,15 +1471,21 @@ fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destin
         j = { destinations = ["9.example.com"], optional = true, secret.ref = { value = "env://UNSET", when = "macos" } }
         z = { destinations = ["two.example.com"], secret.ref = "env://UNSET" }
     "#;
-    let egress = scene
+    let resolved = scene
         .resolve(&profile(&format!("{agent}{routes}")))
-        .expect("a resolve")
-        .egress;
+        .expect("a resolve");
+    let egress = resolved.egress;
     assert_eq!(
         egress.keys().collect::<Vec<_>>(),
         ["a", "e", "g", "h", "i", "z"],
         "{egress}"
     );
+    assert_eq!(
+        resolved.optional_routes.lines()[0],
+        "a (SET), e (op://Vault/Item/key), g (SET), i (aws://work); 3 more without a key here"
+    );
+    let way_out = resolved.optional_routes.way_out().expect("two variables");
+    assert!(way_out.contains(": a (SET), g (SET). "), "{way_out}");
     for (name, route) in &egress {
         for key in ["optional", "key-variables"] {
             assert!(route.get(key).is_none(), "{name}: {route}");

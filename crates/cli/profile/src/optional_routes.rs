@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::lang::unwrapped;
+use crate::mcp::is_variable;
 
 /// A route's key that leaves the route out of the box when nobody names its secret.
 pub const OPTIONAL: &str = "optional";
@@ -40,26 +41,31 @@ pub fn take_key_variables(name: &str, route: &mut toml::Table) -> Result<Vec<Str
         })
 }
 
-/// Whether the host or the profile names the key of `route`. The host names it when it sets the
-/// `env://` variable, and one of the `key_variables` when there are any. Each reference but `aws://`,
-/// which takes the first credentials that it finds, names the key itself.
+/// What names the key of `route`, as a run prints it, such as `GROQ_API_KEY`, or `None` when nothing
+/// does. The host names it when it sets the `env://` variable, and one of the `key_variables` when
+/// there are any. Each reference but `aws://`, which takes the first credentials that it finds, names
+/// the key itself.
 ///
 /// Such a route is as any other: a key that Box Core cannot read stops the box, so that the agent
 /// does not go on with another provider.
-pub fn names_key(
+pub fn named_by(
     route: &toml::Table,
     key_variables: &[String],
     variable: impl Fn(&str) -> Option<String>,
-) -> bool {
+) -> Option<String> {
     // Box Core takes a value of only spaces as unset
-    let set = |name: &str| variable(name).is_some_and(|value| !value.trim().is_empty());
-    let by_host = key_variables.is_empty() || key_variables.iter().any(|name| set(name));
-    match secret(route) {
-        None | Some("aws://") => by_host,
-        Some(reference) => reference
-            .strip_prefix("env://")
-            .is_none_or(|variable| by_host && set(variable)),
-    }
+    let set = |name: &&str| variable(name).is_some_and(|value| !value.trim().is_empty());
+    let key_variable = key_variables.iter().map(String::as_str).find(set);
+    let by_host = key_variables.is_empty() || key_variable.is_some();
+    let place = match secret(route).unwrap_or_default() {
+        "" => by_host.then_some(""),
+        "aws://" => by_host.then(|| key_variable.unwrap_or("aws://")),
+        reference => match reference.strip_prefix("env://") {
+            Some(variable) => Some(variable).filter(|variable| by_host && set(variable)),
+            None => Some(reference),
+        },
+    };
+    place.map(str::to_string)
 }
 
 /// The `secret.ref` of a route's table, also when it is written as `{ value, when }`.
@@ -67,7 +73,7 @@ fn secret(route: &toml::Table) -> Option<&str> {
     unwrapped(unwrapped(route.get("secret")?).get("ref")?).as_str()
 }
 
-/// A route and the place of its key, as a run prints them; a route can name no single place.
+/// A route and what names its key, as a run prints them; a route can name no single place.
 fn shown((name, place): &(String, String)) -> String {
     match place.is_empty() {
         true => name.clone(),
@@ -75,76 +81,60 @@ fn shown((name, place): &(String, String)) -> String {
     }
 }
 
-/// The place of a route's key as a run prints it, such as `GROQ_API_KEY`.
-fn place(route: &toml::Value) -> String {
-    let reference = route.as_table().and_then(secret).unwrap_or_default();
-    reference
-        .strip_prefix("env://")
-        .unwrap_or(reference)
-        .to_string()
-}
-
 /// The optional routes of one run.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OptionalRoutes {
-    /// Each one, in the box or not.
-    names: Vec<String>,
-    /// Each one in the box, as its name and the place of its key, such as `GROQ_API_KEY`.
+    /// Each one that the host or the profile names a key for, as its name and what names the key.
+    named: Vec<(String, String)>,
+    /// Each one in the box, as its name and what names its key, such as `GROQ_API_KEY`.
     pub kept: Vec<(String, String)>,
     /// How many have no key here.
     pub left_out: usize,
     /// Each one whose key the host names and that another route or an MCP server keeps out, as its
-    /// name and the place of its key.
+    /// name and what names its key.
     pub gave_way: Vec<(String, String)>,
 }
 
 impl OptionalRoutes {
-    /// The optional routes `names`, of which a table holds each one whose key the host has.
-    pub(crate) fn of(names: Vec<String>) -> Self {
-        Self {
-            names,
-            ..Self::default()
+    /// Add the optional route `name`, with what names its key, if anything does.
+    pub(crate) fn add(&mut self, name: &str, named_by: Option<String>) {
+        match named_by {
+            Some(place) => self.named.push((name.to_string(), place)),
+            None => self.left_out += 1,
         }
     }
 
     /// Keep each optional route of `routes` that shares nothing with what comes before it, and
     /// record which ones stay: the routes that are not optional, then the MCP `servers`.
     pub(crate) fn keep_apart(&mut self, routes: &mut toml::Table, servers: &toml::Table) {
-        let held = |name: &&String| routes.contains_key(*name);
-        self.left_out = self.names.len() - self.names.iter().filter(held).count();
         let mut taken = Taken::default();
         for (_, server) in servers {
             taken.add(server);
         }
         for (name, route) in routes.iter() {
-            if !self.names.contains(name) {
+            if !self.named.iter().any(|(named, _)| named == name) {
                 taken.add(route);
             }
         }
-        for name in &self.names {
-            let Some(route) = routes.get(name) else {
+        for (name, place) in std::mem::take(&mut self.named) {
+            let Some(route) = routes.get(&name) else {
                 continue;
             };
-            if taken.shares(route) {
-                if !taken.serves(route) {
-                    self.gave_way.push((name.clone(), place(route)));
-                }
-                routes.remove(name);
-            } else {
+            if !taken.shares(route) {
                 taken.add(route);
+                self.kept.push((name, place));
+            } else {
+                if !taken.serves(route) {
+                    self.gave_way.push((name.clone(), place));
+                }
+                routes.remove(&name);
             }
         }
-        self.kept = self
-            .names
-            .iter()
-            .filter_map(|name| Some((name.clone(), place(routes.get(name)?))))
-            .collect();
     }
 
     /// What a run says of them: the ones in the box and how many have no key here, then the ones that
     /// gave way.
     pub fn lines(&self) -> Vec<String> {
-        let list = |routes: &[_]| routes.iter().map(shown).collect::<Vec<_>>().join(", ");
         let mut lines = match (list(&self.kept), self.left_out) {
             (kept, 0) if kept.is_empty() => Vec::new(),
             (kept, out) if kept.is_empty() => {
@@ -162,6 +152,24 @@ impl OptionalRoutes {
         }
         lines
     }
+
+    /// What to do about a key that Box Core could not read, when a variable brought one in.
+    pub fn way_out(&self) -> Option<String> {
+        let mut by_variable = self.kept.clone();
+        by_variable.retain(|(_, place)| is_variable(place));
+        (!by_variable.is_empty()).then(|| {
+            format!(
+                "in the box because the variable is set here: {}. Sign in again or correct the key, or \
+                 unset the variable to start without it",
+                list(&by_variable)
+            )
+        })
+    }
+}
+
+/// Some routes, as a run prints them.
+fn list(routes: &[(String, String)]) -> String {
+    routes.iter().map(shown).collect::<Vec<_>>().join(", ")
 }
 
 /// What the routes and servers before one hold. Box Core sends a destination one credential, gives

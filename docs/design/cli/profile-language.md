@@ -1051,12 +1051,13 @@ the requests with a `403` and the `x-strands-box-egress: refused` header.
 A route that sets `optional` to `true`, or to a placeholder for a `bool` input, stays out of the
 box when nobody names its key. A key that the host or the profile names must work: Box Core stops
 the run and says why (B0104), because an agent with several providers would otherwise go on with
-another one, which can cost money or send the work elsewhere. OpenCode offers each provider whose
+another one, which can cost money or send the work elsewhere. The run then also names each variable that
+brought a route in (`OptionalRoutes::way_out`), because the AWS SDK's reason names none. OpenCode offers each provider whose
 key it finds, so a profile with the provider packs and `optional` on gets the providers that OpenCode
 on the host offers, except that Bedrock takes only the key of its one sign-in, and a box with no key
 gets no provider route.
 
-`box` decides, in `optional_routes::names_key`, and Box Core gets no `optional`:
+`box` decides, in `optional_routes::named_by`, and Box Core gets no `optional`:
 
 - `env://<NAME>`: the host names the key when the variable holds more than whitespace, because Box
   Core takes a value of only whitespace as unset.

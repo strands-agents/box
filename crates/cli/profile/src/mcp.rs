@@ -2100,7 +2100,7 @@ fn query_keys(url: &str, syntax: Option<&Syntax>) -> Result<(String, Vec<Key>), 
 }
 
 /// Whether `name` is a variable name: a letter or `_`, then letters, digits, and `_`.
-fn is_variable(name: &str) -> bool {
+pub(crate) fn is_variable(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()

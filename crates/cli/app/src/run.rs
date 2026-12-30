@@ -580,7 +580,7 @@ pub struct Launch {
     profile: PathBuf,
     config: PathBuf,
     skipped: Vec<(String, String)>,
-    optional_routes: Vec<String>,
+    optional_routes: OptionalRoutes,
     journal: PathBuf,
     not_copied: Vec<(String, String)>,
     synced: Vec<String>,
@@ -1389,7 +1389,7 @@ impl Launcher {
                 config,
                 journal: compiled.journal,
                 skipped: resolved.tools.skipped,
-                optional_routes: resolved.optional_routes.lines(),
+                optional_routes: resolved.optional_routes.clone(),
                 not_copied,
                 synced,
                 mcp_unstarted: compiled.unstarted,
@@ -2679,7 +2679,7 @@ impl Launch {
         for (tool, why) in self.skipped() {
             eprintln!("box: skipped tool {tool}: {why}");
         }
-        for line in &self.optional_routes {
+        for line in self.optional_routes.lines() {
             eprintln!("box: optional routes: {line}");
         }
         if let Some(line) = self.limits_dropped() {
@@ -2769,8 +2769,14 @@ impl Launch {
         let (events, received) = strands_box::run_events();
         let result = execute(&self, events);
         let completed = Instant::now();
+        let failure = core_failure_code(&received);
+        if failure == Some(diagnostics::Code::B0104.as_str())
+            && let Some(way_out) = self.optional_routes.way_out()
+        {
+            eprintln!("box: {way_out}");
+        }
         if let Some(session) = telemetry {
-            if let Some(code) = core_failure_code(&received) {
+            if let Some(code) = failure {
                 session.core_failure_code(code);
             }
             let outcome = if result.as_ref().is_ok_and(|code| *code == ExitCode::SUCCESS) {

@@ -12,7 +12,7 @@ use crate::reference::Sources;
 use crate::shared::Used;
 use crate::starter;
 use crate::tool::{Found, Tools};
-use strands_box_cli_profile::optional_routes::{OPTIONAL, names_key, take_key_variables};
+use strands_box_cli_profile::optional_routes::{OPTIONAL, named_by, take_key_variables};
 
 /// What `box profile create` writes into a new profile.
 #[derive(Debug, Clone)]
@@ -467,8 +467,9 @@ impl Settings {
             let holds =
                 |key: &str| input_condition(route.get(key)?, &profile.table, &merged.declarations);
             let named = |mut route: toml::Table| {
-                take_key_variables(name, &mut route)
-                    .is_ok_and(|own| names_key(&route, &own, |name| self.host.variable(name)))
+                take_key_variables(name, &mut route).is_ok_and(|own| {
+                    named_by(&route, &own, |name| self.host.variable(name)).is_some()
+                })
             };
             // A run leaves out an optional route with no key here, so no step asks for one
             holds("when") != Some(false)
