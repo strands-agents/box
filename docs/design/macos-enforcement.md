@@ -148,14 +148,16 @@ the mark?
 | in any other sandbox, another box's included | refused | refused | leaves it |
 | in no sandbox, or in one that allows every name | allowed | allowed | leaves it |
 
-The order matters. With the mark first, a program that enters a sandbox of its own between the two
-questions would answer as one of this run.
+The order matters, because a process can change its sandbox between two questions. With the mark first,
+a program that enters a sandbox of its own there would answer as one of this run. A helper that another
+app starts outside its sandbox would answer the first question from inside that sandbox and the second
+one from outside. So Box asks for the `-not` name once more after the mark, and such a helper may look
+it up by then. The process's version number doesn't show the change in time: macOS changes the sandbox
+first and the version after.
 
-Before it kills a process, Box checks that the PID still names the program it asked about, by a
-number that macOS never gives to a second process and one that changes at each exec. The second one
-matters for a program of another app whose sandbox lets it start a helper outside: it would answer
-the first question from inside that sandbox and the second one from outside. When a number differs,
-Box asks that process again at once. A program can fork while Box looks, so Box
+A PID can also pass to another program. So Box sends the signal with `proc_signal_with_audittoken`, which
+names a process by its PID and its version, and the kernel sends nothing when either one is out of date.
+Box then asks again at its next look. A program can fork while Box looks, so Box
 looks again until eight looks in a row find nothing. When Box had to end a program this way, it
 names the program in `B1009`. When processes remain after about two seconds, the run ends with
 `B1010`, which names them and their PIDs.
@@ -167,7 +169,8 @@ Five limits apply:
 
 - Box asks through `sandbox_check`, which macOS's sandbox library exports and Apple doesn't
   document. Each launch asks it about itself before its program starts, and Box asks about the agent
-  from outside when the agent starts. A macOS where the mark doesn't work stops the run there. An
+  from outside when the agent starts. A macOS where the mark doesn't work stops the run there, and one
+  that doesn't tell a process's version number refuses the start. An
   answer that isn't yes or no ends the run with `B1010`.
 - When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends `strands-box run` itself,
   nothing ends a program that left its process group. It keeps its sandbox until it exits. `SIGINT`,

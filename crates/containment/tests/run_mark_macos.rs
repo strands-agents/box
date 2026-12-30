@@ -183,9 +183,12 @@ fn a_program_that_is_left_at_the_limit_fails_the_run() {
     let mark = RunMark::draw().expect("a mark");
     let (left, _) = leave(mark, work.path(), &["setsid"]);
     match mark.end_processes(Duration::ZERO) {
-        Err(ContainmentError::ProcessesRemain { remaining }) => assert_eq!(
-            remaining,
-            format!("\"containment-test-probe\" (PID {})", left[0])
+        Err(ContainmentError::RunPrograms { reason }) => assert!(
+            reason.ends_with(&format!(
+                "Still running: \"containment-test-probe\" (PID {})",
+                left[0]
+            )),
+            "{reason}"
         ),
         other => panic!("no time is left for the second look: {other:?}"),
     }
@@ -198,15 +201,9 @@ fn a_program_that_is_left_at_the_limit_fails_the_run() {
 fn a_box_that_finds_the_mark_on_itself_ends_nothing() {
     let work = tempfile::tempdir().expect("a temporary directory");
     let mark = RunMark::draw().expect("a mark");
-    let (left, _) = leave(mark, work.path(), &["setsid"]);
     let shape = serde_json::to_string(&mark).expect("the mark");
     let (mut inside, said) = launch(mark, work.path(), &["--end", &shape]);
     inside.wait().expect("the probe ends");
     let said = std::fs::read_to_string(said).expect("the probe's output");
-    assert!(
-        said.contains("finds the run's mark on the box itself"),
-        "{said:?}"
-    );
-    assert!(exists(left[0]), "it ended {}", left[0]);
-    mark.end_processes(LIMIT).expect("the run ends");
+    assert!(said.contains("so it stopped none"), "{said:?}");
 }

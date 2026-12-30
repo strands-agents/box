@@ -1416,14 +1416,14 @@ fn outlived_note(ended: &std::collections::BTreeMap<String, usize>) -> String {
     if ended.len() > NAMES {
         names.push(format!("and {} more", ended.len() - NAMES));
     }
-    let (programs, them) = if total == 1 {
-        ("program", "it")
+    let programs = if total == 1 {
+        "program that was"
     } else {
-        ("programs", "them")
+        "programs that were"
     };
     format!(
-        "{total} {programs} that this run started left the process group and still ran at its end, \
-         so box ended {them}: {}",
+        "box stopped {total} {programs} still running when the run ended: {}. To keep a program \
+         running, start it outside the box",
         names.join(", ")
     )
 }
@@ -2735,7 +2735,9 @@ when temporal {
             .expect_err("the run fails");
         assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
         assert!(
-            error.to_string().contains("does not find the run's mark"),
+            error
+                .to_string()
+                .contains("which programs belong to the run"),
             "{error}"
         );
     }
@@ -3883,8 +3885,8 @@ while :; do :; done"#
         };
         assert_eq!(
             note(&[("a\u{1b}[2Jb", 1)]),
-            "1 program that this run started left the process group and still ran at its end, so box \
-             ended it: \"a\\u{1b}[2Jb\""
+            "box stopped 1 program that was still running when the run ended: \"a\\u{1b}[2Jb\". To keep a \
+             program running, start it outside the box"
         );
         assert_eq!(
             note(&[
@@ -3896,8 +3898,8 @@ while :; do :; done"#
                 ("f", 1),
                 ("g", 1)
             ]),
-            "9 programs that this run started left the process group and still ran at its end, so box \
-             ended them: \"a\", \"b\" (3), \"c\", \"d\", \"e\", and 2 more"
+            "box stopped 9 programs that were still running when the run ended: \"a\", \"b\" (3), \"c\", \
+             \"d\", \"e\", and 2 more. To keep a program running, start it outside the box"
         );
     }
 

@@ -101,11 +101,11 @@ pub enum ContainmentError {
         reason: String,
     },
 
-    /// Processes of a run that ended still run, although each one found was sent `SIGKILL`.
-    #[error("processes of the run still run after each one found was killed: {remaining}")]
-    ProcessesRemain {
-        /// The ones that the last look found, by name and PID.
-        remaining: String,
+    /// The programs of a run cannot be told from others, or some of them outlived it.
+    #[error("{reason}")]
+    RunPrograms {
+        /// What the operator reads, with the name and the PID of each program that still runs.
+        reason: String,
     },
 
     /// A grant names a path so broad that it would authorize an entire tree the

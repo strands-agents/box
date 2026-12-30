@@ -895,7 +895,7 @@ pub(crate) enum SuperviseError {
 
     /// Programs that the run started still run at its end, or the box could not look for them.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    #[error("ending the programs that this run started: {source}")]
+    #[error("{source}")]
     Outlived {
         source: containment::ContainmentError,
     },
@@ -1046,8 +1046,8 @@ mod tests {
         let cases: [(BoxError, Kind); 38] = [
             (
                 SuperviseError::Outlived {
-                    source: containment::ContainmentError::ProcessesRemain {
-                        remaining: "\"node\" (PID 84345)".into(),
+                    source: containment::ContainmentError::RunPrograms {
+                        reason: "\"node\" (PID 84345)".into(),
                     },
                 }
                 .into(),

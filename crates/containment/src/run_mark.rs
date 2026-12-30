@@ -56,6 +56,14 @@ mod ending {
     /// it refuses it.
     type SandboxCheck = unsafe extern "C" fn(libc::pid_t, *const c_char, c_int, ...) -> c_int;
 
+    /// `proc_signal_with_audittoken` of `libproc.h`: 0, or the error number.
+    type SignalByToken = unsafe extern "C" fn(*mut AuditToken, c_int) -> c_int;
+
+    /// `audit_token_t` of `mach/message.h`, of which the signal reads the PID and the version.
+    #[repr(C)]
+    #[derive(Default)]
+    struct AuditToken([u32; 8]);
+
     /// `struct proc_uniqidentifierinfo` of XNU's `sys/proc_info.h`.
     #[repr(C)]
     #[derive(Default)]
@@ -71,7 +79,7 @@ mod ending {
     /// One process whose sandbox carries the mark.
     struct MarkedProcess {
         pid: libc::pid_t,
-        unique: u64,
+        identity: Identity,
         program: String,
     }
 
@@ -84,31 +92,38 @@ mod ending {
         unanswered: Option<ContainmentError>,
     }
 
-    /// The call that asks another process's sandbox about one mark.
+    /// The calls that ask another process's sandbox about one mark, and that end the process.
     struct Marked {
         check: SandboxCheck,
+        signal: SignalByToken,
         filter: c_int,
         mark: CString,
         other: CString,
     }
 
     impl Marked {
-        /// Look the call up by name: Apple documents neither symbol, so a macOS without them is refused
-        /// here and not by the loader.
+        /// Look the calls up by name: Apple documents none of them, so a macOS without one is refused here
+        /// and not by the loader.
         fn by(mark: RunMark) -> Result<Self, ContainmentError> {
             let find = |symbol: &std::ffi::CStr| {
                 // SAFETY: `symbol` is NUL terminated, and `RTLD_DEFAULT` searches the loaded images.
                 let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
-                (!found.is_null())
-                    .then_some(found)
-                    .ok_or_else(|| unusable(format!("this macOS has no {symbol:?}")))
+                (!found.is_null()).then_some(found).ok_or_else(|| {
+                    refused(format!(
+                        "box can't start on this macOS: it has no {symbol:?}, which box needs to \
+                             find the programs of a run"
+                    ))
+                })
             };
             let check = find(c"sandbox_check")?;
+            let signal = find(c"proc_signal_with_audittoken")?;
             let quiet = find(c"SANDBOX_CHECK_NO_REPORT")?.cast::<c_int>();
             let name = |ending| CString::new(mark.name() + ending).expect("a name with no NUL");
             Ok(Self {
                 // SAFETY: libsystem_sandbox exports the function with this signature.
                 check: unsafe { std::mem::transmute::<*mut c_void, SandboxCheck>(check) },
+                // SAFETY: libproc exports the function with this signature.
+                signal: unsafe { std::mem::transmute::<*mut c_void, SignalByToken>(signal) },
                 // SAFETY: the symbol is a constant `int` of the same library.
                 filter: GLOBAL_NAME | unsafe { *quiet },
                 mark: name(""),
@@ -118,12 +133,22 @@ mod ending {
 
         /// Whether the sandbox of process `pid` carries the mark.
         ///
-        /// It asks for the other name first: with the mark first, a program that enters another sandbox
-        /// between the two questions would answer both as one of the run. With this order, a program that
-        /// leaves another sandbox there does, and only an exec lets it, so [`Self::each`] compares its
-        /// [`Identity`].
+        /// It asks for the other name before the mark and after it, because a program can enter or leave
+        /// another sandbox between two questions: a spawn changes the sandbox first and the version after.
         fn marks(&self, pid: libc::pid_t) -> Result<bool, ContainmentError> {
-            Ok(self.refuses(pid, &self.other)? && !self.refuses(pid, &self.mark)?)
+            Ok(self.refuses(pid, &self.other)?
+                && !self.refuses(pid, &self.mark)?
+                && self.refuses(pid, &self.other)?)
+        }
+
+        /// Send `SIGKILL` to `process`, and answer whether it got it: neither a reused PID nor a program
+        /// that an exec started since its check does.
+        fn kill(&self, process: &MarkedProcess) -> bool {
+            let mut token = AuditToken::default();
+            token.0[5] = process.pid.cast_unsigned();
+            token.0[7] = process.identity.version.cast_unsigned();
+            // SAFETY: the call reads one token, which lives through it.
+            unsafe { (self.signal)(&raw mut token, libc::SIGKILL) == 0 }
         }
 
         /// Whether the sandbox of process `pid` refuses a lookup of `name`.
@@ -135,7 +160,7 @@ mod ending {
                 0 => Ok(false),
                 1 => Ok(true),
                 answer => Err(failed(&format!(
-                    "asking the sandbox of process {pid}, which answered {answer}"
+                    "box could not ask macOS whether process {pid} belongs to this run, and got {answer}"
                 ))),
             }
         }
@@ -149,34 +174,28 @@ mod ending {
             mut found: impl FnMut(&MarkedProcess),
         ) -> Result<Vec<MarkedProcess>, ContainmentError> {
             let mut all = Vec::new();
-            'processes: for pid in processes()? {
+            for pid in processes()? {
                 if seen.others.contains(&pid) {
                     continue;
                 }
-                let (marks, process) = loop {
-                    let Some(asked) = identity(pid) else {
-                        continue 'processes;
-                    };
-                    let marks = self.marks(pid);
-                    // No name is read of a process outside the run.
-                    let process = matches!(marks, Ok(true)).then(|| MarkedProcess {
-                        pid,
-                        unique: asked.process,
-                        program: program_name(pid),
-                    });
-                    // The answers are about this program only while its PID names the same one, so
-                    // nothing comes between this and `found`.
-                    if identity(pid) == Some(asked) {
-                        break (marks, process);
-                    }
+                let Some(asked) = identity(pid) else {
+                    continue;
                 };
-                if let Err(error) = marks {
-                    seen.unanswered.get_or_insert(error);
-                }
-                if let Some(process) = process {
+                let marks = self.marks(pid);
+                if matches!(marks, Ok(true)) {
+                    // No name is read of a process outside the run.
+                    let process = MarkedProcess {
+                        pid,
+                        identity: asked,
+                        program: program_name(pid),
+                    };
                     found(&process);
                     all.push(process);
-                } else {
+                // a program that took the PID since gets its own look
+                } else if identity(pid) == Some(asked) {
+                    if let Err(error) = marks {
+                        seen.unanswered.get_or_insert(error);
+                    }
                     seen.others.insert(pid);
                 }
             }
@@ -188,9 +207,9 @@ mod ending {
             // The caller is in no sandbox. A check that finds the mark here would find it on every
             // program of the operator's too, so it ends nothing.
             if self.marks(std::process::id() as libc::pid_t)? {
-                return Err(unusable(
-                    "sandbox_check finds the run's mark on the box itself, so it cannot tell the \
-                     run's processes from others, and the box ended none"
+                return Err(refused(
+                    "box can't tell this run's programs from your other ones, so it stopped none. \
+                     Some may still be running"
                         .to_string(),
                 ));
             }
@@ -207,10 +226,7 @@ mod ending {
             let mut quiet = 0;
             while quiet < QUIET_PASSES {
                 let found = self.each(&mut seen, |process| {
-                    // SAFETY: kill takes no pointer.
-                    if unsafe { libc::kill(process.pid, libc::SIGKILL) } == 0
-                        && ended.insert(process.unique)
-                    {
+                    if self.kill(process) && ended.insert(process.identity.process) {
                         *names.entry(process.program.clone()).or_default() += 1;
                     }
                 })?;
@@ -221,9 +237,10 @@ mod ending {
                     }
                     quiet += 1;
                 } else if started.elapsed() > limit {
-                    return Err(ContainmentError::ProcessesRemain {
-                        remaining: listed(&found),
-                    });
+                    return Err(refused(format!(
+                        "box could not stop every program that this run started. Still running: {}",
+                        listed(&found)
+                    )));
                 } else {
                     quiet = 0;
                 }
@@ -238,10 +255,17 @@ mod ending {
             let mut bits = [0; 2];
             // SAFETY: `bits` is writable for its whole size, below the call's limit of 256.
             if unsafe { libc::getentropy(bits.as_mut_ptr().cast(), size_of_val(&bits)) } != 0 {
-                return Err(failed("drawing the run's mark"));
+                return Err(failed("box could not draw a random name for this run"));
             }
             let mark = Self(bits);
             Marked::by(mark)?;
+            // Without it each look would pass over every process.
+            if identity(std::process::id() as libc::pid_t).is_none() {
+                return Err(refused(
+                    "box can't start on this macOS: it does not say which program a process runs"
+                        .to_string(),
+                ));
+            }
             Ok(mark)
         }
 
@@ -252,7 +276,11 @@ mod ending {
             if Marked::by(self)?.marks(this)? {
                 Ok(())
             } else {
-                Err(not_found_on(this))
+                Err(refused(
+                    "this sandbox does not carry the run's mark, so box could not stop its programs \
+                     when the run ends"
+                        .to_string(),
+                ))
             }
         }
 
@@ -267,7 +295,11 @@ mod ending {
             if before.is_none() || process() != before || marks? {
                 Ok(())
             } else {
-                Err(not_found_on(pid))
+                Err(refused(
+                    "box stopped this run right after its start: it can't tell which programs belong \
+                     to the run, so it could not stop them at the end"
+                        .to_string(),
+                ))
             }
         }
 
@@ -306,7 +338,9 @@ mod ending {
                 )
             };
             if listed <= 0 {
-                return Err(failed("listing the processes of this host"));
+                return Err(failed(
+                    "box could not list this Mac's processes, so programs of this run may still be running",
+                ));
             }
             // A full buffer may have left some out.
             if (listed as usize) < pids.len() {
@@ -352,24 +386,13 @@ mod ending {
         }
     }
 
-    /// The failure of the last system call, while the box was `doing` something.
-    fn failed(doing: &str) -> ContainmentError {
-        unusable(format!("{doing}: {}", std::io::Error::last_os_error()))
+    /// The error `what`, with the reason of the last system call.
+    fn failed(what: &str) -> ContainmentError {
+        refused(format!("{what}: {}", std::io::Error::last_os_error()))
     }
 
-    /// The refusal of process `pid`, which should carry the mark.
-    fn not_found_on(pid: libc::pid_t) -> ContainmentError {
-        unusable(format!(
-            "sandbox_check does not find the run's mark on process {pid}, so the run could not end a \
-             program that leaves its process group"
-        ))
-    }
-
-    fn unusable(reason: String) -> ContainmentError {
-        ContainmentError::ApplyFailed {
-            backend: crate::backend::macos::seatbelt::MECHANISM.to_string(),
-            reason,
-        }
+    fn refused(reason: String) -> ContainmentError {
+        ContainmentError::RunPrograms { reason }
     }
 
     #[cfg(test)]
@@ -438,49 +461,74 @@ mod ending {
             }
         }
 
-        /// **A program that leaves its own sandbox between the two questions carries no mark**, although
-        /// its first answer came from inside that sandbox and its second from outside every one.
+        /// **A program that leaves another sandbox between the questions carries no mark**, also while macOS
+        /// still gives it the version from before.
         #[test]
         fn a_program_that_leaves_its_sandbox_carries_no_mark() {
-            use std::io::Write as _;
-            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+            static ASKED: AtomicU32 = AtomicU32::new(0);
+            /// The first answer comes from inside that sandbox, each later one from outside of every one.
+            unsafe extern "C" fn check(_: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
+                (ASKED.fetch_add(1, SeqCst) == 0).into()
+            }
+            assert!(!answered_by(check).marks(1).expect("an answer"));
+        }
+
+        /// **A process that ends between the questions is not set aside**, because another program can have
+        /// its PID at the next look.
+        #[test]
+        fn a_process_that_ends_between_the_questions_is_not_set_aside() {
             use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
-            static LEAVING: AtomicI32 = AtomicI32::new(0);
-            static ITS_INPUT: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
-            /// It answers for the program as its sandbox would: the first question from inside, each
-            /// later one from outside, after the exec that leaves it.
+            static ENDING: AtomicI32 = AtomicI32::new(0);
             unsafe extern "C" fn check(pid: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
-                if pid != LEAVING.load(SeqCst) {
-                    return 1;
-                }
-                let Some(mut input) = ITS_INPUT.lock().unwrap().take() else {
-                    return 0;
-                };
-                input.write_all(b"go\n").expect("the shell reads");
-                while program_name(pid) != "sleep" {
-                    std::thread::sleep(Duration::from_millis(1));
+                if pid == ENDING.load(SeqCst) {
+                    // SAFETY: the process is a child of this test, and no status is asked for.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                        libc::waitpid(pid, std::ptr::null_mut(), 0);
+                    }
                 }
                 1
             }
-
-            let mut leaving = std::process::Command::new("/bin/sh")
-                .args(["-c", "read go; exec /bin/sleep 20"])
-                .stdin(std::process::Stdio::piped())
+            let mut ending = std::process::Command::new("/bin/sleep")
+                .arg("20")
                 .spawn()
-                .expect("the shell starts");
-            *ITS_INPUT.lock().unwrap() = leaving.stdin.take();
-            LEAVING.store(leaving.id() as i32, SeqCst);
-            let found = answered_by(check).each(&mut Seen::default(), |_| {});
-            leaving.kill().expect("sleep ends");
-            leaving.wait().expect("sleep is reaped");
-            assert!(ITS_INPUT.lock().unwrap().is_none(), "nobody asked about it");
-            let found: Vec<_> = found
-                .expect("an answer")
-                .iter()
-                .map(|one| one.pid)
-                .collect();
-            assert!(!found.contains(&(leaving.id() as i32)), "{found:?}");
+                .expect("sleep starts");
+            ENDING.store(ending.id() as i32, SeqCst);
+            let mut seen = Seen::default();
+            answered_by(check)
+                .each(&mut seen, |_| {})
+                .expect("an answer");
+            let _ = ending.wait(); // the check reaped it
+            assert!(!seen.others.contains(&ENDING.load(SeqCst)));
+        }
+
+        /// **The kill reaches the program that was asked about and no other**: with the version from before
+        /// an exec, as with a reused PID, nothing gets it.
+        #[test]
+        fn a_kill_with_another_version_reaches_nothing() {
+            let marked = Marked::by(RunMark::draw().unwrap()).unwrap();
+            let mut program = std::process::Command::new("/bin/sleep")
+                .arg("20")
+                .spawn()
+                .expect("sleep starts");
+            let pid = program.id() as libc::pid_t;
+            let identity = identity(pid).expect("it runs");
+            let mut process = MarkedProcess {
+                pid,
+                identity: Identity {
+                    version: identity.version - 1,
+                    ..identity
+                },
+                program: "sleep".into(),
+            };
+            assert!(!marked.kill(&process), "another version gets no signal");
+            assert!(program.try_wait().expect("its status").is_none());
+            process.identity = identity;
+            assert!(marked.kill(&process), "the program gets it");
+            program.wait().expect("sleep is reaped");
         }
 
         /// **A process that gives no answer fails the end of the run, and stops no look at the others**, so
@@ -512,7 +560,7 @@ mod ending {
             odd.kill().expect("sleep ends");
             odd.wait().expect("sleep is reaped");
             let error = ended.expect_err("a process gave no answer").to_string();
-            assert!(error.contains("answered -1"), "{error}");
+            assert!(error.contains("and got -1"), "{error}");
             assert!(ASKED_AFTER_IT.load(SeqCst) > 0, "the look stopped there");
         }
 
