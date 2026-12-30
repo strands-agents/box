@@ -98,6 +98,8 @@ pub(super) struct RequestEdits {
     pub(super) mutations: Vec<Mutation>,
     pub(super) advisory: Option<String>,
     pub(super) redactor: Option<ResponseRedactor>,
+    /// Whether the edits strip the request `Cookie` header.
+    pub(super) strip_set_cookie: bool,
     /// Whether a partial response to this request is refused.
     pub(super) whole_response: bool,
     /// Whether the edits include [`whole_response_edits`].
@@ -196,6 +198,9 @@ impl CredentialCapability {
             Ok(None) => Ok(RequestEdits::default()),
             Ok(Some((attachment, redactor))) => {
                 let advisory = attachment.advisory_reason().map(str::to_string);
+                let strip_set_cookie = attachment
+                    .strip_headers()
+                    .any(|name| name.eq_ignore_ascii_case("cookie"));
                 let mut mutations = Vec::new();
                 // Strips first: the phantom must be gone before the real secret is set, and for a
                 // signed route every inbound signing artifact must be gone before the signature lands.
@@ -240,6 +245,7 @@ impl CredentialCapability {
                     mutations,
                     advisory,
                     redactor,
+                    strip_set_cookie,
                     whole_response: !signs,
                     range_fields_removed,
                 })
