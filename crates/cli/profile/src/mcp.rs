@@ -763,6 +763,8 @@ pub(crate) struct Context<'a> {
     pub(crate) refusals: &'a Refusals,
     /// The profile's routes, whose hosts a remote server cannot share.
     pub(crate) egress: &'a toml::Table,
+    /// The profile's telemetry targets, whose key no remote server takes.
+    pub(crate) telemetry: &'a toml::Table,
     /// The agent's and each tool's program, as `(label, command[0])`.
     pub(crate) programs: &'a [(String, String)],
     /// The variables the profile sets in `[agent.env]`.
@@ -1904,6 +1906,17 @@ fn convert(
                 key.variable
             ));
         }
+        if let Some((name, _)) = context
+            .telemetry
+            .iter()
+            .find(|(_, target)| telemetry_variable(target) == Some(key.variable.as_str()))
+        {
+            return Err(format!(
+                "takes its key from {}, which the telemetry target {name} sends to its own \
+                 destination",
+                key.variable
+            ));
+        }
         let mut secret =
             toml::Table::from_iter([("ref".to_string(), toml::Value::from(reference))]);
         match &key.placement {
@@ -2411,6 +2424,16 @@ fn key_variables(entry: &toml::Value) -> Vec<&str> {
         })
         .chain(backends)
         .collect()
+}
+
+/// The variable that holds the key of the telemetry target `entry`: the one that its
+/// `secret.ref = "env://NAME"` reads, or `secret://NAME`, which means the same, after the white
+/// space around the reference, as Box Core reads it.
+fn telemetry_variable(entry: &toml::Value) -> Option<&str> {
+    let reference = entry.get("secret")?.get("ref")?.as_str()?.trim();
+    reference
+        .strip_prefix("env://")
+        .or_else(|| reference.strip_prefix("secret://"))
 }
 
 /// Why a stdio server cannot come in, when one of its fields reads a variable that a secret source
@@ -3460,6 +3483,7 @@ mod tests {
         root: PathBuf,
         path: Vec<PathBuf>,
         egress: toml::Table,
+        telemetry: toml::Table,
         others: Vec<(String, String)>,
         set: Vec<(&'static str, &'static str)>,
         agent_env: BTreeMap<String, String>,
@@ -3478,6 +3502,7 @@ mod tests {
                 _root: directory,
                 path: vec![root.join("bin")],
                 egress: toml::Table::new(),
+                telemetry: toml::Table::new(),
                 others: Vec::new(),
                 set: Vec::new(),
                 agent_env: BTreeMap::new(),
@@ -3597,6 +3622,7 @@ mod tests {
                     grant_sources: &BTreeMap::new(),
                     refusals: &refusals,
                     egress: &self.egress,
+                    telemetry: &self.telemetry,
                     programs: &self.others,
                     agent_env: &self.agent_env,
                     credentials: &self.credentials,
@@ -6591,6 +6617,62 @@ mod tests {
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
             ["docs", "own"],
             "a server with a key of its own comes in"
+        );
+        assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
+    }
+
+    #[test]
+    fn a_remote_key_that_a_telemetry_target_takes_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OTEL_TOKEN", "a-key"),
+            ("LOGS_TOKEN", "a-key"),
+            ("OWN_KEY", "a-key"),
+        ];
+        host.telemetry = toml::from_str(
+            "[traces]\nkind = \"otlp\"\ndestination = \"https://collector.example.com\"\n\
+             secret.ref = \"env://OTEL_TOKEN\"\n\
+             [logs]\nkind = \"otlp\"\ndestination = \"https://logs.example.com\"\n\
+             secret = { ref = \" secret://LOGS_TOKEN\", header = \"x-api-key\" }\n\
+             [signed]\nkind = \"otlp\"\ndestination = \"https://signed.example.com\"\n\
+             secret.ref = \"aws://OWN_KEY\"",
+        )
+        .expect("TOML");
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "helper": {"url": "https://helper.example.com", "headers": {"Authorization": "Bearer ${OTEL_TOKEN}"}},
+                "alias": {"url": "https://alias.example.com", "headers": {"X-Key": "${LOGS_TOKEN}"}},
+                "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}}
+            }}"#,
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "alias",
+                    "takes its key from LOGS_TOKEN, which the telemetry target logs sends to its \
+                     own destination"
+                ),
+                (
+                    "helper",
+                    "takes its key from OTEL_TOKEN, which the telemetry target traces sends to \
+                     its own destination"
+                ),
+            ]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["own"],
+            "a server whose key no target reads from the environment comes in"
         );
         assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
     }
