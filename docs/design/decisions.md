@@ -872,7 +872,11 @@ and the answer can change the decision. Box has no control plane for signed bund
 organizational ceiling tier, or quarantine pushes. The operator distributes the policy file.
 
 **Rejected.** A remote decision for each request: it fails open during an outage and exceeds the
-latency budget. A Dogwood provider call inside a rule: the engine decides with no input or output.
+latency budget. A Dogwood provider call inside a rule: Dogwood runs every provider in the policy
+set on every decision, whatever the action, so each decision would call every service. Its resolver
+receives only the call's name and arguments, never the action or the rule. And a provider's value
+never reaches history, because the engine records the event before it computes the value, so no
+temporal rule could read an earlier answer.
 A source built into Box for each service: it would put every service's client and credentials in
 the trusted process, where a helper keeps them in a program the operator chooses.
 
@@ -892,14 +896,16 @@ published `dogwood-language` and `dogwood-local-engine` crates, each pinned at a
 the policy engine builds from registry dependencies alone.
 
 <a id="a-policy-computes-no-fact-from-a-provider"></a>
-### A policy computes no fact from an external provider
+### A policy calls no Dogwood information provider
 
 A policy states its conditions over the request's own typed context, and nothing else. A
 `Provider::Name(args)` call aborts box startup, because this build registers no information
 provider. A provider-free `guardrails { … }` clause is a tag, and the engine evaluates its condition
 without calling any classifier. The box also scans no source text, because the earlier scanners
-produced both false positives and false negatives. A rule cannot access a computed or model-derived
-fact.
+produced both false positives and false negatives. No Dogwood information provider computes a fact
+for a rule. A fact that a helper supplies, including a model's label, reaches a rule through
+enrichment instead ([an enrichment helper is the one outside
+call](#every-decision-is-local-and-in-process)).
 
 <a id="one-principal-one-resource-and-the-action-scopes-the-rule"></a>
 ### One principal, one resource, and the action scopes the rule
