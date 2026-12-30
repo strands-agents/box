@@ -603,9 +603,8 @@ fn relay(
         if !visible && can_write && !finishing {
             if revealing {
                 output.extend_from_slice(startup::CLEAR);
-                if let Some(mut startup) = native_startup.take() {
-                    terminal.output_state.process(&startup.bytes);
-                    output.append(&mut startup.bytes);
+                if let Some(startup) = native_startup.take() {
+                    output.extend(terminal.output_state.process(&startup.bytes));
                 }
                 visible = true;
             } else if !master_closed {
@@ -679,9 +678,8 @@ fn relay(
                 if hidden {
                     output.extend_from_slice(startup::CLEAR);
                 }
-                if hidden && let Some(mut startup) = native_startup.take() {
-                    terminal.output_state.process(&startup.bytes);
-                    output.append(&mut startup.bytes);
+                if hidden && let Some(startup) = native_startup.take() {
+                    output.extend(terminal.output_state.process(&startup.bytes));
                 } else {
                     restore_screen(&mut output, terminal.output_state.alternate())?;
                     finishing = true;
@@ -788,7 +786,8 @@ fn relay(
                     if let Some(startup) = &mut native_startup {
                         let start = output.len();
                         startup.push(agent, &mut output);
-                        terminal.output_state.process(&output[start..]);
+                        let modes = output.split_off(start);
+                        output.extend(terminal.output_state.process(&modes));
                         agent = &[];
                     }
                     if view.is_none()
@@ -798,9 +797,7 @@ fn relay(
                         while let Some((byte, rest)) = agent.split_first()
                             && !may_open(&terminal.output_state, at)
                         {
-                            output.extend_from_slice(
-                                terminal.output_state.process(std::slice::from_ref(byte)),
-                            );
+                            output.extend(terminal.output_state.process(&[*byte]));
                             agent = rest;
                         }
                         if may_open(&terminal.output_state, at) && !finishing {
@@ -810,10 +807,10 @@ fn relay(
                             dirty = true;
                         }
                     }
-                    agent = terminal.output_state.process(agent);
+                    let host = terminal.output_state.process(agent);
                     match &mut view {
-                        Some(open) => open.held.extend_from_slice(agent),
-                        None => output.extend_from_slice(agent),
+                        Some(open) => open.held.extend(host),
+                        None => output.extend(host),
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => master_closed = true,
@@ -1758,12 +1755,12 @@ mod tests {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.type_keys(before);
         assert_eq!(session.agent_input(before.len()), before);
-        session.child.write_all(b"\x1b[21t \x1b[6n").unwrap();
+        session.child.write_all(b"\x1b]11;?\x07 \x1b[6n").unwrap();
         session.wait(|screen| screen.cursor_position() == (0, 6));
         let mut shell = session._host_lifetime.try_clone().unwrap();
         session.child = tempfile::tempfile().unwrap();
         session._core = tempfile::tempfile().unwrap();
-        let mut answers = b"\x1b]la title\x1b\\\x1b[1;7R".to_vec();
+        let mut answers = b"\x1b]11;rgb:0/0/0\x07\x1b[1;7R".to_vec();
         let mut asked = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !asked.ends_with(b"\x1b[6n\x1b8") {

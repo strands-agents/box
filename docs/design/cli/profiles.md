@@ -294,6 +294,14 @@ terminal answers in order, so each older answer has come by then, and the agent 
 the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
 nothing more, and what the user typed is for the shell.
 
+`box` stops the questions whose answer is text that the agent chose, because at the prompt that text could
+be a command. It writes CAN, which makes a terminal drop the sequence, in place of the byte that completes
+one: the reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), and of xterm's
+font (`OSC 50 ; ?`). It also writes a space for U+0080 to U+009F, which xterm takes for the start of such a
+sequence. The other answers are numbers, names that the terminal knows, or Base64, and pass. One of those
+can still spell a path: the clipboard, where the terminal lets a program read it
+([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
+
 A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
 this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. What
 comes later than that lands at the prompt: the answer to the agent, and up to four short ones to `box`.

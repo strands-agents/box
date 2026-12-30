@@ -174,6 +174,10 @@ terminal does with that output. It can set the tab title, send a notification, s
 text differs from where it goes, and put text on your clipboard (OSC 52). What it puts on the
 clipboard can hold a command, so read a copied command before you paste it into a shell.
 
+`box` stops two questions that a program can ask your terminal: for the title of the window or its icon,
+and for the font. The answer is text that the agent chose, and one that comes after the run would land at
+your shell's prompt as if you typed it.
+
 Your terminal decides whether a program can also read your clipboard this way. Many terminals
 refuse or ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask,
 when you run an agent: a clipboard read sends what you last copied, such as a password, to the

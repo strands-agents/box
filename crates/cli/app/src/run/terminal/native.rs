@@ -39,18 +39,43 @@ enum Sequence {
 }
 
 impl OutputState {
-    /// Follow the agent's `bytes`, and return what the host gets: all but the rest of a cut sequence.
-    pub(super) fn process<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
-        let mut dropped = 0;
+    /// Follow the agent's `bytes`, and return what the host gets: all but the rest of a cut sequence, and
+    /// but the questions that `passed` stops.
+    pub(super) fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut host = Vec::with_capacity(bytes.len());
         for &byte in bytes {
+            let byte = self.passed(byte);
             self.cut &= byte != 0x1b && (self.continuation == 0 || (0x80..=0xbf).contains(&byte));
             self.byte(byte);
             if self.cut {
-                dropped += 1;
                 self.cut = self.unfinished();
+            } else {
+                host.push(byte);
             }
         }
-        &bytes[dropped..]
+        host
+    }
+
+    /// The byte that the host gets for `byte`, which is CAN (0x18) where a question for a title or a font
+    /// would end, because the answer is text that the agent chose.
+    fn passed(&self, byte: u8) -> u8 {
+        match (&self.sequence, byte) {
+            (Sequence::Csi, b't') if matches!(self.number(), Some(20 | 21)) => 0x18,
+            (Sequence::String, b'?') if self.number() == Some(50) => 0x18,
+            // A control of two bytes, which some terminals take for the start of a sequence
+            (_, 0x80..=0x9f) if self.previous == 0xc2 => 0xa0,
+            _ => byte,
+        }
+    }
+
+    /// The number that a control sequence or an operating system command starts with.
+    fn number(&self) -> Option<u32> {
+        let parameters = self.parameters.strip_prefix(b"]");
+        let digits = parameters
+            .unwrap_or(&self.parameters)
+            .split(|byte| !byte.is_ascii_digit())
+            .next()?;
+        std::str::from_utf8(digits).ok()?.parse().ok()
     }
 
     /// Whether `box` can write here without splitting an escape sequence or a character.
@@ -100,8 +125,8 @@ impl OutputState {
     }
 
     fn byte(&mut self, byte: u8) {
-        // ENQ, and a control of two bytes, which some terminals take for the start of a sequence
-        if byte == 0x05 || (self.previous == 0xc2 && (0x80..=0x9f).contains(&byte)) {
+        // ENQ
+        if byte == 0x05 {
             self.ask();
         }
         self.previous = byte;
@@ -183,7 +208,9 @@ impl OutputState {
     }
 
     fn parameter(&mut self, byte: u8) {
-        if self.parameters.len() < 64 {
+        if !(0x20..0x7f).contains(&byte) {
+            // A terminal skips these
+        } else if self.parameters.len() < 64 {
             self.parameters.push(byte);
         } else if byte == b'?' {
             // The mark of a question, however long the sequence is
@@ -234,11 +261,9 @@ impl OutputState {
                 plain.iter().all(|byte| (b'0'..=b';').contains(byte))
                     && match action {
                         // The reports among the window operations, which also save and restore the title
-                        b't' => !plain
-                            .split(|byte| !byte.is_ascii_digit())
-                            .next()
-                            .and_then(|digits| std::str::from_utf8(digits).ok()?.parse().ok())
-                            .is_some_and(|operation: u32| (11..=21).contains(&operation)),
+                        b't' => !self
+                            .number()
+                            .is_some_and(|number| (11..20).contains(&number)),
                         _ => !matches!(action, b'c' | b'n' | b'x'),
                     }
             }
@@ -254,7 +279,7 @@ impl OutputState {
         matches!(command, [b'0' | b'1' | b'2' | b'8' | b'9', b';', ..])
             || !command.contains(&b'?')
                 // iTerm2's reports, xterm's allowed commands, and kitty's clipboard
-                && ![b"1337;Report".as_slice(), b"60", b"61", b"5522"]
+                && ![b"1337;Re".as_slice(), b"1337;Cap", b"60", b"61", b"5522"]
                     .iter()
                     .any(|question| command.starts_with(question))
     }
@@ -474,11 +499,9 @@ mod tests {
         for question in [
             "\x05",
             "\x1bZ",
-            "\u{9b}6n",
             "\x1b[c",
             "\x1b[>c",
             "\x1b[6n",
-            "\x1b[21t",
             "\x1b[014;2t",
             "\x1b[x",
             "\x1b[?u",
@@ -488,6 +511,7 @@ mod tests {
             "\x1b[?25;2048h",
             "\x1b]11;?\x07",
             "\x1b]1337;ReportCellSize\x07",
+            "\x1b]1337;Capabilities\x07",
             &format!("\x1b]4;1;{};?\x07", "x".repeat(70)),
             "\x1bP$qm\x1b\\",
             "\x1b_Gi=1,a=q;\x1b\\",
@@ -495,6 +519,36 @@ mod tests {
             let mut state = OutputState::default();
             state.process(question.as_bytes());
             assert!(state.asked, "{question:?}");
+        }
+    }
+
+    /// **No question reaches the host that text of the agent is the answer to**, in no form that a terminal
+    /// reads, and the bytes around it do.
+    #[test]
+    fn output_state_stops_a_question_for_a_title_or_a_font() {
+        for (agent, host) in [
+            ("a\x1b[21tb", "a\x1b[21\x18b"),
+            ("\x1b[20;1t", "\x1b[20;1\x18"),
+            ("\x1b[0\x0021\x7ft", "\x1b[0\x0021\x7f\x18"),
+            ("\u{9b}21t", "\u{a0}21t"),
+            ("\x1b]50;#?\x1b\\", "\x1b]50;#\x18\x1b\\"),
+        ] {
+            let mut state = OutputState::default();
+            let mut written = Vec::new();
+            for byte in agent.bytes() {
+                written.extend(state.process(&[byte]));
+            }
+            assert_eq!(written, host.as_bytes(), "{agent:?}");
+            assert!(!state.asked && state.boundary());
+        }
+        for agent in [
+            "\x1b[22;0;0t\x1b[18t\x1b[>21t\x1b[2;1H",
+            "\x1b]2;50;a title?\x07\x1b]50;font\x07\x1b]150;?\x07é",
+        ] {
+            assert_eq!(
+                OutputState::default().process(agent.as_bytes()),
+                agent.as_bytes()
+            );
         }
     }
 
