@@ -656,7 +656,7 @@ optional. `$${{` produces literal `${{`. Table keys never contain placeholders.
 | `profile` | The profile folder |
 | `profile.file` | The profile's own file, such as `profile.toml` in the profile folder or the profile file that `box run` named |
 | `box` | This run's Box Core folder; its shell is in `${{ box }}/bin` |
-| `run.code` | Only in the agent's `env` (`[env]` in an agent pack, `[agent.env]` in a profile): a new, empty folder that the agent alone can read, write, and run from, for an agent that unpacks native libraries and loads them, such as `BUN_TMPDIR = "${{ run.code }}"`. Naming it makes the folder and its grants, for one run. |
+| `run.code` | Only in the agent's `env` (`[env]` in an agent pack, `[agent.env]` in a profile): a new, empty folder that the agent can read, write, and run from, closed to each tool, MCP server, the Shell, and Monty, for an agent that unpacks native libraries and loads them, such as `BUN_TMPDIR = "${{ run.code }}"`. Naming it makes the folder and its grants, for one run. |
 | `run.port` | Only in the agent's `env`: the port for a server that the agent starts for itself, such as `ACME_PORT = "${{ run.port }}"`. On macOS Box picks a free loopback port and opens it for the agent alone; on Linux it is `0`, any free port. |
 | `storage.<dir>` | A directory declared in `[storage] directories`; in a tool table, the tool's own storage directory of that name comes first |
 | `inputs.<name>` | An input's resolved value |

@@ -4083,7 +4083,7 @@ pub(crate) fn tool_storage(storage: &Path, tool: &str, directory: &str) -> PathB
 pub const CODE: &str = "code";
 
 /// The folder in [`CODE`], beside `box.toml` in the run's directory, that the agent writes code to
-/// and runs it from. No other process reaches it.
+/// and runs it from.
 pub fn run_code(beside: &Path) -> PathBuf {
     // new at each start: on macOS a process of a killed run lives on, with its grants
     static START: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
