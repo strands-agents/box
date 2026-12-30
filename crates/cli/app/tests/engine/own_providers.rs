@@ -761,7 +761,7 @@ fn an_address_gets_one_key() {
          [egress.query]\ndestinations = [\"query.example\"]\n\
          secret = { ref = \"env://KEY\", placement = \"query_param\", param = \"key\", phantom_prefix = \"sk-\" }\n\
          [egress.moved]\ndestinations = [\"moved.example/v1\"]\n\
-         [[egress.moved.backends]]\nurl = \"https://backend.example\"\nauth = \"env://KEY2\"\n\
+         [[egress.moved.backends]]\nurl = \"https://backend.example\"\nauth.ref = \"env://KEY2\"\n\
          [egress.own-named]\ndestinations = [\"mine.example\"]\nsecret.ref = \"env://KEY2\"\n\
          [mcp.docs]\ntype = \"http\"\ndestinations = [\"server.example/mcp\"]\n",
     );
