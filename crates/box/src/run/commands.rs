@@ -573,11 +573,17 @@ impl OnDemand {
     }
 }
 
+/// The most files that the `#!` lines behind one command add to its own.
+const INTERPRETERS_MAX: usize = 64;
+
 /// `files`, and each file that the `#!` line of one names, as the kernel and `env` read it, for programs
 /// that start in `/` and find a name in `search_path`.
 pub(super) fn with_interpreters(mut files: Vec<PathBuf>, search_path: &OsStr) -> Vec<PathBuf> {
+    let given = files.len();
+    // a longer chain runs through a file that a grant covers, and that file is among these
+    let is_read = |next, all| next < given || all < given + INTERPRETERS_MAX;
     let mut next = 0;
-    while let Some(file) = files.get(next) {
+    while let Some(file) = files.get(next).filter(|_| is_read(next, files.len())) {
         let line = shebang_line(file).unwrap_or_default();
         let paths = paths_in(&String::from_utf8_lossy(&line)).into_iter();
         let named = paths.map(|path| from_root(&path));
@@ -608,7 +614,9 @@ fn from_root(path: &str) -> PathBuf {
 /// the text of `sh -c`, and what follows an `=`, a `:` or an option in one.
 fn paths_in(element: &str) -> Vec<String> {
     let text = element.replace("${HOME}", "~").replace("$HOME", "~");
-    let mut words = shell_words(&text);
+    let mut words = [true, false]
+        .map(|keeps| shell_words(&text, keeps))
+        .concat();
     words.push(text);
     let parts = words.iter().flat_map(|word| {
         let parts = word.split(['=', ':', ',']).chain([word.as_str()]);
@@ -633,23 +641,30 @@ fn is_stream(path: &str) -> bool {
         "/dev/stderr",
         "/dev/fd",
         "/dev/tty",
+        // where Linux links the first four
+        "/proc/self/fd",
     ];
     // `/dev/fd/../../..` is a way back to `/`
     !path.contains("/..") && names.iter().any(|name| Path::new(path).starts_with(name))
 }
 
 /// The words of `text` as a shell splits them, without their quotes, and the words of each one that a
-/// quote keeps together, because it can be a script too.
-fn shell_words(text: &str) -> Vec<String> {
-    // no other blank ends a word
+/// quote keeps together, because it can be a script too. Between double quotes, sh keeps a backslash before
+/// most characters and `env -S` before fewer, so `keeps` gives one reading and its opposite the other.
+fn shell_words(text: &str, keeps: bool) -> Vec<String> {
+    // sh ends a word at a space, a tab, and a line feed, and `env -S` at the other three too
     let is_blank = |next: char| matches!(next, ' ' | '\t'..='\r');
     let (mut words, mut word, mut quote) = (Vec::new(), String::new(), None);
-    let mut rest = text.chars();
+    let mut rest = text.chars().peekable();
     while let Some(next) = rest.next() {
+        let stays = keeps && quote == Some('"');
+        let is_escaped = |next: &char| !stays || "$`\"\\\n".contains(*next);
         match next {
             _ if quote == Some(next) => quote = None,
             '"' | '\'' if quote.is_none() => quote = Some(next),
-            '\\' if quote != Some('\'') => word.extend(rest.next()),
+            '\\' if quote != Some('\'') && rest.peek().is_none_or(is_escaped) => {
+                word.extend(rest.next().filter(|next| *next != '\n'));
+            }
             _ if quote.is_none() && (is_blank(next) || "`;|&<>()".contains(next)) => {
                 words.push(std::mem::take(&mut word));
             }
@@ -661,7 +676,7 @@ fn shell_words(text: &str) -> Vec<String> {
     let inside: Vec<_> = words
         .iter()
         .filter(is_script)
-        .flat_map(|word| shell_words(word))
+        .flat_map(|word| shell_words(word, keeps))
         .collect();
     words.extend(inside);
     words
@@ -670,7 +685,11 @@ fn shell_words(text: &str) -> Vec<String> {
 impl Starter {
     /// Why a write grant that can change `place` is refused, with `or_keep` after the first fix.
     fn refusal(&self, place: &Path, or_keep: &str) -> String {
-        let place = place.display();
+        // the name can come from a `#!` line, and this text reaches a terminal
+        let place = place
+            .display()
+            .to_string()
+            .replace(char::is_control, "\u{fffd}");
         match self {
             Self::Server { table, program } => format!(
                 "this write grant can change {table} command {program} or its path, at {place}. \
@@ -1130,7 +1149,12 @@ mod tests {
             source.command.push(file.display().to_string());
         }
         source.command.push("--key=~//absent/key".into());
-        source.command.push("--cache=/tmp".into());
+        // Core grants no process `/tmp` itself
+        let shared = directory.join("shared");
+        std::fs::create_dir_all(shared.join("own")).expect("a shared folder");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o1777);
+        std::fs::set_permissions(&shared, mode).expect("a folder like `/tmp`");
+        source.command.push(format!("--cache={}", shared.display()));
         source.command.push("etc".into());
         let load = || ConfiguredCommands::load(&record).expect("the program loads");
         let commands = crate::test_support::with_operator_home(&directory, load);
@@ -1139,10 +1163,34 @@ mod tests {
             assert!(places.contains(file), "{file:?}");
         }
         assert!(!places.contains(&directory.join("my")), "a part of a path");
-        // `etc` is no path, and a grant inside `/tmp`, which every user writes, is fine
+        // `etc` is no path, and what is in a folder that every user writes doesn't count
         assert_eq!(commands.on_demand_folders(), Vec::<PathBuf>::new());
-        let shared = Path::new("/tmp").canonicalize().expect("a real path");
-        assert!(places.contains(&shared.join("*")), "a new file in `/tmp`");
+        assert!(
+            places.contains(&shared.join("*")),
+            "a new file in a shared folder"
+        );
+        let refusal = |writable: &Path| {
+            let refused = commands.validate_reach("[agent]", &reach(&directory, writable));
+            refused.err().map(|error| error.to_string())
+        };
+        assert!(refusal(&shared).is_some(), "a grant over a shared folder");
+        assert_eq!(refusal(&shared.join("own")), None, "a grant inside it");
+    }
+
+    #[test]
+    fn a_refusal_prints_no_control_character_of_a_first_line() {
+        let [scripts, writable] = [(); 2].map(|()| tempfile::tempdir().expect("directory"));
+        let [scripts, writable] =
+            [&scripts, &writable].map(|it| it.path().canonicalize().expect("a real path"));
+        let script = scripts.join("vault");
+        std::fs::write(&script, format!("#!{}/a\u{1b}b\n", writable.display())).expect("a script");
+        let mut record = source_record(Path::new("/bin/sh"));
+        let source = record.secret_source.get_mut("op").expect("the source");
+        source.command.push(script.display().to_string());
+        let commands = ConfiguredCommands::load(&record).expect("the program loads");
+        let refused = commands.validate_reach("[agent]", &reach(&scripts, &writable));
+        let text = refused.expect_err("the interpreter").to_string();
+        assert!(text.contains("/a\u{fffd}b"), "{text:?}");
     }
 
     /// A word of a text is a path from its start, as a shell reads it, and not from a `/` inside it.
@@ -1153,6 +1201,11 @@ mod tests {
             ("exec ${HOME}/My\\ Tools/run", "~/My Tools/run", true),
             ("~/'My Tools'/run", "~/My Tools/run", true),
             ("exec \"/a/R&D tools/run\"", "/a/R&D tools/run", true),
+            ("exec \"/a/my\\_bin/run\"", "/a/my\\_bin/run", true),
+            ("exec \"/a/my\\_bin/run\"", "/a/my_bin/run", true),
+            ("exec /a/my\\_bin/ru\\\nn", "/a/my_bin/run", true),
+            ("bash -c \"\\$HOME/app/run\"", "~/app/run", true),
+            ("true;/a/run|cat", "/a/run", true),
             ("bash -c \"exec /a/run '$1'\"", "/a/run", true),
             ("exec \"${RUN:-/a/run}\"", "/a/run", true),
             ("exec /a/x=y/run", "/a/x=y/run", true),
@@ -1161,6 +1214,10 @@ mod tests {
             ("@/a/options", "/a/options", true),
             ("exec \"$HOME\"/app/run", "/app/run", false),
             ("exec /a/run 2>/dev/stdout", "/dev/stdout", false),
+            ("exec /a/run 2>/proc/self/fd/2", "/proc/self/fd/2", false),
+            ("--files=/a/one,/a/run", "/a/run", true),
+            ("exec /a/x,y/run", "/a/x,y/run", true),
+            ("/a/run\r-u", "/a/run", true),
             ("/dev/fd/../../../a/run", "/dev/fd/../../../a/run", true),
             ("kv/app/key", "/app/key", false),
             ("--id=kv/app/key", "/app/key", false),
@@ -1238,6 +1295,7 @@ mod tests {
                 for (name, quote) in [
                     ("o p", "'"),
                     ("o p", "\""),
+                    ("o\\_p", "\""),
                     ("o\u{3000}p", ""),
                     ("o\u{3000}p", "'"),
                 ] {
