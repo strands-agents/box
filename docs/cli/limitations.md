@@ -45,7 +45,8 @@ again: the rules in your policy files, and the shell and Python limits of your p
 for every box, such as changes to the box home, your profile, and `.box`
 ([Generated policy](policies-reference.md#generated-policy)). A `deny_write` folder is then open to
 the box's shell and Python, so they can change a program in it that a later run runs. The folders
-and programs set when the run started still limit the agent.
+and programs set when the run started still limit the agent. `box` says that policy is off when you go
+back to the agent and when the run ends, and nothing on the agent's screen says so in between.
 
 A run's records, in `~/.strands/box/r/<box ID>/`, are the box's own decisions for that run, and they
 stay until `box profile clean` removes the run. They're a plain file on your machine, not a tamper-proof

@@ -506,7 +506,8 @@ done"#;
 
 /// **Policy off keeps the rules `box` writes**: with a profile policy that permits everything, the
 /// box's shell cannot append to the profile's `policy.dw` with policy on or off, so a run cannot
-/// plant rules that the next run loads.
+/// plant rules that the next run loads. `box` says that policy is off on the way back to the agent, and at
+/// the end.
 #[test]
 fn policy_off_still_refuses_a_write_to_the_profiles_policy() {
     use std::io::{Read as _, Write as _};
@@ -583,9 +584,12 @@ done"#,
         input.write_all(b"\x1d\x1c").unwrap();
         wait("POLICY OFF", true);
         input.write_all(b"\x1d").unwrap();
+        wait("POLICY OFF  To turn it on again", true);
         wait("READY", false);
         writeln!(input, "2").unwrap();
         wait("REFUSED 2", false);
+        writeln!(input, "quit").unwrap();
+        wait("box: policy was off when this run ended", false);
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);

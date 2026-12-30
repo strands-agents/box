@@ -41,6 +41,8 @@ const SEQUENCE_WAIT: Duration = Duration::from_millis(250);
 const HELD_LIMIT: usize = 16 * 1024 * 1024;
 /// The input the agent has not read that `box` holds before it drops more, far above a usual paste.
 const UNREAD_LIMIT: usize = 16 * 1024 * 1024;
+/// How long the user reads that policy is off, on the way from the view back to the agent.
+const POLICY_NOTICE: Duration = Duration::from_secs(2);
 /// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
 const REDRAW_NUDGE: Duration = Duration::from_millis(50);
 
@@ -443,6 +445,8 @@ fn relay(
     };
     let mut view: Option<OpenView> = None;
     let mut opening: Option<Instant> = None;
+    // When the user read that policy is off, on the way from the view back to the agent.
+    let mut told: Option<Instant> = None;
     let mut nudge: Option<Instant> = None;
     let mut panel: Option<BannerFrame> = None;
     let mut pending_files = None;
@@ -489,15 +493,10 @@ fn relay(
                 policy.restore()?;
             }
             worker = None;
-            panel = None;
             opening = None;
-            if let Some(open) = view.take() {
-                close_view(terminal, &mut output, master, open, &mut nudge)?;
-            }
+            told.get_or_insert_with(Instant::now);
+            input.toggle_view = false;
             input.open = false;
-            input.controls = None;
-            input.files.clear();
-            pending_files = None;
         }
         dirty |= terminal.resizes.pending().next().is_some();
         let requested_size = terminal_size(terminal.input.as_raw_fd())?;
@@ -541,6 +540,7 @@ fn relay(
         if let Some(policy) = policy {
             for (status, error) in policy.changes.try_iter() {
                 policy_status = status;
+                diagnostics.policy_off = !status.enabled;
                 if let Some(error) = error {
                     diagnostics.message(&format!("box: policy update failed: {error}\n"));
                 }
@@ -548,24 +548,39 @@ fn relay(
         }
         input.reload_available = policy_status.pending && policy_status.enabled;
         if std::mem::take(&mut input.toggle_view) {
-            if let Some(open) = view.take() {
-                close_view(terminal, &mut output, master, open, &mut nudge)?;
-                input.open = false;
-                input.controls = None;
-                input.files.clear();
-                input.pointer = None;
-                pending_files = None;
-                panel = None;
-                drawn = None;
-            } else if opening.take().is_none() {
-                opening = Some(Instant::now());
+            opening = (input.open && view.is_none()).then(Instant::now);
+            if told.take().is_some() && view.is_some() {
+                output.extend_from_slice(b"\x1b[?1003h");
             }
+        }
+        // Policy can go off after the view closed, and the view then opens again for the notice
+        let telling = !input.open
+            && !policy_status.enabled
+            && told.is_none_or(|at| at.elapsed() < POLICY_NOTICE);
+        if telling && view.is_none() {
+            opening.get_or_insert_with(Instant::now);
         }
         if opening.is_some_and(|at| may_open(&terminal.output_state, at)) && !finishing {
             opening = None;
             view = Some(open_view(terminal, &mut output));
-            input.open = true;
             dirty = true;
+        }
+        if telling && view.is_some() {
+            told.get_or_insert_with(|| {
+                output.extend(policy_notice(terminal).bytes());
+                Instant::now()
+            });
+        }
+        if !input.open {
+            input.controls = None;
+            input.files.clear();
+            input.pointer = None;
+            pending_files = None;
+            panel = None;
+            drawn = None;
+            if !telling && let Some(open) = view.take() {
+                close_view(terminal, &mut output, master, open, &mut nudge)?;
+            }
         }
         // A policy key acts only once the view shows its result. A key pressed while the view
         // waits to open stays pending, and one left when the open is cancelled is dropped.
@@ -583,7 +598,7 @@ fn relay(
         }
         if let Some(BannerWorker { requests, .. }) = &worker {
             let _ = requests.try_send(request(
-                view.is_some(),
+                view.is_some() && input.open,
                 terminal,
                 activity,
                 scroll,
@@ -803,7 +818,6 @@ fn relay(
                         if may_open(&terminal.output_state, at) && !finishing {
                             opening = None;
                             view = Some(open_view(terminal, &mut output));
-                            input.open = true;
                             dirty = true;
                         }
                     }
@@ -898,6 +912,19 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
         synchronized,
         held: Vec::new(),
     }
+}
+
+/// What the user reads alone on the screen while policy is off, in colors that the agent can't change.
+fn policy_notice(terminal: &Terminal) -> String {
+    let color = if terminal.color {
+        "\x1b[1;38;2;228;232;235;48;2;190;48;35m"
+    } else {
+        ""
+    };
+    format!(
+        "\x1b[?1003l\x1b[?6l\x1b[0m\x1b[2J\x1b[H{color} POLICY OFF  To turn it on again, press {} and then Ctrl+\\ ",
+        terminal.view_key
+    )
 }
 
 /// Close the activity view: give the host back the agent's screen and modes, then the agent output
@@ -1575,6 +1602,7 @@ mod tests {
         _core: File,
         _host_lifetime: File,
         _scene: super::super::policy::tests::Scene,
+        /// Each policy that `box` installs, which takes effect once the test has received it.
         installs: mpsc::Receiver<String>,
     }
 
@@ -1600,7 +1628,7 @@ mod tests {
             let (read, write) = nix::unistd::pipe().unwrap();
             let mut diagnostics = Log::new(File::from(read), tempfile::tempfile());
             let host_lifetime = terminal.output.try_clone().unwrap();
-            let (installed, installs) = mpsc::channel();
+            let (installed, installs) = mpsc::sync_channel(0);
             let scene = super::super::policy::tests::Scene::new();
             let policy = scene.start(move |policy| {
                 let _ = installed.send(policy.text.clone());
@@ -1691,6 +1719,23 @@ mod tests {
 
         fn type_keys(&mut self, keys: &[u8]) {
             self.host.write_all(keys).unwrap();
+        }
+
+        /// Type `keys`, and wait until `box` has read them, so it does not read them with later ones.
+        fn press(&mut self, keys: &[u8]) {
+            self.type_keys(keys);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut unread = 1;
+            while unread > 0 {
+                assert!(Instant::now() < deadline, "`box` did not read {keys:?}");
+                std::thread::sleep(Duration::from_millis(5));
+                let terminal = self._host_lifetime.as_raw_fd();
+                // SAFETY: the call writes one number.
+                assert_eq!(
+                    unsafe { libc::ioctl(terminal, libc::FIONREAD, &mut unread) },
+                    0
+                );
+            }
         }
 
         /// What the agent receives within a short wait, without blocking.
@@ -2034,6 +2079,63 @@ mod tests {
         session.type_keys(b"b");
         assert_eq!(session.agent_input(1), b"b");
         session.finish();
+    }
+
+    /// **The user reads that policy is off on each way back to the agent**, and the agent can't draw over it:
+    /// also when policy goes off only after the view closed. The view's key goes back to the view from there.
+    #[test]
+    fn each_way_back_to_the_agent_with_policy_off_says_so() {
+        use vt100::MouseProtocolMode::{AnyMotion, None as NoMouse};
+        let off = |screen: &vt100::Screen| {
+            let text = screen.contents();
+            text.trim() == "POLICY OFF  To turn it on again, press Ctrl+] and then Ctrl+\\"
+                && screen.mouse_protocol_mode() == NoMouse
+        };
+        for late in [false, true] {
+            let mut session = Session::start(drawing("ACTIVITY VIEW"));
+            let view = |screen: &vt100::Screen| {
+                screen.contents().contains("ACTIVITY VIEW")
+                    && screen.mouse_protocol_mode() == AnyMotion
+            };
+            session.press(b"\x1d");
+            session.wait(view);
+            session.press(b"\x1c");
+            if late {
+                session.press(b"\x1d");
+                session.wait(|screen| !screen.alternate_screen());
+                session
+                    .installs
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else {
+                session
+                    .installs
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                session.press(b"\x1d");
+            }
+            session.wait(off);
+            session.press(b"\x1d");
+            session.wait(view);
+            session.press(b"\x1d");
+            session.wait(off);
+            let shown = Instant::now();
+            session
+                .child
+                .write_all(b"\x1b[2J\x1b[Hall is well")
+                .unwrap();
+            session.press(b"typed");
+            assert_eq!(session.agent_input(5), b"typed");
+            assert!(off(session.screen.screen()));
+            session.wait(|screen| screen.contents() == "all is well");
+            assert!(!session.screen.screen().alternate_screen());
+            assert!(
+                shown.elapsed() > Duration::from_millis(1500),
+                "no time to read"
+            );
+            session.finish();
+        }
     }
 
     /// **The view opens while the agent reads nothing**, and a large paste still reaches the agent whole.

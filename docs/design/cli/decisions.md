@@ -1501,13 +1501,19 @@ profile, and `.box`, so the Shell and Monty cannot plant rules for a later run. 
 operator adds turns off: rule files, and the forbids of a profile's `[filesystem] deny` and
 `deny_write`.
 
+Policy stays off when the operator goes back to the agent. Each time, `box` says so alone on the screen
+for two seconds, while it holds the agent's output, and once more when the run ends.
+
 **Rejected.** One permit in place of the whole policy: the Shell could then append to the
 profile's rule files. Keeping what the operator adds, such as the `deny_write` forbids that let
 `box` accept a program under a write grant: policy off is the operator's switch for their own
-choices.
+choices. Policy on again when the activity view closes: policy would then never be off while the
+operator works with the agent. A row that stays on the screen: `box` would have to repaint the agent's
+output around it.
 
 **Cost.** While policy is off, the Shell and Monty can read a `deny` path and change a `deny_write`
-folder, including a program a later run runs. The agent's sandbox still holds both.
+folder, including a program a later run runs. The agent's sandbox still holds both. While the operator
+works with the agent, nothing on the screen says that policy is off.
 
 <a id="box-run-takes-no-option-values"></a>
 ### A run's grants and rules are what the profile says, so `box run` sets no input
