@@ -2463,11 +2463,11 @@ fn get_on_a_signed_route(
     (head, body, whole)
 }
 
-/// The bytes a part of a large object can start with, which are also byte-order marks.
+/// The byte-order marks a partial response can start with.
 const PART_STARTS: [&[u8]; 3] = [&[0xff, 0xfe], &[0xfe, 0xff], &[0x00, 0x00, 0xfe, 0xff]];
 
-/// A part of an object, read with `Range` on a route that only signs, is delivered whole whatever
-/// bytes it starts with: the start of a part is not the start of the object.
+/// A partial response to a read with `Range` on a route that only signs is delivered whole
+/// whatever bytes it starts with, for a range inside the object and for one from byte 0.
 #[test]
 fn a_part_of_an_object_on_a_signed_route_is_delivered_whatever_bytes_it_starts_with() {
     let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
@@ -2475,28 +2475,37 @@ fn a_part_of_an_object_on_a_signed_route_is_delivered_whatever_bytes_it_starts_w
     for start in PART_STARTS {
         let mut part = start.to_vec();
         part.extend_from_slice(&[0x1f, 0x8b, 0x00, 0x7b, 0x41, 0x00, 0x42, 0x00]);
-        let sent = part.clone();
-        let upstream = TlsUpstream::start_custom(host, move |tls, _request| {
-            let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: binary/octet-stream\r\n\
-                 Content-Range: bytes 8388608-{}/10000000000\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n",
-                8_388_607 + sent.len(),
-                sent.len()
+        // (the `Range` sent, the first byte of the part, the size of the object)
+        let ranges: [(&str, usize, usize); 2] = [
+            ("bytes=8388608-8388617", 8_388_608, 10_000_000_000),
+            ("bytes=0-", 0, part.len()),
+        ];
+        for (range, first, size) in ranges {
+            let sent = part.clone();
+            let upstream = TlsUpstream::start_custom(host, move |tls, _request| {
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: binary/octet-stream\r\n\
+                     Content-Range: bytes {first}-{}/{size}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    first + sent.len() - 1,
+                    sent.len()
+                );
+                std::io::Write::write_all(tls, head.as_bytes()).unwrap();
+                std::io::Write::write_all(tls, &sent).unwrap();
+                std::io::Write::flush(tls).unwrap();
+            });
+            let (head, got, whole) = get_on_a_signed_route(&upstream, &[("Range", range)]);
+            assert_eq!(
+                upstream.last_request().header("range").as_deref(),
+                Some(range)
             );
-            std::io::Write::write_all(tls, head.as_bytes()).unwrap();
-            std::io::Write::write_all(tls, &sent).unwrap();
-            std::io::Write::flush(tls).unwrap();
-        });
-        let (head, got, whole) =
-            get_on_a_signed_route(&upstream, &[("Range", "bytes=8388608-8388617")]);
-        assert_eq!(
-            upstream.last_request().header("range").as_deref(),
-            Some("bytes=8388608-8388617")
-        );
-        assert!(head.starts_with("HTTP/1.1 206"), "{start:02x?}: {head}");
-        assert!(whole, "{start:02x?}");
-        assert_eq!(got, part, "{start:02x?}");
+            assert!(
+                head.starts_with("HTTP/1.1 206"),
+                "{start:02x?} {range}: {head}"
+            );
+            assert!(whole, "{start:02x?} {range}");
+            assert_eq!(got, part, "{start:02x?} {range}");
+        }
     }
 }
 
