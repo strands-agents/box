@@ -270,7 +270,7 @@ mod tests {
         );
     }
 
-    /// **No program that the box starts inherits the listener**, such as the command that reads a secret.
+    /// **No program that the box starts inherits the listener**, such as an AWS profile's helper.
     #[test]
     fn the_received_listener_closes_on_exec() {
         let (box_side, child_side) = NetnsRelay::control_pair().unwrap();
