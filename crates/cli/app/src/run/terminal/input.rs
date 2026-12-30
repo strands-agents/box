@@ -83,7 +83,8 @@ impl Input {
                 self.pasted(byte, agent);
                 continue;
             }
-            // Alt with a key sends the same two bytes, and no other key can come right after them.
+            // Alt with a key sends the same two bytes, so it is a key when no text follows within the
+            // escape wait. A key typed or sent right after it reads as an answer, which the agent gets.
             if matches!(self.pending[..], [0x1b, b']' | b'P' | b'X' | b'^' | b'_']) {
                 let start = std::mem::take(&mut self.pending);
                 self.answer = byte >= 0x20;
