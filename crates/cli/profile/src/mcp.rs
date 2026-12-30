@@ -494,18 +494,28 @@ pub struct Detected {
     pub dropped: Vec<(String, String)>,
     /// Each variable of a stdio server whose value holds options, which `box` does not read.
     pub options: Vec<String>,
+    /// `localhost` or `127.0.0.1`, when a remote server's address names it: in a box, that is the box.
+    pub loopback_host: Option<String>,
 }
 
 impl Detected {
-    /// The end of the server's report line: its key, or the variables it gets.
+    /// The end of the server's report line: its key, or the variables it gets, and why it can't answer.
     fn detail(&self) -> String {
-        if !self.variables.is_empty() {
+        let mut detail = if !self.variables.is_empty() {
             format!(", with the key in {}", self.variables.join(", "))
         } else if !self.env.is_empty() {
             format!(", with {}", self.env.join(", "))
         } else {
             String::new()
+        };
+        if let Some(host) = &self.loopback_host {
+            detail += &format!(
+                ", but in the box {host} is the box itself, so the agent can't connect; your project's \
+                 settings can name this machine as host.box.internal \
+                 (docs/cli/troubleshooting.md#the-agent-cant-reach-an-mcp-server-on-your-machine)"
+            );
         }
+        detail
     }
 }
 
@@ -1192,6 +1202,9 @@ pub(crate) fn detect(
             )));
             continue;
         }
+        let loopback_host = host
+            .filter(|host| ["localhost", "127.0.0.1"].contains(host))
+            .map(str::to_string);
         let port = candidate
             .table
             .get("destinations")
@@ -1400,6 +1413,7 @@ pub(crate) fn detect(
             env,
             dropped,
             options: candidate.options,
+            loopback_host,
         });
     }
     let additions: Vec<String> = mcp
@@ -5258,7 +5272,7 @@ mod tests {
         let host = Host::new();
         let file = host.file(
             ".claude.json",
-            r#"{"s": {"local": {"url": "http://localhost:3000/mcp"}}}"#,
+            r#"{"s": {"local": {"url": "http://localhost:3000/mcp"}, "ours": {"url": "http://host.box.internal:3000/mcp"}}}"#,
         );
         let mut mcp = toml::Table::new();
         let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
@@ -5268,6 +5282,11 @@ mod tests {
             toml::Value::from(vec!["localhost:3000"]),
             "{mcp:?}"
         );
+        let lines = servers.detected_lines(&host.home());
+        let ends: Vec<&str> = lines.iter().map(|(.., detail)| detail.as_str()).collect();
+        assert!(ends[0].contains("localhost is the box itself"), "{ends:?}");
+        assert!(ends[0].contains("as host.box.internal"), "{ends:?}");
+        assert_eq!(ends[1], "", "the gateway's own name for this machine");
     }
 
     #[test]

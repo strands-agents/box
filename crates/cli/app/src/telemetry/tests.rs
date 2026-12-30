@@ -348,6 +348,7 @@ fn contributing_packs_keep_each_accepted_launcher_once() {
             env: vec![],
             dropped: vec![],
             options: vec![],
+            loopback_host: None,
         }],
         skipped: vec![Skipped {
             name: "rejected-uvx".into(),
