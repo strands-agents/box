@@ -1,4 +1,4 @@
-//! Load-time judgement of the path, program, host, address, request path, and resource uri literals a rule compares.
+//! Load-time judgement of the path, program, host, address, request path, request method, and resource uri literals a rule compares.
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -14,7 +14,9 @@ use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
 use crate::schema::action::{FS_OTHER, SHELL_SPAWN};
-use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
+use crate::schema::attr::{
+    CWD, HOST, IP4, IP6, METHOD, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI,
+};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
@@ -677,7 +679,10 @@ impl Scope {
             (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
                 Some(Checks { path: true })
             }
-            (Self::Network, HOST | IP4 | IP6) | (Self::Mcp, URI) => Some(Checks { path: false }),
+            // `mcp:call` also carries a `method`, the JSON-RPC one, which is written in lower case.
+            (Self::Network, HOST | IP4 | IP6 | METHOD) | (Self::Mcp, URI) => {
+                Some(Checks { path: false })
+            }
             _ => None,
         }
     }
@@ -692,6 +697,9 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
     }
     if attribute == URI {
         return judge_uri_literal(&format!("\"{literal}\""), literal, str::to_string);
+    }
+    if attribute == METHOD {
+        return judge_request_method(&format!("\"{literal}\""), literal);
     }
     if attribute == PROGRAM {
         return if literal.contains('/') {
@@ -752,6 +760,9 @@ fn judge_pattern(
     }
     if attribute == URI {
         return judge_uri_pattern(elements, &pattern);
+    }
+    if attribute == METHOD {
+        return judge_request_method(&format!("the pattern \"{pattern}\""), &pattern);
     }
     if attribute == PROGRAM {
         let names_a_path = elements
@@ -847,6 +858,24 @@ fn judge_host_literal(literal: &str) -> Finding {
         ));
     }
     Finding::Sound
+}
+
+/// A request method literal or pattern a decision can match, which it can only when it holds no
+/// lower-case letter.
+fn judge_request_method(subject: &str, written: &str) -> Finding {
+    match request_method_fault(written) {
+        Some(fault) => Finding::Inert(format!(
+            "compares context.input.{METHOD} with {subject}, {fault}"
+        )),
+        None => Finding::Sound,
+    }
+}
+
+/// Why no request method equals `written`, and what to write, or `None` when one can: the gateway
+/// reports a method in upper case.
+pub(crate) fn request_method_fault(written: &str) -> Option<String> {
+    let upper = written.to_ascii_uppercase();
+    (upper != written).then(|| format!("and a method is spelled in upper case; write \"{upper}\""))
 }
 
 /// A resource uri literal a decision can bind, which it can only when the literal is its own
@@ -1830,12 +1859,24 @@ fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) ->
     }
 }
 
-/// The checked attribute when `node` reads a path, program, host, address, or resource uri under
-/// `context.input`.
+/// The checked attribute when `node` reads a path, program, host, address, method, or resource uri
+/// under `context.input`.
 fn input_attribute(node: &Value) -> Option<String> {
     let access = node.get(".")?;
     let attribute = access.get("attr")?.as_str()?;
-    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6, URI].contains(&attribute) {
+    if ![
+        PATH,
+        PROGRAM_PATH,
+        PROGRAM,
+        CWD,
+        HOST,
+        IP4,
+        IP6,
+        METHOD,
+        URI,
+    ]
+    .contains(&attribute)
+    {
         return None;
     }
     is_context_input(access.get("left")?).then(|| attribute.to_string())
@@ -2483,6 +2524,134 @@ mod tests {
                 assert!(error.contains("rule @id(\"block_host\")"), "{error}");
                 assert!(error.contains(&format!("write \"{canonical}\"")), "{error}");
             }
+        }
+    }
+
+    /// The gateway reports a request method in upper case, so a literal with a lower-case letter
+    /// can match no request, on either action that carries a request method.
+    #[test]
+    fn a_request_method_literal_with_a_lower_case_letter_is_refused_with_its_upper_case_spelling() {
+        for (literal, upper) in [
+            ("delete", "DELETE"),
+            ("Delete", "DELETE"),
+            ("dELETE", "DELETE"),
+            ("m-search", "M-SEARCH"),
+        ] {
+            for action in ["http:request", "websocket:connect"] {
+                for condition in [
+                    format!(r#"context.input.method == "{literal}""#),
+                    format!(r#""{literal}" == context.input.method"#),
+                    format!(r#"!(context.input.method == "{literal}")"#),
+                    format!(r#"["GET", "{literal}"].contains(context.input.method)"#),
+                ] {
+                    let policies = parsed(&format!(
+                        r#"@id("no_delete")
+                        forbid(principal, action == Box::Action::"{action}", resource)
+                        when {{ {condition} }};"#
+                    ));
+                    let error = judge(&policies, &Operator::unanchored())
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        error.contains(&format!(
+                            "rule @id(\"no_delete\") compares context.input.method with \
+                             \"{literal}\", and a method is spelled in upper case; write \
+                             \"{upper}\""
+                        )),
+                        "{action} {condition}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A `like` pattern over a request method is held to the same spelling, wildcards kept.
+    #[test]
+    fn a_request_method_pattern_with_a_lower_case_letter_is_refused() {
+        for (pattern, upper) in [("del*", "DEL*"), ("*t", "*T"), ("P*ch", "P*CH")] {
+            for action in ["http:request", "websocket:connect"] {
+                let policies = parsed(&format!(
+                    r#"@id("some")
+                    forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ context.input.method like "{pattern}" }};"#
+                ));
+                let error = judge(&policies, &Operator::unanchored())
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!(
+                        "compares context.input.method with the pattern \"{pattern}\", and a \
+                         method is spelled in upper case; write \"{upper}\""
+                    )),
+                    "{action} {pattern}: {error}"
+                );
+            }
+        }
+    }
+
+    /// A request method with no lower-case letter is sound in every shape the judge reads.
+    #[test]
+    fn a_request_method_in_upper_case_is_sound() {
+        for condition in [
+            r#"context.input.method == "DELETE""#,
+            r#"!(context.input.method == "GET")"#,
+            r#"context.input.method == "M-SEARCH""#,
+            r#"["GET", "HEAD"].contains(context.input.method)"#,
+            r#"context.input.method like "P*""#,
+            r#"context.input.method like "*""#,
+        ] {
+            for action in ["http:request", "websocket:connect"] {
+                let policies = parsed(&format!(
+                    r#"forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ {condition} }};"#
+                ));
+                let warnings = judge(&policies, &Operator::unanchored())
+                    .unwrap_or_else(|error| panic!("{action} {condition}: {error}"));
+                assert!(warnings.is_empty(), "{action} {condition}: {warnings:?}");
+            }
+        }
+    }
+
+    /// The `method` of an `mcp:call` is the JSON-RPC method, which is written in lower case, so a
+    /// rule on it loads in every shape.
+    #[test]
+    fn an_mcp_call_rule_on_a_lower_case_method_loads() {
+        for condition in [
+            r#"context.input.method == "tools/call""#,
+            r#"context.input.method like "tools/*""#,
+            r#"["tools/list", "prompts/list"].contains(context.input.method)"#,
+            r#"context.input.method == context.input.method"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+                when {{ {condition} }};"#
+            ));
+            let warnings = judge(&policies, &Operator::unanchored())
+                .unwrap_or_else(|error| panic!("{condition}: {error}"));
+            assert!(warnings.is_empty(), "{condition}: {warnings:?}");
+        }
+    }
+
+    /// A request method read in a shape the judge cannot read is refused, as for a host, so a
+    /// lower-case literal cannot load behind it.
+    #[test]
+    fn a_read_of_a_request_method_in_a_shape_the_judge_cannot_read_is_refused() {
+        for condition in [
+            r#"context.input.method == (if context.input.port == 443 then "delete" else "DELETE")"#,
+            r#"context.input.method == context.input.method"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("opaque")
+                forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("rule @id(\"opaque\") reads context.input.method"),
+                "{condition}: {error}"
+            );
         }
     }
 
