@@ -57,7 +57,8 @@ Codex refuses those commands instead of asking, unless your organization require
 Each rule and each approved command comes in as Codex saved it. So a key typed in a command that
 you approved, such as a token in a `curl` command, is one the agent can read. Take the key out of
 the files in your Codex folder's `rules` before the profile's first run. If the profile has run
-already, take it out of the copy in its storage too.
+already, take it out of the box's copy too: `agent/home/rules` in the storage folder that
+`box profile show` prints. No option turns this copy off.
 
 Codex reads your organization's `/etc/codex/requirements.toml` and
 `/etc/codex/managed_config.toml` read-only.

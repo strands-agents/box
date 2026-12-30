@@ -336,7 +336,8 @@ one of your Claude Code permission rules. The agent pack's README says what the 
 how to keep a key out.
 
 To turn a copy off, set the agent pack's option under `[options]`, such as
-`claude.import-skills = false`. `box profile show` lists the options a profile takes. An agent pack
+`claude.import-skills = false`. Not every copy has an option: the pack's README says which do.
+`box profile show` lists the options a profile takes. An agent pack
 can also bring your agent's hooks into the box, and its README says which hooks run there and what
 they can't do.
 
