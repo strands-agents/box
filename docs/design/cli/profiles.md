@@ -612,7 +612,9 @@ work in this order:
    declares, and a detected server's host comes from the agent's settings. So is a later server whose variable an
    earlier one or a profile table with `type = "http"` takes, by `env://` or `secret.env`, because
    Box Core gives each binding its own placeholder under the one variable, or whose variable the
-   `auth` of a backend of a profile table reads, with a `type` or without (`mcp::backend_variables`).
+   `auth` of a backend of a profile table reads (`mcp::backend_variables`): a table with
+   `type = "http"`, or a table with no `type` when the run finds the server of its name, that
+   server included, because its host comes from the agent's settings.
    Box Core does not compare a server's variable with a
    backend's `auth` or with a telemetry target's `secret`, so `box` does.
 5. **Name.** A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
