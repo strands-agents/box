@@ -636,11 +636,20 @@ fn generated_policy(
             ),
         );
     }
+    let tools = profile.tool.values().map(|tool| &tool.filesystem);
+    let tool_writes: Vec<PathBuf> = tools
+        .flat_map(|filesystem| filesystem.write.iter().chain(&filesystem.write_file))
+        .map(|entry| expand_home(home, Path::new(entry)))
+        .collect();
+    let tool_states = profile.storage.tool_states.iter().filter(|state| {
+        let mut writes = tool_writes.iter();
+        writes.any(|write| write.starts_with(state) || state.starts_with(write))
+    });
     let writable: Vec<String> = profile
         .storage
         .directories
         .iter()
-        .chain(&profile.storage.tool_states)
+        .chain(tool_states)
         .map(|directory| format!("({})", within(&tilde(home, directory))))
         .collect();
     let except = if writable.is_empty() {

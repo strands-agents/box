@@ -15907,7 +15907,8 @@ fn absolute_mcp_commands_resolve_each_launchers_selected_installation() {
 /// `fetch`'s `prefix` state.
 const LAUNCHER_CACHE_PROFILE: &str = "packs = ['@box/agent', '@box/npx']\n\
      [agent]\ncommand = ['/usr/bin/true']\n[storage]\ndirectories = ['config']\n\
-     [tool.fetch]\ncommand = ['/usr/bin/true']\nstorage.directories = ['prefix']";
+     [tool.fetch]\ncommand = ['/usr/bin/true']\nstorage.directories = ['prefix', 'fixed']\n\
+     filesystem.write = ['${{ storage.prefix }}']";
 
 /// A scene whose host file names the server `memory`, which `npx` starts.
 fn launcher_cache_scene() -> (Scene, PathBuf) {
@@ -15923,8 +15924,9 @@ fn launcher_cache_scene() -> (Scene, PathBuf) {
 }
 
 /// **The Shell and Monty cannot write a launcher cache**, which a later run's MCP server runs
-/// code from: the box home's forbids name no launcher cache, so no operator permit opens one. They
-/// still leave the agent's storage directories and each tool's state to the permits.
+/// code from, or a tool's folder that the tool itself only reads: the box home's forbids cover both,
+/// so no operator permit opens one. They still leave to the permits the agent's storage directories and
+/// each tool folder that the tool writes.
 #[test]
 fn the_box_home_forbids_cover_launcher_caches_and_spare_storage_and_tool_states() {
     let (scene, bin) = launcher_cache_scene();
@@ -15960,14 +15962,12 @@ fn the_box_home_forbids_cover_launcher_caches_and_spare_storage_and_tool_states(
             !forbid.contains("mcp-cache"),
             "a launcher cache stays under the forbid: {forbid}"
         );
-        let spared: Vec<&PathBuf> = resolved
-            .storage
-            .directories
-            .iter()
-            .chain(&resolved.storage.tool_states)
-            .collect();
-        assert_eq!(spared.len(), 2, "one storage directory and one tool state");
-        for spared in spared {
+        let fixed = tilde(&root.join("tool/fetch/fixed"));
+        assert!(!forbid.contains(&fixed), "{fixed} is read-only: {forbid}");
+        for spared in [
+            &resolved.storage.directories[0],
+            &root.join("tool/fetch/prefix"),
+        ] {
             let spared = tilde(spared);
             assert!(
                 forbid.contains(&format!(
