@@ -32,8 +32,9 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const DECISION_CAPACITY: usize = 8 * 1024;
 /// The most policy decisions the activity view takes before it draws a frame.
 const DECISIONS_PER_FRAME: usize = 8 * 1024;
-/// How long the activity view waits for the agent to finish a synchronized update before it opens.
-const SYNCHRONIZED_WAIT: Duration = Duration::from_millis(250);
+/// How long the activity view waits for the agent to finish an escape sequence or a synchronized
+/// update before it opens.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(250);
 /// The agent output the open activity view holds before `box` stops reading the agent, which a
 /// streaming Claude Code fills in about 100 minutes (docs/design/cli/profiles.md#start-box-core).
 const HELD_LIMIT: usize = 16 * 1024 * 1024;
@@ -793,16 +794,14 @@ fn relay(
                         && let Some(at) = opening
                     {
                         // Pass the agent's bytes through up to the first place the view may open.
-                        let mut split = agent.len();
-                        for (index, &byte) in agent.iter().enumerate() {
-                            terminal.output_state.process(&[byte]);
-                            if may_open(&terminal.output_state, at) {
-                                split = index + 1;
-                                break;
-                            }
+                        while let Some((byte, rest)) = agent.split_first()
+                            && !may_open(&terminal.output_state, at)
+                        {
+                            output.extend_from_slice(
+                                terminal.output_state.process(std::slice::from_ref(byte)),
+                            );
+                            agent = rest;
                         }
-                        output.extend_from_slice(&agent[..split]);
-                        agent = &agent[split..];
                         if may_open(&terminal.output_state, at) && !finishing {
                             opening = None;
                             view = Some(open_view(terminal, &mut output));
@@ -810,7 +809,7 @@ fn relay(
                             dirty = true;
                         }
                     }
-                    terminal.output_state.process(agent);
+                    agent = terminal.output_state.process(agent);
                     match &mut view {
                         Some(open) => open.held.extend_from_slice(agent),
                         None => output.extend_from_slice(agent),
@@ -865,10 +864,10 @@ fn relay(
     }
 }
 
-/// Whether the activity view may open now: between the agent's escape sequences and characters,
-/// and after the agent's synchronized update or a short wait for it.
+/// Whether the activity view may open now: between the agent's escape sequences and characters and
+/// after its synchronized update, or anywhere after a short wait for that.
 fn may_open(state: &native::OutputState, requested: Instant) -> bool {
-    state.boundary() && (!state.synchronized() || requested.elapsed() >= SYNCHRONIZED_WAIT)
+    state.boundary() && !state.synchronized() || requested.elapsed() >= SEQUENCE_WAIT
 }
 
 /// Open the activity view on the host's alternate screen, which keeps the agent's screen. An agent
@@ -876,6 +875,7 @@ fn may_open(state: &native::OutputState, requested: Instant) -> bool {
 fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     let over_alternate = terminal.output_state.alternate().is_some();
     let synchronized = terminal.output_state.synchronized();
+    terminal.output_state.cut(output);
     if synchronized {
         output.extend_from_slice(b"\x1b[?2026l");
     }
@@ -1760,6 +1760,23 @@ mod tests {
         session.finish();
     }
 
+    /// **An escape sequence that the agent never finishes can't keep the view closed**, and its rest
+    /// doesn't show as text after the view.
+    #[test]
+    fn the_view_opens_inside_a_sequence_that_the_agent_does_not_finish() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b]2;unfinished").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.child.write_all(b" title").unwrap();
+        session.type_keys(b"q");
+        session.wait(|screen| !screen.alternate_screen());
+        session.child.write_all(b" end\x07 after").unwrap();
+        session.wait(|screen| screen.contents().contains("AGENT after"));
+        session.finish();
+    }
+
     #[test]
     fn a_policy_key_waits_until_the_view_shows_it() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
@@ -1769,7 +1786,7 @@ mod tests {
         assert!(
             session
                 .installs
-                .recv_timeout(Duration::from_millis(300))
+                .recv_timeout(Duration::from_millis(150))
                 .is_err(),
             "policy changed with no view on screen"
         );
@@ -1804,7 +1821,7 @@ mod tests {
         let requested = Instant::now();
         session.type_keys(b"\x1d");
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
-        assert!(requested.elapsed() >= SYNCHRONIZED_WAIT);
+        assert!(requested.elapsed() >= SEQUENCE_WAIT);
         let frame = position(&session.output, b"frame").unwrap();
         assert!(
             position(&session.output[frame..], b"\x1b[?2026l\x1b[?1049h").is_some(),

@@ -13,6 +13,8 @@ pub(super) struct OutputState {
     cursor_hidden: bool,
     synchronized: bool,
     mouse: [bool; MOUSE_MODES.len()],
+    /// Whether `box` ended the agent's unfinished sequence on the host, which must not get the rest.
+    cut: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -23,19 +25,32 @@ enum Sequence {
     EscapeIntermediate,
     Csi,
     String,
-    StringEscape,
 }
 
 impl OutputState {
-    pub(super) fn process(&mut self, bytes: &[u8]) {
+    /// Follow the agent's `bytes`, and return what the host gets: all but the rest of a cut sequence.
+    pub(super) fn process<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let mut dropped = 0;
         for &byte in bytes {
+            self.cut &= byte != 0x1b;
             self.byte(byte);
+            if self.cut {
+                dropped += 1;
+                self.cut = self.sequence != Sequence::Ground;
+            }
         }
+        &bytes[dropped..]
     }
 
     /// Whether `box` can write here without splitting an escape sequence or a character.
     pub(super) fn boundary(&self) -> bool {
-        self.sequence == Sequence::Ground && self.continuation == 0
+        self.cut || (self.sequence == Sequence::Ground && self.continuation == 0)
+    }
+
+    /// End a sequence that the agent has not finished, so the host reads what follows as new.
+    pub(super) fn cut(&mut self, output: &mut Vec<u8>) {
+        output.extend_from_slice(b"\x18\x1b\\");
+        self.cut = self.sequence != Sequence::Ground;
     }
 
     /// Whether the agent is inside a synchronized update, which the host has not drawn yet.
@@ -106,7 +121,9 @@ impl OutputState {
             },
             Sequence::Csi => match byte {
                 0x40..=0x7e => {
-                    self.csi(byte);
+                    if !self.cut {
+                        self.csi(byte);
+                    }
                     Sequence::Ground
                 }
                 0x1b => Sequence::Escape,
@@ -120,12 +137,7 @@ impl OutputState {
             },
             Sequence::String => match byte {
                 0x07 | 0x18 | 0x1a => Sequence::Ground,
-                0x1b => Sequence::StringEscape,
-                _ => Sequence::String,
-            },
-            Sequence::StringEscape => match byte {
-                b'\\' => Sequence::Ground,
-                0x1b => Sequence::StringEscape,
+                0x1b => Sequence::Escape,
                 _ => Sequence::String,
             },
         };
@@ -294,6 +306,8 @@ mod tests {
             (b"m", true),
             (b"\x1b]0;title", false),
             (b"\x1b\\", true),
+            (b"\x1b]0;title", false),
+            (b"\x1b[m", true),
             (b"\x1b]2;t\x07", true),
             ("é".as_bytes()[..1].as_ref(), false),
             (&"é".as_bytes()[1..], true),
