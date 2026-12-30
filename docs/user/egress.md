@@ -279,7 +279,7 @@ another charset, and it refuses a response that says it is in one it can't read.
 | Request or response | What the gateway does |
 |---|---|
 | A route matches the request, and it gets a credential, an [optional credential skips it](#a-credential-that-some-requests-skip), or an `aws://` route signs it | Removes the `Accept-Charset` header before the request leaves, and signs without it. The `Accept` header leaves as sent. |
-| A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows the `=` after every `charset` in it, up to the next `;` or `,`, without the single or double quotes around it, and a name it doesn't know, or a listed name with anything added, counts as one it can't read. The request has already reached the server. |
+| A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows the `=` after every `charset` in it, up to the next `;`, without the single or double quotes around it. Where two `Content-Type` values arrive joined by a `,`, it reads the charset of each; any other name with a `,` in it is one it can't read, and a name it doesn't know, or a listed name with anything added, counts as one it can't read. The request has already reached the server. |
 | A whole response whose body starts with a UTF-16 or UTF-32 byte-order mark (`FF FE`, `FE FF`, or `00 00 FE FF`), whatever its `Content-Type` | Ends the response without its body. The client gets an empty or incomplete reply, not a `403`. |
 | A partial response (`206`) to a request that only an `aws://` route signs, which [keeps its range fields](#ranged-requests-on-a-credential-route) | Delivers it without the byte-order-mark check, wherever its range starts. |
 | A response that names no charset, or one from the list | Delivers the response, with each copy of the credential replaced. |
@@ -342,9 +342,10 @@ What this does not cover:
   Asian charsets from the list. Its bytes there differ from the stored ones, so the gateway does
   not replace it.
 - A credential that holds `\` or `~`, in a body labelled Shift_JIS from a server whose encoder
-  follows the older JIS tables and writes those two characters as other bytes. Python's
-  `shift_jis_2004` and `shift_jisx0213` codecs do that; its `shift_jis` and `cp932` codecs and
-  glibc's `iconv` write them as the ASCII bytes.
+  follows the older JIS tables and writes those two characters as other bytes. The
+  `shift_jis_2004` and `shift_jisx0213` codecs of Python 3.9 do that; its `shift_jis` and `cp932`
+  codecs and the `iconv` of glibc 2.34 write them as the ASCII bytes. Other encoders were not
+  checked.
 
 ## Several credentials on one route
 
