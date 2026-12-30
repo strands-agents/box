@@ -893,7 +893,7 @@ fn relay(
         }
         input.available = worker.is_some() && visible;
         input.agent_mouse = terminal.output_state.sgr_mouse();
-        let whole = input.between_units();
+        let start = input.between_units();
         if fds[1].revents != 0 {
             match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
                 Ok(0) => {
@@ -908,7 +908,7 @@ fn relay(
             }
         }
         input.flush_escape(&mut forwarded_input);
-        pending_input.push(&forwarded_input, whole);
+        pending_input.push(&forwarded_input, start);
         forwarded_input.clear();
         if !master_closed {
             pending_input.write(master)?;
@@ -1103,8 +1103,8 @@ impl PendingInput {
         self.bytes.is_empty()
     }
 
-    /// Hold `bytes` for the agent, or drop them. Only at a `start` does that change, so a paste or an
-    /// answer of the terminal arrives whole or not at all.
+    /// Hold or drop `bytes` for the agent, as the last `start` decided, so that a paste or an answer of the
+    /// terminal arrives whole or not at all.
     fn push(&mut self, bytes: &[u8], start: bool) {
         if start {
             self.dropping = self.bytes.len() >= UNREAD_LIMIT;
@@ -1827,6 +1827,27 @@ mod tests {
         let mut bytes = [0; 64];
         let count = shell.read(&mut bytes).unwrap();
         assert_eq!(String::from_utf8_lossy(&bytes[..count]), "typed");
+    }
+
+    /// **The end of a run asks the terminal only when an answer can still come**, so the shell gets what the
+    /// user typed ahead after an old question. One that the open view held is not old.
+    #[test]
+    fn the_end_of_a_run_asks_the_terminal_only_after_a_new_question_of_the_agent() {
+        for held in [false, true] {
+            let mut session = Session::start(drawing("ACTIVITY VIEW"));
+            if held {
+                session.type_keys(b"\x1d");
+                session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+            }
+            session.child.write_all(b"\x1b[c").unwrap();
+            std::thread::sleep(answers::WAIT + Duration::from_millis(200));
+            if held {
+                session.type_keys(b"q");
+                session.wait(|screen| !screen.alternate_screen());
+            }
+            let (_, output) = session.finish();
+            assert_eq!(position(&output, b"\x1b[6n").is_some(), held);
+        }
     }
 
     fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {

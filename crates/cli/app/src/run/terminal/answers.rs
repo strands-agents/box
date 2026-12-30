@@ -50,8 +50,8 @@ pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
     }
 }
 
-/// A question that every terminal answers, and its answer: where the cursor is, in four random columns.
-/// The agent can ask any fixed question too, and its answer would then pass for this one.
+/// A question that every terminal answers, and its answer: where the cursor is, in four random columns,
+/// because the agent could ask any fixed question too.
 fn question(columns: u16) -> io::Result<(String, String)> {
     let mut random = [0; 8];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
