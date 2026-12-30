@@ -100,9 +100,14 @@ def changed(before, after):
     return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
 
 
-def outside(paths, patterns):
-    """The changed paths that no `may_change` pattern allows."""
-    return [p for p in paths if not any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
+def outside(before, after, patterns):
+    """The changed paths that no `may_change` pattern allows. A new folder that holds an allowed path
+    is no stray change: a cell that starts with no profile makes the profile's folder too."""
+    def allowed(path):
+        parent = path not in before and after[path].startswith("dir:")
+        return any(fnmatch.fnmatchcase(path, pattern) or parent and pattern.startswith(f"{path}/")
+                   for pattern in patterns)
+    return [path for path in changed(before, after) if not allowed(path)]
 
 
 def prompt_for(cell, home):
@@ -140,7 +145,7 @@ def agent_argv(agent, prompt, home, resources):
             "--add-dir", str(home / ".strands/box"), "--add-dir", str(resources)]
 
 
-def grade(cell, agent_rc, show, home_changes, shipped_changes):
+def grade(cell, agent_rc, show, stray_changes, shipped_changes):
     """The cell's verdict and the reasons for a FAIL."""
     reasons = []
     if agent_rc != 0:
@@ -152,8 +157,7 @@ def grade(cell, agent_rc, show, home_changes, shipped_changes):
     reasons += [f"show prints {text!r}" for text in cell.get("absent", []) if text in show.stdout]
     reasons += [f"show has no match for {pattern!r}" for pattern in cell.get("matches", [])
                 if not re.search(pattern, show.stdout)]
-    reasons += [f"changed outside the profile: {path}"
-                for path in outside(home_changes, cell.get("may_change", []))]
+    reasons += [f"changed outside the profile: {path}" for path in stray_changes]
     reasons += [f"changed a file that ships with box: {path}" for path in shipped_changes]
     return (FAIL if reasons else PASS), reasons
 
@@ -202,8 +206,8 @@ def run_cell(cell, box, agent, resources, env, out, timeout):
         show = subprocess.run([box, "profile", "show", "--full", cell.get("profile", "test")],
                               cwd=home / "project", env=cell_env, capture_output=True, text=True)
         (log / "show.txt").write_text(show.stdout + show.stderr)
-        return grade(cell, agent_rc, show, changed(before, snapshot(home, AGENT_STATE)),
-                     changed(shipped, snapshot(resources)))
+        stray = outside(before, snapshot(home, AGENT_STATE), cell.get("may_change", []))
+        return grade(cell, agent_rc, show, stray, changed(shipped, snapshot(resources)))
     finally:
         if shipped is not None and changed(shipped, snapshot(resources)):
             restore(resources, root / "resources")

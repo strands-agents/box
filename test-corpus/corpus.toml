@@ -298,8 +298,7 @@ fixture = "create-turbo-pnpm"
 needs = ["node", "pnpm"]
 net = ["registry.npmjs.org"]
 pass_check = "pnpm turbo build exits 0"
-note = "Turbo daemon socket in TMPDIR; telemetry file in Application Support. The fixture is a two-app pnpm workspace that builds with tsc, so the cell tests turbo and pnpm rather than Next.js. Today the install passes and turbo starts the build. turbo's strict environment mode drops TMPDIR, so the pnpm it runs falls back to /tmp, which a tool in the box cannot stat."
-expect = { verdict = "error", log = "@repo/ui:build: Error: EPERM: operation not permitted, lstat '/tmp'" }
+note = "Turbo daemon socket in TMPDIR; telemetry file in Application Support. The fixture is a two-app pnpm workspace that builds with tsc, so the cell tests turbo and pnpm rather than Next.js. turbo's strict environment mode drops TMPDIR, so the pnpm it runs falls back to /tmp, which a tool in the box can stat since strands-agents/box#519. On Linux the install stops earlier: the box refuses pnpm's chown of its own lockfile (strands-agents/box#450)."
 script = '''
 bash -c 'mkdir -p packages/ui/src'
 write packages/ui/package.json <<'EOF'
@@ -939,8 +938,10 @@ fixture = "django-startproject-sqlite"
 needs = ["uv"]
 net = ["pypi.org"]
 pass_check = "python manage.py test passes"
+# --frozen installs what uv.lock pins. Without it, uv resolves again under the corpus profile's
+# UV_EXCLUDE_NEWER, and a pin newer than that date has no solution.
 script = '''
-bash -c 'uv run python manage.py startapp comments'
+bash -c 'uv run --frozen python manage.py startapp comments'
 printf '\nINSTALLED_APPS += ["comments"]\n' >> mysite/settings.py
 write comments/models.py <<'EOF'
 from django.db import models
@@ -990,9 +991,9 @@ class CommentTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "ada")
 EOF
-bash -c 'uv run python manage.py makemigrations comments'
+bash -c 'uv run --frozen python manage.py makemigrations comments'
 [ -f comments/migrations/0001_initial.py ]
-bash -c 'uv run python manage.py test'
+bash -c 'uv run --frozen python manage.py test'
 '''
 
 [[cell]]
@@ -1005,7 +1006,7 @@ fixture = "repo-as-linked-worktree"
 needs = ["uv", "git"]
 net = ["pypi.org"]
 pass_check = "git commit succeeds with the hooks running"
-note = "Hook written into the main repo's .git/hooks; the git common dir counts as the project. The runner builds the project as a linked worktree of a repository beside it. Today pre-commit stops on import: os.sysconf('SC_ARG_MAX') gets EPERM, most likely because Box Core's macOS profile grants no sysctl-read of kern.argmax, which sysconf reads (inferred from the profile, not traced). The hook write and the commit are not reached yet."
+note = "Hook written into the main repo's .git/hooks; the git common dir counts as the project. The runner builds the project as a linked worktree of a repository beside it. Today pre-commit starts and the git that it runs fails. On macOS that git is Apple's stub, which cannot start in the uvx tool (strands-agents/box#630). On Linux it cannot read the repository beside the project (strands-agents/box#938). The hook write and the commit are not reached yet."
 script = '''
 write .pre-commit-config.yaml <<'EOF'
 repos:
@@ -1037,7 +1038,7 @@ EOF
 bash -c 'git add -A'
 bash -c 'git -c user.email=agent@example.invalid -c user.name=Agent commit -m "Add ruff pre-commit hooks"'
 '''
-expect = { verdict = "error", log = "maximum = os.sysconf('SC_ARG_MAX') - 2048 - _environ_size()" }
+expect = { verdict = "error", log = "An error has occurred: FatalError: git failed. Is it installed" }
 
 [[cell]]
 id = "PY-10B"
@@ -1049,7 +1050,7 @@ fixture = "any-repo"
 needs = ["uv", "git"]
 net = ["pypi.org", "github.com"]
 pass_check = "git commit succeeds with the hooks running"
-note = "PY-10 in an ordinary repository, with .git inside the project. Today pre-commit stops on import, as PY-10 does: os.sysconf('SC_ARG_MAX') gets EPERM, because Box Core's macOS profile grants no sysctl-read of kern.argmax. With that name granted (strands-agents/box#373), pre-commit installs its hook, which runs pre-commit's own Python inside the git tool when git commit runs it. That tool gets no read of the Python, so the hook fails, and the hook also cannot find dirname."
+note = "PY-10 in an ordinary repository, with .git inside the project. Today, on macOS, pre-commit starts and the git that it runs, Apple's stub, cannot start in the uvx tool. On Linux pre-commit installs its hook, and the commit then fails, because the git tool has no bash to run the hook with (both strands-agents/box#630)."
 script = '''
 write .pre-commit-config.yaml <<'EOF'
 repos:
@@ -1081,7 +1082,7 @@ EOF
 bash -c 'git add -A'
 bash -c 'git -c user.email=agent@example.invalid -c user.name=Agent commit -m "Add ruff pre-commit hooks"'
 '''
-expect = { verdict = "error", log = "maximum = os.sysconf('SC_ARG_MAX') - 2048 - _environ_size()" }
+expect = { verdict = "error", log = "An error has occurred: FatalError: git failed. Is it installed" }
 
 [[cell]]
 id = "PY-11"
@@ -1444,7 +1445,7 @@ pass_check = "cargo test passes; sample conversion is correct"
 note = "The crates that clap, serde, and csv depend on are not pinned, because the cell starts from an empty project."
 script = '''
 bash -c 'cargo add clap@=4.6.7 --features derive'
-bash -c 'cargo add serde@=1.0.229 --features derive'
+bash -c 'cargo add serde@=1.0.230 --features derive'
 bash -c 'cargo add serde_json@=1.0.154 csv@=1.4.0'
 write src/main.rs <<'EOF'
 use std::error::Error;

@@ -292,8 +292,7 @@ until = '"subtype":"init"'
 system = true
 system_file = { macos = "/Library/Application Support/ClaudeCode/managed-settings.json", linux = "/etc/claude-code/managed-settings.json", content = '{"permissions":{"defaultMode":"plan"}}' }
 holds = ['"permissionMode":"plan"']
-expect = { verdict = "error", log = 'managed-settings.json" is refused' }
-note = "The host's settings.json asks for acceptEdits, and the managed settings file wins. Today the box does not start on a Mac that has the file: the pack grants the folder and the file in it, and the box refuses the file's grant as one that lies inside the folder's."
+note = "The host's settings.json asks for acceptEdits, and the managed settings file wins."
 
 [[feature]]
 id = "claude-hello"

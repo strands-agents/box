@@ -246,6 +246,21 @@ class GuideRunner(unittest.TestCase):
         after = run_guide.snapshot(home, run_guide.AGENT_STATE)
         self.assertEqual(run_guide.changed(before, after), ["folder", "kept"])
 
+    def test_a_new_profile_may_add_its_own_folders_and_nothing_else(self):
+        cell = next(c for c in run_guide.load_cells() if c["id"] == "create-from-starter")
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / "home"
+            run_guide.prepare(cell, home)
+            before = run_guide.snapshot(home)
+            profiles = home / ".strands/box/profiles"
+            for profile in ("work", "other"):
+                (profiles / profile).mkdir(parents=True)
+                (profiles / profile / "profile.toml").write_text("")
+            (home / ".strands/box").chmod(0o777)
+            stray = run_guide.outside(before, run_guide.snapshot(home), cell["may_change"])
+        self.assertEqual(stray, [".strands/box", ".strands/box/profiles/other",
+                                 ".strands/box/profiles/other/profile.toml"])
+
     def test_each_cell_names_what_it_checks_and_what_may_change(self):
         cells = run_guide.load_cells()
         self.assertEqual(len({c["id"] for c in cells}), len(cells))
