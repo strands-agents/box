@@ -2,15 +2,14 @@
 # finds its providers by key, as OpenCode and Pi do. A route comes in when your terminal holds its key,
 # so a box offers the providers that the agent on your machine offers, and this pack permits no host whose
 # key you do not hold.
-# The routes come from scripts/model_providers.py, which records the host and the header that OpenCode
-# 2.7.0 sends each key to. Its check compares each one with the list of providers in OpenCode's repository.
-# A release carries the routes, and a run never reads a host from a download, because a key must not follow a
-# host that a download names. Left out:
+# scripts/model_providers.py writes the routes from the list of providers in OpenCode 2.7.0's repository.
+# A release carries them, and a run never reads a host from a download, because a key must not follow a host
+# that a download names. Left out:
 # - @box/anthropic, @box/openai, and @box/bedrock hold their own providers;
 # - Azure, Vertex AI, Cloudflare, Databricks, Snowflake, Neon, and Infomaniak: your account or
 #   resource name is part of the address;
-# - GitHub Copilot, which signs in through a browser;
-# - a provider whose package OpenCode installs at its first use, which sent no key to record.
+# - GitHub Copilot and ChatGPT plans, which sign in through a browser;
+# - a provider whose package OpenCode installs at its first use, so its header is not known.
 [pack]
 name = "@box/model-providers"
 version = 1

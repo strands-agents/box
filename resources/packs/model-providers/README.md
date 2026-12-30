@@ -1,10 +1,9 @@
 # More model providers (`@box/model-providers`)
 
 The `@box/model-providers` pack has a route for each of about 300 model providers, such as
-OpenRouter, Groq, Mistral, Google Gemini, DeepSeek, and xAI. Each route is
-[optional](../../../docs/cli/profiles-reference.md#routes-and-other-hosts): it comes into the box
-only when the terminal that runs `box run` holds that provider's key. The box adds the key to each
-request, and the agent gets a stand-in value, never your key. Every other provider gets no route.
+OpenRouter, Groq, Mistral, Google Gemini, DeepSeek, and xAI. The box uses only the providers whose
+key is set in the terminal where you run `box run`. It adds the key to each request, and the agent
+never sees it.
 
 It's for an agent that finds each provider by its key. List it in the `packs` of your profile.
 
@@ -33,13 +32,12 @@ box run my-agent
   name is part of the address, so no pack can name the host. Add a route to your profile, with your
   own host in `destinations`
   ([Routes and other hosts](../../../docs/cli/profiles-reference.md#routes-and-other-hosts)).
-- GitHub Copilot, which signs in through a browser.
-- `perplexity` (`perplexity-agent` is in it), GitLab, SAP AI Core, watsonx, Salad Cloud, AIHubMix,
-  Merge Gateway, and QVAC: OpenCode downloads the code for these the first time that you use them, so
-  the way each one sends its key isn't recorded yet.
+- GitHub Copilot and ChatGPT plans, which sign in through a browser.
+- GitLab, SAP AI Core, watsonx, Salad Cloud, AIHubMix, Merge Gateway, and QVAC: OpenCode downloads the
+  code for these when you first use them, so we don't know yet how each one sends its key.
 - 302.AI, whose variable starts with a digit, which a box refuses.
 
 ## Where the hosts come from
 
-A key goes only to the hosts that the pack's route lists, and those ship with your release of `box`. A
-run never takes a host from the list of providers that OpenCode downloads.
+Your key goes only to the hosts in this pack. They come with your release of `box`, never from a list
+that OpenCode downloads.
