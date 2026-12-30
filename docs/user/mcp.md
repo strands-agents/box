@@ -152,17 +152,15 @@ otherwise, because a process that can write the program, such as one in a projec
 
 Box checks only the first element of `command`. It doesn't check a script that a later element names,
 the interpreter in a `#!` line, a module, or a package that `npx` finds in its cache or in
-`node_modules` of the server's `workspace` or of a directory above it. The `workspace` is the agent's
-unless you set it. If the agent can write such a file, do one of these:
+`node_modules` of the server's `workspace` or of a directory above it. The server shares the agent's
+`workspace` unless you set one. If the agent can write the server's code, do one of these:
 
-- Name the directory that holds the file in `deny_write` of each table that can write it.
-- When the file is in the `workspace`, give the server one of its own outside every write grant. For
-  `npx`, no `node_modules` there or in a directory above it may link into a write grant, as the one at
-  the root of a monorepo can.
+- Add the directory that holds the code to `deny_write` of each table that can write it.
+- Give the server its own `workspace`, outside every write grant. With `npx`, check that no
+  `node_modules` there or above it links back into one, as in a monorepo.
 
-Strands Shell and Monty follow the policy, and not these lists. If a `permit` lets them change that
-directory, add the [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that `deny_write`
-needs.
+Strands Shell and Monty follow your policy, not `deny_write`. If your policy lets them write that
+directory, add the two [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that keep it.
 
 ### Share a launcher
 
