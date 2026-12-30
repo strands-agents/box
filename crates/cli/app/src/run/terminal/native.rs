@@ -108,7 +108,9 @@ impl OutputState {
                     | ([b' '], 'F')
             ),
             // The title of the window or its icon
-            (Sequence::Csi, 't') => self.number().is_none_or(|number| matches!(number, 20 | 21)),
+            (Sequence::Csi, 't') => self
+                .window_operations()
+                .is_none_or(|operations| operations.iter().any(|number| matches!(number, 20 | 21))),
             // Controls of 8 bits
             (Sequence::Csi, 'p') => self.parameters.ends_with(b"\""),
             (Sequence::Csi, _) => self.parameters.len() == LONGEST,
@@ -120,14 +122,24 @@ impl OutputState {
     fn number(&self) -> Option<u16> {
         let parameters = self.parameters.strip_prefix(b"]");
         let parameters = parameters.unwrap_or(&self.parameters);
-        let digits = parameters.split(|byte| *byte == b';').next()?;
-        if digits.is_empty() {
-            return Some(0);
+        number(parameters.split(|byte| *byte == b';').next()?)
+    }
+
+    /// The operations of a `t` sequence without their arguments, because tmux does each of them.
+    fn window_operations(&self) -> Option<Vec<u16>> {
+        let numbers = self.parameters.split(|byte| *byte == b';').map(number);
+        let mut numbers = numbers.collect::<Option<Vec<_>>>()?.into_iter();
+        let mut operations = Vec::new();
+        while let Some(operation) = numbers.next() {
+            operations.push(operation);
+            let arguments = match operation {
+                3 | 4 | 8 => 2,
+                9 | 10 | 22 | 23 => 1,
+                _ => 0,
+            };
+            numbers.by_ref().take(arguments).for_each(drop);
         }
-        // Without its end, the number could go on
-        let whole = digits.len() + 1 < LONGEST;
-        let digits = std::str::from_utf8(digits).ok()?;
-        digits.parse().ok().filter(|_| whole)
+        Some(operations)
     }
 
     /// Whether `box` can write here without splitting an escape sequence.
@@ -336,9 +348,9 @@ impl OutputState {
                 plain(parameters)
                     && match action {
                         // The reports among the window operations, which also save and restore the title
-                        b't' => !self
-                            .number()
-                            .is_some_and(|number| (11..20).contains(&number)),
+                        b't' => self
+                            .window_operations()
+                            .is_some_and(|all| !all.iter().any(|number| (11..20).contains(number))),
                         _ => !matches!(action, b'c' | b'n' | b'x'),
                     }
             }
@@ -405,6 +417,15 @@ impl OutputState {
         self.other_keys.clear();
         self.cursor_style.clear();
     }
+}
+
+/// The number that `digits` hold, or `None` for one that a terminal can take for another.
+fn number(digits: &[u8]) -> Option<u16> {
+    // Digits up to the limit could go on
+    if digits.is_empty() || digits.len() + 1 >= LONGEST {
+        return digits.is_empty().then_some(0);
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Whether `parameters` are only numbers.
@@ -591,7 +612,7 @@ mod tests {
     #[test]
     fn output_state_knows_what_a_terminal_may_answer() {
         let draws = "text é\r\n\x1b[31m\x1b[5;7H\x1b[2J\x1b[?25l\x1b[?2026h\x1b[?1049;2004h\x1b[?1004l\x1b[>1u\
-                     \x1b[22;0;0t\x1b[23;0;0t\x1b[8;24;80t\x1b]7;file:///p\x07\x1b]133;A\x07\x1b]52;c;YQ==\x07\
+                     \x1b[22;0;0t\x1b[23;0;0t\x1b[8;14;80t\x1b]7;file:///p\x07\x1b]133;A\x07\x1b]52;c;YQ==\x07\
                      \x1b]104\x07\x1b]112\x07\x1b]777;notify;a;b\x07\x1b]1337;SetMark\x07\
                      \x1b[<u\x1b[>4;2m\x1b[0 q\x1b7\x1b(B\x1b]0;a title?\x07\x1b]8;;https://a.test/?\x1b\\";
         let mut state = OutputState::default();
@@ -604,6 +625,7 @@ mod tests {
             "\x1b[>c",
             "\x1b[6n",
             "\x1b[014;2t",
+            "\x1b[24;14t",
             "\x1b[x",
             "\x1b[?u",
             "\x1b[>q",
@@ -632,6 +654,7 @@ mod tests {
             ("a\x1b[21tb", "a\x1b[21\x18b"),
             ("\x1b[20;1t", "\x1b[20;1\x18"),
             ("\x1b[>21t\x1b[2 1t", "\x1b[>21\x18\x1b[2 1\x18"),
+            ("\x1b[8;24;80;21t", "\x1b[8;24;80;21\x18"),
             ("\x1b\0[\n0\x7f21t", "\x1b[021\x18"),
             ("\x1b[é21t", "\x1b[\x1821t"),
             ("\x1b[65557t", "\x1b[65557\x18"),
@@ -664,7 +687,7 @@ mod tests {
             "\u{fffd}21t\u{fffd}\u{fffd}[21t".as_bytes()
         );
         for agent in [
-            "\x1b[22;0;0t\x1b[18t\x1b[8;24;80t\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
+            "\x1b[22;0;0t\x1b[18t\x1b[8;21;80t\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
             "\x1b]2;50;a title?\x07\x1b]50;font\x07\x1b]150;?\x07é",
             "\x1bPtmux;\x07\n|\x1b\\",
         ] {
