@@ -2387,18 +2387,29 @@ fn ca_file(name: &str, value: String, sources: &impl Sources, context: &Context<
 }
 
 /// Each variable that holds a key of a route or a remote server in `entry`: for each of its
-/// credentials, the one that its `ref = "env://NAME"` reads and each one that its `env` names.
+/// credentials, the one that its `ref = "env://NAME"` reads and each one that its `env` names, and
+/// for each of its backends, the one that the `ref = "env://NAME"` of its `auth` reads.
 fn key_variables(entry: &toml::Value) -> Vec<&str> {
+    fn read(credential: &toml::Value) -> Option<&str> {
+        credential
+            .get("ref")
+            .and_then(toml::Value::as_str)
+            .and_then(|reference| reference.strip_prefix("env://"))
+    }
+    let backends = entry
+        .get("backends")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|backend| read(backend.get("auth")?));
     credentials(entry)
         .into_iter()
         .flat_map(|(_, credential)| {
-            credential
-                .get("ref")
-                .and_then(toml::Value::as_str)
-                .and_then(|reference| reference.strip_prefix("env://"))
+            read(credential)
                 .into_iter()
                 .chain(crate::reference::env_names(credential))
         })
+        .chain(backends)
         .collect()
 }
 
@@ -6525,6 +6536,63 @@ mod tests {
             "no profile key reaches a detected server, and one that restates its own key merges"
         );
         assert_eq!(mcp["same"]["secret"]["ref"].as_str(), Some("env://OWN"));
+    }
+
+    #[test]
+    fn a_remote_key_that_a_backend_of_a_route_or_a_server_takes_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("BACKEND_KEY", "a-key"),
+            ("GATEWAY_KEY", "a-key"),
+            ("OWN_KEY", "a-key"),
+        ];
+        host.egress = toml::from_str(
+            "[model]\ndestinations = [\"api.model.example.com\"]\n\
+             [[model.backends]]\nurl = \"https://backend.example.com\"\n\
+             auth = { ref = \"env://BACKEND_KEY\" }",
+        )
+        .expect("TOML");
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "helper": {"url": "https://helper.example.com", "headers": {"Authorization": "Bearer ${BACKEND_KEY}"}},
+                "second": {"url": "https://second.example.com", "headers": {"X-Key": "${GATEWAY_KEY}"}},
+                "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}}
+            }}"#,
+        );
+        let mut mcp: toml::Table = toml::from_str(
+            "[docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+             [[docs.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth = { ref = \"env://GATEWAY_KEY\" }",
+        )
+        .expect("TOML");
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "helper",
+                    "takes its key from BACKEND_KEY, which the route model sends to its own hosts"
+                ),
+                (
+                    "second",
+                    "takes its key from GATEWAY_KEY, which the server docs takes too; the box \
+                     gives each key to one remote server"
+                ),
+            ]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["docs", "own"],
+            "a server with a key of its own comes in"
+        );
+        assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
     }
 
     /// The credentials of a profile that lists `@box/1password`, and declares a source of its own
