@@ -274,9 +274,9 @@ variable too, in `[agent.env]`.
 
 - What the agent starts from the folder runs in the agent's own sandbox. No policy rule decides that
   start, and the history doesn't show it, as for each program in the agent's `exec` list.
-- No tool or MCP server, and neither the box's shell nor its Python, can read the folder, write to
-  it, or run from it. A program that the shell starts because the agent's `exec` list names it has
-  the agent's access, so it can.
+- No tool or MCP server of this box, and neither the box's shell nor its Python, can read the folder,
+  write to it, or run from it. A program in the agent's `exec` list that the shell starts can: it
+  reaches the agent's files and can run any program there.
 - The folder is new at each start, also when you
   [run in the same box again](cli.md#run-in-the-same-box-again), and `box` removes it when the run
   ends. So the agent unpacks its libraries on every start. Point nothing there that must last.
