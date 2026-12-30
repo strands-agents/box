@@ -103,6 +103,11 @@ The folder that `xcode-select -p` reports has no `git`. Select a developer folde
 such as with `sudo xcode-select -s /Applications/Xcode.app`, or install Homebrew's git with
 `brew install git` so that your `PATH` finds it first.
 
+### `git push` stops with `could not read Username` or `CONNECT tunnel failed, response 403`
+
+The box has no login for GitHub. Run `git push` in your own terminal, or give the box a token: see
+[Push to GitHub with git](../../../docs/cli/profiles.md#push-to-github-with-git).
+
 ### `git` stops with `cannot run` or `unable to find remote helper`
 
 If `git worktree add -b` or `git push` over HTTPS stops in the box this way:
