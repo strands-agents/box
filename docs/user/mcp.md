@@ -156,11 +156,13 @@ the interpreter in a `#!` line, a module, or a package that `npx` finds in its c
 `workspace` unless you set one. If the agent can write the server's code, do one of these:
 
 - Add the directory that holds the code to `deny_write` of each table that can write it.
-- Give the server its own `workspace`, outside every write grant. With `npx`, check that no
+- When the server finds its code through its `workspace`, as with a relative script or a package in
+  `node_modules`, give it a `workspace` of its own outside every write grant. With `npx`, check that no
   `node_modules` there or above it links back into one, as in a monorepo.
 
-Strands Shell and Monty follow your policy, not `deny_write`. If your policy lets them write that
-directory, add the two [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that keep it.
+Strands Shell and Monty follow your policy, not these filesystem lists. If your policy lets them write
+that directory or that `workspace`, add the two
+[`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that keep it.
 
 ### Share a launcher
 
