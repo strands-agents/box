@@ -355,6 +355,7 @@ pub(crate) fn refusals(
         roots: fixed.chain(grants).collect(),
         shipped: None,
         protected: Vec::new(),
+        cloned: None,
     }
 }
 
@@ -453,6 +454,12 @@ pub(crate) fn read(source: &Source, host: &Host, refusals: &Refusals) -> Reading
                     reading
                         .skipped
                         .push(format!("{reason}; detection does not read it"));
+                    continue;
+                }
+                let straight = "detection reads nothing through there; to have it read, link \
+                                straight to a place outside it";
+                if let Err(reason) = refusals.check_way(&path, straight) {
+                    reading.skipped.push(reason);
                     continue;
                 }
                 let text = match std::fs::read_to_string(&path) {

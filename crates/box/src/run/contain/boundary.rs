@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
-use containment::{ContainmentConfig, Network, Operation, Scope};
+use containment::{ContainmentConfig, ContainmentWarning, Network, Operation, Scope};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
@@ -594,7 +594,7 @@ impl Boundary {
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity
         // resolution) — dying with no diagnostic without them. On macOS the same grant also covers
-        // the two host sysctls Chromium reads at startup. Grant those to a leaf.
+        // the OS version, which Chromium reads at startup. Grant those to a leaf.
         if launch.runtime_reach == RuntimeReach::Leaf {
             containment = containment.allow_runtime_services();
         }
@@ -945,6 +945,15 @@ impl Boundary {
             .chain(chain_identities.iter())
             .filter_map(|identity| writable_grant(identity).map(|grant| (identity.clone(), grant)))
             .collect();
+        // What else this sandbox may both write and run, beside the identities in `writable`.
+        let containment_warnings: Vec<ContainmentWarning> = containment
+            .warnings()
+            .into_iter()
+            .filter(|warning| {
+                !matches!(warning, ContainmentWarning::WritableAndExecutable { executable, .. }
+                    if writable.iter().any(|(identity, _)| identity == executable))
+            })
+            .collect();
         // Mirrors the broad-exec wiring above, so the disclosure names the carve-out exactly when the
         // leaf renders it.
         let broad_exec = launch.runtime_reach == RuntimeReach::Leaf;
@@ -960,6 +969,7 @@ impl Boundary {
             home: &home,
             path: composed.get("PATH").map(String::as_str).unwrap_or_default(),
             writable: &writable,
+            containment_warnings: &containment_warnings,
             program: &program_identity,
             command_listed,
             broad_exec,
@@ -1138,6 +1148,7 @@ struct DisclosureInputs<'a> {
     home: &'a Path,
     path: &'a str,
     writable: &'a [(PathBuf, PathBuf)],
+    containment_warnings: &'a [ContainmentWarning],
     program: &'a Path,
     command_listed: bool,
     broad_exec: bool,
@@ -1338,6 +1349,12 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
             ),
         ));
     }
+    messages.extend(
+        inputs
+            .containment_warnings
+            .iter()
+            .map(|warning| (Kind::Coded(Code::B0212), format!("{table} {warning}"))),
+    );
     messages
 }
 
@@ -2007,6 +2024,17 @@ mod tests {
     use crate::run::caller::CallerToken;
     use crate::run::credential::ProvisionedVariable;
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    mod namespace_launcher {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/namespace_launcher.rs"
+        ));
+    }
+
     /// **Each named trust path is judged where it sits and where it resolves.** A link is judged at
     /// its own place and at its target, each entry of a `SSL_CERT_DIR` directory is judged, and a
     /// relative name resolves against the working directory.
@@ -2055,7 +2083,7 @@ mod tests {
     ))]
     #[tokio::test]
     async fn setup_reporting_preserves_late_failures_in_buffered_and_streaming_execution() {
-        if !the_host_can_build_a_view() {
+        if !namespace_launcher::namespace_launcher_is_usable() {
             return;
         }
         use crate::run::contain::supervise::LeafBox;
@@ -2122,7 +2150,7 @@ mod tests {
     ))]
     #[tokio::test]
     async fn setup_reporting_preserves_successful_buffered_and_streaming_execution() {
-        if !the_host_can_build_a_view() {
+        if !namespace_launcher::namespace_launcher_is_usable() {
             return;
         }
         use crate::run::contain::supervise::LeafBox;
@@ -2192,57 +2220,6 @@ mod tests {
         assert_eq!(output, b"STREAM_OK");
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    fn the_host_can_build_a_view() -> bool {
-        // SAFETY: the child uses syscalls only and calls `_exit`.
-        let child = unsafe { libc::fork() };
-        if child < 0 {
-            return true;
-        }
-        if child == 0 {
-            // SAFETY: syscall-only child.
-            unsafe {
-                let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-                if libc::unshare(namespaces) != 0 {
-                    libc::_exit(10);
-                }
-                let inner = libc::fork();
-                if inner < 0 {
-                    libc::_exit(12);
-                }
-                if inner == 0 {
-                    if libc::mount(
-                        c"proc".as_ptr(),
-                        c"/proc".as_ptr(),
-                        c"proc".as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    ) != 0
-                    {
-                        libc::_exit(11);
-                    }
-                    libc::_exit(0);
-                }
-                let mut inner_status = 0;
-                libc::waitpid(inner, &mut inner_status, 0);
-                let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-                libc::_exit(if mounted { 0 } else { 11 });
-            }
-        }
-
-        let mut status = 0;
-        // SAFETY: wait for this process's child.
-        unsafe { libc::waitpid(child, &mut status, 0) };
-        let usable = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-        if !usable {
-            eprintln!("skipping: this host cannot build a namespace mount view");
-        }
-        usable
-    }
-
     /// One operator home holding a box root, a project, and the trees the specs below name.
     struct Fixture {
         operator: tempfile::TempDir,
@@ -2274,15 +2251,9 @@ mod tests {
             std::fs::write(home.join("notes/api.md"), "").expect("a file");
             for script in ["tools/run", "bin/run"] {
                 std::fs::write(home.join(script), "#!/bin/sh\n").expect("a script");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        home.join(script),
-                        std::fs::Permissions::from_mode(0o755),
-                    )
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(home.join(script), std::fs::Permissions::from_mode(0o755))
                     .expect("an executable script");
-                }
             }
             let root = crate::record::layout::testing::box_root(operator.path(), "codex");
             let mcp = vec![
@@ -2307,14 +2278,11 @@ mod tests {
                     command: vec!["github-mcp-server".to_string()],
                 },
             ];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                for alias in root.all_aliases(&mcp) {
-                    std::fs::write(&alias, []).expect("the alias placeholder is written");
-                    std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o500))
-                        .expect("the alias placeholder is executable");
-                }
+            use std::os::unix::fs::PermissionsExt as _;
+            for alias in root.all_aliases(&mcp) {
+                std::fs::write(&alias, []).expect("the alias placeholder is written");
+                std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o500))
+                    .expect("the alias placeholder is executable");
             }
             let record = Record {
                 enforcement: Default::default(),
@@ -2783,7 +2751,6 @@ mod tests {
 
     /// **A spawn refuses a grant whose path changed identity after the judgement**: the directory
     /// itself replaced by a link, and an ancestor replaced by a link.
-    #[cfg(unix)]
     #[test]
     fn a_spawn_refuses_a_grant_whose_identity_changed_after_judgement() {
         let fixture = Fixture::new();
@@ -4516,6 +4483,39 @@ mod tests {
         );
     }
 
+    /// **A path that is granted both `write` and `exec` is disclosed as a warning**, once, and the
+    /// command inside one keeps its own line only.
+    #[test]
+    fn a_path_granted_write_and_exec_is_disclosed_as_a_warning() {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec();
+        spec.command = vec![fixture.path("tools/run").display().to_string()];
+        spec.filesystem.read = vec![fixture.path("tools"), fixture.path("scratch")];
+        spec.filesystem.write = spec.filesystem.read.clone();
+        spec.filesystem.exec = vec![fixture.path("tools/run"), fixture.path("scratch")];
+
+        #[cfg(target_os = "linux")]
+        spec.filesystem
+            .exec
+            .push(Path::new("/bin/sh").canonicalize().expect("sh exists"));
+        let disclosure = fixture.translate(&spec, "[agent]", &[]).disclosure();
+
+        let warnings: Vec<&str> = disclosure
+            .lines()
+            .filter(|line| line.contains("warning["))
+            .collect();
+        let scratch = fixture.path("scratch");
+        assert!(
+            matches!(warnings.as_slice(), [command, pair]
+            if command.starts_with("strands-box: warning[B0212]: [agent] command ")
+                && pair.starts_with(&format!(
+                    "strands-box: warning[B0212]: [agent] {} is both writable and executable",
+                    scratch.display()
+                ))),
+            "{disclosure}"
+        );
+    }
+
     /// **The command's exec rule is disclosed as implicit unless an `exec` entry names it.**
     #[test]
     fn the_commands_exec_rule_is_disclosed_as_implicit_unless_listed() {
@@ -4542,7 +4542,6 @@ mod tests {
 
     /// **A linked command keeps its route when an `exec` entry names its target**: the profile
     /// carries the spelling the box execs.
-    #[cfg(unix)]
     #[test]
     fn a_linked_command_keeps_its_route_when_an_exec_entry_names_its_target() {
         let fixture = Fixture::new();
@@ -4581,7 +4580,6 @@ mod tests {
 
     /// **A workload-authored command may not bring an interpreter no `exec` entry covers**: the
     /// caller-boundary launch refuses the shebang hop by name, and an entry covering it lets it run.
-    #[cfg(unix)]
     #[test]
     fn a_fallback_program_may_not_bring_an_unlisted_interpreter() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4748,15 +4746,12 @@ mod tests {
                 "opt/aws-cli/v2/current/bin/aws",
             ] {
                 std::fs::write(root.join(program), "#!/bin/sh\n").expect("a program");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        root.join(program),
-                        std::fs::Permissions::from_mode(0o755),
-                    )
-                    .expect("an executable program");
-                }
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    root.join(program),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .expect("an executable program");
             }
             let (localtime, localtime_is_real) = match Path::new("/etc/localtime").canonicalize() {
                 Ok(real) => (real, true),
@@ -6218,13 +6213,6 @@ write = ["/Users/example/box-demo/aws-tmp"]
         use super::*;
         use crate::run::contain::supervise::{CapturedLeaf, LeafBox};
         use std::os::unix::fs::PermissionsExt as _;
-
-        mod namespace_launcher {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/namespace_launcher.rs"
-            ));
-        }
 
         fn launcher_is_usable() -> bool {
             let helper = crate::run::installation::executable()

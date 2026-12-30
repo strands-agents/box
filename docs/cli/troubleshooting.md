@@ -298,6 +298,94 @@ has one. Then the message names the setting and ends `box runs no program from t
 stops before it runs the program at all. Set it to a program outside your project and outside every
 `write` folder.
 
+### A profile file needs your yes
+
+```text
+box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, and what it loads: a yes covers only the files above. Run `my-app` anyway?
+```
+
+You ran a profile file by its path, such as one that came with a project you cloned. The file decides
+which of your files the box can read, which of your keys it can use, and which hosts it can reach. So
+`box` names the file, each of its `policies` files, and each hooks file or MCP settings file that can have
+come with it. Read them first, then pick **Run** or **Stop**.
+
+`box` remembers each version that you said yes to, so a switch back to an earlier branch asks nothing.
+It asks again when a file has contents that you haven't said yes to, also when you changed it yourself.
+
+[`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
+cover other files that the profile names, such as a script beside it.
+
+`box` doesn't ask about a profile in `~/.strands/box/profiles/`.
+
+When its input or its error output isn't a terminal, such as in CI, `box` can't ask. It runs a version
+that you already said yes to, and stops for any other:
+
+```text
+box: error: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
+```
+
+In CI, add `--no-ask` when you trust the file: `box run --no-ask .box/profile.toml`. The run still
+stops for [a file that an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses). A pull
+request can change the file, so don't use the flag in a job that has your keys and runs for pull requests from
+people you don't trust.
+
+### An earlier box could write a file this run uses
+
+```text
+box: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, and what it loads: a yes covers only the files above. Run `release` anyway?
+```
+
+Without a terminal, such as in CI, `box` can't ask, so the run stops:
+
+```text
+box: error: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, then run this once at a terminal without `--no-ask`, where box asks and keeps the answer until the file changes
+```
+
+Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
+agent in that box could have changed what `release` is about to run with its own keys. Read the file
+first, such as with `git diff`, then run the command at a terminal without `--no-ask` and pick **Run**.
+For this profile, `box` remembers each version of the file that you said yes to, and asks again when
+the file has other contents, whoever changed it. It doesn't read a file over 256 MiB, so it asks about
+such a file at each run.
+
+If that `claude` box is still running, the question also names it, because its agent can change the
+file again after you read it:
+
+```text
+Still running: b-5b8e3d70c92f14ab. A running box can change a file after you check it, so stop it first.
+```
+
+The question covers the programs that the run starts, the files that their arguments and variables
+name, also after `--`, the files it copies into storage, the hooks files it reads with their scripts,
+the MCP settings files it reads, and the profile file with its rule files. `box` can't tell a script from
+data, so it asks about both. The profile of the earlier
+box can be gone: `box` reads what each earlier box could write from its folder in
+`~/.strands/box/r/`. If that folder doesn't say whose box it was, the question says only `a box`.
+
+A file that an argument or a variable names doesn't ask when only boxes of the same profile could write
+it and the new box can too.
+Your profile already lets its own box change that file.
+
+If the file changes often, such as a database, is over 256 MiB, or each run gets a new one, keep it in a
+folder of its own and close that folder to the other profile:
+
+```toml
+[filesystem]
+deny_write = ["~/src/my-app/scripts"]
+```
+
+That goes in the `profile.toml` of `claude`. Name the folder by its full path, because with
+`${{ workspace }}/scripts` the profile doesn't start in a project that has no such folder. The boxes you
+ran before still count, so read the files one last time, then remove those boxes with
+`box profile clean claude`.
+
+[Limitations](limitations.md#box-run-asks-only-about-the-files-it-can-name) lists the files `box`
+doesn't ask about.
+
 ## A profile has a mistake
 
 When `box` can't use a profile, the message names the file and the line, then what's wrong:
@@ -367,6 +455,7 @@ a line number. Check the end of each listed file. A message that says
 | `` `[secret-source.vault]` reads `inputs.vault.path`, an input of a pack or a plugin `` | A source in your profile takes no input, so no pack or plugin can choose the program it runs. Write the full path of the program, and each other value of `command`, in your profile's `[secret-source.vault]`. |
 | `` team writes `[egress.github] secret.ref = "op://Personal/GitHub/token"`, a reference in `op://`, which @box/1password declares `` | A pack names an item of your vault, and only your profile can. Ask the pack's author to remove the reference, and set it on the route in your profile instead, as [Use a plugin](plugins.md#use-a-plugin) shows. |
 | `` `storage.files[0] source`: ~/.config holds ~/.config/op, a path that the plugin @box/1password lists in `[protect] paths`, which the box keeps from every workload; box copies no file from there `` | The row copies a folder that a [plugin](plugins.md) keeps on your machine, or a folder that holds one. Copy a narrower folder that doesn't hold it. If a pack's row does it, turn that copy off with the option the pack offers, which `box profile show` lists. A tool's link row stops the same way, with `box links nothing from there`. |
+| `` `storage.files[0] source`: ~/notes.md passes through the workspace, ~/my-app; box copies nothing through there; to bring it in, link straight to a place outside it `` | The file, or a folder above it, is a link that leads through your project, `~/.strands/box`, or a folder the agent can write (`a write grant` in the message), so the agent could change where it goes. Point the link, or the row's `source`, straight at the real file. With `optional = true` on the row, `box` leaves the file out and starts the run. |
 | `` `[[storage.files]] target = "config/CLAUDE.md"` is in both @box/claude and the profile `` | Your profile copies to a target that a pack already copies to. Pick another target. To turn off the pack's copy, set the input its `when` reads, if it has one. |
 | Box Core: `` filesystem entry "/Users/you/.config/tool" is refused: /Users/you/.config/tool is not there: ... `` | A filesystem entry names a path that this machine doesn't have. Mark it `optional = true` ([Entry tables](profiles-reference.md#entry-tables)), or remove it. This one shows up only when the run starts, not in `box profile show`. |
 
@@ -593,9 +682,11 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], 
 when { context.input.path == "/dev/null" };
 ```
 
-An earlier `box` also blocked the cloud metadata service for every profile. Today only the Open
-policy blocks its common address. On a cloud machine, whether you recreate the profile or fix it
-by hand, read the **Limitations** of your policy first, which
+An earlier `box` also blocked the cloud metadata service for every profile. Today each policy that
+`box` ships blocks its common address, in a rule whose name ends in `_link_local`. If you fix the
+profile by hand, copy that rule too, such as from
+`~/.strands/box/packages/current/resources/policies/scoped/policy.dw`. On a cloud machine, read the
+**Limitations** of your policy first, which
 [Pick the agent's policy](starters.md#pick-the-agents-policy) links.
 
 ## If nothing here matches
