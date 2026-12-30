@@ -344,8 +344,10 @@ element) or that starts with a path name, such as `${{ home }}` or a `program` i
 
 `box` refuses a path that goes through a link inside a folder the box can write, because the agent
 could change that link. Those folders are your project, the run's storage, `~/.strands/box`, and
-each folder that a `write` entry names. Name the real path instead. A link above such a folder is
-fine, such as `/tmp` on macOS. An entry whose path does not exist stops the run, so mark an
+each folder that a `write` entry names. For a
+[profile file that you run by its path](cli.md#run-a-profile-file), it also refuses each link in the
+outermost folder below your home that holds the file, such as `~/src`, because the link can have come with
+the file. Name the real path instead. A link above such a folder is fine, such as `/tmp` on macOS. An entry whose path does not exist stops the run, so mark an
 entry that some machines lack `optional = true`.
 [Values](../design/cli/profile-language.md#values) says how `box` writes each value safely into
 the run's files.
