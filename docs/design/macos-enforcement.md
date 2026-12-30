@@ -101,7 +101,8 @@ that never listen:
 | --- | --- | --- |
 | Before the agent starts | the port on each IPv4 address beyond the loopback | a conflict on each of those addresses, and so on `0.0.0.0` |
 | Once the server listens on `127.0.0.1` | `0.0.0.0` | a conflict on every address, a new one too |
-| When an address appears, at any time | the port on the new address, then a look for a connection there | a conflict there too |
+| When an address appears before that | the port on the new address | a conflict there too |
+| When an address appears after that | the port on the new address, beside `0.0.0.0`, then a look for a connection there | a conflict there too |
 
 Three kernel rules make this work. They were measured on macOS 26:
 
@@ -109,13 +110,16 @@ Three kernel rules make this work. They were measured on macOS 26:
    a wildcard, and a bind of `0.0.0.0` with no option conflicts with every IPv4 socket on the port.
    Before the agent starts, such a bind of `0.0.0.0` finds a port that is in use, a dual-stack `[::]`
    listener and a closed connection that still waits included. With `SO_REUSEADDR`, only a socket at the
-   same address conflicts, and only one that has no peer. So Box binds its holds with the option: the
-   wildcard can join the server's `127.0.0.1`, and a new address can join the wildcard, which never has
-   to go. A connection that the agent accepted on the new address has a peer, so the bind doesn't find
-   it. After the bind, nothing else can listen there, and Box reads the kernel's list of TCP sockets
-   (`net.inet.tcp.pcblist64`, which `netstat` reads too). When the list has another socket on the port
-   there, Box stops the box. Box's own socket has to be in the list, so a macOS with another format of it
-   stops the box too.
+   same address conflicts, and only one that has no peer. So Box sets the option when it has to join a
+   socket: for the wildcard, beside the server's `127.0.0.1`, and from then on for each new address,
+   beside its own wildcard, which never has to go. Before Box has the wildcard, it binds a new address
+   with no option, because the agent may have a wildcard of its own.
+   With the option, the bind doesn't find a connection that the agent accepted on the new address. After
+   the bind, nothing else can listen there, and Box reads the kernel's list of TCP sockets
+   (`net.inet.tcp.pcblist64`). When the list has another socket on the port there, Box stops the box,
+   unless both sides have closed that connection (`TIME_WAIT`). Box's own socket has to be in the list,
+   and the list has to end where its last socket does, so a macOS with another format of it stops the box
+   too.
 2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
    of `127.0.0.1:<port>` reach the server.
 3. A connection attempt to a socket that does not listen gets no answer, so a caller from another

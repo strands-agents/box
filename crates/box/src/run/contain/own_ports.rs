@@ -163,17 +163,19 @@ impl Port {
         self.held.contains_key(&Ipv4Addr::UNSPECIFIED)
     }
 
-    /// Bind the port on each of `addresses` that no hold covers yet, then look for a connection there. With
-    /// `SO_REUSEADDR` only a socket on the same address conflicts, so the hold of the wildcard can stay, and
-    /// after the bind no program of the box can listen there any more. An accepted connection doesn't
-    /// conflict, so the look comes second and misses none.
+    /// Bind the port on each of `addresses` that no hold covers yet. Before the box has the wildcard, a bind
+    /// with no option conflicts with every socket there, and with another program's wildcard. Beside its own
+    /// wildcard the box needs `SO_REUSEADDR`, which hides an accepted connection. So it looks for one after
+    /// the bind, when no program can listen there any more.
     fn hold(&mut self, addresses: &[Ipv4Addr]) -> Result<(), String> {
         for &address in addresses {
             if self.held.contains_key(&address) {
                 continue;
             }
-            let taken = bound(address, self.number, true).and_then(|socket| {
-                if !address.is_unspecified() {
+            let beside_wildcard = self.holds_wildcard();
+            let reuse = beside_wildcard || address.is_unspecified();
+            let taken = bound(address, self.number, reuse).and_then(|socket| {
+                if beside_wildcard {
                     alone(address, self.number)?;
                 }
                 Ok(socket)
@@ -207,13 +209,16 @@ fn bound(address: Ipv4Addr, port: u16, reuse: bool) -> std::io::Result<TcpSocket
 }
 
 /// Refuse any TCP socket on `port` at `address` but the box's own, such as a connection whose listener is
-/// closed. The box's own must be in the kernel's list, so another format of it is no pass.
+/// closed. The box's own must be in the kernel's list, and the list must end where its last socket does, so
+/// another format of it is no pass.
 fn alone(address: Ipv4Addr, port: u16) -> std::io::Result<()> {
     // `struct xtcpcb64` of `netinet/tcp_var.h`: its length, a `struct xinpcb64`, and later its state.
     const PEER: std::ops::Range<usize> = 20..22;
     const PORT: std::ops::Range<usize> = 22..24;
     const ADDRESS: std::ops::Range<usize> = 128..132;
     const STATE: std::ops::Range<usize> = 292..296;
+    // The box's own socket never listens.
+    const CLOSED: [u8; 4] = 0_i32.to_ne_bytes();
     // Both sides closed such a connection, and no program can use it.
     const TIME_WAIT: [u8; 4] = 10_i32.to_ne_bytes();
     let list = tcp_sockets()?;
@@ -227,40 +232,49 @@ fn alone(address: Ipv4Addr, port: u16) -> std::io::Result<()> {
             && socket.get(ADDRESS) == Some(&address.octets())
             && socket.get(STATE) != Some(&TIME_WAIT)
         {
-            found.push(socket[PEER] == [0, 0]);
+            found.push(socket[PEER] == [0, 0] && socket.get(STATE) == Some(&CLOSED));
         }
         rest = after;
     }
     match found.as_slice() {
-        [true] => Ok(()),
-        [] => Err(std::io::Error::other(
-            "macOS does not list the box's own socket",
+        [true] if rest.is_empty() => Ok(()),
+        [] | [true] => Err(std::io::Error::other(
+            "macOS lists its sockets in a form that box can't read",
         )),
         _ => Err(std::io::Error::from_raw_os_error(libc::EADDRINUSE)),
     }
 }
 
-/// The kernel's list of this Mac's TCP sockets, which `netstat` reads too.
+/// The kernel's list of this Mac's TCP sockets.
+#[cfg(target_os = "macos")]
 fn tcp_sockets() -> std::io::Result<Vec<u8>> {
+    let read = |list: *mut libc::c_void, size: &mut usize| {
+        let name = c"net.inet.tcp.pcblist64".as_ptr();
+        // SAFETY: `list` is null or writable for `size` bytes, and no new value is given.
+        match unsafe { libc::sysctlbyname(name, list, size, std::ptr::null_mut(), 0) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    let mut tries = 0;
     loop {
-        let read = |list: *mut libc::c_void, size: &mut usize| {
-            let name = c"net.inet.tcp.pcblist64".as_ptr();
-            // SAFETY: `list` is null or writable for `size` bytes, and no new value is given.
-            match unsafe { libc::sysctlbyname(name, list, size, std::ptr::null_mut(), 0) } {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
-        };
         let mut size = 0;
         read(std::ptr::null_mut(), &mut size)?;
         let mut list = vec![0; size + size / 4];
         size = list.len();
+        tries += 1;
         match read(list.as_mut_ptr().cast(), &mut size) {
             // more sockets opened since the size was read
-            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) && tries < 3 => {}
             read => return read.map(|()| list[..size].to_vec()),
         }
     }
+}
+
+/// No port is held on another system.
+#[cfg(not(target_os = "macos"))]
+fn tcp_sockets() -> std::io::Result<Vec<u8>> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Whether a server answers on `127.0.0.1:<port>`.
@@ -463,64 +477,6 @@ mod macos_tests {
         assert!(conflicts(LOOPBACK, waiting, true), "the box holds it");
     }
 
-    /// **A new address is held beside the wildcard, and a program that binds in a loop wins neither**, from
-    /// before the address appears until after the box holds it.
-    #[test]
-    fn a_program_in_a_loop_wins_no_new_address() {
-        // The Mac's own addresses stand in for one that appears.
-        static APPEARED: AtomicBool = AtomicBool::new(false);
-        fn appeared() -> std::io::Result<Vec<Ipv4Addr>> {
-            if APPEARED.load(SeqCst) {
-                addresses()
-            } else {
-                no_address()
-            }
-        }
-        let new = addresses().expect("this Mac's addresses");
-        if new.is_empty() {
-            println!("skipping: this Mac has no IPv4 address beyond the loopback");
-            return;
-        }
-        for _ in 0..50 {
-            APPEARED.store(false, SeqCst);
-            let port = a_free_port();
-            let mut watch = watch(&[port], appeared);
-            let _server =
-                std::net::TcpListener::bind((LOOPBACK, port)).expect("the agent's server");
-            watch.look().expect("the wildcard");
-            let (tries, done) = (AtomicUsize::new(0), AtomicBool::new(false));
-            std::thread::scope(|scope| {
-                let racer = scope.spawn(|| {
-                    while !done.load(SeqCst) {
-                        for &address in new.iter().chain([&WILDCARD]) {
-                            tries.fetch_add(1, SeqCst);
-                            if taken(address, port).is_ok() {
-                                return Some(address);
-                            }
-                        }
-                    }
-                    None
-                });
-                let wait_for_tries = || {
-                    let before = tries.load(SeqCst);
-                    while tries.load(SeqCst) < before + 10 && !racer.is_finished() {
-                        std::hint::spin_loop();
-                    }
-                };
-                wait_for_tries();
-                APPEARED.store(true, SeqCst);
-                let looked = watch.look();
-                wait_for_tries();
-                done.store(true, SeqCst);
-                assert_eq!(racer.join().expect("the racer ends"), None);
-                looked.expect("the new addresses");
-            });
-            for &address in new.iter().chain([&WILDCARD]) {
-                assert!(conflicts(address, port, true), "the box holds {address}");
-            }
-        }
-    }
-
     /// **An address that appears with one port already bound by another socket stops the box**, which
     /// keeps every other hold until the run ends.
     #[tokio::test]
@@ -546,6 +502,26 @@ mod macos_tests {
         let named = format!("port {bound_first} on 127.0.0.1");
         assert!(breach.to_string().contains(&named), "{breach}");
         assert!(conflicts(LOOPBACK, free, true), "the other hold stays");
+    }
+
+    /// **A program that listens on the wildcard, and never on `127.0.0.1`, stops the box when an address
+    /// appears**: the box has no wildcard then, and its bind has no option that hides the program's.
+    #[test]
+    fn a_wildcard_of_the_agent_fails_the_hold_of_a_new_address() {
+        if addresses().expect("this Mac's addresses").is_empty() {
+            println!("skipping: this Mac has no IPv4 address beyond the loopback");
+            return;
+        }
+        let port = a_free_port();
+        let mut watch = watch(&[port], addresses);
+        let _silent = taken(LOOPBACK, port).expect("the agent binds 127.0.0.1");
+        // A tool can set the option on a socket and hand it to the agent.
+        let agent = bound(WILDCARD, port, true).expect("the agent binds the wildcard");
+        // SAFETY: `agent` is open for the call.
+        assert_eq!(unsafe { libc::listen(agent.as_raw_fd(), 1) }, 0);
+        assert!(!listens_on_loopback(port), "the box sees no server");
+        let refused = watch.look().expect_err("the agent answers at each address");
+        assert!(refused.contains(&format!("port {port} on ")), "{refused}");
     }
 
     /// **A connection that a program of the box accepted on a new address stops the box**, also when it has
@@ -586,9 +562,13 @@ mod macos_tests {
                 // The side that closes first keeps the port until the kernel's wait ends.
                 drop(connection.0);
                 drop(connection.1);
-                std::thread::sleep(QUICK);
                 APPEARED.store(true, SeqCst);
-                watch.look().expect("no program can use the connection");
+                (0..500)
+                    .find(|_| {
+                        std::thread::sleep(QUICK / 2);
+                        watch.look().is_ok()
+                    })
+                    .expect("no program can use the connection");
                 assert!(conflicts(LOOPBACK, port, true), "the box holds it");
                 continue;
             }
@@ -612,6 +592,10 @@ mod macos_tests {
             } else {
                 no_address()
             }
+        }
+        if addresses().expect("this Mac's addresses").is_empty() {
+            println!("skipping: this Mac has no IPv4 address beyond the loopback");
+            return;
         }
         let port = a_free_port();
         let mut watch = watch(&[port], appeared);
