@@ -216,8 +216,7 @@ pub fn bring_in(
     let mut found: Vec<(usize, String, Value)> = Vec::new();
     for (index, table) in resolved.provider_tables.iter().enumerate() {
         let target = resolved.storage.files[table.copy].edit.as_ref();
-        let is_toml = target.is_some_and(|edit| edit.kind == Format::Toml);
-        let kind = if is_toml { Format::Toml } else { Format::Jsonc };
+        let kind = target.map_or(Format::Json, |edit| edit.kind);
         for (file, refused) in &table.files {
             let document = match refused {
                 Some(why) => Err(why.as_str()),

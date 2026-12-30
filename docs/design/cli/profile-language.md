@@ -1417,11 +1417,10 @@ value = "${{ box }}/bin/bash"
 - **A `set` row can take a `when`**, read at load like any other `when`. A row whose `when` does
   not hold writes nothing, and the copy keeps whatever value it has there, so a value an earlier
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
-- **JSON** is written back with two-space indentation and its key order. A JSON file with comments
-  does not parse, so it stops the run, unless `kind = "jsonc"`: `jsonc::to_json` blanks the comments
-  and trailing commas of the host file and of the copy first, and an error keeps its line and column. **TOML** keeps
-  its comments and layout when `set` rewrites a copy. A new table gets its own header, except inside
-  an inline table, where it is an inline table too.
+- **JSON** is written back with two-space indentation and its key order. `jsonc::to_json` blanks
+  comments and trailing commas before the parse, so an error keeps its line and column, and a rewrite
+  drops them. **TOML** keeps its comments and layout when `set` rewrites a copy. A new table gets its own header, except inside an inline table, where it is an inline table
+  too.
 
 #### `fill`
 
@@ -1637,18 +1636,7 @@ them when it merges the file:
   `NAME:-default` reference uses its literal fallback only when `NAME` is unset. A
   `variable-names` entry with a `source` other than `null` or `"local"`, or an unknown field, is
   refused, and an unset name is omitted before the value checks.
-- `mcp::Shape` holds what the row says of how the harness writes a server. `kind = "jsonc"` parses
-  with `jsonc::to_json`. A row with `types` reads an entry through `Shape::generic`, which renames
-  its `fields` and splits a `command` list, so the generic checks see box's own names. `Shape::copy`
-  writes the agent's copy: the entry as the host has it, with the changes that the import made to
-  box's reading of it, under the harness's names. `mcp::withhold_unread` first takes each field out
-  that box does not read and that holds the value of a vault credential, or is an `env` that sets one. `Shape::unread` skips a server
-  with such a field, and one whose values the harness reads in a way box does not.
-- A row with `files` and `keys` is one `mcp::Source` for each file and table, in the order that the
-  harness reads them. `Source::inner` names a table that lies inside another of the row's tables,
-  such as `mcp.servers` inside `mcp`: each table compares only its own servers in the agent's copy,
-  and a server that has the inner table's name is skipped, because one file cannot hold both.
-- Rows that share a `target` need the same `kind`, and no row's section may hold another row's. A
+- Rows that share a `target` need the same `kind`, and keys where neither is inside the other. A
   section below the top level that is empty counts as absent, because an agent can write an empty
   one itself, such as Claude Code's default project entry.
 
@@ -1673,8 +1661,11 @@ so the error names the pack. A row reads no file that the `[[storage.files]]` so
 refuses. `box` removes `[[mcp-servers]]` before Box Core reads the config. [profiles.md](profiles.md#mcp-servers)
 states how a server becomes an `[mcp.<name>]` table, and each skip reason.
 
-The reader is generic: `box` knows the MCP fields, the roles, and the keys of a row's shape, not a
-harness.
+The reader is generic: `box` knows the MCP fields and the roles, not a harness. A row's `types` and
+`fields` are a `mcp::Shape`. `Shape::read` turns an entry into box's words before any check, and
+`Shape::write` turns what the import made of it back for the agent's copy. So each check, the ones for
+a vault credential included, sees all that the copy can hold. A field that has box's name, where the
+harness uses another, is one that the harness ignores: it reaches neither.
 
 Each target receives entries from the same parsed source snapshot used for detection.
 Later source rows win by server name before output is built, including the target of the winning
