@@ -198,14 +198,12 @@ impl<'a> Run<'a> {
         let mut run = Self::default();
         let mut next = || match words.next() {
             // `box` writes `*` for a word with a variable
-            Some("*") => Err(
-                "tells `npx` what to run with a variable, and the agent fills in its \
-                 value, so it could start another package; write that word out",
-            ),
+            Some("*") => Err(chosen_by_variable(PROGRAM)),
             Some(word) => Ok(word),
             None => Err(
-                "gives `npx` nothing to run; write the package, such as `tickets@1.2.3`, \
-                 or after `-p <package>` the name of its program",
+                "gives `npx` nothing to run; add the package, such as `tickets@1.2.3`, or after \
+                 `-p <package>` the name of its program"
+                    .into(),
             ),
         };
         let last = loop {
@@ -249,8 +247,8 @@ impl<'a> Run<'a> {
         match package {
             Ok(Package::Named(name)) if !name.contains('/') => Ok(run),
             _ => Err(
-                "names no program after `npx -p <package>`; write the program's own name, such as \
-                 `tickets`, with no scope, version, or path, or declare the server in your profile"
+                "needs the name of a program after `npx -p <package>`, such as `tickets`, with no \
+                 scope, version, or path"
                     .into(),
             ),
         }
@@ -271,16 +269,24 @@ const SWITCHES: [&str; 7] = [
 /// The reason for an option that `box` doesn't know, or knows only with another value.
 fn unknown_option(option: &str) -> String {
     let what = match option {
-        "--prefix" => "knows only with a full path outside the project",
-        "--node-options" => "knows only with a limit, such as `--max-old-space-size=4096`",
+        "--prefix" => "takes only with a full path outside the project",
+        "--node-options" => "takes only with a limit, such as `--max-old-space-size=4096`",
         _ if option.ends_with(REGISTRY) => {
-            "knows only with `=` and an address such as `https://npm.example.com`"
+            "takes only with `=` and an address such as `https://npm.example.com`"
         }
         _ => "doesn't know, so it can't tell what runs",
     };
     format!(
-        "gives `npx` the option {option}, which box {what}; leave it out, or declare the server in your \
+        "has the npx option {option}, which box {what}; leave it out, or declare the server in your \
          profile"
+    )
+}
+
+/// The reason for a variable in what `program` runs, whose value the agent fills in.
+pub(crate) fn chosen_by_variable(program: &str) -> String {
+    format!(
+        "lets the agent choose what `{program}` runs, through a variable; write out that word and each \
+         one before it, or declare the server in your profile"
     )
 }
 
@@ -324,8 +330,8 @@ impl<'a> Package<'a> {
             (None, _) if is_known => Ok(Self::Elsewhere),
             // the word stays out of the reason: an address can hold a password
             _ => Err(
-                "names a package for `npx` that is in the project, where the agent can change it, or in \
-                 a form that box doesn't know; write a name, such as `tickets@1.2.3`, an address, such as \
+                "runs a package from the project, where the agent can change it, or one written in a \
+                 way that box doesn't know; use a name, such as `tickets@1.2.3`, an address, such as \
                  `github:acme/tickets`, or a full path outside the project, or declare the server in \
                  your profile"
                     .into(),

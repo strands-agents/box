@@ -61,11 +61,7 @@ fn package_by_variable(table: &toml::Table) -> Option<String> {
     for word in words.iter().filter_map(toml::Value::as_str) {
         // `box` writes `*` for a word with a variable
         if word == "*" {
-            return Some(format!(
-                "tells `{program}` what to run with a variable, and the agent fills in its value, so \
-                 it could start another package; write the package and each option before it out, or \
-                 declare the server in your profile"
-            ));
+            return Some(npx::chosen_by_variable(program));
         }
         let is_option = word.starts_with('-');
         if !is_option && !may_be_a_value {
@@ -8277,14 +8273,14 @@ mod tests {
         }
         const LOCAL: Option<&str> = Some("has a local package of that name");
         const PROGRAM: Option<&str> = Some("has a program of that name");
-        const VARIABLE: Option<&str> = Some("the agent fills in its value");
+        const VARIABLE: Option<&str> = Some("lets the agent choose what");
         const OPTION: Option<&str> = Some("doesn't know, so it can't tell what runs");
-        const PREFIX: Option<&str> = Some("knows only with a full path outside the project");
-        const REGISTRY: Option<&str> = Some("knows only with `=` and an address");
-        const NODE: Option<&str> = Some("knows only with a limit");
+        const PREFIX: Option<&str> = Some("takes only with a full path outside the project");
+        const REGISTRY: Option<&str> = Some("takes only with `=` and an address");
+        const NODE: Option<&str> = Some("takes only with a limit");
         const NOTHING: Option<&str> = Some("nothing to run");
-        const FORM: Option<&str> = Some("in a form that box doesn't know");
-        const NAME: Option<&str> = Some("names no program after");
+        const FORM: Option<&str> = Some("in a way that box doesn't know");
+        const NAME: Option<&str> = Some("needs the name of a program after");
         let full = |below: &str| host.home().join(below).display().to_string();
         for (args, declared, skipped) in [
             (&["-y", "tickets"][..], false, PROGRAM),
@@ -8685,7 +8681,7 @@ mod tests {
             let args: Vec<&str> = args.split(' ').collect();
             let entry = serde_json::json!({"command": program, "args": args});
             let reason = host.unclear(&entry, "");
-            let expected = skipped.then_some("the agent fills in its value");
+            let expected = skipped.then_some("lets the agent choose what");
             let holds = match (&reason, expected) {
                 (Some(reason), Some(expected)) => reason.contains(expected),
                 (reason, expected) => reason.is_none() && expected.is_none(),

@@ -104,27 +104,22 @@ Don't leave out `workspace`. Without it, `npx` starts in your project and takes 
 
 ## Limitations
 
-`box` doesn't look at the words after the package, and one of them can name a file in your project.
-`npx -y tsx ./src/server.ts` starts: tsx comes from npm, but the server is `./src/server.ts`, which your
-agent can change, and it runs with the server's keys. Keep such a file outside your project, name it by
-its full path, and let the server read it.
+`box` doesn't check these. In each one, code that you didn't pick can run with the server's keys:
 
-Your agent can also change a package outside your project when your profile lets it write that folder.
-`box` doesn't check that.
-
-`box` doesn't see what a program does. A script outside your project that starts a file of your project
-still does so. So does a hard link to that file, because its path doesn't show the project.
-
-When only your `~/.npmrc` names the registry of `@acme/server`, npm doesn't see that line in the box, and it
-asks the public registry for that name. `box` doesn't check that either.
-[Let the server read the file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
-
-When an entry sets `HOME` to a folder in your project, npm reads an `.npmrc` there. Your agent can write
-that file, and a line in it can name another package. Set `npm_config_userconfig` in the same `env` to the
-full path of a file outside your project, such as `/Users/you/.npmrc`.
-
-npm before 8.18 starts a server in the npm cache instead of in your project, and `box` can't check where npm
-found it. Use Node.js 18.12 or later, which brings a later npm.
+- **A file after the package.** `npx -y tsx ./src/server.ts` starts, and your agent can change
+  `./src/server.ts`. Keep such a file outside your project, name it by its full path, and let the server
+  read it.
+- **A package outside your project**, in a folder that your profile lets the agent write.
+- **What a program starts by itself**, such as a script outside your project that runs a file of your
+  project.
+- **A hard link to a file of your project.** Its path doesn't show the project.
+- **A registry that only your `~/.npmrc` names.** npm doesn't see that line in the box, and asks the public
+  registry for `@acme/server`. Whoever has that name there then gets the keys.
+  [Let the server read the file](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
+- **An entry that sets `HOME` to a folder in your project.** npm reads an `.npmrc` there, which your agent can
+  write. Set `npm_config_userconfig` in the same `env` to the full path of a file outside your project.
+- **npm before 8.18**, which starts a server in the npm cache and not in your project. Use Node.js 18.12 or
+  later.
 
 On macOS, `npx` from npm 11.19.1 fails with Node 22.22.2 and Node 24.22.1 when it refreshes
 its cache lock. npm reports `ECOMPROMISED: Lock compromised`, and the server does not start.
