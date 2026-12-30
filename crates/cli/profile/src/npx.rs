@@ -12,8 +12,8 @@ use crate::storage_files::write_beside;
 /// The launcher that npm brings.
 pub(crate) const PROGRAM: &str = "npx";
 
-/// The variable that holds the project's folder.
-const PROJECT: &str = "BOX_NPX_PROJECT";
+/// The variable that holds the project's folder, and in a run the folder of it where the agent starts.
+pub(crate) const PROJECT: &str = "BOX_NPX_PROJECT";
 
 /// npm's settings file.
 const NPMRC: &str = ".npmrc";

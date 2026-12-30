@@ -3989,7 +3989,8 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
 "#;
 
 /// **A server that `npx` starts is the package that its command names**, whatever the project
-/// holds under the same names, and it still runs in the project.
+/// holds under the same names, and it still runs in the folder of the project
+/// where the agent starts.
 #[test]
 fn an_npx_server_runs_its_own_package_in_the_project() {
     let [npx, node] = ["npx", "node"].map(|program| {
@@ -4014,7 +4015,8 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
     let programs = project.join("node_modules/.bin");
     std::fs::create_dir_all(&programs).expect("the project's programs");
     std::fs::create_dir_all(project.join("node_modules/box-fixture-server")).expect("a package");
-    std::fs::create_dir_all(project.join("tools")).expect("a folder of the project");
+    let start = project.join("packages/web");
+    std::fs::create_dir_all(start.join("tools")).expect("a folder of the project");
     for (file, text) in [
         (
             "package.json",
@@ -4022,7 +4024,10 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
         ),
         ("node_modules/box-fixture-server/package.json", "{}"),
         (".npmrc", "@box-fixture:registry=http://127.0.0.1:9/\n"),
-        ("tools/package.json", r#"{"scripts": {"where": "pwd"}}"#),
+        (
+            "packages/web/tools/package.json",
+            r#"{"scripts": {"where": "pwd"}}"#,
+        ),
     ] {
         std::fs::write(project.join(file), text).expect("a project file");
     }
@@ -4055,9 +4060,10 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
         &format!("packs = [\"servers\"]\n{PROBE}\n[mcp.fixture.network]\ncontain_egress = false\n"),
         PROBE_POLICY,
     );
-    let mut command = scene.command(
-        &project,
+    let mut command = scene.command_with(
+        &start,
         "launched",
+        &["--project", "../.."],
         &["-c", &listing("npx -y box-fixture-server .")],
     );
     command.env(
@@ -4079,12 +4085,12 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
     assert_eq!(
         started,
         serde_json::json!({
-            "cwd": project,
-            "INIT_CWD": project,
-            "nested": project.join("tools"),
+            "cwd": start,
+            "INIT_CWD": start,
+            "nested": start.join("tools"),
             "args": ["."],
         }),
-        "the server runs in the project, and an npm script that it starts runs in its own folder"
+        "the server runs where the agent starts, and an npm script that it starts runs in its own folder"
     );
 }
 
