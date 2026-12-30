@@ -100,22 +100,22 @@ that never listen:
 | When | What Box binds | What a bind of the agent's then meets |
 | --- | --- | --- |
 | Before the agent starts | the port on each IPv4 address beyond the loopback | a conflict on each of those addresses, and so on `0.0.0.0` |
-| When an address appears, until the server listens | the port on the new address | a conflict there too |
-| Once the server listens on `127.0.0.1` | `0.0.0.0`, with `SO_REUSEADDR` | a conflict on every address, a new one too |
-| When an address appears after that | nothing on `0.0.0.0` for a moment, then the port on the new address, and `0.0.0.0` again | a conflict on every address |
+| Once the server listens on `127.0.0.1` | `0.0.0.0` | a conflict on every address, a new one too |
+| When an address appears, at any time | the port on the new address, then a look for a connection there | a conflict there too |
 
 Three kernel rules make this work. They were measured on macOS 26:
 
 1. A bind with no reuse option conflicts with each IPv4 socket on the port at the same address or at
    a wildcard, and a bind of `0.0.0.0` with no option conflicts with every IPv4 socket on the port.
-   Before the
-   agent starts, such a bind of `0.0.0.0` finds a port that is in use, a dual-stack `[::]` listener
-   and a closed connection that still waits included. With `SO_REUSEADDR`, only a socket that is not
-   connected conflicts, and only at the same address. So Box binds the wildcard with the option, once
-   the server holds `127.0.0.1`. It binds a new address without the option, because a program of the
-   agent's can have accepted a caller there and closed its listener: with the option, that connection
-   would stay, unseen. Such a bind also conflicts with Box's own wildcard, so Box lets the wildcard go
-   first. What the agent binds in that moment, the next look finds, and Box stops the box.
+   Before the agent starts, such a bind of `0.0.0.0` finds a port that is in use, a dual-stack `[::]`
+   listener and a closed connection that still waits included. With `SO_REUSEADDR`, only a socket at the
+   same address conflicts, and only one that has no peer. So Box binds its holds with the option: the
+   wildcard can join the server's `127.0.0.1`, and a new address can join the wildcard, which never has
+   to go. A connection that the agent accepted on the new address has a peer, so the bind doesn't find
+   it. After the bind, nothing else can listen there, and Box reads the kernel's list of TCP sockets
+   (`net.inet.tcp.pcblist64`, which `netstat` reads too). When the list has another socket on the port
+   there, Box stops the box. Box's own socket has to be in the list, so a macOS with another format of it
+   stops the box too.
 2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
    of `127.0.0.1:<port>` reach the server.
 3. A connection attempt to a socket that does not listen gets no answer, so a caller from another
@@ -145,9 +145,8 @@ Four gaps remain:
   first. Box waits 20 ms between looks for the first 10 seconds and 250 ms after that; until the server
   listens, a look itself takes up to 50 ms for each port. Then Box stops the box, also when the program
   has only a connection left there. Once Box holds the wildcard, the gap needs a socket from a tool, as
-  above, a bind in the moment without the wildcard, or an address that the program bound earlier, that
-  went away before Box held it, and that comes back. The kernel's source says that the socket keeps its
-  address; no run has shown it.
+  above, or an address that the program bound earlier, that went away before Box held it, and that comes
+  back. The kernel's source says that the socket keeps its address; no run has shown it.
 - **When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends Box itself**, its holds
   close and the agent lives on, as it does on macOS without an own port.
 - **When programs remain at the end of a run**, which Box reports as `B1010`, its holds close too.
