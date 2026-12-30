@@ -401,7 +401,7 @@ fn a_saved_key_goes_to_the_host_in_the_operators_own_settings() {
     let said = stderr(&output);
     for line in [
         "your provider company (saved login) at company.example, ",
-        "your provider fourth (no key) at fourth-proxy.example, ",
+        "your provider fourth (no key) at fourth-proxy.example; ",
         "not in the box: your provider fifth: no variable that its `names` names is set in this terminal; ",
     ] {
         assert!(said.contains(line), "{said}");

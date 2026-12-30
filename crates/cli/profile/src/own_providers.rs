@@ -101,10 +101,9 @@ impl Row {
             let header = package.as_str().and_then(by_name);
             return header.map(Some).ok_or(NO_HEADER);
         }
-        let canonical = match at(written, &self.canonical) {
-            Some(name) => Some(name.as_str().ok_or(NO_HEADER)?),
-            None => None,
-        };
+        let canonical = at(written, &self.canonical).filter(|_| !self.canonical.is_empty());
+        let canonical = canonical.map(|name| name.as_str().ok_or(NO_HEADER));
+        let canonical = canonical.transpose()?;
         let shipped = shipped_secrets(layers, canonical.unwrap_or(name));
         if has_packages && shipped.is_empty() {
             return Ok(match canonical {
