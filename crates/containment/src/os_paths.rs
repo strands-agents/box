@@ -536,24 +536,25 @@ mod tests {
         );
     }
 
-    /// **On Linux the certificate directory is a tree stated unless a link, and the leaf set holds it
-    /// only where this host has it as a directory of its own.**
+    /// **On Linux the leaf set holds these trees only where this host has each as a directory of its
+    /// own.**
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn the_certificate_directory_is_in_the_leaf_set_only_where_it_is_not_a_link() {
-        let certs = Path::new("/etc/ssl/certs");
-        let unless_link = &os_paths().leaf.read_root_unless_link;
-        assert_eq!(unless_link, &["/etc/ssl/certs", "/etc/pki/tls/openssl.d"]);
+    fn a_tree_that_can_be_a_link_is_in_the_leaf_set_only_where_it_is_not_one() {
         assert!(os_paths().agent.read_root_unless_link.is_empty());
+        for tree in ["/etc/ssl/certs", "/etc/pki/tls/openssl.d"] {
+            let unless_link = &os_paths().leaf.read_root_unless_link;
+            assert!(unless_link.iter().any(|stated| stated == tree), "{tree}");
 
-        let is_own_directory =
-            std::fs::symlink_metadata(certs).is_ok_and(|metadata| metadata.is_dir());
-        for cells in [os_leaf_cells(), os_minimum_cells()] {
-            assert_eq!(
-                cells.iter().any(|(path, _, _)| path == certs),
-                is_own_directory,
-                "{cells:?}"
-            );
+            let is_own_directory =
+                std::fs::symlink_metadata(tree).is_ok_and(|metadata| metadata.is_dir());
+            for cells in [os_leaf_cells(), os_minimum_cells()] {
+                assert_eq!(
+                    cells.iter().any(|(path, _, _)| path == Path::new(tree)),
+                    is_own_directory,
+                    "{tree}: {cells:?}"
+                );
+            }
         }
     }
 
