@@ -254,7 +254,8 @@ fn a_run_in_a_folder_of_a_repository_works_on_all_of_it_with_the_project_flag() 
 /// above the folder or at the same path.
 #[test]
 fn a_run_in_a_folder_of_a_repository_asks_once_for_all_of_it() {
-    const QUESTION: &str = "This folder is part of a repository. What does the agent get?";
+    const QUESTION: &str = "This folder is part of a repository.";
+    const ANSWERED: &str = ", as you answered here";
     let scene = Scene::new();
     let repository = scene.workspace();
     let folder = repository.join("packages/web");
@@ -267,15 +268,22 @@ fn a_run_in_a_folder_of_a_repository_asks_once_for_all_of_it() {
     // the banner clears the question from the screen when the box starts
     let typed = |flags: &[&str], keys: &[(&str, &str)]| {
         let command = run(&[&["--no-banner"], flags].concat());
-        let screen = typed_run(command, &[keys, &[("STARTED", "done\n")]].concat());
+        // the answer "all of it", typed before the question
+        let ahead = if keys.is_empty() { "" } else { "\x1b[B\r" };
+        let screen = typed_run(command, ahead, &[keys, &[("STARTED", "done\n")]].concat());
         assert_eq!(screen.contains(QUESTION), !keys.is_empty(), "{screen}");
+        let is_told = keys.is_empty() && flags.is_empty();
+        assert_eq!(screen.contains(ANSWERED), is_told, "{screen}");
     };
     let reached = || std::fs::remove_file(repository.join("top.txt")).is_ok();
-    // whether a run with nobody to ask says that it gives the folder alone
+    // whether a run with nobody to ask gives the folder alone for want of an answer
     let unanswered = || {
         let output = run(&[]).output().expect("box runs");
         succeeded(&output);
-        stderr(&output).contains("not the rest of its repository")
+        let told = stderr(&output);
+        let alone = told.contains("box: the agent gets only this folder, so git doesn't work.");
+        assert_ne!(alone, told.contains(ANSWERED), "{told}");
+        alone
     };
     let shows = |answer: &str| {
         let mut show = scene.process(Path::new(env!("CARGO_BIN_EXE_box")));
@@ -767,16 +775,17 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     if let Some((_, keys)) = steps.last_mut() {
         *keys = "done\n";
     }
-    typed_run(command, &steps)
+    typed_run(command, "", &steps)
 }
 
-/// Run `command` at a 40x200 pseudo-terminal, and type the keys of each step once its text is on the
-/// screen. Return the screen as it was when the text of the last step appeared.
-fn typed_run(command: Command, steps: &[(&str, &str)]) -> String {
+/// Run `command` at a 40x200 pseudo-terminal where `ahead` is typed already, and type the keys of each
+/// step once its text is on the screen. Return the screen as it was when the text of the last step
+/// appeared.
+fn typed_run(command: Command, ahead: &str, steps: &[(&str, &str)]) -> String {
     use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
 
-    let (child, mut input) = spawn_at_terminal(command, "");
+    let (child, mut input) = spawn_at_terminal(command, ahead);
     let mut output = input.try_clone().unwrap();
     let (send, received) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1619,7 +1628,8 @@ fn a_project_that_another_one_replaces_during_the_question_stops_the_run() {
     };
     let command = scene.command(&project, "release", &["release.sh"]);
     let screen = answered(command, "release", replace, "2\r", 1);
-    assert!(screen.contains("it was moved or replaced"), "{screen}");
+    // the line ends at a column that depends on the path
+    assert!(screen.contains("cannot work in "), "{screen}");
     assert_eq!(scene.runs(), before);
 }
 

@@ -963,8 +963,8 @@ fn run(
         if part.all.is_none() && asks {
             part.all = Some(ask_for_the_repository(&part)?);
             answered = Some(part.clone());
-        } else if part.all.is_none() {
-            eprintln!("box: {}", part.alone());
+        } else {
+            eprintln!("box: {}", part.notice());
         }
         Ok(match part.all {
             Some(true) => launcher.work_on(part.repository, current),
@@ -990,14 +990,32 @@ fn run(
 
 /// Ask whether the agent gets all of the repository that the current folder is part of.
 fn ask_for_the_repository(part: &Part) -> Result<bool, Error> {
-    eprintln!("This folder is part of a repository. What does the agent get?");
-    let all = part.repository.path.display();
-    let all = format!("All of {all}, as without a box");
+    // a key typed before the question is no answer to it
+    let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
+    eprintln!(
+        "This folder is part of a repository.\nWhat does the agent get? box keeps your answer for this \
+         folder."
+    );
+    let repository = &part.repository.path;
+    let all = format!("All of {}, as without a box", repository.display());
+    let effects = [
+        "git doesn't work, because the repository's .git is outside this folder.",
+        if repository.join(".git").is_dir() {
+            "git works. If the agent can change your project, it can also change git's hooks and settings, \
+             which your own git uses too."
+        } else {
+            "git also needs its own folder, because this is a linked worktree or a submodule."
+        },
+    ];
     // Enter takes the first: an agent can make, move, or remove a `.git`, and rename the folder
     match Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
         .without_wrap()
-        .pick_choice("What the agent gets", &["Only this folder", &all])
-    {
+        .pick_described(
+            "What the agent gets",
+            &["Only this folder", &all],
+            &effects,
+            0,
+        ) {
         Err(Error::StarterAborted { .. }) => Err(Error::ExitRequested),
         picked => Ok(picked? == 1),
     }

@@ -1564,7 +1564,9 @@ project outside the home they start in the project, and the run says so. Each pr
 folder of the project stays writable, as in a run from the project's root.
 
 In a folder of a repository, `box run` asks once at a terminal whether the agent gets all of it,
-because agents find the repository themselves without a box. Enter gives the directory alone, because
+because agents find the repository themselves without a box. It asks nothing for a profile that gives no
+access to the project. The question says what each answer gives, and each later run says which one counts,
+because "only this folder" also means no git. Enter gives the directory alone, because
 an agent can make, move, or remove a `.git` or rename the directory, and the next run then asks about
 a repository that the operator did not choose. The answer is in the profile's storage folder, beside
 `default/`, where no box can write. It counts for that directory and that repository, each of which

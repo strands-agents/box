@@ -61,12 +61,20 @@ pub struct Part {
 }
 
 impl Part {
-    /// What a run says when nobody answers for the folder, and the agent gets that folder alone.
-    pub fn alone(&self) -> String {
+    /// What a run that does not ask says about the folder.
+    pub fn notice(&self) -> String {
+        let path = self.repository.path.to_string_lossy();
+        if self.all == Some(true) {
+            return format!(
+                "the agent gets all of {path}, as you answered here. For only this folder, add \
+                 --project . before any --"
+            );
+        }
+        let answered = self.all.map_or("", |_| ", as you answered here");
         format!(
-            "the agent gets this folder and not the rest of its repository. For all of it, add \
-             --project {} before any --",
-            shell_word(&self.repository.path.to_string_lossy())
+            "the agent gets only this folder{answered}, so git doesn't work. For all of the \
+             repository, add --project {} before any --",
+            shell_word(&path)
         )
     }
 
@@ -79,18 +87,16 @@ impl Part {
 }
 
 impl Launcher {
-    /// The repository that `folder` is part of, for a run of `profile`, when the agent can get all of
-    /// it: not one that holds the home, the box home, or a profile file that a run loads.
+    /// The repository that `folder` is part of, for a run of `profile` that gives the agent its project,
+    /// when the agent can get all of it: not one that holds the home, the box home, or a profile file
+    /// that a run loads.
     pub fn part_of_a_repository(&self, folder: &Folder, profile: &str) -> Option<Part> {
         let mut above = folder.path.ancestors();
         let repository = above.find(|above| above.join(".git").exists())?;
         let holds = |path: &Path| within(&resolved(path), repository);
-        let known = self.profiles().contains(profile).unwrap_or(false)
-            || self.is_starter(profile).unwrap_or(false);
         if repository == folder.path
             || !folder.path.to_str().is_some_and(shown)
-            || !known
-            || is_profile_path(profile)
+            || !self.asks_about_the_project(profile)
             || holds(&self.host.home)
             || holds(&self.host.box_home)
             || refuse_workspace_holding_profiles(&self.host.box_home, repository, None).is_err()
@@ -106,6 +112,18 @@ impl Launcher {
             repository,
             all: answer.and_then(|answer| answer.all),
         })
+    }
+
+    /// Whether `profile` is a name, and gives the agent the project; a starter's new profile does.
+    fn asks_about_the_project(&self, profile: &str) -> bool {
+        !is_profile_path(profile)
+            && match self.profiles().load(profile) {
+                Ok(Some((profile, _))) => profile.table.get("project").is_some_and(|project| {
+                    project.get("access").and_then(toml::Value::as_str) != Some("none")
+                }),
+                Ok(None) => self.is_starter(profile).unwrap_or(false),
+                Err(_) => false,
+            }
     }
 
     /// Keep the answer in `part` for the next runs of `profile` in that folder.
@@ -153,6 +171,25 @@ mod tests {
             let launcher = host.launcher().box_home(box_home);
             let part = launcher.part_of_a_repository(&folder(&repository, name), "claude");
             assert_eq!(part.is_some(), offered, "{} {name}", repository.display());
+        }
+    }
+
+    /// **`box` asks what the agent gets only when its profile gives it the project.**
+    #[test]
+    fn a_profile_that_gives_no_project_asks_nothing() {
+        let host = FakeHost::new();
+        let folder = folder(&host.project(), "part");
+        let profile = host.home().join(".strands/box/profiles/own/profile.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        for (project, asks) in [
+            ("", false),
+            ("[project]\naccess = \"none\"\n", false),
+            ("[project]\naccess = \"read\"\n", true),
+        ] {
+            let text = format!("packs = [\"@box/base\"]\n{project}");
+            std::fs::write(&profile, text).unwrap();
+            let part = host.launcher().part_of_a_repository(&folder, "own");
+            assert_eq!(part.is_some(), asks, "{project}");
         }
     }
 

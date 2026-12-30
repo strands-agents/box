@@ -130,20 +130,25 @@ runs, or set it in [`config.toml`](config.md#banner) for every profile.
 Start `box` in a folder of a repository, and it asks once what the agent gets:
 
 ```text
-This folder is part of a repository. What does the agent get?
-  Only this folder
-  All of /Users/you/src/my-app, as without a box
+This folder is part of a repository.
+What does the agent get? box keeps your answer for this folder.
+  > Only this folder
+      git doesn't work, because the repository's .git is outside this folder.
+    All of /Users/you/src/my-app, as without a box
+      git works. If the agent can change your project, it can also change git's hooks and settings, which
+      your own git uses too.
 ```
 
-With only this folder, the agent doesn't get the rest of the repository. With all of it, the agent still
-starts in the folder you're in, and it has the branch, the history, and the repository's own settings.
-It can also change every part of the repository that your profile lets it change, its git hooks
-included. It can't move or delete the folder it starts in, or a folder above it: in `packages/web`,
-`git mv packages pkgs` fails, and a checkout of a branch that renamed `packages` leaves both names.
+With only this folder, the agent can't read the rest of the repository, and `git` stops with
+`not a git repository`. An agent's undo that needs git restores nothing. With all of it, the agent still
+starts in the folder you're in, and it has the branch, the history, and the repository's own settings. It
+can also change every part of the repository that your profile lets it change. It can't move or delete the
+folder it starts in, or a folder above it: in `packages/web`, `git mv packages pkgs` fails, and a checkout
+of a branch that renamed `packages` leaves both names.
 
-`box` keeps the answer for that folder, that profile, and that repository, and
-[`box profile show`](#box-profile-show) shows it. The answer also counts where nobody can answer, as in a
-script or a pipe. It stays when `box profile create <name> --force` replaces the profile, and
+`box` keeps the answer for that folder, that profile, and that repository. Each later start says which
+answer counts, and so does [`box profile show`](#box-profile-show). The answer also counts where nobody can
+answer, as in a script or a pipe. It stays when `box profile create <name> --force` replaces the profile, and
 [`box profile reset`](#box-profile-reset) removes it. To change it, start once at a terminal with
 `--project` and the other folder: `--project .` for only this folder, or the repository's folder for
 all of it.
@@ -162,7 +167,8 @@ The agent starts in the folder you're in when that is part of the project, and i
 It also starts in the project when the project is outside your home folder, and the run says so.
 
 When you haven't answered and nobody can, `box` gives the agent only the folder and prints the flag
-that gives it the rest. `box` doesn't ask this when you run a profile file, or when the repository holds
+that gives it the rest. `box` doesn't ask this when you run a profile file, when your profile
+[gives the agent no access](profiles-reference.md#project-access) to the project, or when the repository holds
 your home folder, `~/.strands/box`, or a profile file that you ran before. In a linked worktree, git's
 own files are outside the project, so the agent also needs a grant on them.
 
