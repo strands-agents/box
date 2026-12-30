@@ -1721,8 +1721,8 @@ fn a_profile_deny_folder_is_out_of_reach() {
 }
 
 /// **An agent runs a program that it writes in its `run.code` folder, which each start of a run
-/// makes new and each end removes**, and the box's Shell neither reads it nor runs from it, whatever
-/// policy permits.
+/// makes new and each end removes**, and the box's Shell neither reads it nor runs from it, nor does
+/// git, whatever policy permits.
 #[test]
 fn an_agent_runs_what_it_writes_in_a_folder_that_no_later_start_sees() {
     let scene = Scene::new();
@@ -1734,7 +1734,9 @@ fn an_agent_runs_what_it_writes_in_a_folder_that_no_later_start_sees() {
     } else {
         "/bin/bash"
     };
-    std::fs::copy(program, programs.join("program")).expect("a program");
+    for folder in [&programs, &scene.workspace()] {
+        std::fs::copy(program, folder.join("program")).expect("a program");
+    }
     let cp = Path::new("/bin/cp").canonicalize().expect("cp");
     scene.pack(
         "unpacks",
@@ -1760,9 +1762,21 @@ exec = [{cp:?}]
     );
     scene.profile(
         "unpacks",
-        "packs = [\"unpacks\"]\n",
+        "packs = [\"unpacks\", \"@box/base\", \"@box/git\"]\n",
         r#"@id("all") permit (principal, action, resource);"#,
     );
+    // on Linux git's sandbox has no libraries for the copied program
+    let (git, git_said) = if cfg!(target_os = "macos") {
+        let run = |folder| format!(r#"bash -c "git -c alias.x='!{folder}/program' x""#);
+        let checks = [
+            check("git runs from the project", &run("$PWD")),
+            check("git runs", &run("$CODE")),
+        ];
+        let said = "git runs from the project: yes\ngit runs: no\n";
+        (checks.concat(), said)
+    } else {
+        Default::default()
+    };
     let script = [
         check("empty", r#"! compgen -G "$CODE/*" >/dev/null"#),
         check(
@@ -1779,6 +1793,7 @@ exec = [{cp:?}]
             "shell reads a left one",
             r#"bash -c "cat $CODE/../1/left >/dev/null""#,
         ),
+        git,
     ]
     .concat();
     let run = |flags: &[&str]| {
@@ -1789,7 +1804,9 @@ exec = [{cp:?}]
         succeeded(&output);
         assert_eq!(
             stdout(&output),
-            "empty: yes\nruns: yes\nshell reads: no\nshell runs: no\nshell reads a left one: no\n",
+            format!(
+                "empty: yes\nruns: yes\nshell reads: no\nshell runs: no\nshell reads a left one: no\n{git_said}"
+            ),
             "{flags:?}: {}",
             stderr(&output)
         );
