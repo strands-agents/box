@@ -169,14 +169,15 @@ a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
 ## The agent writes to your terminal
 
-`box` passes what the agent draws to your terminal unchanged, so the agent can use anything your
+`box` passes what the agent draws to your terminal, so the agent can use almost anything your
 terminal does with that output. It can set the tab title, send a notification, show a link whose
 text differs from where it goes, and put text on your clipboard (OSC 52). What it puts on the
 clipboard can hold a command, so read a copied command before you paste it into a shell.
 
 `box` stops two questions that a program can ask your terminal: for the title of the window or its icon,
 and for the font. The answer is text that the agent chose, and one that comes after the run would land at
-your shell's prompt as if you typed it.
+your shell's prompt as if you typed it. For the same reason, the agent can't give your function keys a
+text. A terminal that doesn't use UTF-8 shows the agent's accents and symbols wrong.
 
 Your terminal decides whether a program can also read your clipboard this way. Many terminals
 refuse or ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask,

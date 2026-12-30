@@ -7,13 +7,19 @@ use super::answers;
 /// The mouse modes an agent can turn on, which the activity view replaces while it is open.
 const MOUSE_MODES: [u16; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
 
+/// How much `box` keeps of a sequence, and the longest control sequence that the host gets.
+const LONGEST: usize = 256;
+
+/// Makes a terminal drop the sequence it is in.
+const CAN: char = '\x18';
+
 /// The agent's output state that `box` needs before it writes its own bytes between the agent's.
 #[derive(Default)]
 pub(super) struct OutputState {
     sequence: Sequence,
     parameters: Vec<u8>,
-    continuation: u8,
-    previous: u8,
+    /// The start of a character, which the host gets with its rest.
+    character: Vec<u8>,
     alternate: Option<u16>,
     cursor_hidden: bool,
     synchronized: bool,
@@ -39,58 +45,90 @@ enum Sequence {
 }
 
 impl OutputState {
-    /// Follow the agent's `bytes`, and return what the host gets: all but the rest of a cut sequence, and
-    /// but the questions that `passed` stops.
+    /// Follow the agent's `bytes`, and return what the host gets: whole characters, and only sequences that
+    /// every terminal reads as `box` does, because a question that `box` misses is one that it can't stop.
     pub(super) fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut host = Vec::with_capacity(bytes.len());
-        for &byte in bytes {
-            let byte = self.passed(byte);
-            self.cut &= byte != 0x1b && (self.continuation == 0 || (0x80..=0xbf).contains(&byte));
-            self.byte(byte);
+        let mut bytes = [std::mem::take(&mut self.character).as_slice(), bytes].concat();
+        let mut host = String::with_capacity(bytes.len());
+        if let Some(start) = unfinished_character(&bytes) {
+            self.character = bytes.split_off(start);
+        }
+        for character in String::from_utf8_lossy(&bytes).chars() {
+            let Some(character) = self.passed(character) else {
+                continue;
+            };
+            self.cut &= character != '\x1b';
+            self.follow(character);
             if self.cut {
-                self.cut = self.unfinished();
+                self.cut = self.sequence != Sequence::Ground;
             } else {
-                host.push(byte);
+                host.push(character);
             }
         }
-        host
+        host.into_bytes()
     }
 
-    /// The byte that the host gets for `byte`, which is CAN (0x18) where a question for a title or a font
-    /// would end, because the answer is text that the agent chose.
-    fn passed(&self, byte: u8) -> u8 {
-        match (&self.sequence, byte) {
-            (Sequence::Csi, b't') if matches!(self.number(), Some(20 | 21)) => 0x18,
-            (Sequence::String, b'?') if self.number() == Some(50) => 0x18,
-            // A control of two bytes, which some terminals take for the start of a sequence
-            (_, 0x80..=0x9f) if self.previous == 0xc2 => 0xa0,
-            _ => byte,
-        }
+    /// What the host gets for `character`: CAN for one that would complete a sequence that `box` stops.
+    fn passed(&self, character: char) -> Option<char> {
+        let command = self.parameters.first() == Some(&b']');
+        let stop = match (&self.sequence, character) {
+            (_, CAN | '\x1a' | '\x1b') => false,
+            // Controls of 8 bits, which some terminals take for the start of a sequence
+            (Sequence::Ground | Sequence::String, '\u{80}'..='\u{9f}') => return Some('\u{a0}'),
+            (Sequence::Ground, _) | (Sequence::String, '\x07') => false,
+            (Sequence::String, '\0'..='\x1f' | '\x7f') if command => return None,
+            // xterm's font
+            (Sequence::String, '?') if command => self.number().is_none_or(|number| number == 50),
+            // Text for the user's function keys
+            (Sequence::String, '|') => {
+                matches!(self.parameters.as_slice(), [b'P', keys @ ..] if plain(keys))
+            }
+            (Sequence::String, _) => false,
+            // Some terminals drop a control inside a sequence, and others the sequence
+            (_, '\0'..='\x1f' | '\x7f') => return None,
+            (_, '\u{80}'..) => true,
+            (Sequence::Escape, _) => false,
+            // Only character sets, line sizes, UTF-8 and controls of 7 bits
+            (Sequence::EscapeIntermediate, _) => !matches!(
+                (self.parameters.as_slice(), character),
+                (
+                    [b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#', ..],
+                    _
+                ) | ([b'%'], 'G')
+                    | ([b' '], 'F')
+            ),
+            // The title of the window or its icon
+            (Sequence::Csi, 't') => self.number().is_none_or(|number| matches!(number, 20 | 21)),
+            // Controls of 8 bits
+            (Sequence::Csi, 'p') => self.parameters.ends_with(b"\""),
+            (Sequence::Csi, _) => self.parameters.len() == LONGEST,
+        };
+        Some(if stop { CAN } else { character })
     }
 
-    /// The number that a control sequence or an operating system command starts with.
-    fn number(&self) -> Option<u32> {
+    /// The number that a sequence starts with, or `None` for one that a terminal can take for another.
+    fn number(&self) -> Option<u16> {
         let parameters = self.parameters.strip_prefix(b"]");
-        let digits = parameters
-            .unwrap_or(&self.parameters)
-            .split(|byte| !byte.is_ascii_digit())
-            .next()?;
-        std::str::from_utf8(digits).ok()?.parse().ok()
+        let parameters = parameters.unwrap_or(&self.parameters);
+        let digits = parameters.split(|byte| *byte == b';').next()?;
+        if digits.is_empty() {
+            return Some(0);
+        }
+        // Without its end, the number could go on
+        let whole = digits.len() + 1 < LONGEST;
+        let digits = std::str::from_utf8(digits).ok()?;
+        digits.parse().ok().filter(|_| whole)
     }
 
-    /// Whether `box` can write here without splitting an escape sequence or a character.
+    /// Whether `box` can write here without splitting an escape sequence.
     pub(super) fn boundary(&self) -> bool {
-        self.cut || !self.unfinished()
+        self.cut || self.sequence == Sequence::Ground
     }
 
-    fn unfinished(&self) -> bool {
-        self.sequence != Sequence::Ground || self.continuation != 0
-    }
-
-    /// End a sequence or character that the agent has not finished, so the host reads what follows as new.
+    /// End a sequence that the agent has not finished, so the host reads what follows as new.
     pub(super) fn cut(&mut self, output: &mut Vec<u8>) {
         output.extend_from_slice(b"\x18\x1b\\");
-        self.cut = self.unfinished();
+        self.cut = self.sequence != Sequence::Ground;
     }
 
     /// Whether the agent is inside a synchronized update, which the host has not drawn yet.
@@ -124,27 +162,16 @@ impl OutputState {
         });
     }
 
-    fn byte(&mut self, byte: u8) {
+    fn follow(&mut self, character: char) {
+        // Only ASCII is part of a sequence
+        let byte = u8::try_from(character).unwrap_or(0xff);
         // ENQ
         if byte == 0x05 {
             self.ask();
         }
-        self.previous = byte;
         self.sequence = match std::mem::take(&mut self.sequence) {
-            Sequence::Ground => {
-                self.continuation = match byte {
-                    0x80..=0xbf => self.continuation.saturating_sub(1),
-                    0xc0..=0xdf => 1,
-                    0xe0..=0xef => 2,
-                    0xf0..=0xf7 => 3,
-                    _ => 0,
-                };
-                if byte == 0x1b {
-                    Sequence::Escape
-                } else {
-                    Sequence::Ground
-                }
-            }
+            Sequence::Ground if byte == 0x1b => Sequence::Escape,
+            Sequence::Ground => Sequence::Ground,
             Sequence::Escape => match byte {
                 b'[' => {
                     self.parameters.clear();
@@ -163,11 +190,17 @@ impl OutputState {
                     Sequence::Ground
                 }
                 0x1b => Sequence::Escape,
-                0x20..=0x2f => Sequence::EscapeIntermediate,
+                0x20..=0x2f => {
+                    self.parameters = vec![byte];
+                    Sequence::EscapeIntermediate
+                }
                 _ => Sequence::Ground,
             },
             Sequence::EscapeIntermediate => match byte {
-                0x20..=0x2f => Sequence::EscapeIntermediate,
+                0x20..=0x2f => {
+                    self.parameter(byte);
+                    Sequence::EscapeIntermediate
+                }
                 0x1b => Sequence::Escape,
                 _ => Sequence::Ground,
             },
@@ -189,6 +222,7 @@ impl OutputState {
                 }
             },
             Sequence::String => match byte {
+                0x07 if self.parameters.first() != Some(&b']') => Sequence::String,
                 0x07 | 0x18 | 0x1a | 0x1b => {
                     if !self.only_sets() {
                         self.ask();
@@ -210,11 +244,11 @@ impl OutputState {
     fn parameter(&mut self, byte: u8) {
         if !(0x20..0x7f).contains(&byte) {
             // A terminal skips these
-        } else if self.parameters.len() < 64 {
+        } else if self.parameters.len() < LONGEST {
             self.parameters.push(byte);
         } else if byte == b'?' {
             // The mark of a question, however long the sequence is
-            self.parameters[63] = byte;
+            self.parameters[LONGEST - 1] = byte;
         }
     }
 
@@ -257,8 +291,8 @@ impl OutputState {
             [b'<' | b'=' | b'>', ..] => matches!(action, b'm' | b'u'),
             // The cursor's style
             [.., b' '] => action == b'q',
-            plain => {
-                plain.iter().all(|byte| (b'0'..=b';').contains(byte))
+            parameters => {
+                plain(parameters)
                     && match action {
                         // The reports among the window operations, which also save and restore the title
                         b't' => !self
@@ -318,6 +352,20 @@ impl OutputState {
         self.synchronized = false;
         self.mouse = Default::default();
     }
+}
+
+/// Whether `parameters` are only numbers.
+fn plain(parameters: &[u8]) -> bool {
+    parameters.iter().all(|byte| (b'0'..=b';').contains(byte))
+}
+
+/// Where the character starts that `bytes` end inside of.
+fn unfinished_character(bytes: &[u8]) -> Option<usize> {
+    let tail = bytes.len().saturating_sub(3);
+    (tail..bytes.len()).find(|&start| {
+        std::str::from_utf8(&bytes[start..])
+            .is_err_and(|error| error.valid_up_to() == 0 && error.error_len().is_none())
+    })
 }
 
 #[derive(Default)]
@@ -438,7 +486,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_state_finds_boundaries_outside_sequences_and_characters() {
+    fn output_state_finds_boundaries_outside_sequences() {
         let mut state = OutputState::default();
         for (bytes, boundary) in [
             (b"plain".as_slice(), true),
@@ -450,8 +498,8 @@ mod tests {
             (b"\x1b]0;title", false),
             (b"\x1b[m", true),
             (b"\x1b]2;t\x07", true),
-            ("é".as_bytes()[..1].as_ref(), false),
-            (&"é".as_bytes()[1..], true),
+            // The host gets a character only as a whole
+            (&"é".as_bytes()[..1], true),
             (b"\x1bP1$r", false),
             (b"\x18", true),
             (b"\x1b(", false),
@@ -476,9 +524,9 @@ mod tests {
             ),
             (b"\x1b]0;ti", b"tle\x1b[31m", b"\x1b[31m"),
             (b"\x1b[3", b"1mtext", b"text"),
-            (b"\xe2", b"\x9c\xb3text", b"text"),
-            (b"\xe2\x9c", b"text", b"text"),
-            (b"text", b"\x9c", b"\x9c"),
+            (b"\xe2", b"\x9c\xb3text", "✳text".as_bytes()),
+            (b"\xe2\x9c", b"text", "\u{fffd}text".as_bytes()),
+            (b"text", b"\x9c", "\u{fffd}".as_bytes()),
         ] {
             let mut state = OutputState::default();
             state.process(start);
@@ -525,31 +573,103 @@ mod tests {
     /// **No question reaches the host that text of the agent is the answer to**, in no form that a terminal
     /// reads, and the bytes around it do.
     #[test]
-    fn output_state_stops_a_question_for_a_title_or_a_font() {
+    fn output_state_stops_a_question_for_the_agents_own_text() {
+        let zeros = "0".repeat(300);
         for (agent, host) in [
             ("a\x1b[21tb", "a\x1b[21\x18b"),
             ("\x1b[20;1t", "\x1b[20;1\x18"),
-            ("\x1b[0\x0021\x7ft", "\x1b[0\x0021\x7f\x18"),
+            ("\x1b[>21t\x1b[2 1t", "\x1b[>21\x18\x1b[2 1\x18"),
+            ("\x1b\0[\n0\x7f21t", "\x1b[021\x18"),
+            ("\x1b[é21t", "\x1b[\x1821t"),
+            ("\x1b[65557t", "\x1b[65557\x18"),
             ("\u{9b}21t", "\u{a0}21t"),
-            ("\x1b]50;#?\x1b\\", "\x1b]50;#\x18\x1b\\"),
+            ("\x1b]\r50;#?\x1b\\", "\x1b]50;#\x18\x1b\\"),
+            ("\x1b]65586;?\x07", "\x1b]65586;\x18\x07"),
+            ("\x1bP1;1|17/YQ==\x1b\\", "\x1bP1;1\x1817/YQ==\x1b\\"),
+            ("\x1bP\x07|17/YQ==\x1b\\", "\x1bP\x07\x1817/YQ==\x1b\\"),
+            // The controls of 8 bits, which the terminal would read and write from then on
+            ("\x1b%@\x1b G\x1b[62\"p", "\x1b%\x18\x1b \x18\x1b[62\"\x18"),
+            (
+                &format!("\x1b]{zeros}50;?\x07"),
+                &format!("\x1b]{zeros}50;\x18\x07"),
+            ),
+            (
+                &format!("\x1b[{zeros}21t"),
+                &format!("\x1b[{}\x18{}21t", &zeros[..LONGEST], &zeros[LONGEST + 1..]),
+            ),
         ] {
             let mut state = OutputState::default();
             let mut written = Vec::new();
             for byte in agent.bytes() {
                 written.extend(state.process(&[byte]));
             }
-            assert_eq!(written, host.as_bytes(), "{agent:?}");
-            assert!(!state.asked && state.boundary());
+            assert_eq!(String::from_utf8(written).unwrap(), host, "{agent:?}");
+            assert!(state.boundary());
         }
+        assert_eq!(
+            OutputState::default().process(b"\x9b21t\xc0\x9b[21t"),
+            "\u{fffd}21t\u{fffd}\u{fffd}[21t".as_bytes()
+        );
         for agent in [
-            "\x1b[22;0;0t\x1b[18t\x1b[>21t\x1b[2;1H",
+            "\x1b[22;0;0t\x1b[18t\x1b[8;24;80t\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
             "\x1b]2;50;a title?\x07\x1b]50;font\x07\x1b]150;?\x07é",
+            "\x1bPtmux;\x07\n|\x1b\\",
         ] {
             assert_eq!(
                 OutputState::default().process(agent.as_bytes()),
                 agent.as_bytes()
             );
         }
+    }
+
+    /// **A terminal finds no question in what the host gets that `box` does not know of**, for any bytes of
+    /// the agent. The terminal is Alacritty's parser.
+    #[test]
+    fn output_state_knows_every_question_that_a_terminal_reads() {
+        #[derive(Default)]
+        struct Host {
+            asked: bool,
+            stopped: bool,
+        }
+        impl Perform for Host {
+            fn csi_dispatch(&mut self, params: &Params, marks: &[u8], ignore: bool, action: char) {
+                let first = params.iter().next().map_or(0, |number| number[0]);
+                if ignore || !marks.is_empty() {
+                    return;
+                }
+                self.asked |= matches!(action, 'c' | 'n');
+                self.stopped |= action == 't' && matches!(first, 20 | 21);
+            }
+            fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+                let question = params.iter().skip(1).any(|text| text.starts_with(b"?"));
+                self.asked |= question && params[0] == b"11";
+                self.stopped |= question && params[0] == b"50";
+            }
+        }
+        let pieces = [
+            "\x1b", "\x1b", "[", "[", "]", "]", "2", "21", "50", "11", "0", ";", "?", "?", "t",
+            "t", "n", "n", "c", "P", "_", "\\", "\x07", "\0", "\n", "\x7f", "\x18", " ", "%",
+            "\u{9b}", "é", ">", ":",
+        ];
+        let mut random = 1_u64;
+        let mut asked = 0;
+        for _ in 0..200_000 {
+            let mut agent = String::new();
+            for _ in 0..8 {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                agent += pieces[(random >> 33) as usize % pieces.len()];
+            }
+            let mut state = OutputState::default();
+            let mut host = Host::default();
+            let mut parser: Parser = Parser::default();
+            parser.advance(&mut host, &state.process(agent.as_bytes()));
+            assert!(!host.stopped, "{agent:?}");
+            assert!(!host.asked || state.asked, "{agent:?}");
+            asked += u32::from(host.asked);
+        }
+        assert!(asked > 100, "{asked}");
     }
 
     /// **A question gets old while the agent writes on**, also where the host is slower than the agent.
