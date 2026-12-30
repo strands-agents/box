@@ -1779,8 +1779,8 @@ It sits in Kiro's own data folder, beside the sign-in, so this is the one part o
 that a pack grants, read and run only.
 
 A planted program in that folder is no new risk. The grant is read and run, so the box cannot
-write the folder, and it does not run a file it can write, which is why Kiro CLI's own unpack into
-storage fails. Only the operator, or a program that runs as the operator, can change the folder,
+write the folder, and it does not run a file from storage, which is why Kiro CLI's own unpack there
+fails. Only the operator, or a program that runs as the operator, can change the folder,
 and such a program can already replace the agent's own program, which the box runs too. A link in
 the folder to the sign-in would need the same access, and the box opens a link's target only when
 a grant covers that target.
@@ -1952,8 +1952,12 @@ folder in the run's directory to write and run from. What runs there has the age
 The folder has another name at each start, because on macOS a process of a killed run can live on, with
 its grants.
 Every tool and MCP server gets a `deny` on the folder, forbids that policy off keeps close it to the
-Shell and Monty, and the folder goes when the run ends. So no tool, no server, and no later run starts
-what the agent wrote there.
+Shell and Monty, and the folder goes when the run ends. So no tool and no server of the run starts what
+the agent wrote there, and a later run finds nothing. A run that is killed leaves its folder until the
+same box runs again or `box profile clean`, and so does a program on macOS that outlives the run and
+still writes there. The `deny` and the forbids cover the folder of each start of the same box. In what
+another box left, a tool that can start any program, such as git, can start one, in the tool's own
+sandbox, as it can from the project.
 
 **Rejected.** A storage folder that the agent can run from: what one run leaves there, each later run
 can start, in every project of the profile. A folder that a first start fills and later runs only

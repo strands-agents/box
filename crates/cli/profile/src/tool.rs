@@ -862,7 +862,7 @@ fn spelling_folder(found: &Found) -> Option<(String, String)> {
 }
 
 /// The folder of a run's directory that holds each tool's own `TMPDIR`, beside `box`.
-pub(crate) const SCRATCH: &str = "tool-tmp";
+pub const SCRATCH: &str = "tool-tmp";
 
 /// The `TMPDIR` that `tool` gets when it sets none: its own folder in the run's directory.
 pub fn scratch(run: &Path, tool: &str) -> PathBuf {

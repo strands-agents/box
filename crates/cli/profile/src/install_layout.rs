@@ -1114,7 +1114,8 @@ impl Tree {
                     self.path(rel).display()
                 )
             })?;
-        Ok(names)
+        let names = names.iter().map(|name| name.to_string_lossy().into());
+        Ok(names.collect())
     }
 
     /// The folder of the dependency `key` of `package`, in Node's ancestor order inside this

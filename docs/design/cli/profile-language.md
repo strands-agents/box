@@ -285,7 +285,8 @@ exception: the load binds it to the folder of each file before the merge, so a `
   a value of the agent's `env` names it. A value that names it and is kept also makes the folder and
   its grants (`Storage::run_code`): `compile` adds it to the agent's `read`, `write`, and `exec`, and
   to the `deny` of each tool and each stdio MCP server, and writes the `run_code_*` forbids. `box run`
-  makes the folder before the agent starts, and removes `code` when the run ends. A process that
+  makes the folder before the agent starts, and removes `code` when the run ends. `compile` refuses the
+  name for an agent under native filesystem policy, whose rules would keep it out. A process that
   outlives its run keeps its grant on the old name, so it can't write what the next start runs
   ([decisions.md](decisions.md#an-agent-runs-what-it-writes-only-in-a-folder-of-one-run)).
 - `cache` exists only in a tool table. It is `<workspace>/.cache/<name>` for a tool of the agent,

@@ -3402,7 +3402,8 @@ fn only_the_agent_reaches_the_folder_for_its_code() {
         scene.compile(&profile(text), None).expect("a config")
     };
     let folder = crate::lang::run_code(&scene.instance().box_directory);
-    let folder = folder.to_str().expect("UTF-8");
+    // each start's folder lies in it
+    let folder = folder.parent().and_then(Path::to_str).expect("UTF-8");
 
     let run = compiled("\"${{ run.code }}\"");
     for id in ["run_code_read", "run_code_spawn"] {
@@ -3419,15 +3420,36 @@ fn only_the_agent_reaches_the_folder_for_its_code() {
 }
 
 #[test]
+fn an_agent_under_native_filesystem_policy_gets_no_folder_for_its_code() {
+    let scene = Scene::new();
+    let native = "[experimental-features]\nnative-filesystem-policy = true";
+    let compile = |agent: &str| {
+        let text = format!("{AGENT}\nenv.X = \"${{{{ run.code }}}}\"\n{agent}\n{native}");
+        scene.compile(&profile(&text), None)
+    };
+    let error = compile("").expect_err("a refusal").to_string();
+    assert!(
+        error.contains("native-filesystem-policy = false"),
+        "{error}"
+    );
+    compile("native-filesystem-policy = false").expect("a config");
+}
+
+#[test]
 fn a_name_of_the_run_is_refused_outside_the_agents_env() {
     let scene = Scene::new();
-    for name in ["run.code", "run.port"] {
+    for run in ["run.code", "run.port"] {
+        let name = format!("\"${{{{ {run} }}}}\"");
         for more in [
-            format!("filesystem.read = [\"${{{{ {name} }}}}\"]"),
-            format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = \"${{{{ {name} }}}}\""),
+            format!("filesystem.read = [{name}]"),
+            format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = {name}"),
+            format!(
+                "env.X = {{ value = \"1\", when = {{ variable = \"{run}\", equals = \"\" }} }}"
+            ),
+            format!("env.X = {{ value = \"1\", when = {name} }}"),
         ] {
             let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
-            let refused = format!("names `{name}`, which is valid only in the agent's `env`");
+            let refused = format!("`{run}` is valid only in the agent's `env`");
             assert!(reason.contains(&refused), "{more}: {reason}");
         }
     }
@@ -3910,11 +3932,13 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
         std::fs::create_dir_all(runs.join(id).join("box")).expect("a run");
         std::fs::write(runs.join(id).join("profile-name"), "claude\n").expect("a record");
     }
-    // a killed run leaves the folder of its agent's code, which the agent can close
-    let code = runs.join("b-0123456789abcdef/code");
-    std::fs::create_dir_all(code.join("library")).expect("a folder");
-    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
-    std::fs::set_permissions(&code, closed).expect("a mode");
+    // a killed run leaves what its agent and its tools wrote, in folders that they can close
+    for written in ["code", "tool-tmp/git"] {
+        let folder = runs.join("b-0123456789abcdef").join(written);
+        std::fs::create_dir_all(folder.join("library")).expect("a folder");
+        let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+        std::fs::set_permissions(&folder, closed).expect("a mode");
+    }
     let ids = launcher
         .profile_boxes(Some(&["claude".to_string()]))
         .expect("the boxes of claude");

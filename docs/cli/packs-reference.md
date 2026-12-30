@@ -300,7 +300,8 @@ BUN_TMPDIR = "${{ run.code }}"     # where a program built with Bun unpacks its 
 write, and run from. A pack that doesn't name it gets no such folder. A profile can set such a
 variable too, in `[agent.env]`.
 
-- What the agent starts from the folder runs in the agent's own sandbox.
+- What the agent starts from the folder runs in the agent's own sandbox. No policy rule decides that
+  start, and the history doesn't show it, as for each program in the agent's `exec` list.
 - No tool or MCP server, and neither the box's shell nor its Python, can read the folder, write to
   it, or run from it. A program that the shell starts because the agent's `exec` list names it has
   the agent's access, so it can.

@@ -694,14 +694,17 @@ impl HeldBoxes {
         self.held.is_empty()
     }
 
-    /// Remove each held box. `removed` counts the removed folders, also when a removal fails.
+    /// Remove each held box, also after one that stays, and answer the first failure. `removed` counts
+    /// the removed folders.
     pub fn remove(self, removed: &mut usize) -> Result<(), Error> {
+        let mut result = Ok(());
         for (path, lock) in &self.held {
-            if remove_held(path, lock)? {
-                *removed += 1;
+            match remove_held(path, lock) {
+                Ok(gone) => *removed += usize::from(gone),
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        Ok(())
+        result
     }
 }
 
@@ -1575,13 +1578,9 @@ pub(crate) fn prepare_tool_scratch(resolved: &Resolved, run: &Path) -> Result<()
         if process.env.get("TMPDIR").map(Path::new) != Some(folder.as_path()) {
             continue;
         }
+        create_real_directory(&folder, run)?; // refuses a link
+        remove_box_written(&folder)?;
         create_real_directory(&folder, run)?;
-        let entries =
-            std::fs::read_dir(&folder).map_err(|source| io_error("list", &folder, source))?;
-        for entry in entries {
-            let entry = entry.map_err(|source| io_error("list", &folder, source))?;
-            remove_if_present(&entry.path())?;
-        }
     }
     Ok(())
 }
@@ -2375,7 +2374,9 @@ enum Hold {
 
 /// Remove the run folder `path` while `_held` holds its lock, so no box starts in it meanwhile.
 fn remove_held(path: &Path, _held: &Option<std::fs::File>) -> Result<bool, Error> {
-    remove_box_written(&path.join(lang::CODE))?;
+    for written in [lang::CODE, crate::tool::SCRATCH] {
+        remove_box_written(&path.join(written))?;
+    }
     remove_if_present(path)
 }
 
