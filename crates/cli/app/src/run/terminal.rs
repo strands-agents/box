@@ -38,6 +38,8 @@ const SEQUENCE_WAIT: Duration = Duration::from_millis(250);
 /// The agent output the open activity view holds before `box` stops reading the agent, which a
 /// streaming Claude Code fills in about 100 minutes (docs/design/cli/profiles.md#start-box-core).
 const HELD_LIMIT: usize = 16 * 1024 * 1024;
+/// The input the agent has not read that `box` holds before it drops more, far above a usual paste.
+const UNREAD_LIMIT: usize = 16 * 1024 * 1024;
 /// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
 const REDRAW_NUDGE: Duration = Duration::from_millis(50);
 
@@ -728,11 +730,8 @@ fn relay(
                 } else {
                     terminal.input.as_raw_fd()
                 },
-                events: if pending_input.keyboard < INPUT_LIMIT {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                // Whatever the agent reads, because the keys of `box` are in here too
+                events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
@@ -840,11 +839,9 @@ fn relay(
         }
         input.available = worker.is_some() && visible;
         input.agent_mouse = terminal.output_state.sgr_mouse();
+        let whole = input.between_units();
         if fds[1].revents != 0 {
-            let room = bytes
-                .len()
-                .min(INPUT_LIMIT.saturating_sub(pending_input.keyboard));
-            match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes[..room]) {
+            match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -857,7 +854,8 @@ fn relay(
             }
         }
         input.flush_escape(&mut forwarded_input);
-        pending_input.push(std::mem::take(&mut forwarded_input));
+        pending_input.push(&forwarded_input, whole);
+        forwarded_input.clear();
         if !master_closed {
             pending_input.write(master)?;
         }
@@ -999,10 +997,12 @@ pub(super) fn nonblocking_output(output: impl AsFd) -> io::Result<File> {
         .open(nix::unistd::ttyname(output)?)
 }
 
+/// The input that the agent has not read.
 #[derive(Default)]
 struct PendingInput {
-    chunks: VecDeque<(Vec<u8>, usize)>,
-    keyboard: usize,
+    bytes: VecDeque<u8>,
+    /// Whether the agent leaves so much unread that `box` drops what comes.
+    dropping: bool,
     closed: bool,
 }
 
@@ -1015,30 +1015,31 @@ impl PendingInput {
     }
 
     fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.bytes.is_empty()
     }
-    fn push(&mut self, bytes: Vec<u8>) {
-        if self.closed || bytes.is_empty() {
-            return;
+
+    /// Hold `bytes` for the agent, or drop them. Only at a `start` does that change, so a paste or an
+    /// answer of the terminal arrives whole or not at all.
+    fn push(&mut self, bytes: &[u8], start: bool) {
+        if start {
+            self.dropping = self.bytes.len() >= UNREAD_LIMIT;
         }
-        self.keyboard += bytes.len();
-        self.chunks.push_back((bytes, 0));
+        if !self.closed && !self.dropping {
+            self.bytes.extend(bytes);
+        }
     }
+
     fn write(&mut self, master: &mut impl Write) -> io::Result<()> {
-        let Some((bytes, consumed)) = self.chunks.front_mut() else {
+        if self.is_empty() {
             return Ok(());
-        };
-        match master.write(&bytes[*consumed..]) {
+        }
+        match master.write(self.bytes.as_slices().0) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "terminal input write stopped",
             )),
             Ok(n) => {
-                *consumed += n;
-                self.keyboard -= n;
-                if *consumed == bytes.len() {
-                    self.chunks.pop_front();
-                }
+                self.bytes.drain(..n);
                 Ok(())
             }
             Err(e)
@@ -1927,6 +1928,43 @@ mod tests {
         session.finish();
     }
 
+    /// **The view opens while the agent reads nothing**, and a large paste still reaches the agent whole.
+    #[test]
+    fn an_agent_that_reads_nothing_does_not_keep_the_view_closed() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        let paste = [b"\x1b[200~", [b'x'; 200 * 1024].as_slice(), b"\x1b[201~"].concat();
+        let keys = [paste.as_slice(), b"\x1d"].concat();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut typed = 0;
+        while typed < keys.len() {
+            match session.host.write(&keys[typed..]) {
+                Ok(count) => typed += count,
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            }
+            assert!(Instant::now() < deadline, "`box` read {typed} bytes");
+        }
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.type_keys(b"q");
+        session.wait(|screen| !screen.alternate_screen());
+        assert!(session.agent_input(paste.len()) == paste);
+        session.finish();
+    }
+
+    #[test]
+    fn input_over_the_limit_is_dropped_by_the_whole_paste() {
+        let mut pending = PendingInput::default();
+        let limit = vec![b'x'; UNREAD_LIMIT];
+        pending.push(&limit, true);
+        pending.push(b"the rest of a paste", false);
+        assert_eq!(pending.bytes.len(), limit.len() + 19);
+        pending.push(b"the start of the next", true);
+        pending.bytes.clear();
+        pending.push(b"its rest", false);
+        assert!(pending.is_empty());
+        pending.push(b"a key", true);
+        assert_eq!(pending.bytes, b"a key");
+    }
+
     #[test]
     fn the_configured_view_key_opens_the_view_and_ctrl_bracket_reaches_the_agent() {
         let key = crate::key_bindings::Key::parse("ctrl+g").unwrap();
@@ -2097,17 +2135,15 @@ mod tests {
             }
         }
         let mut pending = PendingInput::default();
-        pending.push(b"keys".to_vec());
-        pending.push(b"\x1b[2;4R".to_vec());
-        pending.push(b"more".to_vec());
+        pending.push(b"keys\x1b[2;4R", true);
+        pending.push(b"more", true);
         let mut writer = ShortWriter(Vec::new(), None);
         pending.write(&mut writer).unwrap();
-        assert_eq!(pending.keyboard, 12);
+        assert_eq!(pending.bytes.len(), 12);
         while !pending.is_empty() {
             pending.write(&mut writer).unwrap();
         }
         assert_eq!(writer.0, b"keys\x1b[2;4Rmore");
-        assert_eq!(pending.keyboard, 0);
 
         writer.0.clear();
         let mut written = 0;
@@ -2124,14 +2160,13 @@ mod tests {
 
         for error in [libc::EIO, libc::EPIPE] {
             let mut pending = PendingInput::default();
-            pending.push(b"keys".to_vec());
+            pending.push(b"keys", true);
             let mut writer = ShortWriter(Vec::new(), Some(io::Error::from_raw_os_error(error)));
             pending.write(&mut writer).unwrap();
-            pending.push(b"more".to_vec());
+            pending.push(b"more", true);
             pending.write(&mut writer).unwrap();
             assert!(writer.0.is_empty());
             assert!(pending.is_empty());
-            assert_eq!(pending.keyboard, 0);
         }
     }
 

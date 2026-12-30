@@ -279,6 +279,11 @@ terminal and drops its rest, which would show as text.
 A string that the terminal sends as an answer, such as a color or its name, goes to the agent as a
 whole, also while the view is open. It is never a key of `box`, whatever letters it holds.
 
+`box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
+left unread. It holds that input, so a large paste reaches a slow agent whole. Once more than 16 MiB
+wait (`UNREAD_LIMIT`), `box` drops each new key, answer, and paste as a whole until the agent has read
+some.
+
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
 calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long
 answer. At the streaming rate, 1 MiB takes about six minutes and 16 MiB about 100 minutes of

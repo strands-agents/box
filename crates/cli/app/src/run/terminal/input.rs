@@ -122,6 +122,11 @@ impl Input {
         }
     }
 
+    /// Whether the next byte starts a key, a paste or an answer of its own.
+    pub(super) fn between_units(&self) -> bool {
+        !self.paste && !self.answer
+    }
+
     pub(super) fn flush_escape(&mut self, agent: &mut Vec<u8>) {
         if !self.paste
             && !self.pending.is_empty()
@@ -473,6 +478,7 @@ mod tests {
                 input.route(&answer[..3], &mut agent);
                 input.escape_at = Some(Instant::now() - Duration::from_millis(100));
                 input.flush_escape(&mut agent);
+                assert!(!input.between_units());
                 for byte in &answer[3..] {
                     input.route(&[*byte], &mut agent);
                 }
@@ -566,6 +572,7 @@ mod tests {
         let mut agent = Vec::new();
         for byte in pasted {
             input.route(&[*byte], &mut agent);
+            assert_eq!(input.between_units(), !input.paste);
         }
         assert_eq!(agent, pasted);
         assert!(!input.toggle_view);
