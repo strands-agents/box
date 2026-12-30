@@ -88,32 +88,26 @@ impl OptionalRoutes {
     /// server of `servers` take their whole host, and an optional route before it what it names. A
     /// variable holds one stand-in, so a route also stays out when another secret has its variable.
     pub(crate) fn keep_apart(&mut self, routes: &mut toml::Table, servers: &toml::Table) {
-        let is_named = |name: &str| self.named.iter().any(|(named, _)| named == name);
-        let others = routes.iter().filter(|(name, _)| !is_named(name));
-        // a route with no credential becomes a policy rule, which takes no key
-        let others = others.filter(|(_, route)| !is_open_route(route));
-        let others: Vec<&toml::Value> = others.chain(servers).map(|(_, entry)| entry).collect();
-        let mut variables: Vec<StandIn> = others.iter().flat_map(|one| stand_ins(one)).collect();
-        let mut taken: Vec<Taken> = others
-            .into_iter()
-            .flat_map(|entry| taken_by(entry, true))
-            .collect();
+        let mut taken = Taken::default();
+        for (_, server) in servers {
+            taken.add(server, true);
+        }
+        for (name, route) in routes.iter() {
+            if !self.named.iter().any(|(named, _)| named == name) {
+                taken.add(route, true);
+            }
+        }
         // a saved login comes before a variable, as in the agent
         let mut named = std::mem::take(&mut self.named);
         named.sort_by_key(|(_, place)| place != SAVED);
         for (name, place) in named {
-            let own: Vec<Taken> = taken_by(&routes[&name], false).collect();
-            let own_variables = stand_ins(&routes[&name]);
-            let is_taken = |one: &Taken| taken.iter().any(|held| held.shares(one));
-            // the same key goes to the same place by another route, so nothing is missing
-            let is_served = |one: &Taken| taken.iter().any(|held| held.serves(one));
-            if !own.iter().any(is_taken) && !clash(&own_variables, &variables) {
-                taken.extend(own);
-                variables.extend(own_variables);
+            let route = &routes[&name];
+            if !taken.shares(route) {
+                taken.add(route, false);
                 self.kept.push((name, place));
                 continue;
             }
-            if !own.iter().all(is_served) {
+            if !taken.serves(route) {
                 self.gave_way.push((name.clone(), place));
             }
             routes.remove(&name);
@@ -160,25 +154,70 @@ fn list(routes: &[(String, String)]) -> String {
     routes.iter().map(shown).collect::<Vec<_>>().join(", ")
 }
 
-/// A destination that a route or an MCP server takes.
+/// What the routes and servers before one take.
+#[derive(Default)]
 struct Taken {
-    destination: String,
+    destinations: Vec<Destination>,
+    stand_ins: Vec<StandIn>,
+}
+
+/// A variable that holds the stand-in of a secret, the secret's reference, and the start of the
+/// stand-in.
+type StandIn = (String, Option<String>, Option<String>);
+
+/// A destination of a route or an MCP server, with its host in lowercase.
+struct Destination {
+    text: String,
     host: String,
+    /// Whether it takes each path and port of its host.
     whole_host: bool,
     /// The `secret.ref` of its key.
     key: Option<String>,
 }
 
-/// Each destination of `entry`, which takes its whole host or not.
-fn taken_by(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Taken> {
+impl Taken {
+    fn add(&mut self, entry: &toml::Value, whole_host: bool) {
+        // a route with no credential becomes a policy rule, which takes no key
+        if !is_open_route(entry) {
+            self.destinations.extend(destinations(entry, whole_host));
+            self.stand_ins.extend(stand_ins(entry));
+        }
+    }
+
+    /// Whether one request can go to `route` and to another entry, or one variable would hold a stand-in
+    /// of each.
+    fn shares(&self, route: &toml::Value) -> bool {
+        destinations(route, false).any(|one| self.destinations.iter().any(|held| held.shares(&one)))
+            || self.clashes(route)
+    }
+
+    fn clashes(&self, route: &toml::Value) -> bool {
+        let differ = |one: &StandIn, held: &StandIn| one.0 == held.0 && one != held;
+        let own = stand_ins(route);
+        own.iter()
+            .any(|one| self.stand_ins.iter().any(|held| differ(one, held)))
+    }
+
+    /// Whether the key of `route` already goes to each of its destinations, so nothing is missing without it.
+    fn serves(&self, route: &toml::Value) -> bool {
+        let serves = |held: &Destination, one: &Destination| {
+            held.key == one.key && (held.text == one.text || held.text == one.host)
+        };
+        destinations(route, false)
+            .all(|one| self.destinations.iter().any(|held| serves(held, &one)))
+    }
+}
+
+/// Each destination of `entry`.
+fn destinations(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Destination> {
     let key = entry.as_table().and_then(secret).map(str::to_string);
     let destinations = strings_in(entry.get("destinations")).into_iter();
-    destinations.map(move |destination| {
-        let (host, _) = authority(destination);
-        let rest = &destination[host.len()..];
+    destinations.map(move |text| {
+        let (host, _) = authority(text);
+        let rest = &text[host.len()..];
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        Taken {
-            destination: format!("{host}{rest}"),
+        Destination {
+            text: format!("{host}{rest}"),
             host,
             whole_host: whole_host || rest.is_empty(),
             key: key.clone(),
@@ -186,27 +225,17 @@ fn taken_by(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Taken
     })
 }
 
-impl Taken {
-    /// Whether one request can go to both.
+impl Destination {
     fn shares(&self, other: &Self) -> bool {
         // `*.example.com` names each host under it
-        let names = |wide: &Self, one: &Self| match wide.host.strip_prefix('*') {
-            Some(end) => one.host.ends_with(end),
-            None => one.host == wide.host,
+        let names = |wide: &str, host: &str| match wide.strip_prefix('*') {
+            Some(end) => host.ends_with(end),
+            None => host == wide,
         };
-        self.destination == other.destination
-            || ((self.whole_host || other.whole_host) && (names(self, other) || names(other, self)))
-    }
-
-    /// Whether the key of `other` goes to all that `other` names.
-    fn serves(&self, other: &Self) -> bool {
-        self.key == other.key && [&other.destination, &other.host].contains(&&self.destination)
+        let one_host = names(&self.host, &other.host) || names(&other.host, &self.host);
+        self.text == other.text || (one_host && (self.whole_host || other.whole_host))
     }
 }
-
-/// A variable that holds the stand-in of a secret, the secret's reference, and the start of the
-/// stand-in.
-type StandIn = (String, Option<String>, Option<String>);
 
 /// The stand-ins of `entry`.
 fn stand_ins(entry: &toml::Value) -> Vec<StandIn> {
@@ -214,7 +243,7 @@ fn stand_ins(entry: &toml::Value) -> Vec<StandIn> {
     for (_, secret) in credentials(entry) {
         let text = |key: &str| secret.get(key).and_then(toml::Value::as_str);
         let own = text("ref").and_then(|reference| reference.strip_prefix("env://"));
-        for variable in env_names(secret).into_iter().chain(own) {
+        for variable in env_names(secret).chain(own) {
             let start = text("phantom_prefix").map(str::to_string);
             found.push((variable.to_string(), text("ref").map(str::to_string), start));
         }
@@ -222,22 +251,14 @@ fn stand_ins(entry: &toml::Value) -> Vec<StandIn> {
     found
 }
 
-/// Whether one variable would hold two stand-ins.
-fn clash(ones: &[StandIn], others: &[StandIn]) -> bool {
-    let differ = |one: &StandIn, other: &StandIn| one.0 == other.0 && one != other;
-    ones.iter()
-        .any(|one| others.iter().any(|other| differ(one, other)))
-}
-
 /// Whether another entry of `routes` or `servers` puts the stand-in of another secret in a variable of
 /// the route `name`.
 pub(crate) fn share_a_variable(name: &str, routes: &toml::Table, servers: &toml::Table) -> bool {
-    let others = routes
-        .iter()
-        .filter(|(other, _)| *other != name)
-        .chain(servers);
-    let others: Vec<StandIn> = others.flat_map(|(_, entry)| stand_ins(entry)).collect();
-    routes
-        .get(name)
-        .is_some_and(|route| clash(&stand_ins(route), &others))
+    let mut others = Taken::default();
+    for (other, entry) in routes.iter().chain(servers) {
+        if other != name {
+            others.add(entry, true);
+        }
+    }
+    routes.get(name).is_some_and(|route| others.clashes(route))
 }
