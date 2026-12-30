@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
-use crate::optional_routes::{OPTIONAL, OptionalRoutes, names_key, take_key_variables};
+use crate::optional_routes::{OPTIONAL, OptionalRoutes, named_by, take_key_variables};
 use crate::own_providers;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
@@ -6511,7 +6511,6 @@ impl<S: Sources> Resolver<'_, S> {
                         unwrap.push((key.clone(), value));
                     }
                 }
-                let mut optional = Vec::new();
                 if at.as_slice() == ["egress"] {
                     for (key, item) in table.iter_mut() {
                         let Some(route) = item.as_table_mut().filter(|_| !off.contains(key)) else {
@@ -6522,10 +6521,11 @@ impl<S: Sources> Resolver<'_, S> {
                         if !self.is_optional(key, route)? {
                             continue;
                         }
-                        optional.push(key.clone());
-                        if !names_key(route, &key_variables, |name| self.sources.env(name)) {
+                        let place = named_by(route, &key_variables, |name| self.sources.env(name));
+                        if place.is_none() {
                             off.push(key.clone());
                         }
+                        self.optional_routes.add(key, place);
                     }
                 }
                 for key in off {
@@ -6557,9 +6557,6 @@ impl<S: Sources> Resolver<'_, S> {
                     at.push(key.clone());
                     self.walk(item, at)?;
                     at.pop();
-                }
-                if at.as_slice() == ["egress"] {
-                    self.optional_routes = OptionalRoutes::of(optional);
                 }
             }
             _ => {}

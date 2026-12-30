@@ -34,9 +34,9 @@ sets one of `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
 `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, and `AWS_CONTAINER_CREDENTIALS_FULL_URI`, as OpenCode on
 your machine offers it: a profile in your AWS files alone doesn't count. A `ref` that names an AWS
 profile, as above, always brings it in. If one of these variables is set and gives no credentials,
-such as an `AWS_PROFILE` whose session ended or that signs in with SSO, the run stops and says why,
-so that the agent doesn't go on with another provider. Sign in again, or unset the variable to start
-without Bedrock. With `api-key`, the key is `AWS_BEARER_TOKEN_BEDROCK`.
+such as an `AWS_PROFILE` whose session ended or that signs in with SSO, the run stops, says why, and
+names the variable, so that the agent doesn't go on with another provider. Sign in again, or unset the
+variable to start without Bedrock. With `api-key`, the key is `AWS_BEARER_TOKEN_BEDROCK`.
 
 ### Sign in with a Bedrock API key
 

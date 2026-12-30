@@ -170,7 +170,8 @@ impl SavedLogins {
         logins.opened = opened(&real.to_string_lossy());
         if !is_executable_file(Path::new(sqlite)) {
             return logins.without(&format!(
-                "box reads them with {sqlite}, which is not here; install the package sqlite3"
+                "box reads them with {sqlite}, which is not here; install the package sqlite3 \
+                 on Debian or Ubuntu, or sqlite on Amazon Linux, Fedora, or Red Hat"
             ));
         }
         let answer = host.command(&command(sqlite, &logins.opened, &table.providers));
@@ -598,7 +599,8 @@ mod tests {
             read(&|shelf| shelf.save(ROWS), "/absent/sqlite3"),
             [
                 "not in the box: the keys saved in acme, because box reads them with \
-                 /absent/sqlite3, which is not here; install the package sqlite3"
+                 /absent/sqlite3, which is not here; install the package sqlite3 on Debian or \
+                 Ubuntu, or sqlite on Amazon Linux, Fedora, or Red Hat"
             ]
         );
         assert_eq!(read(&|_| (), SQLITE), Vec::<String>::new(), "no login yet");

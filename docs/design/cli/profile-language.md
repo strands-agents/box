@@ -1051,12 +1051,13 @@ the requests with a `403` and the `x-strands-box-egress: refused` header.
 A route that sets `optional` to `true`, or to a placeholder for a `bool` input, stays out of the
 box when nobody names its key. A key that the host or the profile names must work: Box Core stops
 the run and says why (B0104), because an agent with several providers would otherwise go on with
-another one, which can cost money or send the work elsewhere. OpenCode offers each provider whose
+another one, which can cost money or send the work elsewhere. The run then also names each variable that
+brought a route in (`OptionalRoutes::way_out`), because the AWS SDK's reason names none. OpenCode offers each provider whose
 key it finds, so a profile with the provider packs and `optional` on gets the providers that OpenCode
 on the host offers, except that Bedrock takes only the key of its one sign-in, and a box with no key
 gets no provider route.
 
-`box` decides, in `optional_routes::names_key`, and Box Core gets no `optional`:
+`box` decides, in `optional_routes::named_by`, and Box Core gets no `optional`:
 
 - `env://<NAME>`: the host names the key when the variable holds more than whitespace, because Box
   Core takes a value of only whitespace as unset.
@@ -1091,10 +1092,12 @@ entry can copy the variable of a route that a run leaves out. `@box/bedrock`, `@
 and `@box/openai` declare `<provider>.optional`, false by default, so a Claude Code or Codex profile
 still stops without its key. Each route of `@box/model-providers` is optional.
 
-`scripts/model_providers.py` writes the routes of `@box/model-providers`. It gives OpenCode a
+`scripts/model_providers.py` writes and checks the routes of `@box/model-providers`. It gives OpenCode a
 made-up key for each provider of its catalog, and records the host, the path, and the header that
 each key goes to, behind a proxy that dials nothing. The routes ship with the release and change
-only with a reviewed diff. `box` never reads a host from the catalog that OpenCode downloads,
+only with a reviewed diff. Its `check` compares each route with the list of providers in OpenCode's own
+repository: the variable, the host, the path, and the header, and names each host that is in another
+domain than the provider's documentation, for a person to look at. `box` never reads a host from the catalog that OpenCode downloads,
 because the catalog's owner could then send a key to any host.
 
 ## Saved logins
