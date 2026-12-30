@@ -262,6 +262,12 @@ fn a_rule_on_a_method_decides_a_request_written_in_any_letter_case() {
     let read = send("get");
     assert!(read.starts_with("HTTP/1.1 200 "), "{read}");
     assert_eq!(upstream.request_count(), 1);
+    let record = emitter.records().pop().unwrap();
+    assert_eq!(record.decision, AuditDecision::Allow);
+    assert_eq!(
+        record.method, "GET",
+        "an allowed request is recorded in upper case"
+    );
 
     for method in ["DELETE", "delete", "Delete", "dELETE"] {
         let refused = send(method);
@@ -273,6 +279,52 @@ fn a_rule_on_a_method_decides_a_request_written_in_any_letter_case() {
         let record = emitter.records().pop().unwrap();
         assert_eq!(record.decision, AuditDecision::Deny, "{method}");
         assert_eq!(record.method, "DELETE", "{method}");
+    }
+}
+
+/// History holds the method in upper case too: a rule that reads an earlier `POST` from history
+/// counts a request that was sent as `post`.
+#[test]
+fn a_rule_on_an_earlier_method_counts_a_request_written_in_lower_case() {
+    let source = format!(
+        r#"{CONNECT}
+        {HTTP}
+        @id("after_a_post")
+        forbid(principal, action == Box::Action::"http:request", resource)
+        when {{ context.input.path == "/later" }}
+        when temporal {{ formerly within 3600s (
+            Box::Action::"http:request"::response{{ input.method: "POST" }}
+        ) }};"#
+    );
+    let (handle, upstream, _emitter) = tls_gateway(&source, false);
+    let send = |method: &str, path: &str| {
+        let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+        client.send_request(method, path, &[], b"");
+        client.read_response()
+    };
+
+    let before = send("GET", "/later");
+    assert!(before.starts_with("HTTP/1.1 200 "), "{before}");
+    let posted = send("post", "/items");
+    assert!(posted.starts_with("HTTP/1.1 200 "), "{posted}");
+
+    // The outcome of the `post` reaches history when its exchange ends, which can be just after
+    // the workload has its reply.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let later = send("GET", "/later");
+        if later.starts_with("HTTP/1.1 403 ") {
+            assert!(
+                response_body(&later).contains("[policy: after_a_post]"),
+                "{later}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the earlier `post` is not in history as `POST`: {later}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
