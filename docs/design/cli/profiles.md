@@ -271,10 +271,10 @@ modes wrong until the agent happens to redraw everything. When `box` stops readi
 writes to its terminal synchronously waits in that write. Claude Code does not: it runs on Bun,
 which queues the write, so it keeps working and its output waits in its own memory.
 
-The view opens between two of the agent's escape sequences, because the terminal would read the first
-bytes of the view as part of an open one. An agent that doesn't finish a sequence or a synchronized
-update within 250 ms (`SEQUENCE_WAIT`) can't keep the view closed: `box` ends the sequence on the
-terminal and drops its rest, which would show as text.
+The view opens and the run pauses between two of the agent's escape sequences, because the terminal would
+read what follows as part of an open one. An agent that doesn't finish a sequence or a synchronized
+update within 250 ms (`SEQUENCE_WAIT`) can't put either off: `box` ends the sequence on the terminal and
+drops its rest, which would show as text.
 
 A string that the terminal sends as an answer, such as a color or its name, goes to the agent as a
 whole, also while the view is open. It is never a key of `box`, whatever letters it holds.

@@ -825,15 +825,19 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
 }
 
 /// **What the user types after Ctrl+Z is for the shell**, also while the pause waits for the agent to end an
-/// escape sequence, which it never does here.
+/// escape sequence, which it does only after `fg` here. What it adds to the sequence then is no text.
 #[test]
 fn the_shell_gets_the_keys_after_ctrl_z() {
-    let agent = IN_LINE.replace("while", "printf '\\033]0;title'\nwhile");
+    let agent = IN_LINE
+        .replace("while", "printf '\\033]0;title'\nwhile")
+        .replace("echo RESIZED", r#"printf "REST\007RESIZED\n""#);
     let mut run = RunInAShell::start("", &agent, false);
     run.step("\x1a", "", false);
     std::thread::sleep(Duration::from_millis(80));
     run.step("echo typed-$((40+2))\n", "typed-42", false);
     run.step("clear; fg\n", "RESIZED", false);
+    let text = run.screen.screen().contents();
+    assert!(!text.contains("REST"), "{text}");
     run.step("hello!\n", "GOT hello", false);
 }
 

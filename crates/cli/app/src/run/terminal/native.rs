@@ -102,8 +102,10 @@ impl OutputState {
     /// The bytes that take the agent's screen and modes off the host while the run is paused. The keyboard
     /// protocol keeps a stack for each screen, so the shell gets an entry of its own on both. A soft reset
     /// would clear them in some terminals.
-    pub(super) fn leave(&self) -> Vec<u8> {
-        let mut output = b"\x18\x1b\\\x1b[?2026l\x1b[>0u".to_vec();
+    pub(super) fn leave(&mut self) -> Vec<u8> {
+        let mut output = Vec::new();
+        self.cut(&mut output);
+        output.extend_from_slice(b"\x1b[?2026l\x1b[>0u");
         if let Some(mode) = self.alternate {
             output.extend_from_slice(format!("\x1b[?{mode}l\x1b[>0u").as_bytes());
         }
