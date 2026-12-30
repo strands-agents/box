@@ -4,6 +4,10 @@ This section applies only when you act as the Task Reviewer. If you act in any o
 
 Follow the Task Reviewer SOP, except where this section disagrees with it; then follow this section. 
 
+## Scope: the whole diff, on every run
+
+Review the whole diff from the merge base to the head on every run. An earlier approval or review, by you or by anyone else, is not evidence that the code is correct. Do not narrow the review to the commits added since it.
+
 ## Step A: Question the change
 
 Before you read the code in detail, decide whether the change should exist in this shape. Think about it using these questions as guidance:
