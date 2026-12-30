@@ -6199,6 +6199,20 @@ fn the_locked_starter_starts_a_declared_tool_and_refuses_the_shells_own_commands
     );
 }
 
+/// macOS's git converts such a name with iconv, which reads its tables from `/usr/share/i18n`.
+#[test]
+fn box_git_commits_a_file_name_that_is_not_ascii() {
+    let scene = git_scene();
+    let output = scene.probe_with(
+        &scene.workspace(),
+        "git",
+        "set -e\necho hello > café.txt\nbash -c 'git status --short'\n\
+         bash -c 'git add café.txt'\nbash -c 'git commit -qm second'\n",
+    );
+    succeeded(&output);
+    assert_eq!(stdout(&output), "?? \"caf\\303\\251.txt\"\n");
+}
+
 #[test]
 fn box_git_starts_its_https_remote_helper() {
     let scene = git_scene();
