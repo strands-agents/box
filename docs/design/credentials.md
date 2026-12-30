@@ -522,7 +522,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | Each request | Policy refuses `http:request` | 403 that names the rule |
 | Response | A compressed response to a credentialed request | `response blocked by egress control` |
 | Response | A response to a credentialed request, with a body, whose `Content-Type` names a charset the scan can't read | `response blocked by egress control` |
-| Response | A response to a credentialed request whose body starts with a UTF-16 or UTF-32 byte-order mark | The response ends without its body |
+| Response | A whole response to a credentialed request whose body starts with a UTF-16 or UTF-32 byte-order mark | The response ends without its body |
 | Response | A response header name that holds a credential the response is scanned for | 403, `response blocked by egress control: a header name holds a credential`, after the request was sent |
 
 ## Example: a coding agent with three credentials

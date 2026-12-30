@@ -408,8 +408,10 @@ flowchart LR
    with `[REDACTED]`. On a credentialed request, it asks the server for an uncompressed response and
    refuses a compressed one, so that every copy of the secret can be found. For the same reason it
    [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
-   except on a request that only a signer edits, and it
-   [removes `Accept-Charset` and refuses a response in a charset it can't read](../user/egress.md#response-charset-on-a-credential-route). A WebSocket's messages
+   except on a request that only a signer edits. On every request a route matches, a signer's
+   too, it
+   [removes `Accept-Charset` and refuses a response in a charset it can't read](../user/egress.md#response-charset-on-a-credential-route);
+   a partial response that is delivered is not checked for a byte-order mark. A WebSocket's messages
    after its `101` pass unchanged, as [WebSocket](#websocket) describes. When the
    gateway takes over the request's `Cookie` header for a route's or a backend's credential, it also
    removes every `Set-Cookie` header from the response, including a `101`, before the redaction. On
