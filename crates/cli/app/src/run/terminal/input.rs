@@ -104,6 +104,8 @@ impl Input {
                 }
                 // Any other control byte is a key, so an answer without an end takes none from the user.
                 self.answer = self.pending.is_empty() && byte == 0x1b;
+                // An ESC that came long before this byte was a key too.
+                self.flush_escape(agent);
             }
             if self.pending.is_empty() && byte != 0x1b {
                 self.key(&[byte], agent);
@@ -132,7 +134,9 @@ impl Input {
     }
 
     pub(super) fn flush_escape(&mut self, agent: &mut Vec<u8>) {
+        // An ESC in an answer waits for its backslash, however slow the terminal is.
         if !self.paste
+            && !self.answer
             && !self.pending.is_empty()
             && self
                 .escape_at
@@ -486,15 +490,21 @@ mod tests {
                 assert!(!input.between_units());
                 for byte in &answer[3..] {
                     input.route(&[*byte], &mut agent);
+                    input.escape_at = Some(Instant::now() - Duration::from_millis(100));
+                    input.flush_escape(&mut agent);
                 }
                 assert_eq!(agent, answer);
                 assert!(!input.toggle_view, "{kind:?} {end:?}");
                 input.route(b"q", &mut agent);
                 assert!(input.toggle_view, "a key after the answer");
             }
-            let mut input = open();
-            input.route(&[kind.as_slice(), b"no end\x1d"].concat(), &mut Vec::new());
-            assert!(input.toggle_view, "a key inside an answer without an end");
+            for key in [b"\x1d".as_slice(), b"\x1b"] {
+                let mut input = open();
+                input.route(&[kind.as_slice(), b"no end", key].concat(), &mut Vec::new());
+                input.escape_at = Some(Instant::now() - Duration::from_millis(100));
+                input.route(b"x", &mut Vec::new());
+                assert!(input.toggle_view, "a key inside an answer without an end");
+            }
         }
     }
 
