@@ -101,7 +101,10 @@ impl Row {
             let header = package.as_str().and_then(by_name);
             return header.map(Some).ok_or(NO_HEADER);
         }
-        let canonical = at(written, &self.canonical).and_then(Value::as_str);
+        let canonical = match at(written, &self.canonical) {
+            Some(name) => Some(name.as_str().ok_or(NO_HEADER)?),
+            None => None,
+        };
         let shipped = shipped_secrets(layers, canonical.unwrap_or(name));
         if has_packages && shipped.is_empty() {
             return Ok(match canonical {
@@ -523,11 +526,7 @@ impl<S: Sources> Split<'_, S> {
             taken.add(server, true);
         }
         for one in egress.values().chain(own) {
-            // Box Core matches such a route by its host alone
-            let whole_host = ["backends", "protocol"]
-                .iter()
-                .any(|key| one.get(key).is_some());
-            taken.add(one, whole_host);
+            taken.add(one, false);
         }
         if egress.contains_key(&name) || taken.shares(&route) {
             return Err(TAKEN.into());

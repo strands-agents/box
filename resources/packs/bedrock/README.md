@@ -29,9 +29,9 @@ ref = "aws://your-profile"
 
 `bedrock.optional = true` under `[options]` starts the box without Bedrock when its key isn't set in your
 terminal, instead of stopping. With `api-key`, the key is `AWS_BEARER_TOKEN_BEDROCK`. With `aws`, it is
-any of `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_WEB_IDENTITY_TOKEN_FILE`,
-`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, and `AWS_CONTAINER_CREDENTIALS_FULL_URI`. A profile in your
-AWS files alone doesn't count, but a `ref` that names one, as above, always brings Bedrock in.
+`AWS_PROFILE` or another
+[variable for AWS credentials](../../../docs/cli/profiles-reference.md#routes-and-other-hosts). A profile
+in your AWS files alone doesn't count, but a `ref` that names one, as above, always brings Bedrock in.
 
 If a key is set but gives no credentials, such as an `AWS_PROFILE` whose session ended, the run stops
 and names the variable, so the agent doesn't move to another provider without telling you. Sign in

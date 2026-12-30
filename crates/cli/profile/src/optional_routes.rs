@@ -160,14 +160,14 @@ impl OptionalRoutes {
         lines
     }
 
-    /// What to do when Box Core found no AWS credentials, though a variable brought in a route that
-    /// signs with them: the reason of the AWS SDK names no variable.
+    /// What to do when a key failed, if a variable brought in a route that signs with AWS credentials:
+    /// the reason of the AWS SDK names no variable.
     pub fn way_out(&self) -> Option<String> {
         let by_aws = |(_, place): &&(String, String)| AWS_VARIABLES.contains(&place.as_str());
         let (name, variable) = self.kept.iter().find(by_aws)?;
         Some(format!(
-            "{name} is in the box because {variable} is set here. Sign in again, or unset {variable} \
-             to start without it"
+            "{name} is in the box because {variable} is set here. If its sign-in failed, sign in again, or \
+             unset {variable} to start without {name}"
         ))
     }
 }
@@ -231,13 +231,17 @@ impl Taken {
     }
 }
 
-/// Each destination of `entry`.
+/// Each destination of `entry`. Box Core matches a route with `backends` or `protocol` by its host alone.
 fn destinations(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Destination> {
+    let whole_host = whole_host || entry.get("backends").or(entry.get("protocol")).is_some();
     let key = entry.as_table().and_then(secret).map(str::to_string);
     let destinations = strings_in(entry.get("destinations")).into_iter();
     destinations.map(move |text| {
-        let (host, _) = authority(text);
-        let rest = &text[host.len()..];
+        let (host, port) = authority(text);
+        // no port means 443 and 80, and a path ends the same with a `/`
+        let port = port.filter(|port| ["443", "80"].contains(port));
+        let rest = &text[host.len() + port.map_or(0, |port| port.len() + 1)..];
+        let rest = rest.trim_end_matches('/');
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         Destination {
             text: format!("{host}{rest}"),
