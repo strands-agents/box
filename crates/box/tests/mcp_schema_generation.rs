@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 #[path = "support/namespace_launcher.rs"]
 mod namespace_launcher;
+#[path = "support/refusing_port.rs"]
+mod refusing_port;
 
 const CANONICAL_SCHEMA: &str = include_str!("../../policy/schema/actions.cedarschema");
 const EVENT_SCHEMA: &[u8] = include_bytes!("../../policy/schema/events.dwschema");
@@ -1722,9 +1724,7 @@ fn host_box_internal_beside_a_proxy(key: &str) -> (Vec<String>, String) {
         }
     });
     // Nothing listens on this port on 127.0.0.1, so only the proxy can see a request.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let port = closed.local_addr().expect("an address").port();
-    drop(closed);
+    let (port, _held) = refusing_port::refusing_port();
     let home = tempfile::tempdir().expect("an operator home");
     let home_path = home.path().canonicalize().expect("the home resolves");
     std::fs::write(
