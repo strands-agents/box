@@ -44,7 +44,7 @@ Some agents save the keys that you give them. When the agent's pack says where, 
 each provider that has a key there and a route in the profile, and you export nothing:
 
 ```text
-box: optional routes: groq (GROQ_API_KEY), openrouter (saved login); 327 more without a key here
+box: optional routes: groq (GROQ_API_KEY), openrouter (saved login); 328 more without a key here
 ```
 
 The agent in the box gets a placeholder, as for a variable. A saved key wins over a variable for the
