@@ -67,7 +67,8 @@ the tests passed](#commit-only-after-the-tests-passed) show the two shapes.
 
 ## How a denial reads
 
-A denial names the path, program, or host the rule saw, then the rule, then its description:
+A denial names the path or host the rule saw, or the program as the command spelled it, then the
+rule, then its description:
 
 ```text
 strands-shell: cat: policy denied this operation on '~/project/.env' [policy: no_env]: The .env file holds credentials the agent must not read.
@@ -88,7 +89,8 @@ these shapes:
   generated schema. The JSON-RPC error carries `error.data` with the field path and types.
 
 A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
-on the path of the program. The decision log names the grammar action.
+with the program as the command spelled it. The decision log names the grammar action and the
+program's file.
 
 Each caller shows the text in its own form:
 
@@ -290,7 +292,8 @@ a failure with no later pass, or once the last pass is more than an hour old, it
 @description("Run the tests first.")
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program == "git" &&
+  (context.input.program == "git" || context.input.program like "*/git" ||
+   context.input.program_path like "*/git") &&
   context.input has arg1 && context.input.arg1 == "commit"
 }
 unless temporal {
@@ -301,7 +304,7 @@ unless temporal {
 ```
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [policy: test_before_commit]: Run the tests first.
+strands-shell: effect denied: policy denied this operation on 'git' [policy: test_before_commit]: Run the tests first.
 ```
 
 - The rule needs a `shell:spawn` permit for `git` and one for `cargo`, and a
@@ -346,7 +349,19 @@ when {
 ```
 
 Box normalizes the path before checking the rules. `context.input.path` excludes the query string.
-For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`.
+For this policy, Box permits `/catalog/images` and refuses `/catalog/drafts`. A forbid on
+`http:request` doesn't refuse a WebSocket handshake, so where a policy permits
+[`websocket:connect`](policy/actions.md#network) on the host, repeat the forbid for that action.
+
+A workload can send a character such as `@` or `:` as itself or as its percent-escape, `%40` or
+`%3A`, and most servers read both as one name. Write the character in the rule, and the rule covers
+both: a forbid on `/@internal` also refuses `/%40internal`. This holds for letters, digits, and
+`-._~!$&'()*+,=:@`, and Box [refuses a rule](#a-literal-that-nothing-can-match) that holds the
+escape of one of them. A character that a URL must escape keeps its escape in the rule, as in
+`/my%20files` and `/Z%C3%BCrich`, and Box refuses the raw character. The server receives the `@` or
+the `%40` that the workload sent. A server can still read the two as different names. For Amazon S3,
+`/bucket/a+b` and `/bucket/a%2Bb` name two objects, and a permit or a credential route on the first
+also covers the second.
 
 Servers split some paths in more than one way. A server can treat a repeated slash (`//`), an
 encoded slash (`%2F`), or an encoded backslash (`%5C`) as a directory separator, and it can drop a
@@ -442,14 +457,18 @@ when { context.input.host == "host.box.internal" && context.input.port == 4259 }
 ```
 
 The gateway decides `net:connect` on the name, then on the address it dials, `ip4 = "127.0.0.1"`.
-So a forbid on loopback addresses also refuses the name. To keep it, exclude the name:
+So a forbid on loopback addresses also refuses the name. To keep it, exclude the name. `0.0.0.0` and
+`::` reach the loopback too, and `localhost` can resolve to `::1`, so the rule names each address:
 
 ```text
 @id("no_loopback")
 forbid (principal, action == Box::Action::"net:connect", resource)
 when {
-  context.input has ip4 && context.input.ip4 like "127.*" &&
-  context.input.host != "host.box.internal"
+  context.input.host != "host.box.internal" && (
+    (context.input has ip4 && (
+      context.input.ip4 like "127.*" || context.input.ip4 == "0.0.0.0")) ||
+    (context.input has ip6 && (
+      context.input.ip6 == "::1" || context.input.ip6 == "::")))
 };
 ```
 
@@ -887,6 +906,39 @@ spelling. A `forbid` on a `file:` resource needs the pattern form in
 [the MCP design page](../design/mcp.md#policy-levels), `like "file://*/data/secret.txt"`, to cover a
 server that ignores the host.
 
+The path of an `http:request` or a `websocket:connect` reaches policy with a character such as `@`
+or `:` in place of its percent-escape.
+[Forbid one URL path on a host](#forbid-one-url-path-on-a-host) lists the characters:
+
+```text
+@id("no_internal")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.path like "/%40internal/*" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_internal") compares context.input.path with the pattern "/%40internal/*", and a request path is reported in its canonical spelling; write "/@internal/*"
+```
+
+Box also refuses a request path that:
+
+- doesn't start with `/`, such as `"admin/*"` or `"https://files.example.com/admin/*"`. Name the host
+  in `context.input.host`;
+- holds a query or a fragment, such as `"/export?format=csv"`. The path alone covers every query;
+- holds a `.` or `..` segment, such as `"/api/../admin"`;
+- holds a character that a URL must escape, such as the space in `"/docs/Q3 forecast.xlsx"`. Write it
+  as its UTF-8 escape, `%20`;
+- holds an escape with lowercase digits, such as `%c3`. Write `%C3`.
+
+The path `"*"` loads, because an `OPTIONS *` request reports it. In a `when temporal` clause, the
+check covers a path that stands in the request's own predicate, such as
+`Box::Action::"http:request"::request{ input.path: "/@team" }`. Three shapes load unjudged:
+
+- a path that a `when temporal` clause compares outside that predicate, through a variable or
+  `context.input.path`;
+- a pattern whose `*` stands for the rest of an escape, such as `"/caf%c*"`;
+- a comparison that the check can't read, such as one on the result of an `if`.
+
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
 own `has` guard, so a rule that covers both families gives each one its own clause:
@@ -898,7 +950,8 @@ when {
   (context.input has ip4 && (
     context.input.ip4 like "169.254.*" ||
     context.input.ip4 == "168.63.129.16" ||
-    context.input.ip4 == "100.100.100.200")) ||
+    context.input.ip4 == "100.100.100.200" ||
+    context.input.ip4 == "100.96.0.96")) ||
   (context.input has ip6 && (
     context.input.ip6 == "fd00:ec2::254" ||
     context.input.ip6 like "fe8*" || context.input.ip6 like "fe9*" ||
@@ -920,6 +973,11 @@ below, and you need no clause per encoding.
 wrapped carries both fields, so `ip6 like "64:ff9b::*"` refuses every address routed through the
 well-known NAT64 translator, whatever IPv4 address each one carries. Use `ip6` when the route is
 what you care about and `ip4` when the endpoint is.
+
+**`host` matches one spelling of a destination**: the one that the client wrote, in lowercase and
+without a final dot. An address has many, and a name can resolve to it: `127.0.0.1`, `127.1` and
+`2130706433` are one address. So a `forbid` on `host == "127.0.0.1"` doesn't match the other two. To
+forbid an address, use `ip4` and `ip6`.
 
 **A dual-stack destination needs a clause per family.** A host that resolves to both an IPv4 and an
 IPv6 address raises one `net:connect` per pinned address, and each carries only the fields its own
@@ -989,10 +1047,10 @@ that pattern misses the mapped addresses it looks aimed at. But `::ffff:a9fe:a9f
 address it does match, so the load cannot prove it inert. Check an `ip6` pattern against the table
 above.
 
-A `when temporal` clause is not judged either. History keeps the spelling each event was recorded
-with, so a temporal clause can still need an older one. Earlier shell events can carry an absolute
-`cwd` below the operator's home. A predicate on `~/project` does not match those events, and Box does
-not translate their stored values.
+Apart from that request path, a `when temporal` clause is not judged either. History keeps the spelling
+each event was recorded with, so a temporal clause can still need an older one. Earlier shell events
+can carry an absolute `cwd` below the operator's home. A predicate on `~/project` does not match
+those events, and Box does not translate their stored values.
 
 An absolute `cwd` predicate below the operator home can match older events but misses new
 `shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
@@ -1005,9 +1063,13 @@ Plan how to preserve active budgets before upgrading a box with these predicates
 build carries one address field, and a predicate on `ip4` or `ip6` does not match it. There is no
 rewind, so a counting rule that spans such a build starts its count again.
 
-Two spellings load with a warning. The first compares `program` with a path. `program` holds the
-name the first word resolved to; a binary of the surrounding OS is a `shell:spawn`, and its resolved
-path is in `program_path`:
+**A box can also hold request paths in an older spelling.** An event that an earlier build recorded
+with an escape, such as `/%40team`, does not match a predicate on `/@team`, so that request does not
+count.
+
+The three spellings below load with a warning. The first compares `program` with a path. On
+`shell:exec`, `program` holds the name the first word resolved to; a binary of the surrounding OS is
+a `shell:spawn`, and its resolved path is in `program_path`:
 
 ```text
 @id("no_bin_rm")
@@ -1017,6 +1079,28 @@ when { context.input.program == "/bin/rm" };
 
 ```text
 rule @id("no_bin_rm") compares context.input.program with "/bin/rm", which matches only a first word spelled that way; compare context.input.program_path to match the resolved binary
+```
+
+The second is a `forbid` on `shell:spawn` that compares `program` with a name, and compares neither
+the typed path nor `program_path`. On `shell:spawn`, `program` holds the first word after expansion,
+so the rule matches `git` and misses `/usr/bin/git`. Add both comparisons beside the first:
+`context.input.program like "*/git"` matches a typed path, also when it is a link to a file with
+another name, and `context.input.program_path like "*/git"` matches the file that runs, also when
+the typed name is another one. The warning shows the comparison of `program_path` behind
+`context.input has program_path`. The guard is needed only when the rule also names an action that
+carries no `program_path`, such as `shell:exec`. Either comparison clears the warning, and the
+pattern on `program` prints no warning of its own beside the name. A comparison that the rule
+negates, in an `unless` clause or with `!=` or `!`, or a pattern that starts with a wildcard, does
+not print this warning:
+
+```text
+@id("no_git")
+forbid (principal, action == Box::Action::"shell:spawn", resource)
+when { context.input.program == "git" };
+```
+
+```text
+rule @id("no_git") forbids a shell:spawn by context.input.program and not context.input.program_path; program holds the first word after expansion, so another spelling of the same program compares differently; add comparisons of a typed path and of context.input.program_path, the resolved file, beside it, as in context.input.program == "git" || context.input.program like "*/git" || (context.input has program_path && context.input.program_path like "*/git")
 ```
 
 A pattern that names the operator's home after a wildcard may match nothing:

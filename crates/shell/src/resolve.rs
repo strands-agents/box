@@ -104,18 +104,23 @@ fn walk(
     let path = vfs::normalize(path);
     let components: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
     let mut result: Vec<String> = Vec::new();
+    // `result` as one path, kept across steps because joining it at each step is quadratic.
+    let mut prefix = String::new();
     let mut current = ROOT_INO;
     for (consumed, component) in components.iter().enumerate() {
-        if !result.is_empty() && mounts.is_mount_point(&format!("/{}", result.join("/"))) {
+        if !result.is_empty() && mounts.is_mount_point(&prefix) {
             let below = io::Error::new(io::ErrorKind::NotADirectory, "not a directory");
             return (result, consumed, Some(below));
         }
         match step(vfs, mounts, current, &result, component, depth) {
             Ok((next, Some(replaced))) => {
+                prefix = replaced.iter().flat_map(|part| ["/", part]).collect();
                 result = replaced;
                 current = next;
             }
             Ok((next, None)) => {
+                prefix.push('/');
+                prefix.push_str(component);
                 result.push((*component).to_string());
                 current = next;
             }
@@ -162,4 +167,33 @@ fn step(
         .map(String::from)
         .collect();
     Ok((next, Some(components)))
+}
+
+#[cfg(test)]
+mod tests {
+    use strands_shell::vfs::{LASH_GID, LASH_UID};
+
+    use super::*;
+
+    /// A link that the mount hides would be followed if the walk missed the mount point.
+    #[test]
+    fn a_link_in_the_middle_of_a_path_keeps_the_mount_point_after_it() {
+        let mut vfs = Vfs::new();
+        for folder in ["/a/b/c", "/x/y/mount", "/other"] {
+            vfs.mkdir_p(folder, 0o755, LASH_UID, LASH_GID)
+                .expect("a folder");
+        }
+        for (link, names) in [
+            ("/a/b/c/up", "/x/y"),
+            ("/a/b/c/root", "/"),
+            ("/x/y/mount/hidden", "/other"),
+        ] {
+            vfs.symlink(link, names, LASH_UID, LASH_GID)
+                .expect("a link");
+        }
+        let mounts = Mounts::new(&[("/host", "/x/y/mount")]);
+        for path in ["/a/b/c/up/mount/hidden", "/a/b/c/root/x/y/mount/hidden"] {
+            assert_eq!(target(&vfs, &mounts, path), "/x/y/mount/hidden", "{path}");
+        }
+    }
 }

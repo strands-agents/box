@@ -40,7 +40,6 @@ pub(crate) struct RunningMcpServer {
     /// The child itself, kept so dropping this handle kills it.
     child: tokio::process::Child,
     /// The process group remains addressable after the leader exits.
-    #[cfg(unix)]
     process_group: libc::pid_t,
 
     /// The task streaming this child's stdout back to the client.
@@ -55,7 +54,6 @@ pub(crate) struct RunningMcpServer {
     /// containment-config descriptor) and its netns relays (Linux). `child` and `process_group`
     /// are the leaf's own child and leader, so every kill, wait, and drop path is identical to the
     /// uncontained case; this retention just rides along. `None` for an uncontained server.
-    #[cfg(unix)]
     _leaf_retention: Option<crate::run::contain::supervise::StreamingLeafRetention>,
 }
 
@@ -68,12 +66,17 @@ pub(crate) enum McpToolDiscoveryError {
     Cleanup(io::Error),
 }
 
-/// Start one declared MCP server, initialize it, and return its `tools/list` response.
-pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) -> io::Result<Value> {
+/// A server that started, with its output.
+pub(crate) type StartedMcpServer = (RunningMcpServer, tokio::process::ChildStdout);
+
+/// Start one MCP server with `start`, initialize it, and return its `tools/list` response.
+///
+/// Discovery calls `start` a second time when the server needs a fresh process.
+pub(crate) async fn list_tools(
+    start: impl AsyncFn() -> io::Result<StartedMcpServer>,
+) -> io::Result<Value> {
     match list_tools_until_cancelled(
-        admitted,
-        home,
-        cwd,
+        start,
         std::future::pending(),
         MAXIMUM_DISCOVERY_RESPONSE_BYTES,
     )
@@ -91,22 +94,18 @@ pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) ->
 }
 
 async fn list_tools_until_cancelled(
-    admitted: &McpServer,
-    home: &Path,
-    cwd: &Path,
+    start: impl AsyncFn() -> io::Result<StartedMcpServer>,
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
 ) -> Result<Value, McpToolDiscoveryError> {
-    let (running, stdout) = RunningMcpServer::start(admitted, home, cwd)
-        .await
-        .map_err(McpToolDiscoveryError::Discovery)?;
+    let (running, stdout) = start().await.map_err(McpToolDiscoveryError::Discovery)?;
     list_tools_from_running_server_until_cancelled(
         running,
         stdout,
         cancellation,
         maximum_response_bytes,
         MCP_DISCOVERY_RESPONSE_TIMEOUT,
-        Some((admitted, home, cwd)),
+        &start,
     )
     .await
 }
@@ -117,7 +116,7 @@ async fn list_tools_from_running_server_until_cancelled(
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
     response_timeout: Duration,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> Result<Value, McpToolDiscoveryError> {
     let result = {
         let mut stdout = tokio::io::BufReader::new(stdout);
@@ -126,7 +125,7 @@ async fn list_tools_from_running_server_until_cancelled(
             () = cancellation => Err(McpToolDiscoveryError::Cancelled),
             result = tokio::time::timeout(
                 response_timeout,
-                list_tools_before_deadline(&mut running, &mut stdout, maximum_response_bytes, restart),
+                list_tools_before_deadline(&mut running, &mut stdout, maximum_response_bytes, start),
             ) => result.map_err(|_| McpToolDiscoveryError::Discovery(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -148,16 +147,17 @@ async fn list_tools_before_deadline(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     maximum_response_bytes: usize,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> io::Result<Value> {
-    let mut restart = restart;
+    // one fresh process at most
+    let mut restart = Some(start);
     let probe = match probe_modern(running, stdout).await {
         Ok(probe) => probe,
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            let Some(context) = restart.take() else {
+            let Some(start) = restart.take() else {
                 return Err(error);
             };
-            restart_server(running, stdout, context).await?;
+            restart_server(running, stdout, start).await?;
             DiscoveryProtocol::Legacy
         }
         Err(error) => return Err(error),
@@ -170,10 +170,10 @@ async fn list_tools_before_deadline(
             {
                 LegacyHandshake::Complete => false,
                 LegacyHandshake::LateModernDiscovery => {
-                    let context = restart.take().ok_or_else(|| {
+                    let start = restart.take().ok_or_else(|| {
                         invalid_data("late MCP discovery needs a fresh server process")
                     })?;
-                    restart_server(running, stdout, context).await?;
+                    restart_server(running, stdout, start).await?;
                     true
                 }
             }
@@ -290,10 +290,10 @@ enum LegacyHandshake {
 async fn restart_server(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
-    (admitted, home, cwd): (&McpServer, &Path, &Path),
+    start: &impl AsyncFn() -> io::Result<StartedMcpServer>,
 ) -> io::Result<()> {
     running.stop_and_wait().await?;
-    let (replacement, output) = RunningMcpServer::start(admitted, home, cwd).await?;
+    let (replacement, output) = start().await?;
     *running = replacement;
     *stdout = tokio::io::BufReader::new(output);
     Ok(())
@@ -434,7 +434,11 @@ fn admit_discovery_response_bytes(
 async fn send_json(running: &mut RunningMcpServer, value: &Value) -> io::Result<()> {
     let frame = serde_json::to_string(value)
         .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?;
-    running.forward(&frame).await
+    let sent = running.forward(&frame).await;
+    sent.map_err(|error| match error.kind() {
+        io::ErrorKind::BrokenPipe => stopped_early(),
+        _ => error,
+    })
 }
 
 async fn read_response(
@@ -596,6 +600,14 @@ pub(super) async fn read_server_frame(
     Ok(frame)
 }
 
+/// The error for a server that stopped, whether Box sees that at its stdin or at its stdout.
+fn stopped_early() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "MCP server closed stdout before it sent a complete response",
+    )
+}
+
 async fn read_server_frame_into(
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     frame: &mut Vec<u8>,
@@ -603,10 +615,7 @@ async fn read_server_frame_into(
     loop {
         let available = stdout.fill_buf().await?;
         if available.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "MCP server closed stdout before it sent a complete response",
-            ));
+            return Err(stopped_early());
         }
         let length = available
             .iter()
@@ -674,24 +683,21 @@ impl RunningMcpServer {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd as _;
-            use std::os::unix::process::CommandExt as _;
-            command.as_std_mut().process_group(0);
-            crate::run::descriptor_limit::restore_in_child(&mut command);
-            if let Some(cwd_handle) = cwd_handle {
-                let cwd = cwd_handle.as_raw_fd();
-                // SAFETY: the closure calls only async-signal-safe `fchdir` before `exec`.
-                unsafe {
-                    command.as_std_mut().pre_exec(move || {
-                        if libc::fchdir(cwd) == 0 {
-                            Ok(())
-                        } else {
-                            Err(io::Error::last_os_error())
-                        }
-                    });
-                }
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        command.as_std_mut().process_group(0);
+        crate::run::descriptor_limit::restore_in_child(&mut command);
+        if let Some(cwd_handle) = cwd_handle {
+            let cwd = cwd_handle.as_raw_fd();
+            // SAFETY: the closure calls only async-signal-safe `fchdir` before `exec`.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    if libc::fchdir(cwd) == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
             }
         }
 
@@ -705,20 +711,17 @@ impl RunningMcpServer {
                 ),
             )
         })?;
-        #[cfg(unix)]
         let process_group = child
             .id()
             .ok_or_else(|| io::Error::other("the MCP server has no process id"))?
             as libc::pid_t;
         let Some(stdin) = child.stdin.take() else {
-            #[cfg(unix)]
             signal_process_group(process_group, libc::SIGKILL);
             let _ = child.start_kill();
             child.wait().await?;
             return Err(io::Error::other("the MCP server's stdin was not piped"));
         };
         let Some(stdout) = child.stdout.take() else {
-            #[cfg(unix)]
             signal_process_group(process_group, libc::SIGKILL);
             let _ = child.start_kill();
             child.wait().await?;
@@ -729,7 +732,6 @@ impl RunningMcpServer {
                 server: admitted.name.clone(),
                 stdin: Some(stdin),
                 child,
-                #[cfg(unix)]
                 process_group,
                 #[cfg(test)]
                 output: None,
@@ -737,7 +739,6 @@ impl RunningMcpServer {
                 #[cfg(test)]
                 stop_and_wait_completion: None,
                 // An uncontained server retains nothing beyond its own child.
-                #[cfg(unix)]
                 _leaf_retention: None,
             },
             stdout,
@@ -748,7 +749,6 @@ impl RunningMcpServer {
     /// process group become this handle's, so every forward, stop, and drop path is the uncontained
     /// one; the leaf's retention (its boundary and — on Linux — its netns relays) rides along so the
     /// containment outlives the server exactly as long as the child does.
-    #[cfg(unix)]
     pub(crate) fn from_leaf(
         admitted: &McpServer,
         leaf: crate::run::contain::supervise::StreamingLeaf,
@@ -855,7 +855,6 @@ impl RunningMcpServer {
     }
 
     /// How the server exited, if it has, leaving it unreaped so it still holds its process group.
-    #[cfg(unix)]
     pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
         use std::os::unix::process::ExitStatusExt as _;
         let pid = self.child.id()?;
@@ -883,11 +882,6 @@ impl RunningMcpServer {
             libc::CLD_DUMPED => Some(std::process::ExitStatus::from_raw((status & 0x7f) | 0x80)),
             _ => None,
         }
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
-        None
     }
 
     /// How the server exited, waiting at most `grace` for it to, without reaping it.
@@ -942,15 +936,9 @@ impl RunningMcpServer {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn signal_process_group(&self, signal: libc::c_int) {
         // SAFETY: the child starts as leader of a process group whose id is its pid.
         signal_process_group(self.process_group, signal);
-    }
-
-    #[cfg(not(unix))]
-    fn signal_process_group(&mut self, _signal: libc::c_int) {
-        let _ = self.child.start_kill();
     }
 
     #[cfg(test)]
@@ -990,7 +978,6 @@ impl RunningMcpServer {
     }
 }
 
-#[cfg(unix)]
 fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) {
     // SAFETY: the negative pid addresses the process group created for this child.
     unsafe {
@@ -1131,10 +1118,9 @@ mod tests {
                 "while IFS= read -r request; do :; done".to_string(),
             ],
         };
-        let (mut running, stdout) =
-            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
-                .await
-                .expect("the silent server starts");
+        let directory = Path::new("/tmp");
+        let start = async || RunningMcpServer::start(&admitted, directory, directory).await;
+        let (mut running, stdout) = start().await.expect("the silent server starts");
         let reaped = running.observe_stop_and_wait_completion();
 
         let error = list_tools_from_running_server_until_cancelled(
@@ -1143,7 +1129,7 @@ mod tests {
             std::future::pending(),
             MAXIMUM_DISCOVERY_RESPONSE_BYTES,
             Duration::from_millis(10),
-            None,
+            &start,
         )
         .await
         .expect_err("silent discovery must time out");
@@ -1223,10 +1209,9 @@ done
             .iter()
             .map(|page| serde_json::to_vec(page).expect("the page serializes").len() + 1)
             .sum::<usize>();
+        let directory = Path::new("/tmp");
         let error = list_tools_until_cancelled(
-            &admitted,
-            Path::new("/tmp"),
-            Path::new("/tmp"),
+            async || RunningMcpServer::start(&admitted, directory, directory).await,
             std::future::pending(),
             page_bytes - 1,
         )

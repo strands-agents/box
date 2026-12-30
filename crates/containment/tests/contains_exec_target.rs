@@ -1186,6 +1186,38 @@ fn a_second_profile_cannot_widen_the_first() {
     );
 }
 
+/// **`Network::Blocked` reaches and holds no loopback port**, where the same box with the port in its
+/// list connects.
+#[test]
+fn a_blocked_network_reaches_no_loopback_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let address = listener.local_addr().expect("its address");
+    let connect = format!("connect:{address}");
+    for (network, probes) in [
+        (
+            Network::localhost().connect(address.port()),
+            vec![format!("expect-ok:{connect}")],
+        ),
+        (
+            Network::Blocked,
+            vec![
+                format!("expect-deny:{connect}"),
+                "expect-deny:listen:127.0.0.1:0".to_string(),
+            ],
+        ),
+    ] {
+        let (_fixtures, _home, config_path) =
+            probe_box_with(|config| config.set_network(network).expect("the network"));
+        let output = run_probe(&config_path, &probes);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn privileged_mach_services_remain_denied() {
     let (_fixtures, _home, config_path) = probe_box();
@@ -1356,9 +1388,10 @@ fn assert_contained_against_control(config_path: &Path, probes: &[(&str, String)
     }
 }
 
-/// A leaf reads the OS version and memory size Chromium needs, and another hardware name stays refused.
+/// The agent and a leaf read the memory size, only the leaf reads the OS version Chromium needs, and
+/// another hardware name stays refused in both.
 #[test]
-fn a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not() {
+fn both_boxes_read_the_memory_size_and_only_a_leaf_reads_the_os_version() {
     let (_leaf_fixtures, leaf) = probe_box_as(true);
     assert_contained_against_control(
         &leaf,
@@ -1372,8 +1405,9 @@ fn a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not() {
     assert_contained_against_control(
         &agent,
         &[
+            ("expect-ok", "sysctl:hw.memsize".to_string()),
             ("expect-deny", "sysctl:kern.osproductversion".to_string()),
-            ("expect-deny", "sysctl:hw.memsize".to_string()),
+            ("expect-deny", "sysctl:hw.model".to_string()),
         ],
     );
 }

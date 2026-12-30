@@ -17,6 +17,9 @@ use crate::run::contain::trampoline::{self, Trampoline};
 /// How long a signalled group may take to leave before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
+/// The most bytes kept from each of a captured program's stdout and stderr.
+const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
 /// Prepare and start one contained workload after its required registration.
 async fn spawn_registered(
     boundary: &Boundary,
@@ -254,8 +257,9 @@ impl ProcessGroup {
             .map_err(|source| SuperviseError::Wait { source }.into())
     }
 
-    /// Wait for the leader and collect its piped stdout and stderr.
-    async fn wait_with_output(&mut self) -> std::io::Result<std::process::Output> {
+    /// Wait for the leader and collect its piped stdout and stderr, ending the group when either
+    /// stream passes `limit` bytes.
+    async fn wait_with_output(&mut self, limit: usize) -> std::io::Result<std::process::Output> {
         let stdout = self.child.stdout.take();
         let stderr = self.child.stderr.take();
         let stopped = async {
@@ -263,21 +267,33 @@ impl ProcessGroup {
             self.release().await.map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(status)
         };
-        let (status, stdout, stderr) = tokio::try_join!(stopped, drain(stdout), drain(stderr))?;
-        Ok(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
+        let captured = tokio::try_join!(
+            stopped,
+            drain_within(stdout, limit, "stdout"),
+            drain_within(stderr, limit, "stderr")
+        );
+        match captured {
+            Ok((status, stdout, stderr)) => Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            Err(error) => {
+                // A stream can fail while the program still runs.
+                self.stop().await.map_err(std::io::Error::other)?;
+                Err(error)
+            }
+        }
     }
 
     /// End the whole group and reap the leader: `SIGTERM`, a bounded wait, then `SIGKILL`.
     pub(crate) async fn stop(&mut self) -> Result<ExitStatus, BoxError> {
-        Ok(self.stop_with_output().await?.status)
+        Ok(self.stop_with_output(OUTPUT_LIMIT).await?.status)
     }
 
-    /// [`stop`](Self::stop), collecting the leader's piped stdout and stderr with its status.
-    async fn stop_with_output(&mut self) -> Result<std::process::Output, BoxError> {
+    /// [`stop`](Self::stop), collecting the leader's status and the first `limit` bytes of its piped
+    /// stdout and of its stderr.
+    async fn stop_with_output(&mut self, limit: usize) -> Result<std::process::Output, BoxError> {
         let stdout = self.child.stdout.take();
         let stderr = self.child.stderr.take();
         #[cfg(unix)]
@@ -298,7 +314,7 @@ impl ProcessGroup {
         self.release().await?;
         // Every writer is gone, so the pipes close; the bound covers a writer that left the group.
         let (stdout, stderr) = tokio::time::timeout(STOP_GRACE, async {
-            tokio::join!(drain(stdout), drain(stderr))
+            tokio::join!(drain(stdout, limit), drain(stderr, limit))
         })
         .await
         .unwrap_or_else(|_| (Ok(Vec::new()), Ok(Vec::new())));
@@ -368,11 +384,27 @@ impl ProcessGroup {
     }
 }
 
-/// Everything a piped stream still holds, or nothing for an absent stream.
-async fn drain(stream: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+/// The first `most` bytes a piped stream still holds, or nothing for an absent stream.
+async fn drain(
+    stream: Option<impl tokio::io::AsyncRead + Unpin>,
+    most: usize,
+) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if let Some(mut stream) = stream {
-        stream.read_to_end(&mut bytes).await?;
+    if let Some(stream) = stream {
+        stream.take(most as u64).read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+/// Everything a piped stream still holds, or a `FileTooLarge` error of `name` past `limit` bytes.
+async fn drain_within(
+    stream: Option<impl tokio::io::AsyncRead + Unpin>,
+    limit: usize,
+    name: &'static str,
+) -> std::io::Result<Vec<u8>> {
+    let bytes = drain(stream, limit + 1).await?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, name));
     }
     Ok(bytes)
 }
@@ -429,6 +461,10 @@ pub(crate) struct Contained {
     terminal: Option<ForegroundTerminal>,
     trampoline: Trampoline,
 
+    /// The copies between the launcher's redirected files and the workload's pipes.
+    #[cfg(unix)]
+    copies: crate::run::contain::streams::Copies,
+
     /// The assembled boundary, which keeps the containment config descriptor open through spawn.
     _boundary: Boundary,
 
@@ -463,17 +499,7 @@ impl Contained {
         signals: Option<Signals>,
         launched: impl FnOnce() + Send + 'static,
     ) -> Result<Self, BoxError> {
-        Self::spawn_with(
-            boundary,
-            layout,
-            hosted,
-            Stdio::inherit,
-            true,
-            terminal,
-            signals,
-            launched,
-        )
-        .await
+        Self::spawn_with(boundary, layout, hosted, true, terminal, signals, launched).await
     }
 
     /// Spawn an isolated workload without applying containment.
@@ -501,6 +527,8 @@ impl Contained {
             signals,
             terminal: None,
             trampoline,
+            #[cfg(unix)]
+            copies: crate::run::contain::streams::Copies::default(),
             _boundary: boundary,
             #[cfg(target_os = "linux")]
             _relays: Vec::new(),
@@ -510,13 +538,12 @@ impl Contained {
         })
     }
 
-    /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
+    /// The one spawn body.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
         boundary: Boundary,
         layout: &BoxRoot,
         hosted: crate::run::hosted::HostedBox,
-        stdio: fn() -> Stdio,
         claim_terminal: bool,
         terminal: Option<std::fs::File>,
         signals: Option<Signals>,
@@ -573,16 +600,8 @@ impl Contained {
         } else {
             None
         };
-        let stderr = Stdio::inherit();
         #[cfg(unix)]
-        let stderr = match &diagnostics {
-            Some(diagnostics) => Stdio::from(
-                diagnostics
-                    .stderr()
-                    .map_err(|source| SuperviseError::Diagnostics { source })?,
-            ),
-            None => stderr,
-        };
+        let mut copies = crate::run::contain::streams::Copies::default();
         let (stdin, stdout, stderr) = match terminal {
             Some(file) => {
                 let input = file
@@ -593,7 +612,29 @@ impl Contained {
                     .map_err(|source| SuperviseError::Spawn { source })?;
                 (Stdio::from(input), Stdio::from(output), Stdio::from(file))
             }
-            None => (stdio(), stdio(), stderr),
+            None => {
+                #[cfg(unix)]
+                let (stdin, stdout, stderr) = {
+                    let streams = crate::run::contain::streams::Streams::inherited()?;
+                    copies = streams.copies;
+                    (streams.stdin, streams.stdout, streams.stderr)
+                };
+                #[cfg(not(unix))]
+                let (stdin, stdout, stderr) =
+                    (Stdio::inherit(), Stdio::inherit(), Stdio::inherit());
+                // Core holds its own messages while stderr is a terminal, so the workload takes the
+                // terminal itself.
+                #[cfg(unix)]
+                let stderr = match &diagnostics {
+                    Some(diagnostics) => Stdio::from(
+                        diagnostics
+                            .stderr()
+                            .map_err(|source| SuperviseError::Diagnostics { source })?,
+                    ),
+                    None => stderr,
+                };
+                (stdin, stdout, stderr)
+            }
         };
         let (mut group, mut trampoline) = spawn_registered(
             &boundary,
@@ -713,6 +754,8 @@ impl Contained {
             signals,
             terminal,
             trampoline,
+            #[cfg(unix)]
+            copies,
             _boundary: boundary,
             #[cfg(target_os = "linux")]
             _relays: relays,
@@ -752,6 +795,9 @@ impl Contained {
             None => Ok(()),
         };
         let _shutdown_signals = self.signals.arm_shutdown();
+        // Every process of the workload is gone, and Core's shutdown messages come after its output.
+        #[cfg(unix)]
+        let mut lost = self.copies.finish();
         let shutdown_result = self.hosted.shutdown();
         let setup_result = self.trampoline.setup_failure();
         #[cfg(unix)]
@@ -778,8 +824,21 @@ impl Contained {
             terminal_result?;
             #[cfg(unix)]
             diagnostics_result?;
-            contained_exit_code(status, setup_result)
+            let code = contained_exit_code(status, setup_result)?;
+            // A workload that failed keeps its own status; one that succeeded did not deliver its
+            // output, so the run fails as the write itself would have.
+            #[cfg(unix)]
+            if status.success()
+                && let Some(error) = lost.pop()
+            {
+                return Err(error);
+            }
+            Ok(code)
         })();
+        #[cfg(unix)]
+        for error in lost {
+            ::diagnostics::diag!({ error.code() }, "{error}");
+        }
         crate::run::hosted::with_shutdown(outcome, shutdown_result)
     }
 }
@@ -867,7 +926,7 @@ impl LeafBox {
                     // A trampoline that refused its config never sends the descriptor, so its own
                     // refusal, not the missing route, is the failure to report.
                     trampoline.close_setup_writer();
-                    let output = group.stop_with_output().await;
+                    let output = group.stop_with_output(OUTPUT_LIMIT).await;
                     if let Ok(Some(stage)) = trampoline.setup_failure() {
                         let stderr = output.map(|output| output.stderr).unwrap_or_default();
                         return Err(TrampolineError::SetupFailed {
@@ -928,11 +987,19 @@ impl LeafBox {
         .await?;
         // The boundary keeps all launch inputs alive until the child exits.
         trampoline.close_setup_writer();
-        let output = group.wait_with_output().await;
+        let output = group.wait_with_output(OUTPUT_LIMIT).await;
         let termination_result = group.release().await;
         let setup_result = trampoline.setup_failure();
 
-        let output = output.map_err(|source| SuperviseError::Wait { source })?;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let program = boundary.argument_zero().unwrap_or(boundary.executable());
+                let ended = past_output_limit(error, program)?;
+                termination_result?;
+                return Ok(ended);
+            }
+        };
         termination_result?;
         // A setup failure outranks the status: a refused apply is the trampoline's, not the binary's.
         // Its message names what was refused, so the failure carries it out of the captured stream.
@@ -1173,6 +1240,27 @@ pub(super) fn contained_exit_code(
     Ok(exit_code(status))
 }
 
+/// The result of a program that Box ended at the output limit; any other error stays an error.
+fn past_output_limit(
+    error: std::io::Error,
+    program: &std::path::Path,
+) -> Result<CapturedLeaf, BoxError> {
+    if error.kind() != std::io::ErrorKind::FileTooLarge {
+        return Err(SuperviseError::Wait { source: error }.into());
+    }
+    let name = program.file_name().map_or(program, std::path::Path::new);
+    let message = format!(
+        "strands-shell: {}: {error} exceeded the {} MiB limit, so Box ended the program\n",
+        name.display(),
+        OUTPUT_LIMIT / (1024 * 1024),
+    );
+    Ok(CapturedLeaf {
+        status: 128 + libc::SIGXFSZ,
+        stdout: Vec::new(),
+        stderr: message.into_bytes(),
+    })
+}
+
 /// A process's exit code, or `128 + signal` when it died from one.
 fn captured_status(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| {
@@ -1403,7 +1491,7 @@ fn refuse_a_held_workload_port(port: u16) -> Result<(), BoxError> {
 mod tests {
     use super::*;
     use crate::error::SetupStage;
-    use crate::test_support::{HELD_GROUP, SIGNALS, processes_exit, wait_for_pids};
+    use crate::test_support::{HELD_GROUP, SIGNALS, process_exists, processes_exit, wait_for_pids};
     use std::os::unix::process::ExitStatusExt as _;
 
     /// **The relay holds an eighth of the descriptor limit in callers**, within its floor and
@@ -1919,7 +2007,9 @@ mod tests {
             .stderr(Stdio::piped());
         let mut group = ProcessGroup::spawn(command).await.expect("spawn");
         let pids = wait_for_pids(&path, 2).await.expect("both pids");
-        let result = tokio::time::timeout(Duration::from_secs(4), group.wait_with_output()).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(4), group.wait_with_output(OUTPUT_LIMIT))
+                .await;
         drop(group);
         assert!(processes_exit(&pids).await, "all children stop: {pids:?}");
         let output = result
@@ -1930,13 +2020,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn captured_output_at_the_limit_returns_whole() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf %04096d 0; printf %04096d 0 >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        let output = tokio::time::timeout(Duration::from_secs(10), group.wait_with_output(4096))
+            .await
+            .expect("capture is bounded")
+            .expect("output at the limit is accepted");
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!((output.stdout.len(), output.stderr.len()), (4096, 4096));
+    }
+
+    /// The program never stops writing, and it and its descendant ignore `SIGTERM` and `SIGPIPE`.
+    #[tokio::test]
+    async fn captured_output_past_the_limit_ends_every_member() {
+        for (stream, redirect) in [("stdout", ""), ("stderr", ">&2")] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let path = directory.path().join("pids");
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!(
+                    r#"trap '' TERM PIPE; sleep 3600 & printf '%s %s' "$$" "$!" > "$1"; while :; do echo more; done {redirect}"#
+                ))
+                .arg("group")
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+            let pids = wait_for_pids(&path, 2).await.expect("both pids");
+            let error = tokio::time::timeout(Duration::from_secs(4), group.wait_with_output(4096))
+                .await
+                .expect("the program is ended promptly")
+                .expect_err("output past the limit fails");
+            assert!(!process_exists(pids[0]), "the program is reaped first");
+            // Checked while `group` is held, so its drop is not what ended them.
+            assert!(processes_exit(&pids).await, "all children stop: {pids:?}");
+            assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+            assert_eq!(error.to_string(), stream);
+            drop(group);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_past_the_limit_is_not_the_limit_error() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "while :; do echo more; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        // Not a valid process id, so every group signal fails before `kill`.
+        group.leader = u32::MAX;
+        let error = tokio::time::timeout(Duration::from_secs(5), group.wait_with_output(4096))
+            .await
+            .expect("the wait is bounded")
+            .expect_err("a failed stop is an error");
+        assert_ne!(error.kind(), std::io::ErrorKind::FileTooLarge, "{error}");
+    }
+
+    #[test]
+    fn only_an_error_of_the_output_limit_becomes_a_status() {
+        use std::io::{Error, ErrorKind};
+        let program = std::path::Path::new("/bin/tool");
+        let ended = past_output_limit(Error::new(ErrorKind::FileTooLarge, "stderr"), program)
+            .unwrap_or_else(|error| panic!("the limit is not an error: {error}"));
+        assert_eq!(ended.status, 153);
+        assert!(ended.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&ended.stderr),
+            "strands-shell: tool: stderr exceeded the 64 MiB limit, so Box ended the program\n"
+        );
+        assert!(past_output_limit(Error::other("read failed"), program).is_err());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_program_cuts_its_output_without_an_error() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("pids");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"printf %08192d 0; printf %08192d 0 >&2; printf %s "$$" > "$1"; exec sleep 3600"#,
+                "program",
+            ])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        wait_for_pids(&path, 1)
+            .await
+            .expect("the output is written");
+        let output = tokio::time::timeout(Duration::from_secs(4), group.stop_with_output(4096))
+            .await
+            .expect("stop is bounded")
+            .expect("output past the limit is not an error");
+        assert_eq!((output.stdout.len(), output.stderr.len()), (4096, 4096));
+    }
+
+    #[tokio::test]
     async fn cancelling_a_captured_wait_ends_every_member() {
         let directory = tempfile::tempdir().expect("a directory");
         let (mut group, pids) = group_ignoring_sigterm(&directory.path().join("pids")).await;
         let (started, waiting) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             started.send(()).expect("waiting receiver");
-            group.wait_with_output().await
+            group.wait_with_output(OUTPUT_LIMIT).await
         });
         waiting.await.expect("capture starts");
         task.abort();
@@ -1949,7 +2147,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("a directory");
         let (mut group, pids) = group_ignoring_sigterm(&directory.path().join("pids")).await;
         let result = tokio::time::timeout(Duration::from_millis(20), async move {
-            group.wait_with_output().await
+            group.wait_with_output(OUTPUT_LIMIT).await
         })
         .await;
         assert!(result.is_err(), "the workload outlives the timeout");

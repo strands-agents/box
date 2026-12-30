@@ -73,7 +73,7 @@ On macOS, a process that opts into [file watching](config.md#file-watching) can 
 receive names and event metadata for denied paths, including outside the workspace and from past events,
 as well as the host-wide event count and each volume's history identifier.
 FSEvents does not grant direct file-content or write access, except that a root process can delete any volume's event history.
-Keep other boxes' configuration, policy, and generated state outside the workload's write access.
+Keep other boxes' configuration, policy, and generated state outside the workload's read and write access.
 Apply the [placement and access guidance](config.md#protect-other-boxes) to filesystem grants and requests through Strands Shell and Monty.
 
 **For gateway traffic, cloud metadata protection requires two `forbid` rules in your policy.** `metadata_hosts` refuses the
@@ -100,13 +100,17 @@ when {
   (context.input has ip4 && (
     context.input.ip4 like "169.254.*" ||
     context.input.ip4 == "168.63.129.16" ||
-    context.input.ip4 == "100.100.100.200")) ||
+    context.input.ip4 == "100.100.100.200" ||
+    context.input.ip4 == "100.96.0.96")) ||
   (context.input has ip6 && (
     context.input.ip6 == "fd00:ec2::254" ||
     context.input.ip6 like "fe8*" || context.input.ip6 like "fe9*" ||
     context.input.ip6 like "fea*" || context.input.ip6 like "feb*"))
 };
 ```
+
+The address list in `metadata_addresses` is not complete, so add your cloud's metadata address if
+it is missing.
 
 [Cloud instance metadata](../design/egress.md#cloud-instance-metadata) in the design guide states
 that these two rules are the only check on the metadata endpoints.

@@ -1,17 +1,19 @@
-//! Load-time judgement of the path, program, host, address, and resource uri literals a rule compares.
+//! Load-time judgement of the path, program, host, address, request path, and resource uri literals a rule compares.
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
-use egress_gateway::{canonicalize_resource_uri, is_bindable_host, normalize_host};
+use egress_gateway::{
+    HttpPathContext, canonicalize_resource_uri, is_bindable_host, normalize_host,
+};
 use serde_json::Value;
 
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
-use crate::schema::action::FS_OTHER;
+use crate::schema::action::{FS_OTHER, SHELL_SPAWN};
 use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
@@ -134,6 +136,13 @@ pub enum PolicyWarning {
         /// Both rules, by `@id` when each has one, and why the budget may be inert.
         finding: String,
     },
+    /// A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and neither
+    /// a pattern such as `*/git` nor `program_path`, so another spelling of the same program
+    /// compares differently.
+    SpawnForbidOnProgramAlone {
+        /// The rule, by `@id` when it has one.
+        rule: String,
+    },
 }
 
 impl PolicyWarning {
@@ -144,6 +153,7 @@ impl PolicyWarning {
             Self::ProgramSpelledAsPath { .. } => diagnostics::Code::P0102,
             Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
             Self::PatternAboveHome { .. } => diagnostics::Code::P0104,
+            Self::SpawnForbidOnProgramAlone { .. } => diagnostics::Code::P0105,
         }
     }
 }
@@ -204,6 +214,18 @@ impl std::fmt::Display for PolicyWarning {
                  resolved binary"
             ),
             Self::InertTemporalPermit { finding } => formatter.write_str(finding),
+            // The advised comparison reads `program_path` behind a `has` guard, so it loads under
+            // a scope that also names `shell:exec`, which carries no `program_path`.
+            Self::SpawnForbidOnProgramAlone { rule } => write!(
+                formatter,
+                "{rule} forbids a shell:spawn by context.input.{PROGRAM} and not \
+                 context.input.{PROGRAM_PATH}; {PROGRAM} holds the first word after expansion, so \
+                 another spelling of the same program compares differently; add comparisons of a \
+                 typed path and of context.input.{PROGRAM_PATH}, the resolved file, beside it, as \
+                 in context.input.{PROGRAM} == \"git\" || context.input.{PROGRAM} like \"*/git\" \
+                 || (context.input has {PROGRAM_PATH} && context.input.{PROGRAM_PATH} like \
+                 \"*/git\")"
+            ),
         }
     }
 }
@@ -290,15 +312,64 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
-        for (attribute, comparison) in found.comparisons {
-            let Some(checks) = scope.checks(&attribute) else {
-                continue;
+        // A comparison the rule negates only narrows what it exempts, and a pattern that starts
+        // with a wildcard already reaches a path spelling. A second negation restores the
+        // comparison. The load lowers an `unless` body and a `!=` to a negated `when`.
+        let mut negated = Collected::default();
+        for condition in est["conditions"].as_array().into_iter().flatten() {
+            collect_negated(
+                &condition["body"],
+                condition["kind"] == "unless",
+                &mut negated,
+            );
+        }
+        let compares_program = |from_wildcard: bool| {
+            let count = |comparisons: &[(String, Comparison)]| {
+                comparisons
+                    .iter()
+                    .filter(|(name, comparison)| {
+                        name == PROGRAM
+                            && from_wildcard
+                                == matches!(comparison, Comparison::Like(elements)
+                                    if elements.first() == Some(&PatternElement::Wildcard))
+                    })
+                    .count()
             };
-            let finding = match comparison {
-                Comparison::Equals(literal) => judge_literal(&attribute, &literal, &homes, checks),
-                Comparison::Like(elements) => {
+            count(&found.comparisons) > count(&negated.comparisons)
+        };
+        let forbids_name = policy.effect() == cedar_policy::Effect::Forbid
+            && names_spawn(policy)
+            && compares_program(false);
+        let forbids_name_and_path = forbids_name && compares_program(true);
+        if forbids_name
+            && !forbids_name_and_path
+            && !found
+                .comparisons
+                .iter()
+                .any(|(name, _)| name == PROGRAM_PATH)
+        {
+            warnings.push(PolicyWarning::SpawnForbidOnProgramAlone { rule: rule.clone() });
+        }
+        for (attribute, comparison) in found.comparisons {
+            let finding = match (scope.checks(&attribute), comparison) {
+                (Some(checks), Comparison::Equals(literal)) => {
+                    judge_literal(&attribute, &literal, &homes, checks)
+                }
+                // Beside a comparison of the name, the pattern adds the path spellings on purpose.
+                (Some(_), Comparison::Like(elements))
+                    if forbids_name_and_path
+                        && attribute == PROGRAM
+                        && elements.first() == Some(&PatternElement::Wildcard) =>
+                {
+                    Finding::Sound
+                }
+                (Some(checks), Comparison::Like(elements)) => {
                     judge_pattern(&attribute, &elements, &homes, &pattern_homes, checks)
                 }
+                (None, comparison) if scope == Scope::Network && attribute == PATH => {
+                    judge_request_path(&comparison)
+                }
+                (None, _) => continue,
             };
             match finding {
                 Finding::Sound => {}
@@ -350,6 +421,18 @@ pub(crate) fn judge_naming(
         }
     }
     Ok(warnings)
+}
+
+/// Whether the rule's scope names `shell:spawn`.
+fn names_spawn(policy: &Policy) -> bool {
+    let uids = match policy.action_constraint() {
+        ActionConstraint::Any => return false,
+        ActionConstraint::Eq(uid) => vec![uid],
+        ActionConstraint::In(uids) => uids,
+    };
+    uids.iter().any(|uid| {
+        uid.type_name().to_string() == BOX_ACTION_TYPE && uid.id().escaped() == SHELL_SPAWN
+    })
 }
 
 /// Whether every action in the rule's scope is `fs:other`.
@@ -845,6 +928,154 @@ fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
         }
         _ => Finding::Sound,
     }
+}
+
+/// A request path literal or pattern some canonical request path can match.
+fn judge_request_path(comparison: &Comparison) -> Finding {
+    let (subject, fault) = match comparison {
+        Comparison::Equals(literal) => (format!("\"{literal}\""), request_path_fault(literal)),
+        Comparison::Like(elements) => (
+            format!("the pattern \"{}\"", render(elements)),
+            request_pattern_fault(elements, render),
+        ),
+    };
+    match fault {
+        Some(fault) => Finding::Inert(format!(
+            "compares context.input.{PATH} with {subject}, {fault}"
+        )),
+        None => Finding::Sound,
+    }
+}
+
+/// Why no request path equals `literal`, and what to write, or `None` when one can.
+pub(crate) fn request_path_fault(literal: &str) -> Option<String> {
+    let spelled = |elements: &[PatternElement]| match elements {
+        [PatternElement::Literal(text)] => text.clone(),
+        _ => render(elements),
+    };
+    request_pattern_fault(&[PatternElement::Literal(literal.to_string())], spelled)
+}
+
+/// Why no request path matches a pattern, and what to write as `spelled` writes it, or `None` when
+/// one can.
+fn request_pattern_fault(
+    elements: &[PatternElement],
+    spelled: impl Fn(&[PatternElement]) -> String,
+) -> Option<String> {
+    match elements {
+        [PatternElement::Wildcard, ..] => {}
+        [PatternElement::Literal(first), ..] if first.starts_with('/') => {}
+        // the target of `OPTIONS *`
+        [PatternElement::Literal(first), rest @ ..]
+            if first == "*" && rest.iter().all(|next| *next == PatternElement::Wildcard) =>
+        {
+            return None;
+        }
+        _ => {
+            return Some(
+                "and a request path starts with \"/\"; write the path from the root, without a \
+                 scheme or a host"
+                    .to_string(),
+            );
+        }
+    }
+    let holds_query = |element: &PatternElement| matches!(element, PatternElement::Literal(text) if text.contains(['?', '#']));
+    if elements.iter().any(holds_query) {
+        return Some(
+            "and a request path holds no query or fragment; write the path alone, which covers \
+             every query"
+                .to_string(),
+        );
+    }
+
+    // one path the pattern matches, so the pattern is live when the gateway keeps its segments
+    let mut sample = String::new();
+    let mut canonical = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let PatternElement::Literal(text) = element else {
+            sample.push_str(if index == 0 { "/x" } else { "x" });
+            canonical.push(PatternElement::Wildcard);
+            continue;
+        };
+        let last = index + 1 == elements.len();
+        let end = if last { text.len() } else { cut_escape(text) };
+        let spelling = canonical_request_text(&text[..end]);
+        sample.push_str(&spelling);
+        canonical.push(PatternElement::Literal(spelling + &text[end..]));
+    }
+    let resolved = canonical_request_path(&sample)?;
+    let segments = |path: &str| -> Vec<String> {
+        let named = path.split('/').filter(|segment| !segment.is_empty());
+        named.map(str::to_string).collect()
+    };
+    if segments(&resolved) != segments(&sample) {
+        let advice = match elements {
+            [_] if !sample.contains("//") => {
+                format!(
+                    "write \"{}\"",
+                    spelled(&[PatternElement::Literal(resolved)])
+                )
+            }
+            _ => "write the path they resolve to".to_string(),
+        };
+        return Some(format!(
+            "and a request path holds no \".\" or \"..\" segment; {advice}"
+        ));
+    }
+    (canonical != elements).then(|| {
+        format!(
+            "and a request path is reported in its canonical spelling; write \"{}\"",
+            spelled(&canonical)
+        )
+    })
+}
+
+/// Where the escape starts that the end of `text` cuts, which a wildcard after it can complete.
+fn cut_escape(text: &str) -> usize {
+    let start = text.rfind('%').filter(|start| {
+        let digits = &text[start + 1..];
+        digits.len() < 2 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+    });
+    start.unwrap_or(text.len())
+}
+
+/// `text` as a request path spells it: each escape and each other character in the form a decision
+/// reads.
+fn canonical_request_text(text: &str) -> String {
+    let ambiguous = |text: &str| HttpPathContext::ambiguous_spelling(&format!("/{text}")).is_some();
+    let mut canonical = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let octet = rest
+            .get(1..3)
+            .filter(|digits| first == '%' && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        let (unit, next) = rest.split_at(match octet {
+            Some(_) => 3,
+            None => first.len_utf8(),
+        });
+        rest = next;
+        // the gateway reads the escape as ambiguous only because the character can stand there
+        let plain = octet
+            .map(|octet| char::from(octet).to_string())
+            .filter(|plain| ambiguous(unit) && !ambiguous(plain));
+        let spelled = plain.or_else(|| {
+            let path = canonical_request_path(&format!("/x{unit}"))?;
+            path.strip_prefix("/x").map(str::to_string)
+        });
+        match spelled {
+            Some(spelled) => canonical.push_str(&spelled),
+            None => canonical.extend(unit.bytes().map(|byte| format!("%{byte:02X}"))),
+        }
+    }
+    canonical
+}
+
+/// `path` in the gateway's normal form, with each repeated slash merged, or `None` when the
+/// gateway refuses it.
+fn canonical_request_path(path: &str) -> Option<String> {
+    let uri = canonicalize_resource_uri(&format!("http://h{path}")).ok()?;
+    uri.strip_prefix("http://h").map(str::to_string)
 }
 
 /// An address literal a pinned destination can equal under `attribute`, which it can only when
@@ -1489,34 +1720,39 @@ fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
-            if let Some(operands) = fields.get("==") {
-                compare(&operands["left"], &operands["right"], out);
-            }
-            if let Some(operands) = fields.get("like")
-                && let Some(attribute) = input_attribute(&operands["left"])
-                && let Some(elements) = pattern_elements(&operands["pattern"])
-            {
-                out.judged.insert(std::ptr::from_ref(&operands["left"]));
-                out.comparisons
-                    .push((attribute, Comparison::Like(elements)));
-            }
-            if let Some(operands) = fields.get("contains") {
-                for member in set_members(&operands["left"]) {
-                    compare(member, &operands["right"], out);
-                }
-            }
-            for method in ["containsAny", "containsAll"] {
-                if let Some(operands) = fields.get(method) {
-                    for member in set_members(&operands["left"]) {
-                        for other in set_members(&operands["right"]) {
-                            compare(member, other, out);
-                        }
-                    }
-                }
-            }
+            collect_here(fields, out);
             fields.values().for_each(|value| collect(value, out));
         }
         _ => {}
+    }
+}
+
+/// The comparisons one expression makes itself, leaving out those of the expressions inside it.
+fn collect_here(fields: &serde_json::Map<String, Value>, out: &mut Collected) {
+    if let Some(operands) = fields.get("==") {
+        compare(&operands["left"], &operands["right"], out);
+    }
+    if let Some(operands) = fields.get("like")
+        && let Some(attribute) = input_attribute(&operands["left"])
+        && let Some(elements) = pattern_elements(&operands["pattern"])
+    {
+        out.judged.insert(std::ptr::from_ref(&operands["left"]));
+        out.comparisons
+            .push((attribute, Comparison::Like(elements)));
+    }
+    if let Some(operands) = fields.get("contains") {
+        for member in set_members(&operands["left"]) {
+            compare(member, &operands["right"], out);
+        }
+    }
+    for method in ["containsAny", "containsAll"] {
+        if let Some(operands) = fields.get(method) {
+            for member in set_members(&operands["left"]) {
+                for other in set_members(&operands["right"]) {
+                    compare(member, other, out);
+                }
+            }
+        }
     }
 }
 
@@ -1544,6 +1780,25 @@ fn compare(left: &Value, right: &Value, out: &mut Collected) {
         for right_member in set_members(right) {
             compare(left_member, right_member, out);
         }
+    }
+}
+
+/// Every comparison under an odd number of `!`, counting `negated` as one, as [`collect`] reads it.
+fn collect_negated(node: &Value, negated: bool, out: &mut Collected) {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_negated(item, negated, out)),
+        Value::Object(fields) => {
+            if negated {
+                collect_here(fields, out);
+            }
+            let negated = negated != fields.contains_key("!");
+            fields
+                .values()
+                .for_each(|value| collect_negated(value, negated, out));
+        }
+        _ => {}
     }
 }
 
@@ -1978,6 +2233,90 @@ mod tests {
     }
 
     #[test]
+    fn a_spawn_forbid_on_program_alone_warns_and_names_program_path() {
+        for scope in [
+            r#"action == Box::Action::"shell:spawn""#,
+            r#"action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"]"#,
+        ] {
+            for condition in [
+                r#"context.input.program == "git""#,
+                r#"context.input.program like "g*""#,
+                r#"["git", "gh"].contains(context.input.program)"#,
+                r#"context.input.program == "git" && context.input has arg1 && context.input.arg1 == "push""#,
+                r#"!(!(context.input.program == "git"))"#,
+            ] {
+                let policies = parsed(&format!(
+                    r#"@id("no_git")
+                    forbid(principal, {scope}, resource)
+                    when {{ {condition} }};"#
+                ));
+                let warnings = judge(&policies, &anchored()).expect("a warning, not a refusal");
+                assert_eq!(
+                    warnings,
+                    vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                        rule: "rule @id(\"no_git\")".to_string()
+                    }],
+                    "{scope} {condition}"
+                );
+                assert_eq!(warnings[0].code(), diagnostics::Code::P0105);
+                assert!(
+                    warnings[0].to_string().ends_with(
+                        "add comparisons of a typed path and of context.input.program_path, the \
+                         resolved file, beside it, as in context.input.program == \"git\" || \
+                         context.input.program like \"*/git\" || (context.input has program_path \
+                         && context.input.program_path like \"*/git\")"
+                    ),
+                    "{}",
+                    warnings[0]
+                );
+            }
+        }
+        // A comparison in `unless` does not hide one in `when`.
+        let both = parsed(
+            r#"@id("no_git")
+            forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program like "g*" }
+            unless { context.input.program == "gh" };"#,
+        );
+        assert_eq!(
+            judge(&both, &anchored()).expect("a warning, not a refusal"),
+            vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                rule: "rule @id(\"no_git\")".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_permit_a_forbid_that_compares_program_path_and_a_shell_exec_rule_have_no_spawn_warning() {
+        for source in [
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" && context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" || context.input.program_path like "*/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input has arg1 && context.input.arg1 == "push" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               unless { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { !(context.input.program == "git") };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program like "*git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:exec", resource)
+               when { context.input.program == "rm" };"#,
+        ] {
+            assert_eq!(
+                judge(&parsed(source), &anchored()).expect("the rule loads"),
+                vec![],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pattern_over_a_sibling_of_the_home_is_sound() {
         let policies = parsed(
             r#"forbid(principal, action == Box::Action::"fs:read", resource)
@@ -2089,9 +2428,8 @@ mod tests {
         }
     }
 
-    /// A URL path is not judged as a filesystem path.
     #[test]
-    fn a_network_scope_does_not_judge_a_url_path() {
+    fn a_url_path_is_not_judged_as_a_file_path() {
         let url = parsed(
             r#"permit(principal, action == Box::Action::"http:request", resource)
             when { context.input.path == "/v1/models/" || context.input.path == "/Users/me/api" };"#,

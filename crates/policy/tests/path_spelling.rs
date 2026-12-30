@@ -1,4 +1,4 @@
-//! A rule's path, host, and resource uri literals are judged at load against the spelling a decision
+//! A rule's path, host, request path, and resource uri literals are judged at load against the spelling a decision
 //! reads.
 
 use std::path::PathBuf;
@@ -321,6 +321,251 @@ fn a_program_spelled_as_a_path_warns_because_it_matches_only_that_spelling() {
     assert!(!spawns(&engine, "wget"));
 }
 
+/// `program` is the first word after expansion, so a `forbid` on it alone misses a path spelling of
+/// the same program; the rule the warning advises also compares `program_path`.
+#[test]
+fn a_spawn_forbid_on_program_alone_warns_and_the_program_path_form_forbids_every_spelling() {
+    const SPAWN_ALL: &str = r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource);"#;
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-program",
+            &format!(
+                r#"{SPAWN_ALL}
+                @id("no_curl")
+                forbid(principal, action == Box::Action::"shell:spawn", resource)
+                when {{ context.input.program == "curl" }};"#
+            ),
+        )
+        .expect("a forbid on the program alone loads with a warning");
+    assert_eq!(
+        engine.warnings(),
+        [PolicyWarning::SpawnForbidOnProgramAlone {
+            rule: "rule @id(\"no_curl\")".to_string()
+        }]
+    );
+    assert_eq!(engine.warnings()[0].code().as_str(), "P0105");
+    assert!(!spawns(&engine, "curl"), "the bare name is forbidden");
+    assert!(
+        spawns(&engine, "/usr/bin/curl"),
+        "and the path spelling of the same program slips past the rule"
+    );
+
+    let engine = home
+        .open(
+            "spawn-forbid-program-path",
+            &format!(
+                r#"{SPAWN_ALL}
+                @id("no_curl")
+                forbid(principal, action == Box::Action::"shell:spawn", resource)
+                when {{ context.input.program == "curl" || context.input.program_path like "*/curl" }};"#
+            ),
+        )
+        .expect("a forbid on the program and its resolved file loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    assert!(!spawns(&engine, "curl"));
+    assert!(!spawns(&engine, "/usr/bin/curl"));
+}
+
+/// The rule the warning advises names the program by its bare name, by a typed path, and by its
+/// resolved file, so it holds however the program is spelled, wherever it is installed, and when the
+/// name is a link to a file with another name.
+#[test]
+fn a_spawn_forbid_on_the_name_or_the_resolved_file_denies_every_spelling_and_install() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-name-or-file",
+            r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource);
+            @id("no_git")
+            forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when {
+              context.input.program == "git" || context.input.program like "*/git" ||
+              context.input.program_path like "*/git"
+            };"#,
+        )
+        .expect("the advised rule loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    let spawns = |program: &str, program_path: &str| {
+        engine
+            .decide(
+                &GovernedBox::assigned("spelling"),
+                &Principal::agent(),
+                &Request::ShellSpawn {
+                    command: program,
+                    program,
+                    program_path,
+                    credential_reads: &[],
+                    args: &[],
+                    cwd: "/workspace",
+                },
+            )
+            .0
+            .is_allow()
+    };
+    for (program, program_path) in [
+        ("git", "/usr/bin/git"),
+        ("/usr/bin/git", "/usr/bin/git"),
+        ("git", "/opt/homebrew/Cellar/git/2.47.1/bin/git"),
+        (
+            "/opt/homebrew/bin/git",
+            "/opt/homebrew/Cellar/git/2.47.1/bin/git",
+        ),
+        ("git", "/nix/store/abc-git-2.47.1/bin/git"),
+        ("/usr/local/bin/git", "/usr/local/lib/git/git-cli.js"),
+        ("g", "/usr/bin/git"),
+    ] {
+        assert!(
+            !spawns(program, program_path),
+            "{program} resolved to {program_path} must be forbidden"
+        );
+    }
+    assert!(
+        spawns("gh", "/usr/bin/gh"),
+        "another program is left to the permit"
+    );
+}
+
+/// `shell:exec` carries no `program_path`, so the comparison the warning advises reads it behind a
+/// `has` guard, and the rule loads under a scope that names both actions and under `shell:spawn`.
+#[test]
+fn the_comparison_the_spawn_warning_advises_loads_over_both_shell_actions() {
+    const BOTH: &str = r#"action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"]"#;
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-both-actions",
+            &format!(
+                r#"@id("no_git")
+                forbid(principal, {BOTH}, resource)
+                when {{ context.input.program == "git" }};"#
+            ),
+        )
+        .expect("a forbid on the program alone loads with a warning");
+    assert_eq!(
+        engine.warnings(),
+        [PolicyWarning::SpawnForbidOnProgramAlone {
+            rule: "rule @id(\"no_git\")".to_string()
+        }]
+    );
+    assert!(
+        engine.warnings()[0].to_string().contains(
+            "context.input.program == \"git\" || context.input.program like \"*/git\" || \
+             (context.input has program_path && context.input.program_path like \"*/git\")"
+        ),
+        "{}",
+        engine.warnings()[0]
+    );
+
+    for (name, scope) in [
+        ("both", BOTH),
+        ("spawn", r#"action == Box::Action::"shell:spawn""#),
+    ] {
+        let engine = home
+            .open(
+                &format!("spawn-forbid-guarded-{name}"),
+                &format!(
+                    r#"@id("no_git")
+                    forbid(principal, {scope}, resource)
+                    when {{
+                      context.input.program == "git" || context.input.program like "*/git" ||
+                      (context.input has program_path && context.input.program_path like "*/git")
+                    }};"#
+                ),
+            )
+            .unwrap_or_else(|error| panic!("{name}: the guarded rule must load: {error}"));
+        assert!(
+            engine.warnings().is_empty(),
+            "{name}: {:?}",
+            engine.warnings()
+        );
+    }
+}
+
+/// The load lowers an `unless` body and a `!=` to a negated `when`. A `program` comparison the rule
+/// negates only narrows what the rule exempts, so it earns no warning. A second negation restores
+/// the comparison, and so does one beside it in a plain `when`.
+#[test]
+fn a_spawn_forbid_counts_a_program_comparison_by_the_parity_of_its_negations() {
+    let home = Home::new();
+    for (index, (clauses, warns)) in [
+        (r#"when { context.input.program == "git" }"#, true),
+        (r#"unless { context.input.program == "git" }"#, false),
+        (r#"when { context.input.program != "git" }"#, false),
+        (r#"when { !(context.input.program == "git") }"#, false),
+        (r#"when { !(!(context.input.program == "git")) }"#, true),
+        (r#"when { !(!(!(context.input.program == "git"))) }"#, false),
+        (r#"unless { context.input.program != "git" }"#, true),
+        (r#"unless { !(context.input.program == "git") }"#, true),
+        (
+            r#"when { context.input.program == "git" || context.input.program like "*/git" }"#,
+            false,
+        ),
+        (
+            r#"when { context.input.program == "git" && !(context.input.program like "*git") }"#,
+            true,
+        ),
+        (
+            r#"when { context.input.program like "g*" } unless { context.input.program == "gh" }"#,
+            true,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let engine = home
+            .open(
+                &format!("spawn-forbid-negated-{index}"),
+                &format!(
+                    r#"@id("no_git")
+                    forbid(principal, action == Box::Action::"shell:spawn", resource)
+                    {clauses};"#
+                ),
+            )
+            .unwrap_or_else(|error| panic!("{clauses} must load: {error}"));
+        let warned = matches!(
+            engine.warnings(),
+            [PolicyWarning::SpawnForbidOnProgramAlone { .. }]
+        );
+        assert_eq!(warned, *warns, "{clauses}: {:?}", engine.warnings());
+        assert!(
+            engine.warnings().len() <= 1,
+            "{clauses}: {:?}",
+            engine.warnings()
+        );
+    }
+}
+
+/// A history clause does not change the judgement: the condition still names `program` alone.
+#[test]
+fn a_spawn_forbid_with_a_history_clause_warns_on_program_alone_too() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-history",
+            r#"@id("cap_git_commits")
+            forbid (principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program == "git" && context.input has arg1 && context.input.arg1 == "commit" }
+            when temporal {
+              exists (n: Long). (
+                (count for (t: Timepoint). where (
+                  formerly within 3600s (
+                    Box::Action::"shell:spawn"::request{ input.program: "git", input.arg1: "commit" } && tp(t)
+                  )
+                )) == n
+                && n > 5
+              )
+            };"#,
+        )
+        .expect("the cap loads with a warning");
+    assert_eq!(
+        engine.warnings(),
+        [PolicyWarning::SpawnForbidOnProgramAlone {
+            rule: "rule @id(\"cap_git_commits\")".to_string()
+        }]
+    );
+}
+
 #[test]
 fn a_pattern_over_a_sibling_of_the_home_loads_without_a_finding() {
     let home = Home::new();
@@ -446,6 +691,212 @@ fn a_filesystem_path_rule_stays_off_an_http_request_with_the_same_path() {
         "the filesystem rule leaves the request to the permit"
     );
     assert!(requests(&engine, "/v1/notes"));
+}
+
+/// A rule on a request path refuses an escape of each character that a path also holds as it is,
+/// RFC 3986 `pchar` without `;`, and loads each other escape.
+#[test]
+fn a_request_path_rule_refuses_an_escape_only_of_a_character_a_path_holds_as_it_is() {
+    let home = Home::new();
+    let plain = "-._~!$&'()*+,=:@";
+    let open = |name: &str, paths: &[String]| {
+        home.open(
+            name,
+            &format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ {paths:?}.contains(context.input.path) }};"#
+            ),
+        )
+    };
+    for character in plain.chars().chain("aZ7".chars()) {
+        let octet = u32::from(character);
+        let reason = refusal(open("refused", &[format!("/a%{octet:02X}b")]));
+        let write = format!("write \"/a{character}b\"");
+        assert!(reason.contains(&write), "{reason}");
+    }
+    let others: Vec<String> = (0..=u8::MAX)
+        .filter(|octet| !octet.is_ascii_alphanumeric() && !plain.as_bytes().contains(octet))
+        .map(|octet| format!("/a%{octet:02X}b"))
+        .collect();
+    let engine = open("loads", &others).expect("each other escape loads");
+    assert!(engine.warnings().is_empty());
+}
+
+/// Each shape that compares a request path, in a condition and in a history clause, names the
+/// spelling to write.
+#[test]
+fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_write() {
+    let home = Home::new();
+    for (index, (action, clause, write)) in [
+        (
+            "http:request",
+            r#"when { context.input.path == "/%40team/v1%3a0/a%2Fb%20c" }"#,
+            r#""/@team/v1:0/a%2Fb%20c""#,
+        ),
+        (
+            "http:request",
+            r#"when { context.input.path like "*/%40team/*/%2A\*%C3%A9" }"#,
+            r#""*/@team/*/\*\*%C3%A9""#,
+        ),
+        (
+            "websocket:connect",
+            r#"unless { ["/live", "/%40live"].contains(context.input.path) }"#,
+            r#""/@live""#,
+        ),
+        (
+            "net:connect",
+            r#"when temporal { formerly within 1h (
+                Box::Action::"websocket:connect"::response{
+                    input.host: "live.example.com", input.path: "/%40team" }) }"#,
+            r#""/@team""#,
+        ),
+        (
+            "net:connect",
+            r#"when temporal { count_within(1h,
+                Box::Action::"http:request"::request{ input.path: "/%40team" }) >= 5 }"#,
+            r#""/@team""#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = |clause: &str| {
+            format!(
+                r#"@id("team") forbid(principal, action == Box::Action::"{action}", resource)
+                {clause};"#
+            )
+        };
+        let reason = refusal(home.open(&format!("escaped-{index}"), &rule(clause)));
+        assert!(reason.contains(r#"rule @id("team")"#), "{clause}: {reason}");
+        assert!(
+            reason.contains(&format!("write {write}")),
+            "{clause}: {reason}"
+        );
+
+        let plain = clause
+            .replace("%40", "@")
+            .replace("%3a", ":")
+            .replace("%2A", r"\*");
+        home.open(&format!("plain-{index}"), &rule(&plain))
+            .unwrap_or_else(|error| panic!("{plain} must load: {error}"));
+    }
+}
+
+/// A request path literal or pattern that no canonical request path matches is refused, and the
+/// refusal says what to write.
+#[test]
+fn a_request_path_rule_that_no_request_can_match_is_refused() {
+    let home = Home::new();
+    let conditions = [
+        (
+            r#"== "/docs/Q3 forecast.xlsx""#,
+            r#"write "/docs/Q3%20forecast.xlsx""#,
+        ),
+        (r#"like "/wiki/Zürich/*""#, r#"write "/wiki/Z%C3%BCrich/*""#),
+        (r#"like "*/a|b\*""#, r#"write "*/a%7Cb\*""#),
+        (r#"like "*/caf%c3%a9/*""#, r#"write "*/caf%C3%A9/*""#),
+        (r#"== "/projects/a%2fb""#, r#"write "/projects/a%2Fb""#),
+        (r#"like "/%7Eadmin/*""#, r#"write "/~admin/*""#),
+        (r#"like "/sale/100%/*""#, r#"write "/sale/100%25/*""#),
+        (r#"== "/api/../admin""#, r#"write "/admin""#),
+        (r#"== "/api/%2E%2e/admin/.""#, r#"write "/admin/""#),
+        (r#"like "/api/./*""#, r#"no "." or ".." segment"#),
+        (r#"like "*/..""#, r#"no "." or ".." segment"#),
+        (r#"== "/export?format=csv""#, "no query or fragment"),
+        (r#"like "*#top""#, "no query or fragment"),
+        (r#"like "admin/*""#, r#"starts with "/""#),
+        (
+            r#"like "https://files.example.com/admin/*""#,
+            r#"starts with "/""#,
+        ),
+        (r#"== """#, r#"starts with "/""#),
+        (r#"like """#, r#"starts with "/""#),
+        (r#"like "/caf%c3*""#, r#"write "/caf%C3*""#),
+        (r#"== "/a//b/../c""#, "write the path they resolve to"),
+    ];
+    for (index, (comparison, advice)) in conditions.into_iter().enumerate() {
+        let reason = refusal(home.open(
+            &format!("inert-{index}"),
+            &format!(
+                r#"@id("files") forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path {comparison} }};"#
+            ),
+        ));
+        assert!(
+            reason.contains(r#"rule @id("files")"#) && reason.contains(advice),
+            "{comparison}: {reason}"
+        );
+    }
+
+    let reason = refusal(home.open(
+        "inert-history",
+        r#"@id("files") forbid(principal, action == Box::Action::"net:connect", resource)
+        when temporal { formerly within 1h (
+            Box::Action::"http:request"::response{ input.path: "/docs/Q3 forecast.xlsx" }
+        ) };"#,
+    ));
+    assert!(
+        reason.contains(r#"write "/docs/Q3%20forecast.xlsx""#),
+        "{reason}"
+    );
+}
+
+/// A request path pattern loads when some canonical request path matches it, and so does the `*`
+/// target of an `OPTIONS` request.
+#[test]
+fn a_request_path_rule_that_some_request_can_match_loads() {
+    let home = Home::new();
+    let conditions = [
+        r#"== "*""#,
+        r#"like "\**""#,
+        r#"like "*""#,
+        r#"like "*.png""#,
+        r#"like "/..*""#,
+        r#"like "*../notes""#,
+        r#"like "/%*""#,
+        r#"like "/caf%C*""#,
+        r#"like "*0a""#,
+        r#"== "/""#,
+        r#"== "/a//b/""#,
+        r#"== "/a%2Fb;c=1/%5C""#,
+        r#"== "/my%20files/Z%C3%BCrich/@team:1""#,
+    ];
+    for (index, comparison) in conditions.into_iter().enumerate() {
+        home.open(
+            &format!("live-{index}"),
+            &format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path {comparison} }};"#
+            ),
+        )
+        .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
+    }
+}
+
+/// Another action's `path` names a file or a tool argument, where `%40` is three characters.
+#[test]
+fn an_escaped_character_in_a_path_that_is_no_request_path_loads() {
+    let home = Home::new();
+    for (index, rule) in [
+        r#"forbid(principal, action == Box::Action::"fs:read", resource)
+        when { context.input.path == "/srv/%40team" };"#,
+        r#"forbid(principal, action == Box::Action::"fs:read", resource)
+        when temporal { formerly within 1h (
+            Box::Action::"fs:read"::response{ input.path: "/srv/%40team" }) };"#,
+        r#"forbid(principal, action == Box::Action::"net:connect", resource)
+        when temporal {
+            formerly within 1h (exists (p: String). (
+                Box::Action::"fs:read"::request{ input.path: p } && p == "~/notes"))
+            && formerly within 1h (exists (p: String). (
+                Box::Action::"http:request"::request{ input.path: p }))
+        };"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        home.open(&format!("file-{index}"), rule)
+            .unwrap_or_else(|error| panic!("{rule} must load: {error}"));
+    }
 }
 
 #[test]
