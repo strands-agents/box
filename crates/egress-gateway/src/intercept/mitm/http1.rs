@@ -10,8 +10,8 @@ use crate::proxy::websocket::{self, Key, Switched};
 /// A parsed HTTP/1.1 request read off the wire.
 #[derive(Debug)]
 pub(crate) struct ParsedRequest {
-    /// The method (`GET`, `POST`, …).
-    pub(super) method: String,
+    /// The method in upper case (`GET`, `POST`, …), however the workload wrote it.
+    pub(crate) method: String,
     /// The request target (origin-form path, e.g. `/v1/x?a=1`).
     pub(crate) target: String,
     /// The request headers.
@@ -290,8 +290,10 @@ where
             "incomplete HTTP request head".to_string(),
         ));
     }
-    let method = req.method.unwrap_or("GET").to_string();
-    if method.eq_ignore_ascii_case("CONNECT") {
+    // Read the method ONCE, in upper case, before it is judged, recorded, signed, or forwarded, so
+    // the box judges and forwards one method. A server can act on `delete` as it does on `DELETE`.
+    let method = req.method.unwrap_or("GET").to_ascii_uppercase();
+    if method == "CONNECT" {
         return Err(ProxyError::Intercept(
             "nested CONNECT tunneling is not supported".to_string(),
         ));
@@ -500,6 +502,40 @@ mod tests {
         let head = b"\r\n\r\nPOST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
         let refused = block_on(read_request(head, Full::new(Bytes::new()), 1024)).unwrap();
         assert!(matches!(refused, Err(ProxyError::Intercept(_))));
+    }
+
+    /// The method is read in upper case however the workload wrote it, so a rule, a record, a
+    /// signature and the server all get one spelling of it.
+    #[test]
+    fn a_method_is_read_in_upper_case_however_it_is_written() {
+        for (written, read) in [
+            ("delete", "DELETE"),
+            ("Delete", "DELETE"),
+            ("dELETE", "DELETE"),
+            ("get", "GET"),
+            ("PATCH", "PATCH"),
+            ("m-search", "M-SEARCH"),
+        ] {
+            let head = format!("{written} /x HTTP/1.1\r\nHost: h\r\n\r\n");
+            let parsed = block_on(read_request(head.as_bytes(), Full::new(Bytes::new()), 1024))
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.method, read, "{written}");
+        }
+    }
+
+    /// A nested `CONNECT` is refused in any letter case.
+    #[test]
+    fn a_nested_connect_is_refused_however_it_is_written() {
+        for written in ["CONNECT", "connect", "Connect"] {
+            let head = format!("{written} h:443 HTTP/1.1\r\nHost: h\r\n\r\n");
+            let refused =
+                block_on(read_request(head.as_bytes(), Full::new(Bytes::new()), 1024)).unwrap();
+            assert!(
+                matches!(&refused, Err(ProxyError::Intercept(why)) if why.contains("nested CONNECT")),
+                "{written}"
+            );
+        }
     }
 
     #[test]
