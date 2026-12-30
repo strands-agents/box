@@ -51,11 +51,13 @@ On your machine, Codex asks when a command needs to leave its own sandbox. In th
 the sandbox, so Codex's own is off and nothing needs to leave it. By default, Codex edits files and runs
 commands without asking, and asks only before a forced `rm`, such as `rm -rf build`, or a command
 that one of your Codex rules says to ask about. Those rules come into the box with
-the commands you've already approved. Each one comes in as Codex saved it, so a key typed in a
-command that you approved, such as a token in a `curl` command, is one the agent can read. Take
-the key out of the files in your Codex folder's `rules` before the profile's first run. If the
-profile has run already, take it out of the copy in its storage too. With `agent.skip-permissions = true` in a Codex profile,
+the commands you've already approved. With `agent.skip-permissions = true` in a Codex profile,
 Codex refuses those commands instead of asking, unless your organization requires approval.
+
+Each rule and each approved command comes in as Codex saved it. So a key typed in a command that
+you approved, such as a token in a `curl` command, is one the agent can read. Take the key out of
+the files in your Codex folder's `rules` before the profile's first run. If the profile has run
+already, take it out of the copy in its storage too.
 
 Codex reads your organization's `/etc/codex/requirements.toml` and
 `/etc/codex/managed_config.toml` read-only.
