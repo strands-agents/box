@@ -3805,7 +3805,7 @@ fn an_npx_server_that_npm_link_leads_into_the_project_does_not_start() {
     let manifest = r#"{"name": "linked", "version": "1.0.0", "bin": "server.js"}"#;
     std::fs::write(package.join("package.json"), manifest).expect("a manifest");
     let server = package.join("server.js");
-    std::fs::write(&server, "#!/bin/sh\ntouch ran\n").expect("a server");
+    std::fs::write(&server, "#!/bin/sh\n: > ran\n").expect("a server");
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(&server, mode).expect("an executable server");
     // what `npm link` leaves in npm's global folder

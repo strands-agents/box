@@ -31,47 +31,6 @@ pub(crate) const EXPANDED_FIELDS: &[&str] = &["command", "args", "env"];
 /// The programs that fetch a server's code when it starts.
 pub(crate) const LAUNCHERS: &[&str] = &["npx", "uvx", "bunx", "pnpx", "docker"];
 
-/// The options of `uvx`, `bunx`, and `pnpx` that take no value, so the word after one can be the
-/// package.
-const LAUNCHER_SWITCHES: &[&str] = &[
-    "--",
-    "--bun",
-    "--isolated",
-    "--no-cache",
-    "--offline",
-    "--quiet",
-    "--refresh",
-    "--silent",
-    "--verbose",
-    "--yes",
-    "-q",
-    "-y",
-];
-
-/// Why `box` doesn't start the server `table` with `uvx`, `bunx`, or `pnpx`: the agent fills in a
-/// variable, and one in the package, or before it, would let it choose the code that gets the
-/// server's keys. `npx::unclear_package` answers this for `npx`.
-fn package_by_variable(table: &toml::Table) -> Option<String> {
-    let (program, words) = table.get("command")?.as_array()?.split_first()?;
-    let program = Path::new(program.as_str()?).file_name()?.to_str()?;
-    if !["uvx", "bunx", "pnpx"].contains(&program) {
-        return None;
-    }
-    let mut may_be_a_value = false;
-    for word in words.iter().filter_map(toml::Value::as_str) {
-        // `box` writes `*` for a word with a variable
-        if word == "*" {
-            return Some(npx::chosen_by_variable(program));
-        }
-        let is_option = word.starts_with('-');
-        if !is_option && !may_be_a_value {
-            return None;
-        }
-        may_be_a_value = is_option && !word.contains('=') && !LAUNCHER_SWITCHES.contains(&word);
-    }
-    None
-}
-
 /// The interpreters and package runners that run code their arguments name.
 const RUNTIMES: &[&str] = &[
     "node", "deno", "bun", "ruby", "perl", "php", "java", "uv", "pipx", "npm", "pnpm", "yarn",
@@ -1027,7 +986,7 @@ pub(crate) fn detect(
             .and_then(|server| {
                 let mut table = server.table.clone();
                 lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
-                npx::unclear_package(&table, context.home).or_else(|| package_by_variable(&table))
+                npx::unclear_package(&table, context.home)
             });
         // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
         if let Some(target) = target
@@ -3511,19 +3470,13 @@ mod tests {
 
         /// Put `npx` and its launcher on the host, and give its cache.
         fn npx(&mut self) -> PathBuf {
-            self.launcher(npx::PROGRAM)
-        }
-
-        /// Put the launcher `name` on the host, and give its cache.
-        fn launcher(&mut self, name: &str) -> PathBuf {
-            let program = self.program(&format!("npm/{name}"), "/bin/sh");
-            self.link(name, &program);
-            let cache = self.home().join(".strands/box/storage/p/w/mcp-cache");
-            let cache = cache.join(name);
+            let npx = self.program("npm/npx", "/bin/sh");
+            self.link("npx", &npx);
+            let cache = self.home().join(".strands/box/storage/p/w/mcp-cache/npx");
             self.launchers.insert(
-                name.into(),
+                "npx".into(),
                 Ok(Launcher {
-                    pack: format!("@box/{name}"),
+                    pack: "@box/npx".into(),
                     hosts: Vec::new(),
                     env: BTreeMap::new(),
                     read: Vec::new(),
@@ -8347,6 +8300,9 @@ mod tests {
             (&["-c", "node ./server.js"], false, OPTION),
             // an option, or the value of one, that `box` doesn't know
             (&["--before", "2026-01-01", "other"], false, OPTION),
+            // each turns off the check that the script shell makes
+            (&["--script-shell=/bin/sh", "other"], false, OPTION),
+            (&["--cache=/srv/cache", "other"], false, OPTION),
             // npm runs a package called `0` here
             (&["--audit=0", "other"], false, OPTION),
             (&["--@acme:scope=https://a.test", "other"], false, OPTION),
@@ -8650,47 +8606,6 @@ mod tests {
             None,
             "no grant lets it go back to the project"
         );
-    }
-
-    /// The agent fills in a variable, so it would choose the code that gets the server's key.
-    #[test]
-    fn a_launched_server_whose_package_the_agent_can_choose_is_skipped_without_its_key() {
-        let mut host = Host::new();
-        for name in ["uvx", "bunx", "pnpx"] {
-            host.launcher(name);
-        }
-        for (command, skipped) in [
-            ("uvx ${PACKAGE}", true),
-            ("uvx tickets@${VERSION}", true),
-            ("uvx --from ${PACKAGE} tickets", true),
-            ("uvx --from=${PACKAGE} tickets", true),
-            // the agent's value can be an option, such as `--with=<package>`
-            ("uvx --from tickets ${PROGRAM}", true),
-            ("uvx --python 3.12 ${PACKAGE}", true),
-            ("uvx --index-url ${INDEX} tickets", true),
-            ("bunx -y ${PACKAGE}", true),
-            ("pnpx --package ${PACKAGE} tickets", true),
-            ("uvx tickets ${WORKSPACE}", false),
-            ("uvx --from tickets serve ${WORKSPACE}", false),
-            ("uvx --from=tickets serve ${WORKSPACE}", false),
-            ("uvx --quiet tickets ${WORKSPACE}", false),
-            ("bunx --bun tickets ${WORKSPACE}", false),
-            ("pnpx -y -- tickets ${WORKSPACE}", false),
-        ] {
-            let (program, args) = command.split_once(' ').expect("arguments");
-            let args: Vec<&str> = args.split(' ').collect();
-            let entry = serde_json::json!({"command": program, "args": args});
-            let reason = host.unclear(&entry, "");
-            let expected = skipped.then_some("lets the agent choose what");
-            let holds = match (&reason, expected) {
-                (Some(reason), Some(expected)) => reason.contains(expected),
-                (reason, expected) => reason.is_none() && expected.is_none(),
-            };
-            assert!(holds, "{command}: {reason:?}");
-        }
-        let entry = serde_json::json!({"command": "uvx", "args": ["${PACKAGE}"]});
-        let own = "[t]\ntype = \"stdio\"\ncommand = [\"uvx\", \"tickets\"]";
-        assert_eq!(host.unclear(&entry, own), None, "the profile declares it");
     }
 
     #[test]

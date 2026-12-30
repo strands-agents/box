@@ -1585,7 +1585,7 @@ above it, before its own cache. The agent can write the project, so a detected `
 access to the project gets `workspace = "<storage>/mcp-cache/npx"`. The server itself still runs in
 the project. npm starts a package's program through its `script-shell` setting, and `box` points
 that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes from the cache to the
-project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
+project and then starts the program by its path. `prepare_storage` writes the script beside the cache, where no
 process in the box can write. The script first looks up the program on the `PATH` that npm made, and
 npm's own Node.js follows each folder and link on the way to it. When the way goes through the project, the
 agent can change what runs, so the server doesn't start. npm hands over every program there, so this holds
@@ -1632,11 +1632,6 @@ npm links to the folder of a package and does not copy it, so the server's code 
 before the run, and so that npm doesn't start an install script of that package. A path holds only
 characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`. A
 relative path starts at the cache for npm, so `box` doesn't know it.
-
-The same holds for a server that `uvx`, `bunx`, or `pnpx` starts (`mcp::package_by_variable`): a `*`
-skips it unless the package stands before. `box` reads only the options that take no value there, such as
-`--quiet`, and any other option may take the next word. So `uvx --from tickets *` skips the server, because
-the value could be `--with=<package>`, and `uvx --from tickets serve *` starts it.
 
 The words after the package, or after the program of `-p`, are the server's, and can have a variable. For
 `npx`, `SCRIPT_SHELL` keeps each of them one word, also when the agent's value holds `{a,b}` or `[x]`,

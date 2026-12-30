@@ -367,8 +367,10 @@ It shows each denial with its action, resource, rule, and reason.
 ### `MCP server "tickets" exited with status 126 during startup`
 
 `box` declared an `npx` server, and npm then found its program only through a link into your project,
-where the agent can change it. So the server doesn't start. The README of the
-[`@box/npx` pack](README.md#packs) says what makes such a link and what to write in the entry.
+where the agent can change it, or found only a name for it. So the server doesn't start. The message says to
+run the command outside the box and to grant what it needs. Neither helps here: outside the box, the server
+starts, and no grant changes this. The README of the [`@box/npx` pack](README.md#packs) says what makes such
+a link and what to write in the entry.
 
 ### `box` lists an MCP server, but my agent doesn't show it
 

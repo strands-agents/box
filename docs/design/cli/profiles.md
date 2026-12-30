@@ -535,7 +535,8 @@ work in this order:
    compile step drops it from the `PATH` of each stdio server that inherits the operator's `PATH`
    (see [What Box Core receives](#what-box-core-receives)). Absolute executable paths also pass
    `mcp::stays`, which checks intermediate links against those writable roots.
-   `mcp::detect` does not check argument paths, and `compile::refuse_reach` treats the later
+   `mcp::detect` does not check argument paths, except for what `npx` runs (`npx::unclear_package`), and
+   `compile::refuse_reach` treats the later
    `command` elements of a detected server as arguments when no profile table extends it
    (`mcp::Detected::extended`). So a server with a
    project file in its arguments, such as

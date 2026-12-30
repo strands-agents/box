@@ -196,15 +196,21 @@ impl<'a> Run<'a> {
         is_local: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
         let mut run = Self::default();
-        let mut next = || match words.next() {
+        let mut next = || {
+            match words.next() {
             // `box` writes `*` for a word with a variable
-            Some("*") => Err(chosen_by_variable(PROGRAM)),
+            Some("*") => Err(
+                "lets the agent choose what `npx` runs, through a variable; write out that word and \
+                 each one before it, or declare the server in your profile"
+                    .to_string(),
+            ),
             Some(word) => Ok(word),
             None => Err(
                 "gives `npx` nothing to run; add the package, such as `tickets@1.2.3`, or after \
                  `-p <package>` the name of its program"
                     .into(),
             ),
+        }
         };
         let last = loop {
             let word = next()?;
@@ -279,14 +285,6 @@ fn unknown_option(option: &str) -> String {
     format!(
         "has the npx option {option}, which box {what}; leave it out, or declare the server in your \
          profile"
-    )
-}
-
-/// The reason for a variable in what `program` runs, whose value the agent fills in.
-pub(crate) fn chosen_by_variable(program: &str) -> String {
-    format!(
-        "lets the agent choose what `{program}` runs, through a variable; write out that word and each \
-         one before it, or declare the server in your profile"
     )
 }
 
@@ -522,13 +520,17 @@ mod tests {
         assert!(!cache.join("made").exists(), "a name is no shell text");
         let ran = run(&cache, "own", &["-c", "exec own"]);
         assert_eq!(ran, (Some(126), String::new()), "a form it can't read");
-        let file = home.join("outside/cli.js").display().to_string();
-        assert_eq!(run(&cache, &file, &["-c", &file]).0, Some(0));
+        for (file, code) in [("outside/cli.js", 0), ("linked/cli.js", 126)] {
+            let file = home.join(file).display().to_string();
+            assert_eq!(run(&cache, &file, &["-c", &file]).0, Some(code), "{file}");
+        }
         // on PATH, but in no folder that npm put there
         assert_eq!(run(&cache, "uname", &["-c", "uname"]).0, Some(126));
         let by_option = ("npm_config_package", "own@1.0.0");
-        let (code, _) = run_with(&cache, "uname", &["-c", "uname"], by_option);
-        assert_eq!(code, Some(0), "with `-p`, the entry names the program");
+        for (name, expected) in [("uname", 0), ("linked", 126)] {
+            let (code, _) = run_with(&cache, name, &["-c", name], by_option);
+            assert_eq!(code, Some(expected), "with `-p`, the entry names {name}");
+        }
         let (code, _) = run(&home.join("outside"), "linked", &["-c", "linked"]);
         assert_eq!(code, Some(0), "npm starts any other script as it is");
     }
