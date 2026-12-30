@@ -12,11 +12,18 @@ use super::{Terminal, write_until};
 
 /// How long a terminal may take to answer.
 pub(super) const WAIT: Duration = Duration::from_secs(1);
+/// The same for a terminal that has answered in this run, so the answer comes, over a slow line too.
+const SLOW_WAIT: Duration = Duration::from_secs(5);
 
 /// Read the input up to the answer to a question of `box`, which the terminal sends after each answer
 /// that it owes the agent, and leave what the user types after that to the shell.
 pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
-    let deadline = Instant::now() + WAIT;
+    let wait = if terminal.output_state.answered {
+        SLOW_WAIT
+    } else {
+        WAIT
+    };
+    let deadline = Instant::now() + wait;
     let (question, answer) = question(terminal.size.ws_col)?;
     write_until(&mut terminal.output, question.as_bytes(), deadline)?;
     let mut input = Vec::new();
@@ -29,6 +36,7 @@ pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
             .unwrap_or(0);
         let left = deadline.saturating_duration_since(Instant::now());
         if here == answer.len() || left.is_zero() {
+            terminal.output_state.answered |= here == answer.len();
             return Ok(());
         }
         let mut ready = libc::pollfd {

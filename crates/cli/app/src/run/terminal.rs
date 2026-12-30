@@ -800,14 +800,9 @@ fn relay(
                 revents: 0,
             },
         ];
-        // The time for an answer runs once the terminal has the question and `box` reads
-        if let Some(asked) = &mut terminal.output_state.asked {
-            if !output.is_empty() || view.is_some() || fds[1].fd == -1 {
-                *asked = Instant::now();
-            } else if asked.elapsed() >= answers::WAIT {
-                terminal.output_state.asked = None;
-            }
-        }
+        terminal
+            .output_state
+            .wait_for_answer(output.is_empty() && view.is_none(), fds[1].fd != -1);
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, 30) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -907,8 +902,13 @@ fn relay(
                 Err(e) => return Err(e.into()),
             }
         }
+        terminal.output_state.answered |= input.answered;
         input.flush_escape(&mut forwarded_input);
-        pending_input.push(&forwarded_input, start);
+        if pending_input.push(&forwarded_input, start) {
+            diagnostics.message(
+                "box: the agent left 16 MiB of input unread; box drops new input until it reads\n",
+            );
+        }
         forwarded_input.clear();
         if !master_closed {
             pending_input.write(master)?;
@@ -1088,6 +1088,8 @@ struct PendingInput {
     bytes: VecDeque<u8>,
     /// Whether the agent leaves so much unread that `box` drops what comes.
     dropping: bool,
+    /// Whether `box` has dropped any input in this run.
+    dropped: bool,
     closed: bool,
 }
 
@@ -1104,14 +1106,19 @@ impl PendingInput {
     }
 
     /// Hold or drop `bytes` for the agent, as the last `start` decided, so that a paste or an answer of the
-    /// terminal arrives whole or not at all.
-    fn push(&mut self, bytes: &[u8], start: bool) {
+    /// terminal arrives whole or not at all, and return whether this is the first drop.
+    fn push(&mut self, bytes: &[u8], start: bool) -> bool {
         if start {
             self.dropping = self.bytes.len() >= UNREAD_LIMIT;
         }
-        if !self.closed && !self.dropping {
-            self.bytes.extend(bytes);
+        if self.closed || bytes.is_empty() {
+            return false;
         }
+        if !self.dropping {
+            self.bytes.extend(bytes);
+            return false;
+        }
+        !std::mem::replace(&mut self.dropped, true)
     }
 
     fn write(&mut self, master: &mut impl Write) -> io::Result<()> {
@@ -1186,7 +1193,7 @@ impl Terminal {
 
     /// Give the terminal back to the shell, without the answers that it still owes the agent.
     fn hand_back(&mut self) -> io::Result<()> {
-        if self.output_state.asked.take().is_some() {
+        if self.output_state.take_owed() {
             // A terminal that does not answer keeps nobody waiting
             let _ = answers::read_owed(self);
         }
@@ -1743,6 +1750,16 @@ mod tests {
             }
         }
 
+        /// Wait until the terminal has `bytes` of the agent, which a screen need not show.
+        fn wait_for(&mut self, bytes: &[u8]) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while position(&self.output, bytes).is_none() {
+                assert!(Instant::now() < deadline, "timed out: {bytes:?}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.read_host();
+            }
+        }
+
         fn type_keys(&mut self, keys: &[u8]) {
             self.host.write_all(keys).unwrap();
         }
@@ -1797,10 +1814,18 @@ mod tests {
     }
 
     /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
-    /// user types after it.
+    /// user types after it, also when a terminal that answered before is slow.
     #[test]
     fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
+        late_answer(b"", Duration::ZERO);
+        late_answer(b"\x1b[?62c", answers::WAIT + Duration::from_millis(300));
+    }
+
+    /// End a run whose terminal sent `before` earlier and sends the last answers `late`.
+    fn late_answer(before: &[u8], late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.type_keys(before);
+        assert_eq!(session.agent_input(before.len()), before);
         session.child.write_all(b"\x1b[21t \x1b[6n").unwrap();
         session.wait(|screen| screen.cursor_position() == (0, 6));
         let mut shell = session._host_lifetime.try_clone().unwrap();
@@ -1822,6 +1847,7 @@ mod tests {
             assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
         }
         answers.extend(b"typed");
+        std::thread::sleep(late);
         session.host.write_all(&answers).unwrap();
         session.relay.take().unwrap().join().unwrap().unwrap();
         let mut bytes = [0; 64];
@@ -1917,7 +1943,7 @@ mod tests {
     fn the_view_opens_inside_a_sequence_that_the_agent_does_not_finish() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.child.write_all(b"\x1b]2;unfinished").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.wait_for(b"unfinished");
         session.type_keys(b"\x1d");
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
         session.child.write_all(b" title").unwrap();
@@ -1932,26 +1958,25 @@ mod tests {
     fn a_policy_key_waits_until_the_view_shows_it() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.child.write_all(b"\x1b]2;unfinished").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.wait_for(b"unfinished");
+        let pressed = Instant::now();
         session.type_keys(b"\x1d\x1c");
-        assert!(
-            session
-                .installs
-                .recv_timeout(Duration::from_millis(150))
-                .is_err(),
-            "policy changed with no view on screen"
-        );
-        session.child.write_all(b"\x07").unwrap();
-        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
         let off = session
             .installs
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
+        // The view opens no earlier than this inside a sequence, however slow the machine is
+        assert!(
+            pressed.elapsed() >= SEQUENCE_WAIT,
+            "policy changed with no view on screen"
+        );
         assert!(off.contains("policy_off"), "{off}");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.child.write_all(b"\x07").unwrap();
         session.type_keys(b"\x1d");
         session.wait(|screen| !screen.alternate_screen());
-        session.child.write_all(b"\x1b]2;unfinished").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.child.write_all(b"\x1b]2;another").unwrap();
+        session.wait_for(b"another");
         session.type_keys(b"\x1d\x1c\x1d");
         session.child.write_all(b"\x07").unwrap();
         assert!(
@@ -2104,12 +2129,13 @@ mod tests {
     fn input_over_the_limit_is_dropped_by_the_whole_paste() {
         let mut pending = PendingInput::default();
         let limit = vec![b'x'; UNREAD_LIMIT];
-        pending.push(&limit, true);
-        pending.push(b"the rest of a paste", false);
+        assert!(!pending.push(&limit, true));
+        assert!(!pending.push(b"the rest of a paste", false));
         assert_eq!(pending.bytes.len(), limit.len() + 19);
-        pending.push(b"the start of the next", true);
+        assert!(!pending.push(b"", true), "nothing to drop");
+        assert!(pending.push(b"the start of the next", true));
         pending.bytes.clear();
-        pending.push(b"its rest", false);
+        assert!(!pending.push(b"its rest", false), "said once");
         assert!(pending.is_empty());
         pending.push(b"a key", true);
         assert_eq!(pending.bytes, b"a key");

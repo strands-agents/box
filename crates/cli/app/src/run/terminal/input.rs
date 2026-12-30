@@ -25,6 +25,8 @@ pub(super) struct Input {
     paste_forwarded: bool,
     /// Whether the terminal is inside an answer to the agent that is a string, such as its colors.
     answer: bool,
+    /// Whether the terminal has sent an answer, in a form that no key has.
+    pub(super) answered: bool,
     escape_at: Option<Instant>,
     pub(super) controls: Option<(u16, Heading)>,
     pub(super) files: Vec<(Rect, String)>,
@@ -66,6 +68,7 @@ impl Input {
             paste: false,
             paste_forwarded: false,
             answer: false,
+            answered: false,
             escape_at: None,
             controls: None,
             files: Vec::new(),
@@ -87,7 +90,8 @@ impl Input {
                 self.pasted(byte, agent);
                 continue;
             }
-            // Alt with a key sends the same two bytes, and no other key can come right after them.
+            // Alt with a key sends the same two bytes, so it is a key when no text follows within the
+            // escape wait. A key typed or sent right after it reads as an answer, which the agent gets.
             if matches!(self.pending[..], [0x1b, b']' | b'P' | b'X' | b'^' | b'_']) {
                 let start = std::mem::take(&mut self.pending);
                 self.answer = byte >= 0x20;
@@ -99,6 +103,7 @@ impl Input {
             }
             if self.answer {
                 let end = matches!((&self.pending[..], byte), (b"", 0x07) | (b"\x1b", b'\\'));
+                self.answered |= end;
                 if end || (self.pending.is_empty() && byte >= 0x20) {
                     agent.append(&mut self.pending);
                     agent.push(byte);
@@ -107,6 +112,8 @@ impl Input {
                 }
                 // Any other control byte is a key, so an answer without an end takes none from the user.
                 self.answer = self.pending.is_empty() && byte == 0x1b;
+                // An ESC that came long before this byte was a key too.
+                self.flush_escape(agent);
             }
             if self.pending.is_empty() && byte != 0x1b {
                 self.key(&[byte], agent);
@@ -135,7 +142,9 @@ impl Input {
     }
 
     pub(super) fn flush_escape(&mut self, agent: &mut Vec<u8>) {
+        // An ESC in an answer waits for its backslash, however slow the terminal is.
         if !self.paste
+            && !self.answer
             && !self.pending.is_empty()
             && self
                 .escape_at
@@ -148,6 +157,7 @@ impl Input {
     }
 
     fn key(&mut self, bytes: &[u8], agent: &mut Vec<u8>) {
+        self.answered |= matches!(bytes, [0x1b, b'[', b'?' | b'>', ..]);
         if let Some(click) = Click::parse(bytes) {
             if self.open {
                 self.click(click);
@@ -512,15 +522,21 @@ mod tests {
                 assert!(!input.between_units());
                 for byte in &answer[3..] {
                     input.route(&[*byte], &mut agent);
+                    input.escape_at = Some(Instant::now() - Duration::from_millis(100));
+                    input.flush_escape(&mut agent);
                 }
                 assert_eq!(agent, answer);
                 assert!(!input.toggle_view, "{kind:?} {end:?}");
                 input.route(b"q", &mut agent);
                 assert!(input.toggle_view, "a key after the answer");
             }
-            let mut input = open();
-            input.route(&[kind.as_slice(), b"no end\x1d"].concat(), &mut Vec::new());
-            assert!(input.toggle_view, "a key inside an answer without an end");
+            for key in [b"\x1d".as_slice(), b"\x1b"] {
+                let mut input = open();
+                input.route(&[kind.as_slice(), b"no end", key].concat(), &mut Vec::new());
+                input.escape_at = Some(Instant::now() - Duration::from_millis(100));
+                input.route(b"x", &mut Vec::new());
+                assert!(input.toggle_view, "a key inside an answer without an end");
+            }
         }
     }
 
