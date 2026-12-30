@@ -1,7 +1,6 @@
 //! The port of the agent's own server on macOS, where the agent shares the host's loopback: `box run`
 //! picks one port, Box Core opens it to the agent alone, and the agent's pack hands it to the server.
 
-use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
 
@@ -14,32 +13,20 @@ use crate::files::io_error;
 /// connections by default, so that no connection takes the port before Box Core holds it.
 const OWN_PORTS: std::ops::RangeInclusive<u16> = 20000..=32767;
 
-/// A port for the agent's own server, drawn anew for each run, and the run's claim on it.
-pub(crate) fn free_port() -> Result<(u16, UdpSocket), Error> {
+/// A port for the agent's own server, drawn anew for each run. Two runs that start together and draw the
+/// same one of 12,768 don't clash in silence: Box Core refuses the second.
+pub(crate) fn free_port() -> Result<u16, Error> {
     let picked = |source| io_error("pick a port on", Path::new("127.0.0.1"), source);
     let span = u32::from(OWN_PORTS.end() - OWN_PORTS.start()) + 1;
     for _ in 0..100 {
         // SAFETY: it takes no pointer and cannot fail.
         let draw = unsafe { libc::arc4random_uniform(span) };
         let port = OWN_PORTS.start() + u16::try_from(draw).expect("within the span");
-        if let Some(claim) = claim(port).map_err(picked)?
-            && unused_on_every_ipv4_address(port).map_err(picked)?
-        {
-            return Ok((port, claim));
+        if unused_on_every_ipv4_address(port).map_err(picked)? {
+            return Ok(port);
         }
     }
     Err(picked(std::io::Error::from(std::io::ErrorKind::AddrInUse)))
-}
-
-/// The claim of one run on `port` while it is open, or `None` while another run has it: a UDP socket
-/// of the same number, which no TCP bind conflicts with. Box Core holds the port only once the agent
-/// starts, so without it two runs that start together pick one port, and the second fails.
-fn claim(port: u16) -> std::io::Result<Option<UdpSocket>> {
-    match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-        Ok(claim) => Ok(Some(claim)),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 /// Whether a TCP bind of `0.0.0.0:<port>` works with no reuse option, which conflicts with each

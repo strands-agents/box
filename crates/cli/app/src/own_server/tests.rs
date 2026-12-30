@@ -1,14 +1,12 @@
+use std::net::{Ipv4Addr, UdpSocket};
+
 use super::*;
 
-/// **No run gets a port that another run claims**, even before that run's server listens: Box Core holds
-/// a port only once its agent starts.
+/// **A run's port lies below the ports that macOS gives outgoing connections.**
 #[test]
-fn a_claimed_port_goes_to_no_other_run() {
-    let (port, held) = free_port().expect("a port");
+fn a_run_draws_its_port_below_the_ports_of_connections() {
+    let port = free_port().expect("a port");
     assert!((20000..=32767).contains(&port), "{port}");
-    assert!(claim(port).expect("the check").is_none(), "a second run");
-    drop(held);
-    assert!(claim(port).expect("the check").is_some(), "a later run");
 }
 
 /// **A port is free only when no IPv4 caller can meet another socket on it**: a listener at one
@@ -17,8 +15,7 @@ fn a_claimed_port_goes_to_no_other_run() {
 #[test]
 fn a_port_that_another_socket_uses_is_not_free() {
     let used = |port: u16| !unused_on_every_ipv4_address(port).expect("the check");
-    let listener =
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener");
     let server = listener.local_addr().expect("the listener's address");
     assert!(used(server.port()), "a listener's port");
 

@@ -1,12 +1,12 @@
 # OpenCode in a box, with one model provider from another pack. Tested with @opencode/cli 2.5.1, 2.6.1,
-# 2.6.4, and 2.6.7 (Bun 1.4.4) from npm.
+# 2.6.4, 2.6.7 and 2.7.0 (Bun 1.4.4) from npm.
 [pack]
 name = "@box/opencode"
 version = 1
 kind = "agent"
 extend = ["@box/base"]
-# The PATH below names git's folder, and OpenCode searches with rg.
-include = ["@box/rg", "@box/git"]
+# The PATH below names git's folder.
+include = ["@box/git"]
 
 [run]
 command = ["${{ inputs.opencode.path }}", { slot = "agent-args" }]
@@ -59,11 +59,13 @@ OPENCODE_FLAGS = "-machines"
 # A box refuses macOS's file watching, and OpenCode's watcher library sometimes crashes the server
 # when a watch fails to start.
 OPENCODE_FILEWATCHER_DISABLE = "1"
-# The pack's own settings file, which OpenCode reads after the ones in its configuration folder.
-OPENCODE_CONFIG = "${{ storage.config }}/opencode-box/opencode.json"
-# Read after a project's opencode.json, whose `shell` otherwise wins over SHELL. With a shell that the box
-# refuses, OpenCode drops its shell tool (core/src/shell/select.ts stat).
-OPENCODE_CONFIG_CONTENT = '{"shell": "${{ box }}/bin/bash"}'
+# Settings that OpenCode reads after a project's opencode.json, whose `shell` otherwise wins over SHELL.
+# With a shell that the box refuses, OpenCode drops its shell tool (core/src/shell/select.ts stat).
+# OpenCode has no flag that adds to its prompt, so the guidance is in `instructions`, which it joins from
+# every source: what the box does, and the profile to change
+# (docs/design/cli/decisions.md#an-agent-pack-tells-its-agent-about-the-box).
+OPENCODE_CONFIG_CONTENT = """{"shell": "${{ box }}/bin/bash", "instructions": ["${{ pack }}/box.md", \
+    "${{ storage.config }}/opencode/box-profile.toml"]}"""
 # Undo's snapshots run git directly, and git stops on EPERM from a config file the box does not grant.
 GIT_CONFIG_NOSYSTEM = "1"
 # OpenCode is a client of a server that it starts itself, always on port 0. No setting changes the 0
@@ -111,20 +113,7 @@ exec = [
     "${{ tool.git.root }}/git",
     { path = "/usr/bin/rg", optional = true, when = "linux" },
     { path = "/usr/bin/plutil", optional = true, when = "macos" },
-    # The first line of many scripts that OpenCode starts.
-    { path = "/usr/bin/env", optional = true },
 ]
-
-# What the box does, and the profile to change (docs/design/cli/decisions.md#an-agent-pack-tells-its-agent-about-the-box).
-# OpenCode has no flag that adds to its prompt, so the guidance is an `instructions` entry.
-[[storage.files]]
-source = "${{ pack }}/opencode.json"
-target = "config/opencode-box/opencode.json"
-kind = "json"
-
-[[storage.files.set]]
-key = ["instructions"]
-value = ["${{ pack }}/box.md", "${{ storage.config }}/opencode/box-profile.toml"]
 
 # The profile line. The box's shell gets none of the agent's variables, so each run writes it here.
 [[storage.files]]

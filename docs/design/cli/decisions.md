@@ -320,10 +320,10 @@ placeholder.
   folder, and Kiro CLI reads every file below `steering`. A copy holds no placeholder, so the pack
   sets `BOX_PROFILE` to `${{ profile }}` in the agent's environment, and the text names the
   variable.
-- `@box/opencode` names `${{ pack }}/box.md` in the `instructions` of a settings file of its own,
-  which each run writes and `OPENCODE_CONFIG` points at. OpenCode has no flag that adds text to its
-  prompt, so this row is an exception to the `command` rule too. The profile line is in a second file
-  that the row names, because the box's shell gets none of the agent's variables.
+- `@box/opencode` names `${{ pack }}/box.md` in the `instructions` of `OPENCODE_CONFIG_CONTENT`, the
+  settings that OpenCode reads from its environment. It has no flag that adds text to its prompt, so
+  this row is an exception to the `command` rule too. The profile line is in a second file that
+  `instructions` names, because the box's shell gets none of the agent's variables.
 
 Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. Every
 text holds the same `## Your shell` section and the same sentences about when a change takes effect.

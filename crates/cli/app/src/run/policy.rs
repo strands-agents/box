@@ -399,9 +399,6 @@ pub(super) mod tests {
         _root: tempfile::TempDir,
         folder: PathBuf,
         pub(in crate::run) profile: ProfilePolicy,
-        /// The run's claim on its own server's port, so a compile that picks a port again picks
-        /// another one.
-        _own_port: Option<Arc<std::net::UdpSocket>>,
     }
 
     impl Scene {
@@ -445,7 +442,6 @@ pub(super) mod tests {
                 _root: root,
                 folder,
                 profile: launch.policy,
-                _own_port: launch._own_port,
             }
         }
 
@@ -475,7 +471,6 @@ pub(super) mod tests {
                 _root: root,
                 folder,
                 profile: launch.policy,
-                _own_port: launch._own_port,
             }
         }
 
@@ -531,9 +526,9 @@ pub(super) mod tests {
     fn a_policy_edit_in_a_run_with_its_own_server_needs_no_restart() {
         let scene = Scene::own_server();
         assert_eq!(
-            scene._own_port.is_some(),
+            scene.profile.own_port.is_some(),
             cfg!(target_os = "macos"),
-            "the run holds a claim where box picks the port"
+            "box picks a port, at random, where the agent shares the host's loopback"
         );
         assert_eq!(
             scene.profile.compile(),

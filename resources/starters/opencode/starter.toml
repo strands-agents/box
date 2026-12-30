@@ -2,7 +2,8 @@
 [starter]
 name = "@box/opencode"
 label = "OpenCode"
-packs = ["@box/opencode"]
+# OpenCode brings an rg of its own. This one is for the box's shell, and the operator can delete it.
+packs = ["@box/opencode", "@box/rg"]
 ask = ["bedrock.region", "bedrock.sign-in"]
 
 [[source]]

@@ -342,8 +342,6 @@ pub(crate) struct CompiledRun {
     pub(crate) resolved: Resolved,
     /// What each `[[storage.hooks]]` row imports for this run.
     pub(crate) hooks: Vec<crate::storage_hooks::Imported>,
-    /// The run's claim on the port of the agent's own server.
-    pub(crate) own_port: Option<std::net::UdpSocket>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) discovery: Discovery,
     pub(crate) packs: Vec<(String, String)>,
@@ -444,18 +442,12 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
-    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
-    let mut own_port = None;
     let mut env = resolved.agent.env.values_mut();
     if env.any(|value| value.contains(lang::PORT_TO_PICK)) {
         #[cfg(target_os = "macos")]
         let port = match settings.own_port {
             Some(port) => port,
-            None => {
-                let (port, claim) = crate::own_server::free_port()?;
-                own_port = Some(claim);
-                port
-            }
+            None => crate::own_server::free_port()?,
         };
         // On Linux the box has a loopback of its own, where a server can ask for any free port.
         #[cfg(not(target_os = "macos"))]
@@ -533,7 +525,6 @@ pub(crate) fn compile_run(
         compiled,
         resolved,
         hooks,
-        own_port,
         #[cfg(any(test, feature = "test-support"))]
         discovery: sources.discovery,
         packs,
@@ -627,7 +618,6 @@ pub struct Launch {
     display: Display,
     policy: policy::ProfilePolicy,
     _claim: Arc<RunClaim>,
-    _own_port: Option<Arc<std::net::UdpSocket>>,
 }
 
 /// A run's lock on its run folder, shared with the telemetry journal.
@@ -1326,7 +1316,6 @@ impl Launcher {
                 compiled,
                 resolved,
                 hooks,
-                own_port,
                 ..
             } = run;
             let moved = if reused {
@@ -1445,7 +1434,6 @@ impl Launcher {
                 display: launcher.display,
                 policy: refresh,
                 _claim: Arc::new(RunClaim(claim)),
-                _own_port: own_port.map(Arc::new),
             })
         })();
         if prepared.is_err() && !reused {

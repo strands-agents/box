@@ -83,18 +83,16 @@ ACME_PORT = "${{ run.port }}"
 Naming it opens the port. On Linux it is `0`, which asks for any free port, because a box has a loopback
 of its own there.
 
-Each run gets a free port of its own. When the agent reads its port from no variable, the pack can bring a small script that the agent's
-runtime loads first and that puts the port where the agent looks for it.
+Each run gets a free port of its own. When the agent reads its port from no variable, the pack can bring
+a small script that the agent's runtime loads first and that puts the port where the agent looks for it.
 
 The agent keeps the rest: when its server starts and ends, and the password between the two. Each run
 needs a server of its own, because no other run's port is open in its box. Turn off a background
 service that outlives the agent in the agent's own settings.
 
-On a Mac another program can call the port, so the server needs a password. It must listen on
-`127.0.0.1`. A server in Node, Python, Go or Java sets a socket option that the box refuses there, and
-fails with `Operation not permitted` until its code stops that. One that Bun runs works, unless its
-code insists on the option. Box Core's [`loopback_ports`](../user/config.md#loopback_ports) has the
-whole rule.
+On a Mac another program can call the port, so the server needs a password. A server that Bun runs works
+there. One in Node, Python, Go or Java fails with `Operation not permitted`. The reason and the whole
+rule are in [`loopback_ports`](../user/config.md#loopback_ports).
 
 ## `[pack]`
 

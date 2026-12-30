@@ -145,8 +145,9 @@ const RUN_CODE: &str = "run.code";
 /// The placeholder for the port of the server that the agent starts for itself.
 const RUN_PORT: &str = "run.port";
 
-/// What stands for [`RUN_PORT`] in the agent's `env` until `box run` picks the port.
-pub const PORT_TO_PICK: &str = "${{ run.port }}";
+/// What stands for [`RUN_PORT`] in the agent's `env` until `box run` picks the port. No variable can hold
+/// a NUL byte, so no value of the profile reads as one.
+pub const PORT_TO_PICK: &str = "\0run.port\0";
 
 /// The keys of an agent pack's `[run]`.
 const AGENT_RUN_KEYS: &[&str] = &["command", "dependency", "file-watching", "when"];

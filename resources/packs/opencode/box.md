@@ -18,7 +18,7 @@ and `$TMPDIR`, use the shell first, so that the box's policy decides and records
   programs on the machine may not start.
 - The model API and the hosts that the profile's routes list. With the profile's `open` policy,
   every host. With `scoped`, only the model and the toolchains' package hosts.
-- Your `HOME` folder and your OpenCode settings, data, and cache folders. They are the box's
+- Your `HOME` folder and your OpenCode settings and data folders. They are the box's
   storage for you, not the user's home folder. The user's home folder is refused unless the
   profile adds parts of it.
 

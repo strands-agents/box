@@ -1236,7 +1236,8 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
 }
 
 /// **An agent with its own server gets the port of its box where its `env` names `run.port`** on a
-/// Mac, and 0 on Linux, where the box has a loopback of its own.
+/// Mac, and 0 on Linux, where the box has a loopback of its own; a value that only spells the name keeps
+/// its text.
 #[test]
 fn an_agents_own_server_gets_the_port_of_its_box() {
     let scene = Scene::new();
@@ -1247,10 +1248,11 @@ version = 1
 kind = "agent"
 
 [run]
-command = ["/bin/bash", "-c", "echo \"$ACME_URL\""]
+command = ["/bin/bash", "-c", "echo \"$ACME_URL $NOTE\""]
 
 [env]
 ACME_URL = "http://127.0.0.1:${{ run.port }}"
+NOTE = "$${{ run.port }}"
 "#;
     scene.pack("served", pack);
     scene.profile("served", "packs = [\"served\"]", PROBE_POLICY);
@@ -1263,7 +1265,8 @@ ACME_URL = "http://127.0.0.1:${{ run.port }}"
     let file: toml::Table = toml::from_str(&text).expect("TOML");
     let ports = file["agent"].get("loopback_ports");
     let port = ports.map_or(0, |ports| ports[0].as_integer().expect("a port"));
-    assert_eq!(stdout(&output), format!("http://127.0.0.1:{port}\n"));
+    let printed = format!("http://127.0.0.1:{port} ${{{{ run.port }}}}\n");
+    assert_eq!(stdout(&output), printed);
     assert_eq!(port == 0, cfg!(target_os = "linux"));
 }
 

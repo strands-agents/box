@@ -62,8 +62,7 @@ options = ["codex.import-mcp=false"]
 needs = ["codex"]
 args = ["mcp", "list"]
 
-# OpenCode starts its server on the port that the box opened, and reads the pack's settings file.
-# `--version` would need no server.
+# OpenCode starts its server on the port that the box opened. `--version` would need no server.
 [[launch]]
 id = "opencode"
 profile = "launch-opencode"
