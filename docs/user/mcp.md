@@ -331,7 +331,9 @@ See [incoming mount declarations](config.md#incoming-mount-declarations) for the
 | `false` | Can connect directly, outside gateway policy. The box sets no proxy variable and no CA file, so the server uses its own defaults and checks the real certificate; its `env` may set `HTTPS_PROXY`, `SSL_CERT_FILE` and the other proxy and CA names. Direct connections receive no gateway credential. The decision log records an `egress:native` entry when the server starts. |
 
 On Linux, `false` permits direct IPv4 connections through the surrounding OS. This includes
-reachable private networks, loopback services, and instance metadata endpoints.
+reachable private networks, loopback services, and instance metadata endpoints. The server also
+reads the host's `/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has
+it.
 
 `false` applies to a server whose client does not read `HTTPS_PROXY`, such as a client that signs
 in through single sign-on.
@@ -595,6 +597,19 @@ it:
    file it reads to `[mcp.<name>.filesystem]`, or permit a connection it makes in policy. See
    [filesystem](#filesystem) and [network](#network).
 3. Start a new run. Box starts the server again the next time the agent connects to it.
+
+Box also closes the connection itself when it can't accept a message from the server, such as a line
+that isn't JSON, or when the server doesn't take its input in time. Until Box has accepted a tool list
+from the server, a list that fails or doesn't arrive in time also closes every connection to that
+server. Box first answers each request still waiting on a connection it closes, also with code
+`-32000`:
+
+```text
+Box closed the connection to MCP server "<name>" before this request was answered
+```
+
+A waiting `tools/list` can get the `failed during <step>` error instead, and a request whose own reply
+was malformed can get an error that names the problem. This close is not a `B0404`.
 
 Box treats a server that exits after the agent closes its input as the end of the session, so that
 exit is not a `B0404`.

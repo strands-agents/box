@@ -304,7 +304,6 @@ impl ShellSpec {
         &self,
         server: &crate::record::config::mcp::McpServer,
     ) -> Option<Vec<String>> {
-        #[cfg(unix)]
         if let Some(launcher) = self.mcp_leaf_launcher.as_deref()
             && launcher.contains(&server.name)
         {
@@ -417,8 +416,7 @@ async fn start_mcp_server(
     // confined and (unless it opted into native egress) with its egress forced to the parent
     // gateway. Its containment is confirmed to have reached `exec` before its streams are returned.
     // The uncontained child below is reached only when no leaf launcher is present (a box with no
-    // stdio servers) or on a non-unix build, and by the tests that exercise that start directly.
-    #[cfg(unix)]
+    // stdio servers), and by the tests that exercise that start directly.
     if let Some(launcher) = spec.mcp_leaf_launcher.as_deref()
         && launcher.contains(&server.name)
     {
@@ -2285,7 +2283,7 @@ done"#;
         assert!(
             error
                 .to_string()
-                .contains("policy denied this operation on '/")
+                .contains("policy denied this operation on 'sh' ")
                 && error.to_string().contains("[default-deny]"),
             "{error}"
         );
@@ -2303,6 +2301,88 @@ done"#;
             .block_on(start_mcp_server(&spec, &server, server.arguments()))
             .expect("the grammar action permit starts the server");
         drop(running);
+    }
+
+    /// A refused program is named by the word the agent used, or by the file name in a server's
+    /// `command`, and the record's resource holds its resolved path.
+    #[test]
+    fn a_refused_program_is_named_as_called_and_recorded_by_its_resolved_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let markers = tempfile::tempdir().expect("marker directory");
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = markers.path().canonicalize().expect("canonical");
+        let installed = folder.join("versions");
+        std::fs::create_dir(&installed).expect("an install directory");
+        let install = |name: &str| {
+            let staged = installed.join("staged");
+            std::fs::write(&staged, "#!/bin/sh\n").expect("a program");
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+            std::fs::rename(&staged, installed.join(name)).expect("the install");
+        };
+        for name in ["sh", "probe"] {
+            install(name);
+            std::os::unix::fs::symlink(installed.join(name), folder.join(name)).expect("a link");
+        }
+        let bound = folder.join("sh").display().to_string();
+        let unpermitted = folder.join("probe").display().to_string();
+        let spec = mcp_spec_with_bound_sh(
+            Arc::default(),
+            markers.path(),
+            history.path(),
+            vec![installed.join("sh").display().to_string()],
+            r#"permit (principal, action == Box::Action::"shell:spawn", resource)
+               unless { context.input.program_path like "*/probe" };"#,
+        );
+        // Keep the bound inode allocated, so the new file cannot reuse it.
+        let _bound = std::fs::File::open(&bound).expect("the bound file opens");
+        install("sh");
+        let server = spec.mcp[0].clone();
+        let server_name = server.program().to_string();
+        let (runtime, local) = runtime();
+
+        let refusals = runtime.block_on(local.run_until(async {
+            let mut shell = spec.build().expect("the Shell builds");
+            let started = start_mcp_server(&spec, &server, server.arguments()).await;
+            [
+                (
+                    &unpermitted,
+                    "[default-deny]",
+                    shell.shell.run(&unpermitted).await.stderr,
+                ),
+                (
+                    &bound,
+                    "[tool-grammar]",
+                    shell.shell.run(&bound).await.stderr,
+                ),
+                (
+                    &server_name,
+                    "[tool-grammar]",
+                    started.err().expect("the start is refused").to_string(),
+                ),
+            ]
+        }));
+
+        for (word, tail, text) in refusals {
+            assert!(
+                text.contains(&format!("policy denied this operation on '{word}' {tail}")),
+                "{text}"
+            );
+            assert!(!text.contains("/versions/"), "{text}");
+        }
+        let resources: Vec<String> = spec
+            .recorder
+            .recorded()
+            .iter()
+            .filter(|record| record.parts().0 == r#"Box::Action::"shell:spawn""#)
+            .map(|record| record.parts().1.to_string())
+            .collect();
+        let resolved = |name: &str| installed.join(name).display().to_string();
+        // The server starts first.
+        assert_eq!(
+            resources,
+            [resolved("sh"), resolved("probe"), resolved("sh")]
+        );
     }
 
     /// An MCP start under the server's own name on a bound file is decided as `shell:spawn`.
@@ -2437,15 +2517,7 @@ done"#;
 
     /// Open one Program and submit one Call on an un-split stream.
     async fn open_and_call(stream: &mut UnixStream, command: &str) {
-        for body in [
-            Body::Open {
-                mode: Interpreter::Shell,
-            },
-            Body::Call {
-                correlation: Default::default(),
-                source: command.to_string(),
-            },
-        ] {
+        for body in [open(Interpreter::Shell), call(command)] {
             write_frame(
                 stream,
                 &Frame {
@@ -2462,23 +2534,8 @@ done"#;
     /// One Program, one Call, over a fresh connection: what an alias does.
     async fn submit(socket: &Path, command: &str) -> (String, i32) {
         let (mut reader, mut writer) = transport(socket).await;
-        put(
-            &mut writer,
-            1,
-            Body::Open {
-                mode: Interpreter::Shell,
-            },
-        )
-        .await;
-        put(
-            &mut writer,
-            1,
-            Body::Call {
-                correlation: Default::default(),
-                source: command.to_string(),
-            },
-        )
-        .await;
+        put(&mut writer, 1, open(Interpreter::Shell)).await;
+        put(&mut writer, 1, call(command)).await;
         collect(&mut reader, 1).await
     }
 
@@ -2767,23 +2824,8 @@ done"#;
             let (_dir, socket) = serving_socket(spec);
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "sleep 5".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
+            put(&mut writer, 1, call("sleep 5")).await;
 
             let frame = read_frame::<Frame, _>(&mut reader)
                 .await
@@ -2999,9 +3041,7 @@ done"#;
                 &Frame {
                     version: 99,
                     program: 1,
-                    body: Body::Open {
-                        mode: Interpreter::Shell,
-                    },
+                    body: open(Interpreter::Shell),
                 },
             )
             .await
@@ -3059,6 +3099,17 @@ done"#;
         )
         .await
         .expect("write a transport frame");
+    }
+
+    fn open(mode: Interpreter) -> Body {
+        Body::Open { mode }
+    }
+
+    fn call(source: impl Into<String>) -> Body {
+        Body::Call {
+            correlation: Default::default(),
+            source: source.into(),
+        }
     }
 
     /// Read frames until this Program exits, returning its stdout and status.
@@ -3127,14 +3178,7 @@ done"#;
             let recorder = Arc::clone(&spec.recorder);
             let (_dir, socket) = serving_socket(spec);
             let (mut reader, mut writer) = transport(&socket).await;
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             for (parent, source) in [
                 (
                     "00-11111111111111111111111111111111-1111111111111111-01",
@@ -3213,32 +3257,22 @@ done"#;
                     limits.max_output = 4;
                     let (_dir, socket) = serving_socket(spec);
                     let (mut reader, mut writer) = transport(&socket).await;
-                    put(
-                        &mut writer,
-                        1,
-                        Body::Open {
-                            mode: Interpreter::Shell,
-                        },
-                    )
-                    .await;
+                    put(&mut writer, 1, open(Interpreter::Shell)).await;
 
-                    for call in 1..=2 {
+                    for turn in 1..=2 {
                         put(
                             &mut writer,
                             1,
-                            Body::Call {
-                                correlation: Default::default(),
-                                source: format!("printf OK #{}", "x".repeat(300 * 1024)),
-                            },
+                            call(format!("printf OK #{}", "x".repeat(300 * 1024))),
                         )
                         .await;
                         let (text, status) = collect(&mut reader, 1).await;
                         if accepted {
-                            assert_eq!(status, 0, "call {call}: {text}");
-                            assert_eq!(text, "OK", "call {call}");
+                            assert_eq!(status, 0, "turn {turn}: {text}");
+                            assert_eq!(text, "OK", "turn {turn}");
                         } else {
-                            assert_ne!(status, 0, "call {call}: {text}");
-                            assert!(text.contains("input too large"), "call {call}: {text}");
+                            assert_ne!(status, 0, "turn {turn}: {text}");
+                            assert!(text.contains("input too large"), "turn {turn}: {text}");
                         }
                     }
                 }
@@ -3257,35 +3291,12 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "export CARRIED=held".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
+            put(&mut writer, 1, call("export CARRIED=held")).await;
             let (_, first) = collect(&mut reader, 1).await;
             assert_eq!(first, 0, "the export must succeed");
 
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf \"carried=[%s]\" \"$CARRIED\"".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, call("printf \"carried=[%s]\" \"$CARRIED\"")).await;
             let (text, status) = collect(&mut reader, 1).await;
             assert_eq!(status, 0);
             assert!(
@@ -3305,36 +3316,13 @@ done"#;
             let (mut reader, mut writer) = transport(&socket).await;
 
             for id in [1, 2] {
-                put(
-                    &mut writer,
-                    id,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, id, open(Interpreter::Shell)).await;
             }
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "export ONLY_MINE=one".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, call("export ONLY_MINE=one")).await;
             let (_, status) = collect(&mut reader, 1).await;
             assert_eq!(status, 0);
 
-            put(
-                &mut writer,
-                2,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf \"seen=[%s]\" \"$ONLY_MINE\"".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 2, call("printf \"seen=[%s]\" \"$ONLY_MINE\"")).await;
             let (text, _) = collect(&mut reader, 2).await;
             assert!(
                 text.contains("seen=[]"),
@@ -3352,21 +3340,11 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf to_stdout; printf to_stderr >&2".to_string(),
-                },
+                call("printf to_stdout; printf to_stderr >&2"),
             )
             .await;
 
@@ -3416,21 +3394,11 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf EARLY; read release; printf LATE".to_string(),
-                },
+                call("printf EARLY; read release; printf LATE"),
             )
             .await;
 
@@ -3471,14 +3439,7 @@ done"#;
         tokio::net::unix::OwnedWriteHalf,
     ) {
         let (reader, mut writer) = transport(socket).await;
-        put(
-            &mut writer,
-            1,
-            Body::Open {
-                mode: Interpreter::Shell,
-            },
-        )
-        .await;
+        put(&mut writer, 1, open(Interpreter::Shell)).await;
         for chunk in input.chunks(MAX_CHUNK_BYTES) {
             put(
                 &mut writer,
@@ -3490,15 +3451,7 @@ done"#;
             .await;
         }
         put(&mut writer, 1, Body::InputEof).await;
-        put(
-            &mut writer,
-            1,
-            Body::Call {
-                correlation: Default::default(),
-                source: source.to_string(),
-            },
-        )
-        .await;
+        put(&mut writer, 1, call(source)).await;
         (reader, writer)
     }
 
@@ -3580,21 +3533,11 @@ done"#;
             let marker = tempfile::tempdir().expect("marker");
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: r#"input=$(cat); printf '[%s]' "$input""#.to_string(),
-                },
+                call(r#"input=$(cat); printf '[%s]' "$input""#),
             )
             .await;
             for part in [b"{\"event\":".as_slice(), b"\"Stop\"}".as_slice()] {
@@ -3626,14 +3569,7 @@ done"#;
             let (mut reader, mut writer) = transport(&socket).await;
             let programs = MAX_PROGRAMS_PER_CONNECTION;
             for id in 1..=programs as u32 {
-                put(
-                    &mut writer,
-                    id,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, id, open(Interpreter::Shell)).await;
                 for chunk in vec![b'x'; DEFAULT_SHELL_MAX_STDIN].chunks(MAX_CHUNK_BYTES) {
                     put(
                         &mut writer,
@@ -3647,14 +3583,7 @@ done"#;
                 put(&mut writer, id, Body::Close).await;
             }
             let over = programs as u32 + 1;
-            put(
-                &mut writer,
-                over,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, over, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 over,
@@ -3664,15 +3593,7 @@ done"#;
             )
             .await;
             put(&mut writer, over, Body::InputEof).await;
-            put(
-                &mut writer,
-                over,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf ok".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, over, call("printf ok")).await;
             let (stderr, status) = stderr_and_status(&mut reader).await;
             assert_eq!(
                 status, 0,
@@ -3688,10 +3609,10 @@ done"#;
             put(
                 &mut writer,
                 over,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: format!(r#"x=$(cat); printf %s "${{#x}}" > {}"#, out.display()),
-                },
+                call(format!(
+                    r#"x=$(cat); printf %s "${{#x}}" > {}"#,
+                    out.display()
+                )),
             )
             .await;
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3726,23 +3647,8 @@ done"#;
                 "sleep 1; x=$(cat); printf %s \"${#x}\"",
             ] {
                 let (mut reader, mut writer) = transport(&socket).await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: source.to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
+                put(&mut writer, 1, call(source)).await;
                 for _ in 0..600 {
                     put(
                         &mut writer,
@@ -3776,22 +3682,17 @@ done"#;
                     put(
                         &mut writer,
                         1,
-                        Body::Open {
-                            mode: Interpreter::Shell,
-                        },
+                        open(Interpreter::Shell),
                     )
                     .await;
                     put(
                         &mut writer,
                         1,
-                        Body::Call {
-                            correlation: Default::default(),
-                            source: format!(
+                        call(format!(
                                 "{{ read first; printf READY > {}; x=$(cat); printf ACTED > {}; }} | cat",
                                 ready.display(),
                                 acted.display()
-                            ),
-                        },
+                            )),
                     )
                     .await;
                     put(
@@ -3845,21 +3746,11 @@ done"#;
                 .join("out");
             let (_reader, mut writer) = transport(&socket).await;
             for id in 1..=5_u32 {
+                put(&mut writer, id, open(Interpreter::Shell)).await;
                 put(
                     &mut writer,
                     id,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
-                put(
-                    &mut writer,
-                    id,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display()),
-                    },
+                    call(format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display())),
                 )
                 .await;
                 put(
@@ -3890,21 +3781,11 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let out = marker.path().join("out");
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display()),
-                },
+                call(format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display())),
             )
             .await;
             put(
@@ -3958,24 +3839,14 @@ done"#;
             .expect("marker resolves")
             .join("acted");
         let (mut reader, mut writer) = transport(&socket).await;
+        put(&mut writer, 1, open(Interpreter::Shell)).await;
         put(
             &mut writer,
             1,
-            Body::Open {
-                mode: Interpreter::Shell,
-            },
-        )
-        .await;
-        put(
-            &mut writer,
-            1,
-            Body::Call {
-                correlation: Default::default(),
-                source: format!(
-                    r#"printf READY; read x; printf %s "$x" > {}"#,
-                    acted.display()
-                ),
-            },
+            call(format!(
+                r#"printf READY; read x; printf %s "$x" > {}"#,
+                acted.display()
+            )),
         )
         .await;
         await_output(&mut reader, 1, "READY").await;
@@ -4047,21 +3918,11 @@ done"#;
             let marker = tempfile::tempdir().expect("marker");
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "dirname /a >/dev/null; sleep 0.2; printf done".to_string(),
-                },
+                call("dirname /a >/dev/null; sleep 0.2; printf done"),
             )
             .await;
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4087,21 +3948,11 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let out = marker.path().join("out");
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display()),
-                },
+                call(format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display())),
             )
             .await;
             put(
@@ -4152,21 +4003,11 @@ done"#;
             let (_dir, socket) = serving_socket(short_connection_spec(marker.path()));
             let out = marker.path().join("out");
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display()),
-                },
+                call(format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display())),
             )
             .await;
             put(
@@ -4223,21 +4064,11 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let out = marker.path().join("out");
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display()),
-                },
+                call(format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display())),
             )
             .await;
             put(
@@ -4285,21 +4116,11 @@ done"#;
             let acted = marker.path().join("acted");
             {
                 let (_reader, mut writer) = transport(&socket).await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
                 put(
                     &mut writer,
                     1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: format!(r#"x=$(cat); printf ACTED > {}"#, acted.display()),
-                    },
+                    call(format!(r#"x=$(cat); printf ACTED > {}"#, acted.display())),
                 )
                 .await;
                 put(
@@ -4331,21 +4152,11 @@ done"#;
             let out = marker.path().join("out");
             {
                 let (_reader, mut writer) = transport(&socket).await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
                 put(
                     &mut writer,
                     1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display()),
-                    },
+                    call(format!(r#"x=$(cat); printf %s "$x" > {}"#, out.display())),
                 )
                 .await;
                 for chunk in vec![b'x'; DEFAULT_SHELL_MAX_STDIN].chunks(MAX_CHUNK_BYTES) {
@@ -4395,14 +4206,7 @@ done"#;
                 let marker = tempfile::tempdir().expect("marker");
                 let (_dir, socket) = serving_socket(connection_spec(marker.path()));
                 let (mut reader, mut writer) = transport(&socket).await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
                 put(
                     &mut writer,
                     1,
@@ -4411,15 +4215,7 @@ done"#;
                     },
                 )
                 .await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: source.to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 1, call(source)).await;
                 let (out, status) =
                     tokio::time::timeout(Duration::from_secs(5), collect_bytes(&mut reader, 1))
                         .await
@@ -4445,23 +4241,8 @@ done"#;
                 let marker = tempfile::tempdir().expect("marker");
                 let (_dir, socket) = serving_socket(connection_spec(marker.path()));
                 let (mut reader, mut writer) = transport(&socket).await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: source.to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
+                put(&mut writer, 1, call(source)).await;
                 let (out, status) =
                     tokio::time::timeout(Duration::from_secs(5), collect_bytes(&mut reader, 1))
                         .await
@@ -4620,14 +4401,7 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let ran = marker.path().join("ran");
             let (mut reader, mut writer) = transport(&socket).await;
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
@@ -4639,10 +4413,7 @@ done"#;
             put(
                 &mut writer,
                 1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: format!("printf ran > {}", ran.display()),
-                },
+                call(format!("printf ran > {}", ran.display())),
             )
             .await;
             let (kind, reason) = expect_denial(&mut reader, 1).await;
@@ -4735,14 +4506,7 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 1,
@@ -4754,10 +4518,7 @@ done"#;
             put(
                 &mut writer,
                 1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "read LINE; printf \"read=[%s]\" \"$LINE\"".to_string(),
-                },
+                call("read LINE; printf \"read=[%s]\" \"$LINE\""),
             )
             .await;
 
@@ -4778,23 +4539,8 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "export SURVIVES=yes; sleep 25".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
+            put(&mut writer, 1, call("export SURVIVES=yes; sleep 25")).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             put(
                 &mut writer,
@@ -4811,15 +4557,7 @@ done"#;
             assert_ne!(status, 0, "an interrupted call must not report success");
 
             // The Program survives, and so does the state the interrupted Call set.
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf alive".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, call("printf alive")).await;
             let (text, status) = collect(&mut reader, 1).await;
             assert_eq!(status, 0, "the program must still serve after a signal");
             assert!(text.contains("alive"), "got {text:?}");
@@ -4835,23 +4573,13 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             // A line-oriented program: read a line, answer it, repeat. The shape of a stdio
             // server, an LSP, or a REPL.
             put(
                 &mut writer,
                 1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "while read line; do printf 'reply:%s\\n' \"$line\"; done".to_string(),
-                },
+                call("while read line; do printf 'reply:%s\\n' \"$line\"; done"),
             )
             .await;
 
@@ -5289,7 +5017,6 @@ while test ! -e "$1"; do sleep 0.01; done"#;
         }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn broker_shutdown_joins_a_live_mcp_exchange_and_reaps_its_process_group() {
         let (runtime, local) = runtime();
@@ -5368,7 +5095,6 @@ while test ! -e "$1"; do sleep 0.01; done"#;
         }));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_protocol_error_reaps_the_open_mcp_process_group() {
         let (runtime, local) = runtime();
@@ -5813,22 +5539,12 @@ done"#;
             let (mut reader, mut writer) = transport(&socket).await;
 
             for id in [1, 2] {
-                put(
-                    &mut writer,
-                    id,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, id, open(Interpreter::Shell)).await;
             }
             put(
                 &mut writer,
                 1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf READY; read release; printf released".to_string(),
-                },
+                call("printf READY; read release; printf released"),
             )
             .await;
             tokio::time::timeout(
@@ -5837,15 +5553,7 @@ done"#;
             )
             .await
             .expect("error: the first program reaches its input gate");
-            put(
-                &mut writer,
-                2,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf quick".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 2, call("printf quick")).await;
 
             let (text, status) =
                 tokio::time::timeout(Duration::from_secs(10), collect(&mut reader, 2))
@@ -5883,33 +5591,10 @@ done"#;
             let (_dir, socket) = serving_socket(short_connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "sleep 60".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
+            put(&mut writer, 1, call("sleep 60")).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf second".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, call("printf second")).await;
 
             // The refusal arrives while the first Call is still running, and it is a transport
             // refusal — `Denied` — never a policy decision.
@@ -5951,46 +5636,21 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
             // Print before sleeping, so the test can *observe* the Call running instead of guessing
             // at it.
             put(
                 &mut writer,
                 1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "export CLOSED=leaked; printf running; sleep 30".to_string(),
-                },
+                call("export CLOSED=leaked; printf running; sleep 30"),
             )
             .await;
             await_output(&mut reader, 1, "running").await;
             put(&mut writer, 1, Body::Close).await;
 
             // A fresh Program at the same id, and it must be genuinely fresh.
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: r#"printf "leaked=[%s]" "$CLOSED""#.to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
+            put(&mut writer, 1, call(r#"printf "leaked=[%s]" "$CLOSED""#)).await;
 
             let (text, status) = collect(&mut reader, 1).await;
             assert_eq!(status, 0, "the reopened program must serve: {text:?}");
@@ -6049,9 +5709,7 @@ done"#;
                 let first = serde_json::to_value(Frame {
                     version: PROTOCOL_VERSION,
                     program: 1,
-                    body: Body::Open {
-                        mode: Interpreter::Shell,
-                    },
+                    body: open(Interpreter::Shell),
                 })
                 .expect("first frame");
                 let server =
@@ -6073,9 +5731,7 @@ done"#;
                 let payload = serde_json::to_vec(&Frame {
                     version: PROTOCOL_VERSION,
                     program: 2,
-                    body: Body::Open {
-                        mode: Interpreter::Shell,
-                    },
+                    body: open(Interpreter::Shell),
                 })
                 .expect("next frame");
                 let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
@@ -6107,15 +5763,7 @@ done"#;
                     .await
                     .expect("remaining prefix");
                 writer.write_all(&payload).await.expect("remaining frame");
-                put(
-                    &mut writer,
-                    2,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: "printf replacement".to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 2, call("printf replacement")).await;
                 let (text, status) = collect(&mut reader, 2).await;
                 assert_eq!(status, 0);
                 assert_eq!(text, "replacement");
@@ -6138,47 +5786,17 @@ done"#;
             let (mut reader, mut writer) = transport(&socket).await;
 
             for cycle in 0..12 {
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
                 // Observed rather than timed, like the sibling: the Call must genuinely be
                 // running before it is closed, or the cycle proves nothing.
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: "printf running; sleep 30".to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 1, call("printf running; sleep 30")).await;
                 await_output(&mut reader, 1, "running").await;
                 put(&mut writer, 1, Body::Close).await;
 
                 // The replacement, submitted without waiting for the abandoned Call to wind
                 // down, which is the interleaving the defect needs.
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: "printf replaced".to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
+                put(&mut writer, 1, call("printf replaced")).await;
 
                 let (text, status) = collect(&mut reader, 1).await;
                 assert_eq!(
@@ -6213,14 +5831,7 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                3,
-                Body::Open {
-                    mode: Interpreter::Python,
-                },
-            )
-            .await;
+            put(&mut writer, 3, open(Interpreter::Python)).await;
             // Bounded, so a regression fails here rather than at the 300-second idle timeout.
             let frame = tokio::time::timeout(REFUSAL_WAIT, read_frame::<Frame, _>(&mut reader))
                 .await
@@ -6265,14 +5876,7 @@ done"#;
                 "the refused Program must run nothing"
             );
 
-            put(
-                &mut writer,
-                4,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 4, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 4,
@@ -6298,15 +5902,7 @@ done"#;
             let (_dir, socket) = serving_socket(connection_spec(marker.path()));
             let (mut reader, mut writer) = transport(&socket).await;
 
-            put(
-                &mut writer,
-                7,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf nope".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 7, call("printf nope")).await;
 
             // Fail-closed, and *answered*: the frame is refused by name and the connection lives.
             let outcome = read_frame::<Frame, _>(&mut reader).await;
@@ -6330,15 +5926,7 @@ done"#;
 
             // **And the connection still serves**, which is the half that broke a denied MCP
             // server. A second frame on the same transport must be answered too.
-            put(
-                &mut writer,
-                8,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf nope".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 8, call("printf nope")).await;
             let next = read_frame::<Frame, _>(&mut reader).await;
             assert!(
                 matches!(next, Ok(Some(_))),
@@ -6357,14 +5945,7 @@ done"#;
             let (mut reader, mut writer) = transport(&socket).await;
 
             for _ in 0..2 {
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
             }
             let outcome = read_frame::<Frame, _>(&mut reader).await;
             assert!(
@@ -6402,23 +5983,9 @@ done"#;
             let (mut reader, mut writer) = transport(&socket).await;
 
             for id in 0..MAX_PROGRAMS_PER_CONNECTION {
-                put(
-                    &mut writer,
-                    id as ProgramId,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, id as ProgramId, open(Interpreter::Shell)).await;
             }
-            put(
-                &mut writer,
-                999,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
+            put(&mut writer, 999, open(Interpreter::Shell)).await;
 
             let frame = read_frame::<Frame, _>(&mut reader)
                 .await
@@ -6438,15 +6005,7 @@ done"#;
             }
 
             // An already-open program still serves.
-            put(
-                &mut writer,
-                0,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf still_here".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 0, call("printf still_here")).await;
             let (text, status) = collect(&mut reader, 0).await;
             assert_eq!(status, 0);
             assert!(text.contains("still_here"), "got {text:?}");
@@ -6465,10 +6024,7 @@ done"#;
                 &Frame {
                     version: PROTOCOL_VERSION,
                     program: 1,
-                    body: Body::Call {
-                        correlation: Default::default(),
-                        source: "printf started > queued-started; sleep 25".to_string(),
-                    },
+                    body: call("printf started > queued-started; sleep 25"),
                 },
             )
             .await
@@ -6479,9 +6035,7 @@ done"#;
             let first = serde_json::to_value(Frame {
                 version: PROTOCOL_VERSION,
                 program: 1,
-                body: Body::Open {
-                    mode: Interpreter::Shell,
-                },
+                body: open(Interpreter::Shell),
             })
             .expect("Open frame");
             let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
@@ -6517,23 +6071,8 @@ done"#;
                 .await
             });
             let (mut reader, mut writer) = transport(&socket).await;
-            put(
-                &mut writer,
-                1,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                1,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf RUNNING; sleep 25".to_string(),
-                },
-            )
-            .await;
+            put(&mut writer, 1, open(Interpreter::Shell)).await;
+            put(&mut writer, 1, call("printf RUNNING; sleep 25")).await;
             tokio::time::timeout(
                 Duration::from_secs(2),
                 await_output(&mut reader, 1, "RUNNING"),
@@ -6561,24 +6100,9 @@ done"#;
             {
                 let (mut reader, mut writer) = transport(&socket).await;
                 for id in 0..3 {
-                    put(
-                        &mut writer,
-                        id,
-                        Body::Open {
-                            mode: Interpreter::Shell,
-                        },
-                    )
-                    .await;
+                    put(&mut writer, id, open(Interpreter::Shell)).await;
                 }
-                put(
-                    &mut writer,
-                    0,
-                    Body::Call {
-                        correlation: Default::default(),
-                        source: "export ABANDONED=yes".to_string(),
-                    },
-                )
-                .await;
+                put(&mut writer, 0, call("export ABANDONED=yes")).await;
                 let (_, status) = collect(&mut reader, 0).await;
                 assert_eq!(status, 0);
                 // Both halves drop here, closing the socket.
@@ -6586,21 +6110,11 @@ done"#;
 
             // A fresh connection is served, and sees none of the abandoned state.
             let (mut reader, mut writer) = transport(&socket).await;
+            put(&mut writer, 0, open(Interpreter::Shell)).await;
             put(
                 &mut writer,
                 0,
-                Body::Open {
-                    mode: Interpreter::Shell,
-                },
-            )
-            .await;
-            put(
-                &mut writer,
-                0,
-                Body::Call {
-                    correlation: Default::default(),
-                    source: "printf \"abandoned=[%s]\" \"$ABANDONED\"".to_string(),
-                },
+                call("printf \"abandoned=[%s]\" \"$ABANDONED\""),
             )
             .await;
             let (text, status) = collect(&mut reader, 0).await;
@@ -6704,14 +6218,7 @@ done"#;
     /// One Shell Program, one `run`, over a fresh connection: what every alias does.
     async fn run_in(socket: &Path, directory: &Path, command: Command) -> (String, i32) {
         let (mut reader, mut writer) = transport(socket).await;
-        put(
-            &mut writer,
-            1,
-            Body::Open {
-                mode: Interpreter::Shell,
-            },
-        )
-        .await;
+        put(&mut writer, 1, open(Interpreter::Shell)).await;
         put(
             &mut writer,
             1,
@@ -6935,6 +6442,7 @@ done"#;
             }
             spec.host_programs = Arc::new(programs.clone());
             spec.monty = false;
+            let recorder = Arc::clone(&spec.recorder);
             let (_dir, socket) = serving_socket(Arc::new(spec));
 
             for (name, program) in &programs {
@@ -6946,7 +6454,10 @@ done"#;
                 );
                 assert_eq!(status, 126, "{name} must meet the spawn decision: {output}");
                 assert!(
-                    output.contains(&program.display().to_string()),
+                    recorder
+                        .recorded()
+                        .last()
+                        .is_some_and(|record| record.parts().1 == program.display().to_string()),
                     "{name} must be judged as its declared file: {output}"
                 );
             }
@@ -7068,14 +6579,7 @@ done"#;
 
             for attempt in 0..20 {
                 let (mut reader, mut writer) = transport(&socket).await;
-                put(
-                    &mut writer,
-                    1,
-                    Body::Open {
-                        mode: Interpreter::Shell,
-                    },
-                )
-                .await;
+                put(&mut writer, 1, open(Interpreter::Shell)).await;
                 put(
                     &mut writer,
                     1,

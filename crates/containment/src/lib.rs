@@ -30,7 +30,7 @@ pub use model::{
     BackendOverride, IpcMode, Network, Operation, PreparedFilesystemPath, ProcessInfoMode, Scope,
     SignalMode,
 };
-pub use os_paths::{ForbiddenClass, os_minimum_cells, os_runtime_cells};
+pub use os_paths::{ForbiddenClass, os_minimum_cells, os_native_egress_cells, os_runtime_cells};
 pub use platform::Platform;
 pub use run_mark::RunMark;
 

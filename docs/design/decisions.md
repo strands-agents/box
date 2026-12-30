@@ -514,25 +514,38 @@ through a link would act on a name the operator did not state as that file.
 `a_link_hop_swapped_after_the_spawn_check_is_refused` pin it.
 
 <a id="the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one"></a>
-### The runtime minimum is two sets, and the agent takes only the smaller one
+### The runtime minimum is three sets, and the agent takes only the smallest
 
-Kernel reach comes from two runtime sets plus the process's own `filesystem` lists, and from nothing
-else. The `agent` set states the reach every process gets regardless of configuration. It grants
-read and write on the null device, access to local time and time-zone data, an entry-only cell for
-`/`, and metadata cells for a few system directories. On macOS, it also includes the system library
-tree and `/usr/lib/libffi-trampolines.dylib`, which Apple's libffi loads for callbacks. Without it,
-a Python linked against that libffi aborts on its first C callback. The `tool` set states what a
-host toolchain reaches in addition: the entropy devices, locale and terminal data, framework and
-linker-cache trees, the certificate-authority bundle directory, and the loader's library
-directories. The active developer directory is in neither set: a tool that runs an Apple `/usr/bin`
-stub states `read` on it in its own `filesystem` lists, which
+Kernel reach comes from three runtime sets plus the process's own `filesystem` lists, and from
+nothing else. The `agent` set states the reach every process gets regardless of configuration. It
+grants read and write on the null device, access to local time and time-zone data, an entry-only
+cell for `/`, and metadata cells for a few system directories. On macOS, it also includes the system
+library tree and `/usr/lib/libffi-trampolines.dylib`, which Apple's libffi loads for callbacks.
+Without it, a Python linked against that libffi aborts on its first C callback. The `tool` set
+states what a host toolchain reaches in addition: the entropy devices, locale and terminal data,
+framework and linker-cache trees, the certificate-authority bundle directory, and the loader's
+library directories. The active developer directory is in no set: a tool that runs an Apple
+`/usr/bin` stub states `read` on it in its own `filesystem` lists, which
 `os_paths.rs::no_containment_reaches_the_developer_directory` pins.
 
-The agent takes only the first set, and every tool takes both. A harness reads its own configuration
-and talks to a model. It does not need a compiler toolchain, while an attacker could use that extra
-reach. Neither set grants an exec cell or states a denial, and the only write in either is the null
-device, which `os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree` and
+The agent takes only the first set, and every tool takes the first two. The third goes only to a
+native-egress tool or server on Linux. A harness reads its own configuration and talks to a model.
+It does not need a compiler toolchain, while an attacker could use that extra reach. No set grants
+an exec cell or states a denial, and the only write in any of them is the null device, which
+`os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree` and
 `os_paths.rs::only_the_null_device_is_written` pin.
+
+On Linux, the third set states the files the C library reads to resolve a host name:
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`. Only a tool or a local MCP server with
+`contain_egress = false` takes it, and each file only when the surrounding OS has it. That process
+already shares the surrounding OS's network namespace and can reach every name server the host can,
+so the set adds the contents of three files and no network reach. The contents name the host's
+resolvers, search domains, and static host names, and the process reads them with no policy
+decision, as it reads its other direct grants. A process that uses the gateway takes none of the
+set, because the gateway resolves each name in the trusted process. The set grants no socket, and
+Box neither generates nor filters a file. macOS states the set empty, because Seatbelt allows the
+`mDNSResponder` socket for the same process.
+`boundary.rs::only_a_native_egress_leaf_reads_the_resolver_files` pins which process takes the set.
 
 Box refuses a list entry that encloses a credential store, such as `~/.aws`, `~/.ssh`, a keychain, or
 a browser profile, and the box does not start. The stores are a fixed list, not every sensitive file
@@ -1071,9 +1084,9 @@ The token uses the durable log offset and belongs to one opened engine; reload p
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
 A Shell write is the one effect that records two results under its token. A write that writes a
 file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
-so a rule about a write sees it while it is open and a budget counts it once it ends. An append
-that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
-filesystem record only `descriptor_issued`. Every other effect records one result.
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append or
+a `<>` open that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the
+Shell's own filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
 
 **Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
@@ -1111,8 +1124,9 @@ thresholds. Box accepts the loss of requests and outcomes since the last success
 restart, a rule can admit requests that those missing events would have denied. After successful
 startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
-the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
-workers after their existing outcome handling finishes. Recorded timer
+the timer and performing its final flush. Gateway shutdown interrupts client sockets, and each
+upstream socket whose response head has arrived, and joins workers after their existing outcome
+handling finishes. Recorded timer
 failures stop the workload; final-flush failures make the run fail. Each flush retries completed
 outcomes retained after a recording failure, then persists events the engine has already accepted.
 Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
@@ -2094,7 +2108,8 @@ rule. Admission also happens after parsing, expansion, and resolution of the fir
 only then is the real program known. A nested command is its own decision, so `find -exec` over N
 matches raises N decisions plus the outer one. Do not add a second admission call at an entry point,
 because it counts one submission twice. A `forbid` on command text is a weak control because one
-effect has many spellings. Write a rule on the resolved `program` or use path-scoped `fs:*` rules.
+effect has many spellings. Write a rule on the resolved program, which is `program` on `shell:exec`
+and `program_path` on `shell:spawn`, or use path-scoped `fs:*` rules.
 
 <a id="a-resolved-token-binds-the-object-it-names"></a>
 ### A resolved token binds the object it names, so a symlink swap cannot divert an effect

@@ -42,16 +42,21 @@ Set up the model's sign-in in the same shell first, such as your AWS credentials
 `box profile create` told you which when you made the profile.
 
 ```text
-box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [-- <agent arguments>...]
+box run [<profile>] [--box-id <box ID>] [--no-ask] [--banner | --no-banner] [-- <agent arguments>...]
 ```
 
 | Flag | What it does |
 | --- | --- |
 | `<profile>` | The profile to run: a name, or the path of a profile file, such as `../box/profile.toml` ([Run a profile file](#run-a-profile-file)). Leave it out at a terminal to pick one. If you have no profile with that name but `box` has a starter for it, such as `claude`, `box` makes the profile first. |
 | `--box-id <box ID>` | Run in an earlier run's box, so rules that count over time keep counting ([Run in the same box again](#run-in-the-same-box-again)). |
+| `--no-ask` | Run a profile file by its path without asking first, for a script or CI where you trust it ([Run a profile file](#run-a-profile-file)). |
 | `--no-banner` | Give the agent the whole terminal, without the [activity banner](#the-activity-banner). |
 | `--banner` | Show the banner, even when the profile or `~/.strands/box/config.toml` turns it off. |
 | `-- <agent arguments>` | Pass the rest of the line to the agent. `box run claude -- --continue` continues Claude Code's last conversation. |
+
+If an earlier box could write a file that this run uses, such as a script it runs or the profile file
+itself, `box` names the file and asks before it starts. Without a terminal it stops, unless you
+already said yes to these contents ([An earlier box could write a file this run uses](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses)).
 
 Once the terminal session starts, with or without the banner, `box` shows recent Box errors on exit,
 then a short summary of the run:
@@ -140,9 +145,18 @@ name = "weather-agent"
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
 run in, or in the project's `.box` folder, and outside every write grant. `box` also refuses a file
 in `~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own.
-With `BOX_HOME` set, it checks those two folders in both places.
+With `BOX_HOME` set, it checks those two folders in both places. The profile can't use a link that
+can have come with its project, because its text doesn't show where the link leads.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
+
+`box` asks before it runs a profile file by its path, and asks again when the file, one of its `policies` files, or a hooks or MCP settings file that came with it changes ([A profile file needs your yes](troubleshooting.md#a-profile-file-needs-your-yes)). Without a terminal, such as in CI, a run of a version that you haven't said yes to stops. If you trust the file, add `--no-ask`:
+
+```sh
+box run --no-ask ../box/profile.toml
+```
+
+`box` doesn't remember `--no-ask` as a yes, so the next run at a terminal still asks. The run still stops for [a file that an earlier box could write](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses), unless you said yes to its contents. For a scheduled job on your own machine, leave it out: say yes once at a terminal, and the job runs until a file changes.
 
 ### Run in the same box again
 
