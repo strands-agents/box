@@ -154,11 +154,13 @@ fn taken_by(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Taken
     let key = entry.as_table().and_then(secret).map(str::to_string);
     let destinations = strings_in(entry.get("destinations")).into_iter();
     destinations.map(move |destination| {
-        let host = authority(destination).0.trim_end_matches('.');
+        let (host, _) = authority(destination);
+        let rest = &destination[host.len()..];
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         Taken {
-            destination: destination.to_string(),
-            host: host.to_ascii_lowercase(),
-            whole_host: whole_host || host.len() == destination.len(),
+            destination: format!("{host}{rest}"),
+            host,
+            whole_host: whole_host || rest.is_empty(),
             key: key.clone(),
         }
     })
