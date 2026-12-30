@@ -2,52 +2,285 @@
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
-//! | A scan compares a body's bytes with a value's UTF-8 bytes, so it reads a body only in a charset that writes each ASCII character as its one ASCII byte, with nothing between two of them | [`reads_as_ascii`] lists those charsets by name, and every other name is one the scan does not read |
+//! | A scan compares a body's bytes with a value's UTF-8 bytes, so it reads a body only in a charset that writes each ASCII character as its one ASCII byte, with nothing between two of them | [`reads_as_ascii`] reads the labels the WHATWG Encoding Standard gives each such encoding, and a few more that servers send, and every other name is one the scan does not read |
 //! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
 //! | A body that starts with a UTF-16 or UTF-32 byte-order mark is in one of those charsets whatever its `Content-Type` says | [`starts_with_wide_mark`] |
 
-/// The charsets that write each ASCII character as its one ASCII byte, by the names servers send.
-const ASCII_BYTE_CHARSETS: [&str; 22] = [
-    "utf-8",
-    "utf8",
-    "us-ascii",
-    "ascii",
-    "latin1",
-    "cp1252",
-    "koi8-r",
-    "koi8-u",
-    "ibm866",
-    "macintosh",
-    "windows-874",
-    "tis-620",
-    "shift_jis",
-    "shift-jis",
-    "sjis",
-    "euc-jp",
-    "euc-kr",
-    "gbk",
-    "gb2312",
-    "gb18030",
-    "big5",
-    "big5-hkscs",
+/// The labels of each encoding in the WHATWG Encoding Standard ("Names and labels",
+/// <https://encoding.spec.whatwg.org/#names-and-labels>, as read on 2026-12-30) that writes each
+/// ASCII character as its one ASCII byte, under the standard's name for the encoding.
+// The standard's other encodings are left out: UTF-16LE and UTF-16BE write two bytes for each
+// character, ISO-2022-JP switches what ASCII bytes mean partway through a body, and `replacement`
+// stands for encodings that do the same (ISO-2022-KR, ISO-2022-CN, HZ). The East Asian encodings
+// kept (GBK, gb18030, Big5, EUC-JP, Shift_JIS, EUC-KR) write an ASCII character as its own byte
+// in every state; a second byte of theirs can be in the ASCII range, which changes no byte of an
+// ASCII character.
+const STANDARD_LABELS: [(&str, &[&str]); 36] = [
+    (
+        "UTF-8",
+        &[
+            "unicode-1-1-utf-8",
+            "unicode11utf8",
+            "unicode20utf8",
+            "utf-8",
+            "utf8",
+            "x-unicode20utf8",
+        ],
+    ),
+    ("IBM866", &["866", "cp866", "csibm866", "ibm866"]),
+    (
+        "ISO-8859-2",
+        &[
+            "csisolatin2",
+            "iso-8859-2",
+            "iso-ir-101",
+            "iso8859-2",
+            "iso88592",
+            "iso_8859-2",
+            "iso_8859-2:1987",
+            "l2",
+            "latin2",
+        ],
+    ),
+    (
+        "ISO-8859-3",
+        &[
+            "csisolatin3",
+            "iso-8859-3",
+            "iso-ir-109",
+            "iso8859-3",
+            "iso88593",
+            "iso_8859-3",
+            "iso_8859-3:1988",
+            "l3",
+            "latin3",
+        ],
+    ),
+    (
+        "ISO-8859-4",
+        &[
+            "csisolatin4",
+            "iso-8859-4",
+            "iso-ir-110",
+            "iso8859-4",
+            "iso88594",
+            "iso_8859-4",
+            "iso_8859-4:1988",
+            "l4",
+            "latin4",
+        ],
+    ),
+    (
+        "ISO-8859-5",
+        &[
+            "csisolatincyrillic",
+            "cyrillic",
+            "iso-8859-5",
+            "iso-ir-144",
+            "iso8859-5",
+            "iso88595",
+            "iso_8859-5",
+            "iso_8859-5:1988",
+        ],
+    ),
+    (
+        "ISO-8859-6",
+        &[
+            "arabic",
+            "asmo-708",
+            "csiso88596e",
+            "csiso88596i",
+            "csisolatinarabic",
+            "ecma-114",
+            "iso-8859-6",
+            "iso-8859-6-e",
+            "iso-8859-6-i",
+            "iso-ir-127",
+            "iso8859-6",
+            "iso88596",
+            "iso_8859-6",
+            "iso_8859-6:1987",
+        ],
+    ),
+    (
+        "ISO-8859-7",
+        &[
+            "csisolatingreek",
+            "ecma-118",
+            "elot_928",
+            "greek",
+            "greek8",
+            "iso-8859-7",
+            "iso-ir-126",
+            "iso8859-7",
+            "iso88597",
+            "iso_8859-7",
+            "iso_8859-7:1987",
+            "sun_eu_greek",
+        ],
+    ),
+    (
+        "ISO-8859-8",
+        &[
+            "csiso88598e",
+            "csisolatinhebrew",
+            "hebrew",
+            "iso-8859-8",
+            "iso-8859-8-e",
+            "iso-ir-138",
+            "iso8859-8",
+            "iso88598",
+            "iso_8859-8",
+            "iso_8859-8:1988",
+            "visual",
+        ],
+    ),
+    ("ISO-8859-8-I", &["csiso88598i", "iso-8859-8-i", "logical"]),
+    (
+        "ISO-8859-10",
+        &[
+            "csisolatin6",
+            "iso-8859-10",
+            "iso-ir-157",
+            "iso8859-10",
+            "iso885910",
+            "l6",
+            "latin6",
+        ],
+    ),
+    ("ISO-8859-13", &["iso-8859-13", "iso8859-13", "iso885913"]),
+    ("ISO-8859-14", &["iso-8859-14", "iso8859-14", "iso885914"]),
+    (
+        "ISO-8859-15",
+        &[
+            "csisolatin9",
+            "iso-8859-15",
+            "iso8859-15",
+            "iso885915",
+            "iso_8859-15",
+            "l9",
+        ],
+    ),
+    ("ISO-8859-16", &["iso-8859-16"]),
+    ("KOI8-R", &["cskoi8r", "koi", "koi8", "koi8-r", "koi8_r"]),
+    ("KOI8-U", &["koi8-ru", "koi8-u"]),
+    (
+        "macintosh",
+        &["csmacintosh", "mac", "macintosh", "x-mac-roman"],
+    ),
+    (
+        "windows-874",
+        &[
+            "dos-874",
+            "iso-8859-11",
+            "iso8859-11",
+            "iso885911",
+            "tis-620",
+            "windows-874",
+        ],
+    ),
+    ("windows-1250", &["cp1250", "windows-1250", "x-cp1250"]),
+    ("windows-1251", &["cp1251", "windows-1251", "x-cp1251"]),
+    (
+        "windows-1252",
+        &[
+            "ansi_x3.4-1968",
+            "ascii",
+            "cp1252",
+            "cp819",
+            "csisolatin1",
+            "ibm819",
+            "iso-8859-1",
+            "iso-ir-100",
+            "iso8859-1",
+            "iso88591",
+            "iso_8859-1",
+            "iso_8859-1:1987",
+            "l1",
+            "latin1",
+            "us-ascii",
+            "windows-1252",
+            "x-cp1252",
+        ],
+    ),
+    ("windows-1253", &["cp1253", "windows-1253", "x-cp1253"]),
+    (
+        "windows-1254",
+        &[
+            "cp1254",
+            "csisolatin5",
+            "iso-8859-9",
+            "iso-ir-148",
+            "iso8859-9",
+            "iso88599",
+            "iso_8859-9",
+            "iso_8859-9:1989",
+            "l5",
+            "latin5",
+            "windows-1254",
+            "x-cp1254",
+        ],
+    ),
+    ("windows-1255", &["cp1255", "windows-1255", "x-cp1255"]),
+    ("windows-1256", &["cp1256", "windows-1256", "x-cp1256"]),
+    ("windows-1257", &["cp1257", "windows-1257", "x-cp1257"]),
+    ("windows-1258", &["cp1258", "windows-1258", "x-cp1258"]),
+    ("x-mac-cyrillic", &["x-mac-cyrillic", "x-mac-ukrainian"]),
+    (
+        "GBK",
+        &[
+            "chinese",
+            "csgb2312",
+            "csiso58gb231280",
+            "gb2312",
+            "gb_2312",
+            "gb_2312-80",
+            "gbk",
+            "iso-ir-58",
+            "x-gbk",
+        ],
+    ),
+    ("gb18030", &["gb18030"]),
+    (
+        "Big5",
+        &["big5", "big5-hkscs", "cn-big5", "csbig5", "x-x-big5"],
+    ),
+    ("EUC-JP", &["cseucpkdfmtjapanese", "euc-jp", "x-euc-jp"]),
+    (
+        "Shift_JIS",
+        &[
+            "csshiftjis",
+            "ms932",
+            "ms_kanji",
+            "shift-jis",
+            "shift_jis",
+            "sjis",
+            "windows-31j",
+            "x-sjis",
+        ],
+    ),
+    (
+        "EUC-KR",
+        &[
+            "cseuckr",
+            "csksc56011987",
+            "euc-kr",
+            "iso-ir-149",
+            "korean",
+            "ks_c_5601-1987",
+            "ks_c_5601-1989",
+            "ksc5601",
+            "ksc_5601",
+            "windows-949",
+        ],
+    ),
+    ("x-user-defined", &["x-user-defined"]),
 ];
 
-/// Whether `charset`, in lowercase, is `iso-8859-1` to `iso-8859-16`, with or without the `-i`
-/// or `-e` that gives a text direction, or `windows-1250` to `windows-1258`, which do the same.
-fn in_ascii_byte_family(charset: &str) -> bool {
-    if let Some(page) = charset.strip_prefix("windows-125") {
-        return matches!(page, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8");
-    }
-    let Some(part) = charset.strip_prefix("iso-8859-") else {
-        return false;
-    };
-    let part = part
-        .strip_suffix("-i")
-        .or_else(|| part.strip_suffix("-e"))
-        .unwrap_or(part);
-    let number = part.bytes().all(|byte| byte.is_ascii_digit()) && !part.starts_with('0');
-    number && matches!(part.parse::<u8>(), Ok(1..=16))
-}
+/// Labels the standard does not hold that servers send for a body in bytes the scan reads:
+/// `binary` and `unknown-8bit` are what `file --mime` and the libraries built on it print for a
+/// body that is not text, and the other two are common spellings of Shift_JIS and ISO-8859-1.
+const OTHER_LABELS: [&str; 4] = ["binary", "unknown-8bit", "cp932", "latin-1"];
 
 /// Each charset that `content_type`, the value of one `Content-Type` header, names, without
 /// quotes or spaces around it, and none where `charset` has no value after it.
@@ -58,7 +291,7 @@ pub(crate) fn named_in(content_type: &str) -> impl Iterator<Item = &str> {
         let rest = after_the_word(&content_type[at..])?;
         let rest = rest.split(';').next().unwrap_or(rest);
         let (_, value) = rest.split_once('=')?;
-        let value = value.trim().trim_matches('"').trim();
+        let value = value.trim_ascii().trim_matches('"').trim_ascii();
         (!value.is_empty()).then_some(value)
     })
 }
@@ -79,10 +312,15 @@ fn after_letters<'a>(text: &'a str, letters: &str) -> Option<&'a str> {
         .then(|| &text[letters.len()..])
 }
 
-/// Whether a scan of plain bytes reads a body in `charset`, a whole name in any letter case.
+/// Whether a scan of plain bytes reads a body in `charset`, a whole label matched as the
+/// standard matches one: in any letter case, without the ASCII whitespace around it.
 pub(crate) fn reads_as_ascii(charset: &str) -> bool {
-    let charset = charset.to_ascii_lowercase();
-    ASCII_BYTE_CHARSETS.contains(&charset.as_str()) || in_ascii_byte_family(&charset)
+    let label = charset.trim_ascii().to_ascii_lowercase();
+    let label = label.as_str();
+    OTHER_LABELS.contains(&label)
+        || STANDARD_LABELS
+            .iter()
+            .any(|(_, labels)| labels.contains(&label))
 }
 
 /// The byte-order marks of UTF-16 and UTF-32. The UTF-32 little-endian mark starts with the
@@ -162,6 +400,10 @@ mod tests {
             ("text/plain; char\u{17f}\u{17f}et=utf-16", &[]),
             ("text/plain; \u{e9}charset\u{e9}=utf-16", &["utf-16"]),
             ("char", &[]),
+            // Only ASCII whitespace around a name is dropped.
+            ("text/plain; charset=\t utf-16 \r\n", &["utf-16"]),
+            ("text/plain; charset=utf-8\u{a0}", &["utf-8\u{a0}"]),
+            ("application/octet-stream; charset=binary", &["binary"]),
             ("text/plain; chars", &[]),
             (
                 "text/plain; charset=utf-8, text/plain; charset=utf-16",
@@ -180,62 +422,148 @@ mod tests {
         }
     }
 
-    /// A charset that writes ASCII as ASCII bytes is read, in any letter case, and no other is.
+    /// Every label of the table is read, in any letter case and with ASCII whitespace around it.
+    #[test]
+    fn every_listed_label_is_read_as_the_standard_matches_it() {
+        let labels = STANDARD_LABELS
+            .iter()
+            .flat_map(|(_, labels)| labels.iter())
+            .chain(&OTHER_LABELS);
+        for label in labels {
+            assert!(reads_as_ascii(label), "{label}");
+            assert!(reads_as_ascii(&label.to_ascii_uppercase()), "{label}");
+            assert!(reads_as_ascii(&format!(" \t\n\u{c}\r{label} ")), "{label}");
+            // Whitespace outside ASCII is part of the name, and so is anything added to it.
+            assert!(!reads_as_ascii(&format!("{label}\u{a0}")), "{label}");
+            assert!(!reads_as_ascii(&format!("x{label}")), "{label}");
+            assert!(!reads_as_ascii(&format!("{label}''utf-16")), "{label}");
+        }
+    }
+
+    /// The labels servers send for a body the scan reads are read, and no other name is.
     #[test]
     fn only_a_charset_that_keeps_ascii_bytes_is_read() {
-        for charset in ASCII_BYTE_CHARSETS {
-            assert!(reads_as_ascii(charset), "{charset}");
-            assert!(reads_as_ascii(&charset.to_ascii_uppercase()), "{charset}");
-        }
         for charset in [
+            // What `file --mime` prints for a body that is not text.
+            "binary",
+            "unknown-8bit",
+            // Other labels of encodings that keep ASCII bytes.
+            "windows-31j",
+            "cp932",
+            "x-sjis",
+            "iso8859-1",
+            "latin-1",
+            "ANSI_X3.4-1968",
+            // One or two labels of each encoding kept.
             "UTF-8",
-            "Shift_JIS",
+            "utf8",
+            "unicode-1-1-utf-8",
+            "ibm866",
+            "cp866",
             "ISO-8859-1",
+            "us-ascii",
+            "ascii",
+            "latin1",
+            "l1",
+            "cp1252",
+            "windows-1252",
+            "iso-8859-2",
+            "latin2",
+            "iso-8859-3",
+            "iso-8859-4",
+            "iso-8859-5",
+            "cyrillic",
+            "iso-8859-6",
+            "ISO-8859-6-E",
+            "iso-8859-6-i",
+            "iso-8859-7",
+            "greek",
+            "iso-8859-8",
+            "iso-8859-8-e",
+            "iso-8859-8-i",
+            "logical",
             "iso-8859-9",
             "iso-8859-10",
+            "iso-8859-11",
+            "iso-8859-13",
+            "iso-8859-14",
+            "iso-8859-15",
             "iso-8859-16",
-            "iso-8859-8-i",
-            "ISO-8859-6-E",
+            "koi8-r",
+            "koi8-u",
+            "macintosh",
+            "x-mac-roman",
+            "x-mac-cyrillic",
+            "windows-874",
+            "tis-620",
             "windows-1250",
             "Windows-1251",
-            "windows-1252",
+            "windows-1253",
+            "windows-1254",
+            "windows-1255",
+            "windows-1256",
+            "windows-1257",
             "windows-1258",
+            "gbk",
+            "gb2312",
+            "gb18030",
+            "big5",
+            "big5-hkscs",
+            "euc-jp",
+            "Shift_JIS",
+            "shift-jis",
+            "sjis",
+            "euc-kr",
+            "windows-949",
+            "ks_c_5601-1987",
+            "x-user-defined",
         ] {
             assert!(reads_as_ascii(charset), "{charset}");
         }
         for charset in [
+            // The standard's labels of the encodings left out.
             "utf-16",
             "UTF-16LE",
             "utf-16be",
+            "ucs-2",
+            "iso-10646-ucs-2",
+            "unicode",
+            "unicodeFFFE",
+            "unicodefeff",
+            "csunicode",
+            "iso-2022-jp",
+            "csiso2022jp",
+            "iso-2022-kr",
+            "csiso2022kr",
+            "iso-2022-cn",
+            "iso-2022-cn-ext",
+            "hz-gb-2312",
+            "replacement",
+            // Names the standard does not hold.
             "utf-32",
             "UTF-32LE",
             "utf-32be",
-            "ucs-2",
-            "iso-10646-ucs-2",
             "ucs-4",
             "utf-7",
             "UTF-7",
-            "unicode",
-            "unicodeFFFE",
-            "iso-2022-jp",
-            "iso-2022-kr",
-            "hz-gb-2312",
             "ibm037",
             "cp500",
             "ebcdic-cp-us",
             "utf-8x",
             "x-utf-8",
+            "utf-8-sig",
+            "cp437",
             "not-iso-8859-1",
             "x-windows-1252",
             "iso-8859",
             "iso-8859-",
             "iso-8859-0",
+            "iso-8859-12",
             "iso-8859-17",
             "iso-8859-01",
-            "iso-8859-016",
-            "iso-8859-00001",
             "iso-8859-+1",
             "iso-8859-1x",
+            "iso-8859-1-i",
             "iso-8859-i",
             "iso-8859-1'en'utf-16",
             "windows-125",
@@ -244,46 +572,78 @@ mod tests {
             "windows-1252''utf-16",
             "utf-8''utf-16",
             "utf-8\u{fffd}",
+            "utf-8\u{a0}",
             "utf-8, utf-16",
+            "utf 8",
             "windows-1361",
-            "windows-949",
-            "binary",
+            "x-user-defined-16",
+            "binary2",
+            "",
             "utf-16''x",
         ] {
             assert!(!reads_as_ascii(charset), "{charset}");
         }
     }
 
-    /// The names read are the ones the user page lists, so a new entry is a documented one.
+    /// The table holds the standard's encodings without the four that change ASCII bytes, each
+    /// label once and in lowercase, so a new entry is a deliberate one.
     #[test]
-    fn the_charsets_read_are_the_listed_ones() {
+    fn the_table_is_the_standards_without_the_encodings_that_change_ascii_bytes() {
+        let names: Vec<&str> = STANDARD_LABELS.iter().map(|(name, _)| *name).collect();
         assert_eq!(
-            ASCII_BYTE_CHARSETS,
+            names,
             [
-                "utf-8",
-                "utf8",
-                "us-ascii",
-                "ascii",
-                "latin1",
-                "cp1252",
-                "koi8-r",
-                "koi8-u",
-                "ibm866",
+                "UTF-8",
+                "IBM866",
+                "ISO-8859-2",
+                "ISO-8859-3",
+                "ISO-8859-4",
+                "ISO-8859-5",
+                "ISO-8859-6",
+                "ISO-8859-7",
+                "ISO-8859-8",
+                "ISO-8859-8-I",
+                "ISO-8859-10",
+                "ISO-8859-13",
+                "ISO-8859-14",
+                "ISO-8859-15",
+                "ISO-8859-16",
+                "KOI8-R",
+                "KOI8-U",
                 "macintosh",
                 "windows-874",
-                "tis-620",
-                "shift_jis",
-                "shift-jis",
-                "sjis",
-                "euc-jp",
-                "euc-kr",
-                "gbk",
-                "gb2312",
+                "windows-1250",
+                "windows-1251",
+                "windows-1252",
+                "windows-1253",
+                "windows-1254",
+                "windows-1255",
+                "windows-1256",
+                "windows-1257",
+                "windows-1258",
+                "x-mac-cyrillic",
+                "GBK",
                 "gb18030",
-                "big5",
-                "big5-hkscs",
+                "Big5",
+                "EUC-JP",
+                "Shift_JIS",
+                "EUC-KR",
+                "x-user-defined",
             ]
         );
+        let mut labels: Vec<&str> = STANDARD_LABELS
+            .iter()
+            .flat_map(|(_, labels)| labels.iter().copied())
+            .chain(OTHER_LABELS)
+            .collect();
+        assert_eq!(labels.len(), 211 + 4);
+        assert_eq!(OTHER_LABELS, ["binary", "unknown-8bit", "cp932", "latin-1"]);
+        for label in &labels {
+            assert_eq!(*label, label.trim_ascii().to_ascii_lowercase(), "{label}");
+        }
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), 211 + 4, "a label is listed twice");
     }
 
     /// The four marks are found at the start of a body, and nowhere else.

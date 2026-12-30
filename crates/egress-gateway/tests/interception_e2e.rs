@@ -2243,6 +2243,15 @@ fn a_reply_in_a_charset_the_scan_reads_is_delivered_with_the_value_replaced() {
         &["text/html; charset=ISO-8859-1"],
         &["text/html; charset=windows-1252"],
         &["text/html; charset=Shift_JIS"],
+        // What a server sends for a file that is not text, and other labels of charsets read.
+        &["application/octet-stream; charset=binary"],
+        &["application/gzip; charset=binary"],
+        &["text/plain; charset=windows-31j"],
+        &["text/plain; charset=cp932"],
+        &["text/plain; charset=x-sjis"],
+        &["text/plain; charset=iso8859-1"],
+        &["text/plain; charset=latin-1"],
+        &["text/plain; charset=ANSI_X3.4-1968"],
         &["text/plain; charset="],
     ] {
         let upstream = upstream_replying(host, content_types, CHARSET_ECHO.as_bytes().to_vec());

@@ -287,6 +287,74 @@ another charset, and it refuses a response that says it is in one it can't read.
 
 The rows about a response apply to every request that a route matches.
 
+The gateway reads a charset by the labels of the
+[WHATWG Encoding Standard](https://encoding.spec.whatwg.org/#names-and-labels), matched as that
+standard matches them: in any letter case, without the spaces around the name. It reads every
+label the standard gives these encodings:
+
+- UTF-8 (`utf-8`, `utf8`, and others)
+- windows-1252, which is also what the standard reads `iso-8859-1`, `iso8859-1`, `latin1`,
+  `us-ascii`, `ascii`, and `ANSI_X3.4-1968` as
+- ISO-8859-2 to ISO-8859-8, ISO-8859-8-I, ISO-8859-10, ISO-8859-13 to ISO-8859-16
+- windows-1250 to windows-1258, and windows-874 (`tis-620`, `iso-8859-11`)
+- IBM866, KOI8-R, KOI8-U, macintosh, x-mac-cyrillic, and x-user-defined
+- GBK (`gb2312`), gb18030, Big5 (`big5-hkscs`), EUC-JP, Shift_JIS (`sjis`, `windows-31j`,
+  `x-sjis`), and EUC-KR (`windows-949`, `ks_c_5601-1987`)
+
+It also reads four labels the standard does not hold: `binary` and `unknown-8bit`, which
+`file --mime` and the libraries built on it give a file that is not text, and `cp932` and
+`latin-1`.
+
+Each of these encodings writes a letter, a digit, or a mark from ASCII as the same single byte
+that UTF-8 does, so the gateway finds a credential in them. The standard's other encodings do
+not, and the gateway refuses their labels, and every name that is not listed above.
+
+What this costs on a credential route:
+
+- A resumed download, such as `curl -C -` or `wget -c`, starts again from the first byte: curl
+  stops with exit code 33, and wget downloads the whole file again.
+- A download tool that fetches one file in parallel ranges gets the whole file for each range.
+- A tool that reads part of a remote file with a token, such as fsspec, DuckDB `httpfs`, pyarrow,
+  zarr, or a media or PDF reader, gets the whole file for each read. Some of these tools stop with
+  an error instead.
+- A large download with a token, such as a model file, a container registry layer, or a Git LFS
+  object, can't resume. An interrupted download starts again.
+- On a route with a header credential beside an `aws://` signer, an S3 ranged read gets the whole
+  object.
+- An API that pages a listing with a `Range` header, such as `Range: 0-24` with
+  `Range-Unit: items`, returns the whole listing, up to the server's own limit. Page with the
+  API's query parameters instead, such as `limit` and `offset`.
+
+A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
+that an API redirects a download to.
+
+What this does not cover:
+
+- A request that only an `aws://` route signs. The gateway scans each response to it as it
+  arrives, one part at a time.
+- A server that returns part of a resource chosen by a query or body parameter, by a header
+  other than the four above, or by one of the four on a request other than a `GET` or `HEAD`,
+  and marks the response in none of the three ways above. That includes a response whose
+  `Content-Range` names a unit other than `bytes`, or no unit. The gateway can't tell that
+  response from a whole one.
+
+## Response charset on a credential route
+
+The gateway looks for a credential in a response as plain bytes. A response written in UTF-16 or
+UTF-32 holds the same text in other bytes. So on a credential route the gateway does not ask for
+another charset, and it refuses a response that says it is in one it can't read.
+
+| Request or response | What the gateway does |
+|---|---|
+| A route matches the request, and it gets a credential, an [optional credential skips it](#a-credential-that-some-requests-skip), or an `aws://` route signs it | Removes the `Accept-Charset` header before the request leaves, and signs without it. The `Accept` header leaves as sent. |
+| A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows the `=` after every `charset` in it, up to the next `;`, and a name it doesn't know, or a listed name with anything added, counts as one it can't read. The request has already reached the server. |
+| A response whose body starts with a UTF-16 or UTF-32 byte-order mark (`FF FE`, `FE FF`, or `00 00 FE FF`), whatever its `Content-Type` | Ends the response without its body. The client gets an empty or incomplete reply, not a `403`. |
+| A response that names no charset, or one from the list | Delivers the response, with each copy of the credential replaced. |
+| A response with no body, such as one to `HEAD` | Delivers the response, whatever charset it names. |
+| No route matches the request | Changes neither the request nor the response. |
+
+The rows about a response apply to every request that a route matches.
+
 The gateway reads `utf-8` (also written `utf8`), `us-ascii` (`ascii`), `latin1`, `iso-8859-1` to
 `iso-8859-16`, `windows-1250` to `windows-1258`, `cp1252`, `windows-874`, `tis-620`, `koi8-r`, `koi8-u`,
 `ibm866`, `macintosh`, `shift_jis` (`shift-jis`, `sjis`), `euc-jp`, `euc-kr`, `gbk`, `gb2312`,
@@ -299,7 +367,11 @@ listed.
 What this costs on a credential route:
 
 - A server that answers in UTF-16 or UTF-32 can't be read through the route. Ask the server for
-  UTF-8 where it has a setting for that.
+  UTF-8 where it has a setting for that. The refused labels include `utf-16`, `utf-16le`,
+  `utf-16be`, `ucs-2`, `unicode`, `utf-32`, `utf-7`, `iso-2022-jp`, `iso-2022-kr`,
+  `iso-2022-cn`, `hz-gb-2312`, and the EBCDIC code pages such as `ibm037` and `cp500`.
+- A name the standard does not hold is refused even when its bytes are ones the gateway could
+  read. Examples are `utf-8-sig`, `utf8mb4`, and the DOS code pages `cp437` and `cp850`.
 - A download that starts with one of the three marks fails. That includes a text file saved as
   UTF-16, which some Windows tools call `Unicode`, a binary file that starts with the same bytes,
   and an S3 object with that content on an `aws://` route. Fetch it from a host that no route
