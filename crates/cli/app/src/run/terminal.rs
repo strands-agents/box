@@ -1672,6 +1672,16 @@ mod tests {
             }
         }
 
+        /// Wait until the terminal has `bytes` of the agent, which a screen need not show.
+        fn wait_for(&mut self, bytes: &[u8]) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while position(&self.output, bytes).is_none() {
+                assert!(Instant::now() < deadline, "timed out: {bytes:?}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.read_host();
+            }
+        }
+
         fn type_keys(&mut self, keys: &[u8]) {
             self.host.write_all(keys).unwrap();
         }
@@ -1855,7 +1865,7 @@ mod tests {
     fn the_view_opens_inside_a_sequence_that_the_agent_does_not_finish() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.child.write_all(b"\x1b]2;unfinished").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.wait_for(b"unfinished");
         session.type_keys(b"\x1d");
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
         session.child.write_all(b" title").unwrap();
@@ -1870,26 +1880,25 @@ mod tests {
     fn a_policy_key_waits_until_the_view_shows_it() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.child.write_all(b"\x1b]2;unfinished").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.wait_for(b"unfinished");
+        let pressed = Instant::now();
         session.type_keys(b"\x1d\x1c");
-        assert!(
-            session
-                .installs
-                .recv_timeout(Duration::from_millis(150))
-                .is_err(),
-            "policy changed with no view on screen"
-        );
-        session.child.write_all(b"\x07").unwrap();
-        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
         let off = session
             .installs
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
+        // The view opens no earlier than this inside a sequence, however slow the machine is
+        assert!(
+            pressed.elapsed() >= SEQUENCE_WAIT,
+            "policy changed with no view on screen"
+        );
         assert!(off.contains("policy_off"), "{off}");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.child.write_all(b"\x07").unwrap();
         session.type_keys(b"\x1d");
         session.wait(|screen| !screen.alternate_screen());
-        session.child.write_all(b"\x1b]2;unfinished").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.child.write_all(b"\x1b]2;another").unwrap();
+        session.wait_for(b"another");
         session.type_keys(b"\x1d\x1c\x1d");
         session.child.write_all(b"\x07").unwrap();
         assert!(
