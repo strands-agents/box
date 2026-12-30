@@ -50,8 +50,9 @@ does outside a box. The `scoped` and `locked` policies block that request, and O
 
 OpenCode in the box starts with its own defaults. Your settings, agents, commands, skills, MCP servers,
 and the keys that you saved with `opencode auth login` don't come in. OpenCode still reads your
-project's own `opencode.json`, `.opencode/` folder, and `AGENTS.md`. Your organization's managed
-settings apply too, except settings that it deploys for one user of a Mac.
+project's own `opencode.json`, `.opencode/` folder, and `AGENTS.md`. A `shell` there doesn't count, because
+the box has one shell of its own. Your organization's managed settings apply too, except settings that it
+deploys for one user of a Mac.
 
 Don't sign in with `opencode auth login` in the box: it saves the key where the agent can read it.
 

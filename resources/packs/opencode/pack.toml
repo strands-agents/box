@@ -47,6 +47,10 @@ BUN_TMPDIR = "${{ run.code }}"
 XDG_CACHE_HOME = "${{ run.code }}"
 HOME = "${{ storage.home }}"
 SHELL = "${{ box }}/bin/bash"
+# For each shell command OpenCode first starts a helper, opencode-pty, whose Unix socket a box on macOS
+# refuses, and each try leaves a folder. With no helper, OpenCode runs the command itself at once
+# (core/src/persistent-pty/daemon.ts start).
+OPENCODE_PTY_BIN = { value = "/dev/null", when = "macos" }
 PATH = "${{ tool.git.root }}:/usr/bin:/bin"
 OPENCODE_DISABLE_AUTOUPDATE = "1"
 OPENCODE_DISABLE_FREE_MODELS = { value = "1", when = { variable = "inputs.opencode.free-models", equals = "false" } }
@@ -57,6 +61,9 @@ OPENCODE_FLAGS = "-machines"
 OPENCODE_FILEWATCHER_DISABLE = "1"
 # The pack's own settings file, which OpenCode reads after the ones in its configuration folder.
 OPENCODE_CONFIG = "${{ storage.config }}/opencode-box/opencode.json"
+# Read after a project's opencode.json, whose `shell` otherwise wins over SHELL. With a shell that the box
+# refuses, OpenCode drops its shell tool (core/src/shell/select.ts stat).
+OPENCODE_CONFIG_CONTENT = '{"shell": "${{ box }}/bin/bash"}'
 # Undo's snapshots run git directly, and git stops on EPERM from a config file the box does not grant.
 GIT_CONFIG_NOSYSTEM = "1"
 # OpenCode is a client of a server that it starts itself, always on port 0. No setting changes the 0
