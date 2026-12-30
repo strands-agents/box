@@ -241,6 +241,41 @@ fn http_refusals_reach_the_workload_without_forwarding_the_request() {
     }
 }
 
+/// A rule that names a method decides a request whose method is written in another letter case:
+/// the gateway reads `delete` as `DELETE`, the name the rule and the record use.
+#[test]
+fn a_rule_on_a_method_decides_a_request_written_in_any_letter_case() {
+    let source = format!(
+        r#"{CONNECT}
+        {HTTP}
+        @id("no_delete")
+        forbid(principal, action == Box::Action::"http:request", resource)
+        when {{ context.input.method == "DELETE" }};"#
+    );
+    let (handle, upstream, emitter) = tls_gateway(&source, false);
+    let send = |method: &str| {
+        let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+        client.send_request(method, "/items/42", &[], b"");
+        client.read_response()
+    };
+
+    let read = send("get");
+    assert!(read.starts_with("HTTP/1.1 200 "), "{read}");
+    assert_eq!(upstream.request_count(), 1);
+
+    for method in ["DELETE", "delete", "Delete", "dELETE"] {
+        let refused = send(method);
+        assert!(
+            response_body(&refused).contains("[policy: no_delete]"),
+            "{method}: {refused}"
+        );
+        assert_eq!(upstream.request_count(), 1, "{method} reaches no upstream");
+        let record = emitter.records().pop().unwrap();
+        assert_eq!(record.decision, AuditDecision::Deny, "{method}");
+        assert_eq!(record.method, "DELETE", "{method}");
+    }
+}
+
 #[test]
 fn remote_mcp_refusals_keep_the_request_id_and_explain_the_deciding_gate() {
     for (action, permits, prefix, resource) in [
