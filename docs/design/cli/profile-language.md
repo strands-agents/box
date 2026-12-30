@@ -1265,8 +1265,8 @@ value = "${{ box }}/bin/bash"
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
 - **JSON** is written back with two-space indentation and its key order. `jsonc::to_json` blanks
   comments and trailing commas before the parse, so an error keeps its line and column, and a rewrite
-  drops them. **TOML** keeps its comments and layout when `set` rewrites a copy. A new table gets its own header, except inside an inline table, where it is an inline table
-  too.
+  drops them. **TOML** keeps its comments and layout when `set` rewrites a copy. A new table gets its
+  own header, except inside an inline table, where it is an inline table too.
 
 #### `fill`
 

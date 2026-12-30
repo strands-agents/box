@@ -3967,7 +3967,8 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     };
     let shape = mcp::Shape {
         types: words("types", &["stdio", "http"])?,
-        fields: words("fields", mcp::KNOWN_FIELDS)?,
+        // all but `type`, whose values `types` names
+        fields: words("fields", &mcp::KNOWN_FIELDS[1..])?,
     };
     let file = string_field(row, "file", at)?.ok_or_else(|| format!("`{at}` needs `file`"))?;
     let kind = string_field(row, "kind", at)?
