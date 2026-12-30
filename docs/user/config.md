@@ -2054,7 +2054,10 @@ for a secret source: each file that a later element names, each interpreter in a
 each link on the way, with the same limits; see [the arguments](#what-box-protects). It refuses a
 grant that reaches a path in `reads`. `deny_write` and `deny` don't lift these refusals, because
 the helper runs outside every sandbox. Box makes these checks for every table, before it stores the
-box record, whether or not a rule reads the table.
+box record, whether or not a rule reads the table. A helper that asks a local service, such as a
+model server, should reach it on a Unix socket under a path in `reads`, not on a loopback TCP port
+with no authentication, because any local process can connect to that port or take it first,
+including a tool whose `network` table sets `contain_egress = false`.
 
 Box starts the helper of a table that a rule reads once, before the workload starts, and stops it
 when the run ends. A helper that exits or stops answering is started again in the background, at
