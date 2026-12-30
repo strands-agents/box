@@ -1279,14 +1279,14 @@ mod tests {
                 "block_malware",
                 "a forbid rule matched",
             )
-            .enriched("threat", true, ["malware".to_string()])
-            .enrichment_came(
+            .enriched(
                 "threat",
+                true,
+                ["malware".to_string()],
                 "asked",
                 Some(std::time::Duration::from_millis(12)),
             )
-            .enriched("reputation", false, [])
-            .enrichment_came("reputation", "timeout", None),
+            .enriched("reputation", false, [], "timeout", None),
         );
         collector.drained().await;
 

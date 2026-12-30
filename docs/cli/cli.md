@@ -276,7 +276,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `packs` | `name` and `version` of each pack on the `packs` line, in the same order. |
 | `plugins` | `name` and `version` of each plugin on the `plugins` line, in the same order. |
 | `sources` | `scheme` (such as `op`), `program`, and `plugin` of each `source` line. `plugin` is `null` for a source that your profile declares. |
-| `helpers` | `entry` (such as `threat`), `program`, and `plugin` of each `helper` line: the enrichment entry, the helper Box asks about each host, and the plugin that declares it. |
+| `helpers` | `entry` (such as `threat`), `program`, and `plugin` of each `helper` line: the enrichment entry, the helper Box asks about each host, request body, or response body, as its plugin's `subject` says, and the plugin that declares it. |
 | `policies` | Each file on the `policies` line. |
 | `storage` | The `storage` folder. |
 | `project` | `access` from `[project]`: `none`, `read`, or `write`. It's `null` when the profile has no `[project]`. |

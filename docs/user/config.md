@@ -2019,13 +2019,13 @@ it with no quoting. It cannot be one of the words `true`, `false`, `if`, `then`,
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `protocol` | string | required | `"box.enrichment.v1"`, the version of the [helper protocol](#the-helper-protocol). |
-| `command` | string array | required | The helper's absolute path, then its arguments. Box searches no `PATH` for it. |
+| `command` | string array | required | The helper's absolute path, then its arguments, with no control character. Box searches no `PATH` for it. |
 | `subject` | string or string array | required | `"host"`: Box asks about the DNS name of each host the workload connects to, on `net:connect`. `"body"`: Box asks about the body of each HTTP request the workload sends, on `http:request`. `"response"`: Box asks about the body of each HTTP response, and history records the answer on `http:request::response`. `["body", "response"]` asks about both with one helper. `"host"` cannot be listed with another subject, and a list names each subject once. |
 | `max-body-bytes` | integer | `65536` | Only with a `"body"` or `"response"` subject: the largest body Box sends the helper, from 1 to 16777216 (16 MiB). Box never sends part of a body: a larger body reads unanswered. |
-| `skip-hosts` | array of strings | `[]` | Only with a `"body"` or `"response"` subject: DNS names, such as the model's own host, whose request and response bodies Box never asks the helper about nor holds. A request body to such a host reads unanswered with `how = "skipped"`; a response from it carries no answer from this table, and none at all when every response table skips the host. Matching ignores case and a trailing dot. |
-| `labels` | string array | required | The labels the helper may give: from 1 to 8, each one a lowercase letter then at most 31 lowercase letters, digits, or `_`, named once. A label cannot be `answered` or a Cedar reserved word, such as `if` or `in`. Each label becomes one Bool that a rule reads as `context.input.enrichment.<name>.<label>`. Box drops every other label, so no other label reaches policy, and the policy load refuses a rule on a label that `labels` does not name. |
+| `skip-hosts` | array of strings | `[]` | Only with a `"body"` or `"response"` subject: DNS names, such as the model's own host, whose request and response bodies Box never asks the helper about nor holds. A request body to such a host reads unanswered with `how = "skipped"`; a response from it carries no answer from this table, and none at all when every response table skips the host. Each entry is a DNS name, named once. Matching ignores case and a trailing dot. |
+| `labels` | string array | required | The labels the helper may give: from 1 to 8, each one a lowercase letter then at most 31 lowercase letters, digits, or `_`, named once. A label cannot be `answered` or a Cedar reserved word, such as `if` or `in`. Each label becomes one Bool that a rule reads as `context.input.enrichment.<name>.<label>`. Box drops every other label, so no other label reaches policy, and the policy load refuses, as `B0103`, a rule on a label that `labels` does not name or on an entry that no table declares; see [troubleshooting load failures](policy.md#troubleshooting-load-failures). |
 | `min-confidence` | string | `"low"` | `low`, `medium`, or `high`: the least confidence of a label that reaches policy. Box drops a label the helper is less sure of. |
-| `timeout` | string | `"500ms"` | How long Box waits for one answer. A whole number followed by `ms`, `s`, `m`, or `h`, from `1ms` to `30s`. A helper that does not answer in time leaves the host unanswered. |
+| `timeout` | string | `"500ms"` | How long Box waits for one answer. A whole number followed by `ms`, `s`, `m`, or `h`, from `1ms` to `30s`; a bare number, such as `500`, is refused. A helper that does not answer in time leaves the host unanswered. |
 | `start-timeout` | string | `"10s"` | How long Box waits for the helper to say it is ready, from `1ms` to `10m`, written as `timeout` is. |
 | `max-age` | string | `"1h"` | The longest Box keeps an answer, from `1s` to `1h`, written as `timeout` is. Box keeps an answer for the time the helper states, and never longer than `max-age`. |
 | `pass-env` | string array | none | The names of variables in the environment of `strands-box` that the helper also receives. It cannot name `PATH` or `HOME`. |
@@ -2042,12 +2042,19 @@ timeout = "500ms"
 reads = ["/etc/threat-helper"]
 ```
 
+The file refuses a table that breaks a rule of this table, or holds a key it does not take, when it
+loads, before any box state exists, and the refusal names the table and the key.
+
 The helper runs outside every sandbox, as the operator. It starts with an empty environment except
 `PATH=/usr/bin:/bin`, the operator's `HOME`, and each `pass-env` variable, in the directory `/`. Box
 checks the program as it checks a [secret source's program](#secret-sourcescheme): it must be a
 regular file that the workload and its tools cannot write, and Box protects every symbolic link on
-the route to it. Box makes these checks for every table, before it stores the box record, whether
-or not a rule reads the table.
+the route to it. It keeps the files that the helper's `command` runs from the workload as it does
+for a secret source: each file that a later element names, each interpreter in a `#!` line, and
+each link on the way, with the same limits; see [the arguments](#what-box-protects). It refuses a
+grant that reaches a path in `reads`. `deny_write` and `deny` don't lift these refusals, because
+the helper runs outside every sandbox. Box makes these checks for every table, before it stores the
+box record, whether or not a rule reads the table.
 
 Box starts the helper of a table that a rule reads once, before the workload starts, and stops it
 when the run ends. A helper that exits or stops answering is started again in the background, at
@@ -2128,27 +2135,9 @@ question alone, and Box keeps no answer about that host: an answer with neither 
 `error`, a `labels` that is not a list, and a label without a `label` or whose `confidence` is not
 `HIGH`, `MEDIUM`, or `LOW`.
 
-### What is refused
-
-The file refuses a table that breaks a rule above when it loads, before any box state exists, and
-the refusal names the table. It also refuses a key the table does not take, a relative program, a
-control character in `command`, any subject but `"host"`, `"body"`, `"response"`, or
-`["body", "response"]`, an empty or repeated subject list, `"host"` listed with another subject, a
-label named `answered` or a Cedar reserved word, a `max-body-bytes` on a table with no `"body"` or
-`"response"` subject, a `max-body-bytes` outside 1 to 16777216, and a `skip-hosts` on such a table
-or one that names a host twice or names something other than a DNS name. A `timeout`, `start-timeout`, or
-`max-age` message names its key, and a bare number, such as `timeout = 500`, is refused too:
-``timeout must be a whole number followed by ms, s, m, or h, from 1ms to 30s, such as "500ms"; found
-the bare number 500``.
-
-Before Box stores the box record, it refuses a helper program that it cannot check or that the
-workload can write, and a grant that reaches a path in `reads`. It keeps the files that the
-helper's `command` runs from the workload as it does for a secret source: each file that a later
-element names, each interpreter in a `#!` line, and each link on the way, with the same limits. See
-[the arguments](#what-box-protects). `deny_write` and `deny` don't lift that refusal, because the
-helper runs outside every sandbox. The policy load refuses, as `B0103`,
-a rule that reads an entry no table declares, and a rule that reads a label its table does not name. [Troubleshooting load
-failures](policy.md#troubleshooting-load-failures) shows it.
+A helper that reads questions and answers none also ends: when five questions in a row time out
+and the helper writes no answer line for five of their timeouts, Box stops it and starts it again
+in the background, within the same four starts. A late answer between timeouts keeps it running.
 
 ## Errors
 

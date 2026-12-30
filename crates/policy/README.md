@@ -104,8 +104,8 @@ name declares, for each `EnrichmentSubject::Host` name, and the `http:request` i
 `EnrichmentSubject::Body` name. An `EnrichmentSubject::Response` name adds the same record to the
 `http:request` output, which only a `when temporal` clause reads. All four refuse a policy in which a rule reads an entry no name declares. With none, the
 composed schema is the shipped one. `PolicyEngine::read_enrichment` names the declared entries that
-some rule reads, and `reload` refuses a policy whose rules read a different set, or that adds or
-removes a `when temporal` clause reading an entry.
+some rule reads, and `reload` refuses a policy that changes which entries its rules read, as
+[the design](../../docs/design/policy.md#what-refuses-to-load) states.
 
 `check` reports every finding of the same composition, and returns no authority. A finding
 names its rules by position (from 1) and `@id`, its line and column when the engine reports

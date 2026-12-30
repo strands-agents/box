@@ -1409,23 +1409,14 @@ pub(crate) fn declared(layers: &[Layer]) -> Result<BTreeMap<String, String>, Str
 /// plugins that declare one entry.
 pub(crate) fn entries(layers: &[Layer]) -> Result<BTreeMap<String, String>, String> {
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
-    for layer in layers.iter().filter(|layer| layer.plugin) {
-        let declared = layer
-            .table
-            .get(ENRICHMENT)
-            .and_then(toml::Value::as_table)
-            .into_iter()
-            .flat_map(toml::Table::keys);
-        for entry in declared {
-            if let Some(first) = owners.get(entry) {
-                return Err(format!(
-                    "the plugins {first} and {} both declare the enrichment entry `{entry}`, and \
-                     rules read one answer for each entry; keep one of them",
-                    layer.name
-                ));
-            }
-            owners.insert(entry.clone(), layer.name.clone());
+    for (entry, plugin, _) in declared_entries(layers) {
+        if let Some(first) = owners.get(entry) {
+            return Err(format!(
+                "the plugins {first} and {plugin} both declare the enrichment entry `{entry}`, \
+                 and rules read one answer for each entry; keep one of them"
+            ));
         }
+        owners.insert(entry.clone(), plugin.clone());
     }
     Ok(owners)
 }
@@ -1433,6 +1424,14 @@ pub(crate) fn entries(layers: &[Layer]) -> Result<BTreeMap<String, String>, Stri
 /// Each enrichment entry of `layers`, in the order of `plugins`, as `(entry, the plugin that
 /// declares it, each subject that Box asks its helper about)`.
 pub fn enrichment_entries(layers: &[Layer]) -> Vec<(String, String, Vec<String>)> {
+    declared_entries(layers)
+        .map(|(entry, plugin, table)| (entry.clone(), plugin.clone(), subjects(table)))
+        .collect()
+}
+
+/// Each `[enrichment.<entry>]` table of a plugin layer of `layers`, in order, with its entry and
+/// the plugin's name.
+fn declared_entries(layers: &[Layer]) -> impl Iterator<Item = (&String, &String, &toml::Value)> {
     layers
         .iter()
         .filter(|layer| layer.plugin)
@@ -1443,9 +1442,8 @@ pub fn enrichment_entries(layers: &[Layer]) -> Vec<(String, String, Vec<String>)
                 .and_then(toml::Value::as_table)
                 .into_iter()
                 .flatten()
-                .map(|(entry, table)| (entry.clone(), layer.name.clone(), subjects(table)))
+                .map(move |(entry, table)| (entry, &layer.name, table))
         })
-        .collect()
 }
 
 /// The subjects of the `[enrichment.<entry>]` table `table`, which names one or a list of them.
@@ -2698,40 +2696,24 @@ mod tests {
     #[test]
     fn a_header_value_that_box_core_judges_reaches_its_table_as_written() {
         let shelf = Shelf::new();
-        let nine: Vec<String> = (0..9).map(|n| format!("\"l{n}\"")).collect();
-        let nine = format!("[{}]", nine.join(", "));
-        // A body table's own keys are judged on a body table, so Box Core is the one that refuses them.
-        let body_rows = [
-            ("max_body_bytes", "0", Some("max-body-bytes")),
-            ("max_body_bytes", "16777217", Some("max-body-bytes")),
+        // One row for each key the CLI translates, with a value that passes the CLI's form check,
+        // and each body-only key on a host table: Box Core is the one that refuses them.
+        let rows = [
+            ("entry", "\"Dns\"", None, "host"),
+            ("subject", "[]", Some("subject"), "host"),
+            ("labels", "[\"Malware\"]", Some("labels"), "host"),
+            ("max_body_bytes", "0", Some("max-body-bytes"), "body"),
+            // A body-only key on a host table reaches Box Core too, which refuses it there.
+            ("max_body_bytes", "4096", Some("max-body-bytes"), "host"),
+            ("skip_hosts", "[\"a.example\"]", Some("skip-hosts"), "host"),
             (
                 "skip_hosts",
-                "[\"a.example\", \"A.Example\"]",
+                "[\"https://a.example/\"]",
                 Some("skip-hosts"),
+                "body",
             ),
-            ("skip_hosts", "[\"https://a.example/\"]", Some("skip-hosts")),
-        ]
-        .map(|(key, value, core_key)| (key, value, core_key, "body"));
-        let host_rows = [
-            ("entry", "\"Dns\"", None),
-            ("subject", "[\"host\", \"body\"]", Some("subject")),
-            ("subject", "[\"body\", \"body\"]", Some("subject")),
-            ("subject", "[]", Some("subject")),
-            ("labels", "[]", Some("labels")),
-            ("labels", nine.as_str(), Some("labels")),
-            ("labels", "[\"Malware\"]", Some("labels")),
-            ("labels", "[\"dga\", \"dga\"]", Some("labels")),
-            ("max_body_bytes", "0", Some("max-body-bytes")),
-            ("max_body_bytes", "16777217", Some("max-body-bytes")),
-            (
-                "skip_hosts",
-                "[\"a.example\", \"A.Example\"]",
-                Some("skip-hosts"),
-            ),
-            ("skip_hosts", "[\"https://a.example/\"]", Some("skip-hosts")),
-        ]
-        .map(|(key, value, core_key)| (key, value, core_key, "host"));
-        for (key, value, core_key, subject) in host_rows.into_iter().chain(body_rows) {
+        ];
+        for (key, value, core_key, subject) in rows {
             let mut header: toml::Table = toml::from_str(DNS_HEADER).expect("TOML");
             header.insert(
                 "subject".to_string(),

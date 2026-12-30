@@ -1144,66 +1144,18 @@ fn a_request_attempt_lends_the_body_the_workload_sent() {
     );
 }
 
-/// A credential placeholder the workload puts in its body reaches the lent body unchanged: the
-/// credential capability edits only headers, the path, and the query, so a body helper reads the
-/// workload's own bytes and never the real secret, even on a route that attaches one.
-#[test]
-fn a_lent_body_keeps_a_credential_placeholder_and_never_holds_the_secret() {
-    const SECRET: &str = "sk_live_never_in_a_lent_body";
-    let host = "lendcred.test";
-    let upstream = TlsUpstream::start(host);
-    let (controls, authorization) = credential_route(host, upstream.port(), SECRET);
-    let phantom = authorization.trim_start_matches("Bearer ").to_string();
-    let shared = Arc::new(Mutex::new(Vec::new()));
-    let handle = MitmInterceptor::start(
-        config_for(host, &upstream),
-        controls,
-        Arc::new(RecordingInterceptor::allowing(shared.clone())),
-    )
-    .unwrap();
-    let body = format!(r#"{{"token":"{phantom}"}}"#);
-    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
-    client.send_request(
-        "POST",
-        "/items",
-        &[("Authorization", authorization.as_str())],
-        body.as_bytes(),
-    );
-    assert_eq!(client.read_status(), 200);
-    let seen = upstream.last_request().raw.clone();
-    assert!(
-        seen.contains(SECRET),
-        "the route attaches the real secret: {seen}"
-    );
-
-    let lent: Vec<BodySeen> = shared
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|event| match event {
-            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(lent, vec![BodySeen::Held(body.clone().into_bytes())]);
-    let BodySeen::Held(bytes) = &lent[0] else {
-        unreachable!()
-    };
-    assert!(
-        !bytes
-            .windows(SECRET.len())
-            .any(|window| window == SECRET.as_bytes()),
-        "the lent body never holds the secret"
-    );
-}
-
 /// A body question reads the request's path and body from its `http:request` attempt, so both
-/// stay the workload's own when a credential is spliced into the path or the query: the real
-/// secret reaches the upstream and never the path or body a body helper is asked about.
+/// stay the workload's own wherever the credential capability splices the secret, in a header,
+/// the path, or the query: the real secret reaches the upstream, and the lent path and body keep
+/// the workload's placeholder and never hold the secret.
 #[test]
-fn a_lent_path_and_body_hold_no_path_or_query_secret() {
-    const SECRET: &str = "sk_live_never_in_a_lent_path";
+fn a_lent_path_and_body_hold_no_credential_the_route_attaches() {
+    const SECRET: &str = "sk_live_never_in_a_lent_body";
     let cases = [
+        (
+            "lendheader.test",
+            InjectMode::header("Bearer {}".to_string(), None).expect("a valid header placement"),
+        ),
         (
             "lendpath.test",
             InjectMode::url_path("/v1/{}/models").expect("a valid url-path placement"),
@@ -1232,18 +1184,26 @@ fn a_lent_path_and_body_hold_no_path_or_query_secret() {
             Arc::new(RecordingInterceptor::allowing(events.clone())),
         )
         .unwrap();
-        let (target, path) = if host == "lendpath.test" {
-            let path = format!("/v1/{phantom}/models");
-            (path.clone(), path)
-        } else {
-            (
+        let authorization = format!("Bearer {phantom}");
+        let (target, path, headers) = match host {
+            "lendheader.test" => (
+                "/items".to_string(),
+                "/items".to_string(),
+                vec![("Authorization", authorization.as_str())],
+            ),
+            "lendpath.test" => {
+                let path = format!("/v1/{phantom}/models");
+                (path.clone(), path, Vec::new())
+            }
+            _ => (
                 format!("/v1/models?key={phantom}"),
                 "/v1/models".to_string(),
-            )
+                Vec::new(),
+            ),
         };
         let body = format!(r#"{{"note":"{phantom}"}}"#);
         let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
-        client.send_request("POST", &target, &[], body.as_bytes());
+        client.send_request("POST", &target, &headers, body.as_bytes());
         assert_eq!(client.read_status(), 200, "{host}");
         let seen = upstream.last_request().raw.clone();
         assert!(
@@ -3622,26 +3582,35 @@ fn a_ranged_read_of_a_labelled_response_asks_for_the_whole_body() {
 }
 
 /// A response that is a range of a larger body reads as partial, so no helper judges a fragment as
-/// a whole body, even when the request method keeps its range fields.
+/// a whole body: on a write, which keeps its range fields, and on a ranged `GET` whose server
+/// answers with a fragment anyway, despite the removed range fields.
 #[test]
 fn a_partial_response_is_labelled_partial_not_held() {
-    let host = "range-partial.test";
-    let (upstream, handle, events) = labelling_gateway(
-        host,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/11\r\nContent-Length: 5\r\n\
-          Connection: close\r\n\r\n123-4",
-        1024,
-    );
-    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
-    client.send_request("POST", "/blob", &[("Range", "bytes=0-4")], b"x");
-    let response = client.read_response();
-    assert!(response.starts_with("HTTP/1.1 206 "), "{response}");
-    assert_eq!(
-        upstream.last_request().header("range").as_deref(),
-        Some("bytes=0-4"),
-        "a write keeps its range fields"
-    );
-    assert_eq!(label_of(&events), BodySeen::Partial);
+    for (method, body, kept) in [
+        ("POST", &b"x"[..], Some("bytes=0-4")),
+        ("GET", &b""[..], None),
+    ] {
+        let host = "range-partial.test";
+        let (upstream, handle, events) = labelling_gateway(
+            host,
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/11\r\nContent-Length: 5\r\n\
+              Connection: close\r\n\r\n123-4",
+            1024,
+        );
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.send_request(method, "/blob", &[("Range", "bytes=0-4")], body);
+        let response = client.read_response();
+        assert!(
+            response.starts_with("HTTP/1.1 206 "),
+            "{method}: {response}"
+        );
+        assert_eq!(
+            upstream.last_request().header("range").as_deref(),
+            kept,
+            "{method}: only a GET or HEAD leaves without its range fields"
+        );
+        assert_eq!(label_of(&events), BodySeen::Partial, "{method}");
+    }
 }
 
 /// A compressed reply on a credentialed route is refused, and its labelled permit still records
@@ -3718,23 +3687,4 @@ fn a_rewritten_mcp_frame_lends_the_bytes_it_forwards() {
         })
         .collect();
     assert_eq!(lent, vec![BodySeen::Held(forwarded.as_bytes().to_vec())]);
-}
-
-/// A ranged `GET` whose server answers with a fragment anyway, despite the removed range fields,
-/// reads as partial, so the fragment never passes as a whole body with no label.
-#[test]
-fn a_ranged_read_answered_in_part_anyway_reads_partial() {
-    let host = "range-anyway.test";
-    let (upstream, handle, events) = labelling_gateway(
-        host,
-        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/11\r\nContent-Length: 5\r\n\
-          Connection: close\r\n\r\n123-4",
-        1024,
-    );
-    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
-    client.send_request("GET", "/page", &[("Range", "bytes=0-4")], b"");
-    let response = client.read_response();
-    assert!(response.starts_with("HTTP/1.1 206 "), "{response}");
-    assert_eq!(upstream.last_request().header("range"), None);
-    assert_eq!(label_of(&events), BodySeen::Partial);
 }

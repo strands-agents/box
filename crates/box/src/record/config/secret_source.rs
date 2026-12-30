@@ -126,6 +126,16 @@ pub(crate) enum ProtectionOwner {
     EnrichmentHelper,
 }
 
+impl ProtectionOwner {
+    /// The indefinite article before this owner's name.
+    pub(crate) fn article(self) -> &'static str {
+        match self {
+            Self::SecretSource => "a",
+            Self::EnrichmentHelper => "an",
+        }
+    }
+}
+
 impl std::fmt::Display for ProtectionOwner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {

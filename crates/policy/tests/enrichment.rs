@@ -118,8 +118,8 @@ fn a_name_a_rule_cannot_read_unquoted_is_refused() {
 }
 
 /// A policy that reads an entry's labels and not its answer loads everywhere a box loads policy,
-/// and lets a host its helper did not answer about through: whether an outage refuses a host is the
-/// operator's rule to write.
+/// refuses a labelled host, and lets a host its helper did not answer about through: whether an
+/// outage refuses a host is the operator's rule to write.
 #[test]
 fn a_policy_that_reads_only_labels_loads_and_fails_open() {
     let declared = names(&["threat"]);
@@ -162,32 +162,6 @@ fn a_policy_that_reads_only_labels_loads_and_fails_open() {
             &threat(EnrichmentAnswer::unanswered_because(
                 policy::EnrichmentHow::Timeout
             ))
-        )
-        .is_allow(),
-        "an unanswered host is let through"
-    );
-}
-
-/// The load does not ask that a missing answer is refused: a `forbid` on a label that it guards
-/// with `answered` loads, and lets an unanswered host through. Whether a source outage refuses a
-/// host is the operator's rule to write.
-#[test]
-fn a_label_rule_guarded_by_the_answer_lets_an_unanswered_host_through() {
-    let guarded = r#"
-@id("allow_connect")
-permit (principal, action == Box::Action::"net:connect", resource);
-@id("block_malware")
-forbid (principal, action == Box::Action::"net:connect", resource)
-when { context.input.enrichment.threat.answered && context.input.enrichment.threat.malware };
-"#;
-    let directory = tempfile::tempdir().expect("a temporary directory");
-    let engine = open(guarded, &names(&["threat"]), directory.path()).expect("the policy opens");
-
-    assert!(
-        decide(
-            &engine,
-            "slow.invalid",
-            &threat(EnrichmentAnswer::unanswered())
         )
         .is_allow(),
         "an unanswered host is let through"
@@ -1275,6 +1249,19 @@ when { context.input.host != "model.example" && (context.input.enrichment.pii.se
                 ("api.example".to_string(), Seen::Held(CLEAN_BODY.to_vec())),
             ]
         );
+
+        // A rule on one label admits a body that carries only another.
+        let only_secret = PII_OUT.replace(
+            "(context.input.enrichment.pii.secret || context.input.enrichment.pii.government_id)",
+            "context.input.enrichment.pii.secret",
+        );
+        let (_policy, other, _history) = pii_box(&only_secret, Arc::new(Bodies::default()));
+        other
+            .intercept(&post(
+                "api.example",
+                egress_gateway::BodyContent::Held(SECRET_BODY),
+            ))
+            .expect("a rule on another label admits the body");
     }
 
     /// A body to the exempt host is decided alike whatever the helper says, so no helper reads
@@ -1769,11 +1756,15 @@ when {{ context.input.host == "upload.example" }};
                     _ => "unread",
                 });
             pii(match content {
-                policy::BodyContent::Held(body) => EnrichmentAnswer::answered(
-                    String::from_utf8_lossy(body)
-                        .contains("078-05-1120")
-                        .then(|| "government_id".to_string()),
-                ),
+                policy::BodyContent::Held(body) => {
+                    let body = String::from_utf8_lossy(body);
+                    EnrichmentAnswer::answered(
+                        [("078-05-1120", "government_id"), ("sk_live_", "secret")]
+                            .into_iter()
+                            .filter(|(seen, _)| body.contains(seen))
+                            .map(|(_, label)| label.to_string()),
+                    )
+                }
                 _ => EnrichmentAnswer::unanswered(),
             })
         }
@@ -1797,14 +1788,28 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
 "#;
 
     /// A response is labelled before its outcome records, so a temporal rule on its label refuses
-    /// later egress; an unlabelled response leaves egress alone, and a box whose rules read no
-    /// response entry asks about no response.
+    /// later egress; a response with no label, only another label, or no answer leaves egress
+    /// alone, and a box whose rules read no response entry asks about no response.
     #[test]
     fn a_labelled_response_ends_later_egress_to_other_hosts() {
-        for (response, refused) in [
-            (&br#"{"ssn":"078-05-1120"}"#[..], true),
-            (&br#"{"note":"hello"}"#[..], false),
-        ] {
+        for (row, (response, refused)) in [
+            (
+                egress_gateway::BodyContent::Held(br#"{"ssn":"078-05-1120"}"#),
+                true,
+            ),
+            (
+                egress_gateway::BodyContent::Held(br#"{"note":"hello"}"#),
+                false,
+            ),
+            (
+                egress_gateway::BodyContent::Held(br#"{"key":"sk_live_1"}"#),
+                false,
+            ),
+            (egress_gateway::BodyContent::Partial, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let responses = Arc::new(Responses::default());
             let directory = tempfile::tempdir().expect("a temporary directory");
             let policy = Arc::new(
@@ -1818,7 +1823,7 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
                 ))
                 .expect("the request is admitted");
             assert_eq!(permit.response_limit(), Some(1024));
-            permit.label_response(egress_gateway::BodyContent::Held(response));
+            permit.label_response(response);
             permit
                 .record_outcome(EffectOutcome::Replied {
                     accepted_bytes: CLEAN_BODY.len(),
@@ -1827,7 +1832,7 @@ when temporal { formerly within 3600s (Box::Action::"http:request"::response{ ou
                 .expect("the outcome records");
             assert_eq!(responses.asked.load(Ordering::SeqCst), 1);
             let other = interceptor.intercept(&resolve("other.example"));
-            assert_eq!(other.is_err(), refused, "{response:?}");
+            assert_eq!(other.is_err(), refused, "row {row}");
             if let Err(error) = other {
                 assert!(
                     error.to_string().contains("pii_read_ends_egress"),

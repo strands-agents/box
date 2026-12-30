@@ -208,8 +208,8 @@ entry still reads `answered: false`, and a refusal's reason says that Box did no
 `B0217` note, and the adapter asks about every name. When a `when temporal` clause reads an entry,
 the adapter sets nothing apart and asks about every name: a skipped question leaves an unanswered
 event in history, and a later decision on that history could differ from the one a real answer
-would give. Because this changes which names leave the box, a reload may not add or remove such a
-rule.
+would give. Because this changes which names leave the box, [a reload may not change
+it](policy.md#what-refuses-to-load).
 
 Each per-address decision reads the answers its host decision read and asks nothing, so the
 decisions of one connection agree even when the answer expires between them. The gateway makes one
@@ -303,9 +303,6 @@ fields from each `GET` or `HEAD` to a host whose responses it may label, and a r
 still partial, by `Content-Range`, `multipart/byteranges`, or a `206`, reads unanswered with
 `partial`. A ranged request with another method keeps its fields, and its partial reply reads the
 same.
-
-A reload may not change which response entries a `when temporal` clause reads, because that decides
-which responses the gateway holds.
 
 ### TLS and `http:request`
 

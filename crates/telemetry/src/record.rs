@@ -526,8 +526,8 @@ struct EnrichmentAttribute {
     name: String,
     answered: bool,
     labels: Vec<String>,
-    /// How Box came by the answer, such as `asked` or `cache`, once stated.
-    how: Option<String>,
+    /// How Box came by the answer, such as `asked` or `cache`.
+    how: String,
     /// How long the question took, in milliseconds, when Box asked one.
     latency_ms: Option<u64>,
 }
@@ -636,46 +636,26 @@ impl DecisionRecord {
         &self.would_deny
     }
 
-    /// State what the enrichment entry `name` answered about the destination, as
-    /// `strands.box.enrichment.<name>.answered` and `strands.box.enrichment.<name>.labels`.
+    /// State what the enrichment entry `name` answered about the destination, how Box came by the
+    /// answer, and how long its question took when it asked one, as the
+    /// `strands.box.enrichment.<name>` keys `answered`, `labels`, `how`, and `latency_ms`.
     #[must_use]
     pub fn enriched(
         mut self,
         name: &str,
         answered: bool,
         labels: impl IntoIterator<Item = String>,
+        how: &str,
+        latency: Option<std::time::Duration>,
     ) -> Self {
         self.enrichment.push(EnrichmentAttribute {
             name: bounded(name),
             answered,
             labels: labels.into_iter().map(|label| bounded(&label)).collect(),
-            how: None,
-            latency_ms: None,
+            how: bounded(how),
+            latency_ms: latency
+                .map(|latency| u64::try_from(latency.as_millis()).unwrap_or(u64::MAX)),
         });
-        self
-    }
-
-    /// State how Box came by the answer of the enrichment entry `name`, and how long its question
-    /// took when it asked one, as `strands.box.enrichment.<name>.how` and
-    /// `strands.box.enrichment.<name>.latency_ms`.
-    #[must_use]
-    pub fn enrichment_came(
-        mut self,
-        name: &str,
-        how: &str,
-        latency: Option<std::time::Duration>,
-    ) -> Self {
-        let name = bounded(name);
-        if let Some(entry) = self
-            .enrichment
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.name == name)
-        {
-            entry.how = Some(bounded(how));
-            entry.latency_ms =
-                latency.map(|latency| u64::try_from(latency.as_millis()).unwrap_or(u64::MAX));
-        }
         self
     }
 
@@ -693,14 +673,12 @@ impl DecisionRecord {
                         format!("{ENRICHMENT_PREFIX}{}.labels", entry.name),
                         text_list(entry.labels.iter().cloned()),
                     ),
-                ]
-                .into_iter()
-                .chain(entry.how.iter().map(|how| {
                     (
                         format!("{ENRICHMENT_PREFIX}{}.how", entry.name),
-                        AnyValue::String(how.clone().into()),
-                    )
-                }))
+                        AnyValue::String(entry.how.clone().into()),
+                    ),
+                ]
+                .into_iter()
                 .chain(entry.latency_ms.map(|latency| {
                     (
                         format!("{ENRICHMENT_PREFIX}{}.latency_ms", entry.name),

@@ -755,6 +755,35 @@ fn a_grant_that_can_change_the_helper_is_refused() {
     );
 }
 
+/// A run whose agent may read a path the helper names in `reads` is refused before the box stores
+/// its record, so the workload never reaches the helper's own files.
+#[test]
+fn a_grant_that_reaches_a_path_the_helper_reads_is_refused() {
+    let helper = Helper::new();
+    let store = tempfile::tempdir().expect("the helper's store");
+    // A grant names the path the kernel checks, which on macOS is not the temporary path itself.
+    let store = store.path().canonicalize().expect("the store resolves");
+    let entry = store.display().to_string();
+    let table = helper.table("threat", &[], &format!("reads = [{entry:?}]\n"));
+    let (configured, output) = Request::with_config("enrichment-reads", THREAT_POLICY, &table)
+        .agent_read(&[store.as_path()])
+        .attempt();
+    let text = seen(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains(&format!(
+            "this grant reaches {entry}, which the enrichment helper `threat` keeps from each \
+             workload (its `reads` entry {entry:?}). Keep each grant outside the paths that an \
+             enrichment helper names in `reads`"
+        )) && helper.asked().is_empty(),
+        "the refusal names the helper's table and its `reads` entry: {text}"
+    );
+    assert!(
+        stored_records(&configured.root()).is_empty(),
+        "the box stored no record before it refused: {text}"
+    );
+}
+
 /// A run whose agent may write a script or an interpreter that the helper's command runs is
 /// refused before the box stores its record, as for a secret source.
 #[test]

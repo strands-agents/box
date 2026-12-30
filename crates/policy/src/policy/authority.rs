@@ -685,86 +685,82 @@ impl Authority {
             None => request,
         };
         let identity = &request.identity();
+        // Fail-closed for a degraded tool: a rule that decides it has not validated, so
+        // its argument constraint is not enforceable. Deny outright — in any state — rather
+        // than let a hardcoded call ride the coarse `mcp:call` permit unconstrained.
+        if let ActionIdentity::McpTool { namespace, tool } = identity
+            && live
+                .degraded_tools
+                .contains(&(namespace.clone(), tool.clone()))
         {
-            {
-                // Fail-closed for a degraded tool: a rule that decides it has not validated, so
-                // its argument constraint is not enforceable. Deny outright — in any state — rather
-                // than let a hardcoded call ride the coarse `mcp:call` permit unconstrained.
+            return (Decision::no_match(), None);
+        }
+        match live.readiness {
+            Readiness::Discovering => {
+                // Guard: hold a `tools/call` whose per-tool typed action has not staged
+                // yet — its arg constraint is not enforceable, so deny transiently rather than
+                // let it ride the coarse permit unconstrained. Everything else (the model, other
+                // tools, `tools/list`) is decided against the committed schema-independent subset.
                 if let ActionIdentity::McpTool { namespace, tool } = identity
                     && live
-                        .degraded_tools
+                        .pending_tools
                         .contains(&(namespace.clone(), tool.clone()))
                 {
-                    return (Decision::no_match(), None);
+                    return (Decision::policy_pending(), None);
                 }
-                match live.readiness {
-                    Readiness::Discovering => {
-                        // Guard: hold a `tools/call` whose per-tool typed action has not staged
-                        // yet — its arg constraint is not enforceable, so deny transiently rather than
-                        // let it ride the coarse permit unconstrained. Everything else (the model, other
-                        // tools, `tools/list`) is decided against the committed schema-independent subset.
-                        if let ActionIdentity::McpTool { namespace, tool } = identity
-                            && live
-                                .pending_tools
-                                .contains(&(namespace.clone(), tool.clone()))
-                        {
-                            return (Decision::policy_pending(), None);
-                        }
-                    }
-                    Readiness::Ready => {}
-                }
-                // A reload may have replaced the policy since the pre-credential check. Repeat only
-                // the read-only path check under this same lock as the single durable authorization.
-                let ambiguous = if let ActionRequest::Request(Request::Http {
-                    host,
-                    port,
-                    method,
-                    path,
-                    body_bytes,
-                    intercepted,
-                    websocket,
-                    ..
-                }) = request
-                    && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
-                {
-                    live.engine
-                        .request_schema()
-                        .http_paths
-                        .check(
-                            principal,
-                            egress_gateway::HttpPathContext {
-                                host,
-                                port: *port,
-                                method,
-                                body_bytes: *body_bytes,
-                                intercepted: *intercepted,
-                                websocket: *websocket,
-                            },
-                        )
-                        .is_err()
-                } else {
-                    false
-                };
-                let log_only = self.lets_denials_through(live);
-                if ambiguous && !log_only {
-                    return (Decision::no_match(), None);
-                }
-                let (mut decision, request_id) = live.engine.decide(governed, principal, request);
-                #[cfg(feature = "egress-adapter")]
-                if skipped && let ActionRequest::Request(inner) = request {
-                    decision = live.engine.attributed_unread(principal, inner, decision);
-                }
-                #[cfg(not(feature = "egress-adapter"))]
-                let _ = skipped;
-                if ambiguous && decision.is_allow() {
-                    decision = Decision::no_match();
-                }
-                (
-                    decision.unenforced_when(log_only, request_id.is_some()),
-                    request_id,
-                )
             }
+            Readiness::Ready => {}
         }
+        // A reload may have replaced the policy since the pre-credential check. Repeat only
+        // the read-only path check under this same lock as the single durable authorization.
+        let ambiguous = if let ActionRequest::Request(Request::Http {
+            host,
+            port,
+            method,
+            path,
+            body_bytes,
+            intercepted,
+            websocket,
+            ..
+        }) = request
+            && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
+        {
+            live.engine
+                .request_schema()
+                .http_paths
+                .check(
+                    principal,
+                    egress_gateway::HttpPathContext {
+                        host,
+                        port: *port,
+                        method,
+                        body_bytes: *body_bytes,
+                        intercepted: *intercepted,
+                        websocket: *websocket,
+                    },
+                )
+                .is_err()
+        } else {
+            false
+        };
+        let log_only = self.lets_denials_through(live);
+        if ambiguous && !log_only {
+            return (Decision::no_match(), None);
+        }
+        let (mut decision, request_id) = live.engine.decide(governed, principal, request);
+        #[cfg(feature = "egress-adapter")]
+        if skipped && let ActionRequest::Request(inner) = request {
+            decision = live.engine.attributed_unread(principal, inner, decision);
+        }
+        #[cfg(not(feature = "egress-adapter"))]
+        let _ = skipped;
+        if ambiguous && decision.is_allow() {
+            decision = Decision::no_match();
+        }
+        (
+            decision.unenforced_when(log_only, request_id.is_some()),
+            request_id,
+        )
     }
 
     pub(super) fn set_periodic_history(

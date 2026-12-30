@@ -1322,7 +1322,9 @@ pub(crate) fn refuse_input_reads_before_discovery(
     expanded: &[String],
     base: &SchemaBase,
 ) -> Result<(), Refused> {
-    let policy_schema = PolicySchema::from_cedarschema_str(&base.source()?)
+    // Box's actions with the entries' inputs, and no tool grammar, so a box without an entry is
+    // checked against the shipped vocabulary alone.
+    let policy_schema = PolicySchema::from_cedarschema_str(&base.actions()?)
         .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))?;
     let service = service_schema()?;
     let lower_alone = |text: &str| {
@@ -1991,16 +1993,22 @@ fn refuse_unrecorded_errors(
 ) -> Result<(), Refused> {
     let mut findings = Vec::new();
     for policy in parsed.policies() {
-        let mut named: Vec<String> = Vec::new();
+        let mut predicates = Vec::new();
         for condition in policy.temporal_conditions() {
-            visit_predicates(condition, &mut |predicate| {
-                let (namespace, action, kind) =
-                    (&predicate.namespace, &predicate.action, &predicate.kind);
-                if kind == KIND_ERROR && unrecorded(namespace, action) {
-                    named.push(format!("{}::{action:?}::{kind}", namespace.join("::")));
-                }
-            });
+            predicate_events(condition, &mut predicates);
         }
+        let mut named: Vec<String> = predicates
+            .into_iter()
+            .filter(|event| event.kind == KIND_ERROR && unrecorded(&event.namespace, &event.action))
+            .map(|event| {
+                format!(
+                    "{}::{:?}::{}",
+                    event.namespace.join("::"),
+                    event.action,
+                    event.kind
+                )
+            })
+            .collect();
         named.dedup();
         if named.is_empty() {
             continue;
@@ -2150,26 +2158,20 @@ fn refuse_inert_request_paths(
 ) -> Result<(), Refused> {
     use dogwood_language::temporal_ast::Term;
     for policy in parsed.policies() {
-        let mut inert = None;
+        let mut predicates = Vec::new();
         for condition in policy.temporal_conditions() {
-            visit_predicates(condition, &mut |predicate| {
-                if inert.is_some() || !is_request_event(&predicate.namespace, &predicate.action) {
-                    return;
-                }
-                inert = predicate
-                    .args
-                    .iter()
-                    .find_map(|argument| match &argument.value {
-                        Term::String(literal) if argument.field_path() == ["input", "path"] => {
-                            Some((
-                                literal.clone(),
-                                crate::spelling::request_path_fault(literal)?,
-                            ))
-                        }
-                        _ => None,
-                    });
-            });
+            predicate_events(condition, &mut predicates);
         }
+        let inert = predicates
+            .into_iter()
+            .filter(|predicate| is_request_event(&predicate.namespace, &predicate.action))
+            .flat_map(|predicate| &predicate.args)
+            .find_map(|argument| match &argument.value {
+                Term::String(literal) if argument.field_path() == ["input", "path"] => {
+                    Some((literal, crate::spelling::request_path_fault(literal)?))
+                }
+                _ => None,
+            });
         let Some((literal, fault)) = inert else {
             continue;
         };
@@ -2213,25 +2215,24 @@ fn is_request_event(namespace: &[String], action: &str) -> bool {
             .contains(&action)
 }
 
-/// Call `visit` with every predicate in a temporal condition, including each one inside an
-/// aggregate.
-pub(crate) fn visit_predicates<Visit: FnMut(&dogwood_language::temporal_ast::Predicate)>(
-    condition: &dogwood_language::temporal_ast::Condition,
-    visit: &mut Visit,
+/// Collect every predicate in a temporal condition.
+pub(crate) fn predicate_events<'a>(
+    condition: &'a dogwood_language::temporal_ast::Condition,
+    out: &mut Vec<&'a dogwood_language::temporal_ast::Predicate>,
 ) {
     use dogwood_language::temporal_ast::{AggExprKind, ConditionKind, Term};
-    fn term_events<Visit: FnMut(&dogwood_language::temporal_ast::Predicate)>(
-        term: &Term,
-        visit: &mut Visit,
+    fn term_events<'a>(
+        term: &'a Term,
+        out: &mut Vec<&'a dogwood_language::temporal_ast::Predicate>,
     ) {
         match term {
             Term::Agg(aggregate) => match &aggregate.kind {
                 AggExprKind::Sum { body, .. } | AggExprKind::Count { body, .. } => {
-                    visit_predicates(body, visit);
+                    predicate_events(body, out);
                 }
                 AggExprKind::Call(_) => {}
             },
-            Term::Array(items) => items.iter().for_each(|item| term_events(item, visit)),
+            Term::Array(items) => items.iter().for_each(|item| term_events(item, out)),
             _ => {}
         }
     }
@@ -2239,23 +2240,23 @@ pub(crate) fn visit_predicates<Visit: FnMut(&dogwood_language::temporal_ast::Pre
         ConditionKind::And { left, right }
         | ConditionKind::Or { left, right }
         | ConditionKind::Since { left, right, .. } => {
-            visit_predicates(left, visit);
-            visit_predicates(right, visit);
+            predicate_events(left, out);
+            predicate_events(right, out);
         }
         ConditionKind::Not { inner: body }
         | ConditionKind::Formerly { body, .. }
         | ConditionKind::Previous { body, .. }
         | ConditionKind::Exists { body, .. }
-        | ConditionKind::Refine { base: body, .. } => visit_predicates(body, visit),
+        | ConditionKind::Refine { base: body, .. } => predicate_events(body, out),
         ConditionKind::Predicate(predicate) => {
-            visit(predicate);
+            out.push(predicate);
             for argument in &predicate.args {
-                term_events(&argument.value, visit);
+                term_events(&argument.value, out);
             }
         }
         ConditionKind::Comparison { left, right, .. } => {
-            term_events(left, visit);
-            term_events(right, visit);
+            term_events(left, out);
+            term_events(right, out);
         }
         ConditionKind::Tp { .. } | ConditionKind::Call(_) | ConditionKind::SigilRef { .. } => {}
     }

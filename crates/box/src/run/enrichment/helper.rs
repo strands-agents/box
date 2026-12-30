@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +42,11 @@ const WRITE_QUEUE: usize = 64;
 /// busy unless none waits, so one body at the largest `max-body-bytes` can always be asked about.
 const MAXIMUM_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 
+/// The questions in a row that time out, while the helper writes no answer line for as many of
+/// their timeouts, after which Box takes the helper for down and starts it again, so a helper that
+/// reads and never answers does not cost every later question its full timeout.
+const MAXIMUM_TIMEOUTS: u32 = 5;
+
 /// How long a helper has to exit after its stdin closes, before Box kills it.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -59,6 +64,10 @@ struct Pending {
     down: AtomicBool,
     /// The bytes of question lines queued and not yet written or dropped.
     queued: AtomicUsize,
+    /// The questions in a row that timed out since the helper last wrote an answer line.
+    timeouts: AtomicU32,
+    /// When the helper last wrote an answer line, or its handshake.
+    answered: Mutex<Option<Instant>>,
 }
 
 /// One line for the writer: a question's, with its `id`, or the handshake.
@@ -68,6 +77,28 @@ struct Line {
 }
 
 impl Pending {
+    /// Note an answer line: the helper is answering, whatever the question.
+    fn answer(&self) {
+        self.timeouts.store(0, Ordering::Release);
+        if let Ok(mut answered) = self.answered.lock() {
+            *answered = Some(Instant::now());
+        }
+    }
+
+    /// Count a question that timed out after `timeout`, and say whether the helper is silent:
+    /// [`MAXIMUM_TIMEOUTS`] questions in a row timed out and it wrote no answer line for as many
+    /// timeouts.
+    fn silent(&self, timeout: Duration) -> bool {
+        let timeouts = self.timeouts.fetch_add(1, Ordering::AcqRel) + 1;
+        let quiet = self
+            .answered
+            .lock()
+            .ok()
+            .and_then(|answered| *answered)
+            .is_some_and(|answered| answered.elapsed() >= timeout * MAXIMUM_TIMEOUTS);
+        timeouts >= MAXIMUM_TIMEOUTS && quiet
+    }
+
     /// Mark the helper down and wake each waiting question, which then reads it down.
     fn fail(&self) {
         self.down.store(true, Ordering::Release);
@@ -506,6 +537,9 @@ impl Source for Helper {
             Ok(Reply::Error) => Err(Unanswered::Error),
             Err(RecvTimeoutError::Timeout) => {
                 forget();
+                if running.pending.silent(timeout) {
+                    running.pending.fail();
+                }
                 Err(Unanswered::Timeout)
             }
             Err(RecvTimeoutError::Disconnected) => Err(Unanswered::Down),
@@ -596,6 +630,8 @@ fn read_answers(
                     return;
                 };
                 if let Some(ready) = ready.take() {
+                    // Silence counts from the handshake, so a slow start is not taken for it.
+                    pending.answer();
                     let _ = ready.send(Some(line));
                     continue;
                 }
@@ -603,6 +639,7 @@ fn read_answers(
                     pending.fail();
                     return;
                 };
+                pending.answer();
                 let reply = serde_json::from_str::<Answer>(&line).map_or(Reply::Error, reply);
                 let waiting = pending
                     .waiting
@@ -662,7 +699,7 @@ mod tests {
     /// A shell helper that notes each start and its environment in `dir`, sleeps `slow-start`
     /// seconds before it is ready on every start after the first when `dir/slow-start` exists,
     /// notes the host of each line it reads in `dir/hosts`, answers each host with no labels,
-    /// answers `slow.example` two seconds late, answers
+    /// answers `slow.example` two seconds late, answers `silent.example` never, answers
     /// `error.example` with an error, and exits when asked about `exit.example`.
     const SCRIPT: &str = r#"#!/bin/sh
 dir=$1
@@ -672,6 +709,7 @@ pwd > "$dir/cwd"
 echo $$ > "$dir/pid"
 if [ -f "$dir/slow-start" ] && [ "$(wc -l < "$dir/starts")" -gt 1 ]; then sleep "$(cat "$dir/slow-start")"; fi
 read -r hello
+if [ -f "$dir/slow-hello" ] && [ "$(wc -l < "$dir/starts")" -eq 1 ]; then sleep "$(cat "$dir/slow-hello")"; fi
 printf '%s\n' '{"protocol":"box.enrichment.v1","ready":true}'
 while read -r line; do
   printf '%s\n' "$line" | sed 's/.*"host":"\([^"]*\)".*/\1/' >> "$dir/hosts"
@@ -681,6 +719,7 @@ while read -r line; do
     *slow.example*) sleep 2; printf '{"id":%s,"labels":[]}\n' "$id";;
     *error.example*) printf '{"id":%s,"error":"no answer"}\n' "$id";;
     *garbage.example*) echo 'not json'; sleep 5;;
+    *silent.example*) ;;
     *upper.example*) printf '{"id":%s,"labels":[{"label":"malware","confidence":"HIGH"}],"ttl_seconds":300}\n' "$id";;
     *lower.example*) printf '{"id":%s,"labels":[{"label":"malware","confidence":"high"}],"ttl_seconds":300}\n' "$id";;
     *noconf.example*) printf '{"id":%s,"labels":[{"label":"malware"}],"ttl_seconds":300}\n' "$id";;
@@ -847,6 +886,85 @@ done
             fixture.ask("error.example"),
             Err(Unanswered::Error)
         ));
+    }
+
+    /// A helper that reads each question and answers none is taken for down after
+    /// [`MAXIMUM_TIMEOUTS`] questions in a row time out, and is started again, so later questions
+    /// do not each wait out the timeout; a late answer between timeouts keeps it running.
+    #[test]
+    fn a_helper_that_never_answers_is_started_again() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let short = Duration::from_millis(100);
+        for _ in 0..MAXIMUM_TIMEOUTS {
+            let answer = fixture
+                .helper
+                .classify(Question::Host("silent.example"), short);
+            assert!(
+                matches!(answer, Err(Unanswered::Timeout)),
+                "{:?}",
+                answer.err()
+            );
+        }
+        fixture.answered_within("clean.example", Duration::from_secs(10));
+        assert_eq!(fixture.starts(), 2, "the silent helper was started again");
+    }
+
+    /// An answer between timeouts keeps a helper running: it ends the run of timeouts, so only
+    /// [`MAXIMUM_TIMEOUTS`] in a row with no answer line take the helper for down.
+    #[test]
+    fn an_answer_between_timeouts_keeps_the_helper_running() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        let short = Duration::from_millis(100);
+        for _ in 0..2 {
+            for _ in 1..MAXIMUM_TIMEOUTS {
+                let answer = fixture
+                    .helper
+                    .classify(Question::Host("silent.example"), short);
+                assert!(matches!(answer, Err(Unanswered::Timeout)));
+            }
+            fixture.answered_within("clean.example", Duration::from_secs(5));
+        }
+        // Past as many timeouts since the last answer, one more timeout starts a new run.
+        std::thread::sleep(short * MAXIMUM_TIMEOUTS);
+        let answer = fixture
+            .helper
+            .classify(Question::Host("silent.example"), short);
+        assert!(matches!(answer, Err(Unanswered::Timeout)));
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        assert_eq!(fixture.starts(), 1, "an answer ends each run of timeouts");
+    }
+
+    /// Silence counts from the handshake, so a helper that took long to start and then meets a
+    /// burst of questions that time out together is not taken for down.
+    #[test]
+    fn a_slow_start_is_not_taken_for_silence() {
+        let fixture = Fixture::new(&[]);
+        std::fs::write(fixture.dir.path().join("slow-hello"), "1").expect("the delay");
+        fixture.helper.start().expect("the helper starts");
+        let short = Duration::from_millis(100);
+        std::thread::scope(|scope| {
+            for _ in 0..MAXIMUM_TIMEOUTS {
+                scope.spawn(|| {
+                    let answer = fixture
+                        .helper
+                        .classify(Question::Host("silent.example"), short);
+                    assert!(
+                        matches!(answer, Err(Unanswered::Timeout)),
+                        "{:?}",
+                        answer.err()
+                    );
+                });
+            }
+        });
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        assert_eq!(
+            fixture.starts(),
+            1,
+            "a burst after a slow start keeps the helper"
+        );
     }
 
     /// A body that waits behind a stalled helper and times out is dropped unwritten, so the

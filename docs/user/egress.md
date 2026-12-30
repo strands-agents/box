@@ -881,12 +881,12 @@ What Box asks, and when:
   takes no part, so Box asks about a name that only such a rule refuses. When Box cannot make this
   check, a `B0217` line says so, and Box asks about every name. Box also asks nothing when no rule
   with a `when temporal` clause reads an entry and the rules decide the connection alike for every
-  answer the entries can give: every combination of its labels, answered or not. With more than
-  512 such answer sets, Box makes only the first check. One table with eight labels gives 257.
+  answer the entries can give: every combination of its labels, answered or not, up to [a
+  bound](../design/egress.md#enrichment-before-the-host-decision).
 - **A rule that reads an answer from history makes Box ask about every name.** When a `when
   temporal` clause reads an entry, an answer that Box skipped could change a later decision, so Box
-  skips no question while that rule is installed. A reload cannot add or remove such a rule;
-  restart the box to apply it.
+  skips no question while that rule is installed. [A reload cannot add or remove such a
+  rule](policy.md#rules-on-an-enrichment-answer).
 - **Box asks only on the decision before DNS.** The gateway decides `net:connect` on the host, then
   again on each address it resolved. The decisions on the addresses read the answer that the first
   decision got and ask nothing.
@@ -947,8 +947,8 @@ forbid (principal, action == Box::Action::"http:request", resource)
 unless { context.input.host == "model.example" || context.input.enrichment.pii.answered };
 ```
 
-`pii_out` alone lets through a body the helper gave no answer about, so a workload could pass it with
-a body over the limit or a `Content-Encoding`; `pii_unanswered` refuses those too.
+Keep `pii_unanswered`: [a label rule alone lets an unanswered body
+through](policy.md#rules-on-an-enrichment-answer).
 
 A body table classifies the bytes the workload chooses to send. It catches what a careless or
 misled agent sends, and it is no boundary against a workload that hides its data: one can encode
@@ -1021,16 +1021,18 @@ with these differences:
   history alone. A box whose rules read no response entry holds no response and asks about none.
 - **Box holds a response up to the table's `max-body-bytes`.** It holds a response whose whole
   body fits, whether it states its length or arrives chunked. A response that passes the limit
-  reads `answered: false` with `large`, and Box releases it as soon as it passes, without waiting
-  for the rest. An event stream (`text/event-stream`) is never held and reads `answered: false`
-  with `streamed`.
+  reads `answered: false`, and Box releases it as soon as it passes, without waiting for the rest.
+  An event stream (`text/event-stream`) is never held and reads `answered: false`.
+- **Box holds every other response that streams.** A newline-delimited JSON stream or a long-poll
+  reply reaches the workload only when it ends or passes `max-body-bytes`, so a client that reads
+  it as it arrives waits. Name such a host in `skip-hosts`.
 - **Box asks for the response unencoded.** When it may label a host's responses, Box sends that
   host `Accept-Encoding: identity`. A response with a `Content-Encoding` other than `identity`
-  reads `answered: false` with `encoded`, and Box streams it on without waiting.
+  reads `answered: false`, and Box streams it on without waiting.
 - **Box asks for the whole response.** When it may label a host's responses, Box removes the
   `Range`, `If-Range`, `Request-Range`, and `x-ms-range` fields from each `GET` or `HEAD` it sends
   that host. A response that is still a range of a larger body, such as a `206`, reads
-  `answered: false` with `partial`, because its bytes are not the whole content.
+  `answered: false`, because its bytes are not the whole content.
 - **`skip-hosts` keeps a host's traffic unheld.** Name the model's host in the table's
   `skip-hosts`, so Box neither holds its responses nor asks about its bodies. A request body to
   that host reads `answered: false` with `skipped`. A response from a host that every response
@@ -1049,8 +1051,8 @@ with these differences:
   unless the agent needs it.
 
 History records what each response table answered on the `http:request` outcome, with
-`answered` and a Bool for each label. Telemetry exports decisions, not outcomes, so it carries no
-response answer.
+`answered` and a Bool for each label, and not why a response went unanswered. Telemetry exports
+decisions, not outcomes, so it carries no response answer.
 
 ## Errors and exit codes
 

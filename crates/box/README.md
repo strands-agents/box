@@ -762,10 +762,8 @@ Use `ReloadRefused::is_not_running()` to distinguish that case from a rejected p
 A rule for an MCP tool can reload only after Box loads that server's tool definitions.
 Without them, even reloading the unchanged policy is refused. If policy blocks discovery,
 waiting will not help. The current policy stays in place.
-A reload whose rules read a different set of `[enrichment.<name>]` entries than the running
-policy's is refused too, because the box started a helper only for each entry its rules read when
-it started. So is a reload that adds or removes a `when temporal` clause that reads an entry.
-Restart the box to change either.
+A reload that changes which `[enrichment.<name>]` entries the rules read is refused too, as
+[rules on an enrichment answer](../../docs/user/policy.md#rules-on-an-enrichment-answer) states.
 
 To check the workload caps a tool will write into `[limits]`, before it writes them:
 

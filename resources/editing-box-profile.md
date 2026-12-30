@@ -395,8 +395,11 @@ profile lists a plugin, in `plugins`: `@box/<name>` is a shipped plugin, a plain
 `~/.strands/box/plugins/<name>/plugin.toml`, and `@<scope>/<name>` is
 `~/.strands/box/external/<scope>/plugins/<name>/plugin.toml`. A shipped plugin is a folder in
 `resources/plugins/` beside the installed `box` program, or in `$BOX_RESOURCES/plugins/`.
-A plugin of kind `"enrichment"` names a helper that labels each host the agent connects to; a
-rule reads its answer as `context.input.enrichment.<entry>`, and only a plugin declares an entry.
+A plugin of kind `"enrichment"` names a helper that labels each host the agent connects to, each
+request body it sends, or each response body it receives, as its `subject` says; a rule reads its
+answer as `context.input.enrichment.<entry>` on `net:connect` or `http:request`, or as
+`output.enrichment.<entry>` on `http:request::response` in a `when temporal` clause, and only a
+plugin declares an entry.
 `box profile create --with <agent>,<plugin>` lists a plugin in `plugins`.
 `packs`, `extend`, and `include` refuse a plugin. One scheme has one
 declaration, from a plugin or the profile. Only the profile writes a reference in a declared

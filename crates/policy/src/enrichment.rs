@@ -832,18 +832,21 @@ fn temporal_paths(
     for (ordinal, rule) in expanded.iter().enumerate() {
         if let Ok(parsed) = dogwood_language::ParsedPolicySet::parse(rule, service) {
             for policy in parsed.policies() {
+                let mut predicates = Vec::new();
                 for condition in policy.temporal_conditions() {
-                    crate::dogwood::visit_predicates(condition, &mut |predicate| {
-                        if predicate.namespace == ["Box", "Action"]
-                            && (predicate.action == action::NET_CONNECT
-                                || predicate.action == action::HTTP_REQUEST)
-                        {
-                            paths[ordinal].extend(
-                                predicate.args.iter().map(|argument| argument.field_path()),
-                            );
-                        }
-                    });
+                    crate::dogwood::predicate_events(condition, &mut predicates);
                 }
+                paths[ordinal].extend(
+                    predicates
+                        .into_iter()
+                        .filter(|predicate| {
+                            predicate.namespace == ["Box", "Action"]
+                                && (predicate.action == action::NET_CONNECT
+                                    || predicate.action == action::HTTP_REQUEST)
+                        })
+                        .flat_map(|predicate| &predicate.args)
+                        .map(|argument| argument.field_path()),
+                );
             }
         }
     }
@@ -1166,7 +1169,9 @@ mod tests {
             (EnrichmentHow::Down, "down"),
             (EnrichmentHow::Busy, "busy"),
             (EnrichmentHow::Large, "large"),
+            (EnrichmentHow::Streamed, "streamed"),
             (EnrichmentHow::Encoded, "encoded"),
+            (EnrichmentHow::Partial, "partial"),
         ];
         for (how, spelling) in spelled {
             assert_eq!(how.as_str(), spelling);

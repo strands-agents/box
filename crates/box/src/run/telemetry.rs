@@ -409,9 +409,13 @@ impl EffectiveDecision {
             .enrichment
             .iter()
             .fold(record, |record, (name, answer)| {
-                record
-                    .enriched(name, answer.is_answered(), answer.labels().iter().cloned())
-                    .enrichment_came(name, answer.how().as_str(), answer.latency())
+                record.enriched(
+                    name,
+                    answer.is_answered(),
+                    answer.labels().iter().cloned(),
+                    answer.how().as_str(),
+                    answer.latency(),
+                )
             });
         record
             .correlated(self.correlation)
@@ -1663,6 +1667,33 @@ mod tests {
             catalogs,
             coordinator,
         )
+    }
+
+    /// **A skipped entry's reason names the entry and why Box did not ask**, in the words of each
+    /// action: only a body table can skip a host, and an answered entry adds nothing.
+    #[test]
+    fn a_skipped_entry_is_named_in_the_words_of_its_action() {
+        let facts: EnrichmentFacts = [
+            (
+                "threat".to_string(),
+                policy::EnrichmentAnswer::unanswered_because(policy::EnrichmentHow::Skipped),
+            ),
+            (
+                "clean".to_string(),
+                policy::EnrichmentAnswer::answered(Vec::new()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            skipped_entries(r#"Box::Action::"net:connect""#, &facts),
+            "; Box did not ask [enrichment.threat], because no answer could change the decision"
+        );
+        assert_eq!(
+            skipped_entries(r#"Box::Action::"http:request""#, &facts),
+            "; Box did not ask [enrichment.threat], because no answer could change the decision \
+             or its table skips this host"
+        );
     }
 
     /// An enricher with no entry, for a box that declares none.

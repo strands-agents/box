@@ -1038,6 +1038,46 @@ fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
         .expect("a helper outside every place that a box can write");
 }
 
+/// An enrichment helper whose `#!` interpreter a write grant of the agent reaches is refused,
+/// because the workload could replace what Box runs outside every sandbox.
+#[test]
+fn an_enrichment_helper_under_a_write_grant_is_refused() {
+    let (scene, mut host) = plugins_scene();
+    plugin(
+        &scene,
+        "blocklist",
+        "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    let granted = scene.root.join("granted");
+    let interpreter = granted.join("interpreter");
+    binary(&interpreter);
+    let script = scene.root.join("tools/blocklist");
+    crate::fixtures::write(&script, &format!("#!{}\nexit 0\n", interpreter.display()));
+    crate::fixtures::executable(&script);
+    let text = format!(
+        "plugins = [\"@box/blocklist\"]\n[project]\naccess = \"none\"\n\
+         [agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.write = [{:?}]\n\
+         [options]\nblocklist.path = {:?}\n",
+        granted.display().to_string(),
+        script.display().to_string()
+    );
+    match scene.compile_using(&profile(&text), &mut host, "/usr/bin:/bin") {
+        Err(Error::ProgramUnderWrite {
+            program,
+            grant,
+            writer,
+            ..
+        }) => assert_eq!(
+            (program, grant, writer.as_str()),
+            (interpreter.clone(), granted.clone(), "agent")
+        ),
+        other => panic!("a helper whose interpreter the agent can replace, not {other:?}"),
+    }
+}
+
 #[test]
 fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
     let (scene, mut host) = plugins_scene();

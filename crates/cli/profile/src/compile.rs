@@ -1189,54 +1189,57 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         });
     }
     for (scheme, source) in &profile.secret_source {
-        let mut command = with_flag_values(owned(source.get("command")));
-        let interpreters: Vec<String> = command
-            .first()
-            .and_then(|program| source_interpreters(Path::new(program)).ok())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|path| path.to_str().map(str::to_string))
-            .collect();
-        command.extend(interpreters);
         let completed = completed_by(profile, scheme, source);
-        command.extend(completed.iter().map(|(path, _)| path.clone()));
-        found.push(Reach {
-            table: format!("secret-source.{scheme}"),
-            command,
+        found.push(host_program(
+            format!("secret-source.{scheme}"),
+            source.get("command"),
             completed,
-            arguments: Vec::new(),
-            exec: Vec::new(),
-            receive_mounts: Vec::new(),
-            write: Vec::new(),
-            write_protected: Vec::new(),
-            search_path: None,
-            operator_path: false,
-        });
+        ));
     }
     for (entry, table) in &profile.enrichment {
-        let mut command = with_flag_values(owned(table.get("command")));
-        let interpreters: Vec<String> = command
-            .first()
-            .and_then(|program| source_interpreters(Path::new(program)).ok())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|path| path.to_str().map(str::to_string))
-            .collect();
-        command.extend(interpreters);
-        found.push(Reach {
-            table: format!("{}.{entry}", crate::plugin::ENRICHMENT),
-            command,
-            completed: Vec::new(),
-            arguments: Vec::new(),
-            exec: Vec::new(),
-            receive_mounts: Vec::new(),
-            write: Vec::new(),
-            write_protected: Vec::new(),
-            search_path: None,
-            operator_path: false,
-        });
+        found.push(host_program(
+            format!("{}.{entry}", crate::plugin::ENRICHMENT),
+            table.get("command"),
+            Vec::new(),
+        ));
     }
     found
+}
+
+/// The reach of the program that `table` runs as `command` outside every sandbox: the command
+/// with its flag values, its `#!` interpreters, and each path of `completed`, which grants nothing.
+fn host_program(
+    table: String,
+    command: Option<&toml::Value>,
+    completed: Vec<(String, String)>,
+) -> Reach {
+    let mut command = with_flag_values(
+        strings_in(command)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    );
+    let interpreters: Vec<String> = command
+        .first()
+        .and_then(|program| source_interpreters(Path::new(program)).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| path.to_str().map(str::to_string))
+        .collect();
+    command.extend(interpreters);
+    command.extend(completed.iter().map(|(path, _)| path.clone()));
+    Reach {
+        table,
+        command,
+        completed,
+        arguments: Vec::new(),
+        exec: Vec::new(),
+        receive_mounts: Vec::new(),
+        write: Vec::new(),
+        write_protected: Vec::new(),
+        search_path: None,
+        operator_path: false,
+    }
 }
 
 /// `command`, and after it the value of each `<flag>=<value>` element whose value is a full path
