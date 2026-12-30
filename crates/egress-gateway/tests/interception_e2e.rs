@@ -2137,7 +2137,7 @@ fn holds(bytes: &[u8], needle: &[u8]) -> bool {
 fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
     let host = "api.echo.test";
     // (the charset the body is written in, each `Content-Type` of the reply)
-    let cases: [(&str, &[&str]); 22] = [
+    let cases: [(&str, &[&str]); 25] = [
         ("utf-16le", &["application/json; charset=utf-16le"]),
         ("utf-16be", &["application/json; charset=UTF-16BE"]),
         ("utf-16le", &["application/json; charset=\"utf-16\""]),
@@ -2174,6 +2174,10 @@ fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
             &["text/plain; charset=utf-8, text/plain; charset=utf-16"],
         ),
         ("utf-16le", &["text/plain; charset='utf-16'"]),
+        // A `,` in the name with no second media type after it, or with no name before it.
+        ("utf-16le", &["text/plain; charset=utf-8,utf-16"]),
+        ("utf-16le", &["text/plain; charset=,utf-16"]),
+        ("utf-16le", &["text/plain; charset=, text/plain"]),
         // A name the gateway does not know is not read either.
         ("utf-16le", &["application/json; charset=x-user-defined-16"]),
     ];

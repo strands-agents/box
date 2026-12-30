@@ -3,7 +3,7 @@
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A scan compares a body's bytes with a value's UTF-8 bytes, so it reads a body only in a charset that writes each ASCII character as its one ASCII byte, with nothing between two of them | [`reads_as_ascii`] reads the labels the WHATWG Encoding Standard gives each such encoding, and a few more that servers send, and every other name is one the scan does not read |
-//! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;` or `,`, without quotes, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
+//! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, or up to a `,` that a second media type follows, without quotes, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
 //! | A whole body that starts with a UTF-16 or UTF-32 byte-order mark is in one of those charsets whatever its `Content-Type` says; the callers check a whole response and not a partial one | [`starts_with_wide_mark`] |
 
 /// The labels of each encoding in the WHATWG Encoding Standard ("Names and labels",
@@ -291,12 +291,21 @@ pub(crate) fn named_in(content_type: &str) -> impl Iterator<Item = &str> {
         let rest = after_the_word(&content_type[at..])?;
         let rest = rest.split(';').next().unwrap_or(rest);
         let (_, value) = rest.split_once('=')?;
-        // A `,` ends the value too, as in two `Content-Type` values a server or a proxy joined
-        // into one; the `charset` of the second is read on its own.
-        let value = value.split(',').next().unwrap_or(value);
-        let value = value.trim_ascii().trim_matches(QUOTES).trim_ascii();
+        // A `,` ends the name only where a second media type follows it, as in two
+        // `Content-Type` values a server or a proxy joined into one; a `charset` of the second is
+        // read on its own. Any other value with a `,` is kept whole, and so is not a name read.
+        let value = match value.split_once(',') {
+            Some((name, more)) if !unquoted(name).is_empty() && more.contains('/') => name,
+            _ => value,
+        };
+        let value = unquoted(value);
         (!value.is_empty()).then_some(value)
     })
+}
+
+/// `text` without the ASCII whitespace and the quotes around it.
+fn unquoted(text: &str) -> &str {
+    text.trim_ascii().trim_matches(QUOTES).trim_ascii()
 }
 
 /// The quotes around a charset name: the `"` of a quoted value, and the `'` that some servers
@@ -422,9 +431,17 @@ mod tests {
                 &["utf-8", "utf-8"],
             ),
             ("text/plain; charset=utf-16, text/plain", &["utf-16"]),
-            ("text/plain; charset=utf-16,utf-8", &["utf-16"]),
-            ("text/plain; charset=\"utf-16, x\"", &["utf-16"]),
-            ("text/plain; charset=,utf-16", &[]),
+            // A `,` with no second media type after it, or no name before it, stays in the name.
+            ("text/plain; charset=utf-16,utf-8", &["utf-16,utf-8"]),
+            ("text/plain; charset=utf-8,utf-16", &["utf-8,utf-16"]),
+            ("text/plain; charset=utf-8, utf-16", &["utf-8, utf-16"]),
+            ("text/plain; charset=\"utf-16, x\"", &["utf-16, x"]),
+            ("text/plain; charset=utf-8,", &["utf-8,"]),
+            ("text/plain; charset=,utf-16", &[",utf-16"]),
+            ("text/plain; charset=, text/plain", &[", text/plain"]),
+            ("text/plain; charset=\"\", text/plain", &[", text/plain"]),
+            ("text/plain; charset=,", &[","]),
+            ("text/plain; charset=utf-8, text/plain", &["utf-8"]),
             // A name in single quotes.
             ("text/plain; charset='utf-8'", &["utf-8"]),
             ("text/plain; charset='UTF-16'", &["UTF-16"]),
