@@ -91,12 +91,11 @@ impl Log {
         let line = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
         let text = String::from_utf8_lossy(line).into_owned();
         self.line.clear();
-        let core_result = matches!(
+        let core_error = matches!(
             diagnostics::parse(&text),
             diagnostics::Line::Message(message) if message.severity == diagnostics::Severity::Error
-                || message.code == Some(diagnostics::Code::B1009)
         );
-        if core_result
+        if core_error
             || text
                 .split_once(": ")
                 .is_some_and(|(_, message)| message.starts_with("error:"))
@@ -305,18 +304,6 @@ mod tests {
             log.push(lines);
             assert!(!log.report(&launch, false).contains("explain"));
         }
-    }
-
-    /// **The preview names the programs that the end of the run stopped**, because one can be a server that
-    /// the user still wants, and no other note.
-    #[test]
-    fn the_preview_names_the_programs_that_the_run_stopped() {
-        let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
-        log.push(b"strands-box: note[B0301]: created\nstrands-box: note[B1009]: box stopped it\n");
-        assert_eq!(
-            log.preview(),
-            "box: recent log output\n  strands-box: note[B1009]: box stopped it\n"
-        );
     }
 
     fn log_report(launch: &Launch) -> String {

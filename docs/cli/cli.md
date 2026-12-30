@@ -58,8 +58,8 @@ If an earlier box could write a file that this run uses, such as a script it run
 itself, `box` names the file and asks before it starts. Without a terminal it stops, unless you
 already said yes to these contents ([An earlier box could write a file this run uses](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses)).
 
-Once the terminal session starts, with or without the banner, `box` shows recent Box errors and the
-programs that it had to stop on exit, then a short summary of the run:
+Once the terminal session starts, with or without the banner, `box` shows recent Box errors on exit,
+then a short summary of the run:
 
 ```text
 box: run b-5b8e3d70c92f14ab ended
@@ -617,7 +617,5 @@ variables, listed in [Installer variables](install.md#installer-variables).
 | `2` | The command line is wrong, such as an unknown flag. |
 | `130` | You pressed Ctrl+C at a prompt. |
 
-`box run` exits with the agent's status. When the agent succeeded, it exits with `1` if Box couldn't copy its
-[redirected input or output](../user/config.md#redirected-input-and-output). On macOS it exits with `1`,
-whatever the agent's status, if the box couldn't stop every program of the run
-([`B1010`](../user/message-codes.md)).
+`box run` exits with the agent's status, or with `1` when the agent succeeded and Box couldn't copy its
+[redirected input or output](../user/config.md#redirected-input-and-output).
