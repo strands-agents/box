@@ -1925,7 +1925,7 @@ fn convert(
         if let Some((name, _)) = context
             .telemetry
             .iter()
-            .find(|(_, target)| telemetry_variable(target) == Some(key.variable.as_str()))
+            .find(|(_, target)| telemetry_variables(target).contains(&key.variable))
         {
             return Err(format!(
                 "takes its key from {}, which the telemetry target {name} sends to its own \
@@ -2449,14 +2449,14 @@ fn key_variables(entry: &toml::Value) -> Vec<&str> {
         .collect()
 }
 
-/// The variable that holds the key of the telemetry target `entry`: the one that its
-/// `secret.ref = "env://NAME"` reads, or `secret://NAME`, which means the same, after the white
-/// space around the reference, as Box Core reads it.
-fn telemetry_variable(entry: &toml::Value) -> Option<&str> {
-    let reference = entry.get("secret")?.get("ref")?.as_str()?.trim();
-    reference
-        .strip_prefix("env://")
-        .or_else(|| reference.strip_prefix("secret://"))
+/// Each variable that the `secret` of the telemetry target `entry` reads, as
+/// `reference::credential_variables` reads a reference.
+fn telemetry_variables(entry: &toml::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(secret) = entry.get("secret") {
+        crate::reference::credential_variables(secret, &mut found);
+    }
+    found
 }
 
 /// Why a stdio server cannot come in, when one of its fields reads a variable that a secret source

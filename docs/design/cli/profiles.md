@@ -602,7 +602,7 @@ work in this order:
    skipped: a server with two variables, or with one variable in two places; a server whose
    variable a route binds (`env://<VAR>` or `secret.env`, or the `env://<VAR>` of the `auth` of
    one of its backends, `mcp::key_variables`); a server whose variable the `secret.ref` of a
-   telemetry target reads, as `env://<VAR>` or `secret://<VAR>` (`mcp::telemetry_variable`); a
+   telemetry target reads, as `env://<VAR>` or `secret://<VAR>` (`mcp::telemetry_variables`); a
    server whose variable the profile's `[agent.env]` sets (Box Core writes the agent's variables over the
    placeholders); and a server whose variable a `pass-secret-env` entry of a declared source
    covers (Box Core refuses that `env://` reference), or whose variable holds the operator's
@@ -615,8 +615,8 @@ work in this order:
    `auth` of a backend of a profile table reads (`mcp::backend_variables`): a table with
    `type = "http"`, or a table with no `type`, whether or not the run finds the server of its
    name, so the reason can name a server that is not in the run. The server of a table with no
-   `type` can itself name the variable of that table's backend when no table with
-   `type = "http"` takes it, because Box Core sends a server with a backend to the backend, and
+   `type` can itself name the variable of that table's backend when no other table reads it,
+   because Box Core sends a server with a backend to the backend, and
    its own `secret` nowhere ([Backends](../../user/egress.md#backends)).
    Box Core does not compare a server's variable with a
    backend's `auth` or with a telemetry target's `secret`, so `box` does.
