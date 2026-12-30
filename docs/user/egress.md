@@ -676,7 +676,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
-  box again. Until then, a request keeps the last credentials that are still valid, or fails.
+  box again. Until then, a request keeps the last credentials until they expire, or fails. Credentials
+  with no expiry are not kept.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
