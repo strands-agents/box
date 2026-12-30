@@ -32,8 +32,8 @@ BUN_INSTALL_CACHE_DIR = "${{ cache }}"
 [filesystem]
 # root, never root.parent: bun is one program file, and bunx is a link to it or a second name for
 # it. Bun's own installer puts them in ~/.bun/bin, and the folder above holds the host's install
-# cache and global packages, which are other projects' files. So a package that `bun add -g` put
-# on the host does not run in the box: bunx downloads the package into the tool's cache.
+# cache and global packages, which are other projects' files. So the box cannot read a package
+# that `bun add -g` put on the host.
 read = ["${{ root }}"]
 # node resolves `localhost` from the hosts file, so a test runner or dev server that looks it up
 # starts. This tool runs node as a helper, so node gets this tool's grants.

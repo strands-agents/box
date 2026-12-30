@@ -98,7 +98,7 @@ fixes keeps them in a README, linked here.
 
 **Tools**
 
-- `@box/bunx`
+- [`@box/bunx`](../../resources/packs/bunx/README.md)
 - [`@box/cargo`](../../resources/packs/cargo/README.md)
 - [`@box/gh`](../../resources/packs/gh/README.md)
 - [`@box/git`](../../resources/packs/git/README.md)
