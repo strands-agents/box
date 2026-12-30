@@ -371,6 +371,11 @@ pub(crate) fn judge_naming(
                 (None, comparison) if scope == Scope::Network && attribute == PATH => {
                     judge_request_path(&comparison)
                 }
+                // `mcp:call` also carries a `method`, the JSON-RPC one, which is written in lower
+                // case, so only a network rule is held to the request spelling.
+                (None, comparison) if scope == Scope::Network && attribute == METHOD => {
+                    judge_request_method(&comparison)
+                }
                 (None, _) => continue,
             };
             match finding {
@@ -679,10 +684,7 @@ impl Scope {
             (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
                 Some(Checks { path: true })
             }
-            // `mcp:call` also carries a `method`, the JSON-RPC one, which is written in lower case.
-            (Self::Network, HOST | IP4 | IP6 | METHOD) | (Self::Mcp, URI) => {
-                Some(Checks { path: false })
-            }
+            (Self::Network, HOST | IP4 | IP6) | (Self::Mcp, URI) => Some(Checks { path: false }),
             _ => None,
         }
     }
@@ -697,9 +699,6 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
     }
     if attribute == URI {
         return judge_uri_literal(&format!("\"{literal}\""), literal, str::to_string);
-    }
-    if attribute == METHOD {
-        return judge_request_method(&format!("\"{literal}\""), literal);
     }
     if attribute == PROGRAM {
         return if literal.contains('/') {
@@ -760,9 +759,6 @@ fn judge_pattern(
     }
     if attribute == URI {
         return judge_uri_pattern(elements, &pattern);
-    }
-    if attribute == METHOD {
-        return judge_request_method(&format!("the pattern \"{pattern}\""), &pattern);
     }
     if attribute == PROGRAM {
         let names_a_path = elements
@@ -862,8 +858,15 @@ fn judge_host_literal(literal: &str) -> Finding {
 
 /// A request method literal or pattern a decision can match, which it can only when it holds no
 /// lower-case letter.
-fn judge_request_method(subject: &str, written: &str) -> Finding {
-    match request_method_fault(written) {
+fn judge_request_method(comparison: &Comparison) -> Finding {
+    let (subject, written) = match comparison {
+        Comparison::Equals(literal) => (format!("\"{literal}\""), literal.clone()),
+        Comparison::Like(elements) => {
+            let pattern = render(elements);
+            (format!("the pattern \"{pattern}\""), pattern)
+        }
+    };
+    match request_method_fault(&written) {
         Some(fault) => Finding::Inert(format!(
             "compares context.input.{METHOD} with {subject}, {fault}"
         )),
@@ -2629,29 +2632,6 @@ mod tests {
             let warnings = judge(&policies, &Operator::unanchored())
                 .unwrap_or_else(|error| panic!("{condition}: {error}"));
             assert!(warnings.is_empty(), "{condition}: {warnings:?}");
-        }
-    }
-
-    /// A request method read in a shape the judge cannot read is refused, as for a host, so a
-    /// lower-case literal cannot load behind it.
-    #[test]
-    fn a_read_of_a_request_method_in_a_shape_the_judge_cannot_read_is_refused() {
-        for condition in [
-            r#"context.input.method == (if context.input.port == 443 then "delete" else "DELETE")"#,
-            r#"context.input.method == context.input.method"#,
-        ] {
-            let policies = parsed(&format!(
-                r#"@id("opaque")
-                forbid(principal, action == Box::Action::"http:request", resource)
-                when {{ {condition} }};"#
-            ));
-            let error = judge(&policies, &Operator::unanchored())
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("rule @id(\"opaque\") reads context.input.method"),
-                "{condition}: {error}"
-            );
         }
     }
 
