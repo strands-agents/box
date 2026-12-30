@@ -269,7 +269,7 @@ written.
 | `storage.<dir>` | A storage directory that `[storage] directories` names. In a tool table, a directory of the tool's [own storage](packs-reference.md#give-a-tool-its-own-storage) comes first. |
 | `inputs.<name>` | The value of an [input](packs-reference.md#inputs). |
 | `root` | The folder that holds the real file of a program, after links. In a tool pack, it is the pack's own tool, the same as `tool.<name>.root`. In an `[agent]` table, it is the program that `[agent] command` runs. Anywhere else, it is an error. See [Root and its steps](packs-reference.md#root-and-its-steps). |
-| `tool.<name>.root` | `root` for the program that `[tool.<name>]` runs, such as `/opt/homebrew/Cellar/git/2.56.0_1/bin`. |
+| `tool.<name>.root` | `root` for the program that `[tool.<name>]` runs, such as `/opt/homebrew/Cellar/git/2.56.0_1/bin`. When your machine lacks the program, or the box can't run it, a value that names the folder stops the run and says why. `box profile create` still saves the profile and lists the reason as a step. |
 | `cache` | In a tool table, the tool's cache at `${{ workspace }}/.cache/<name>`, which the tool creates when needed. When an MCP server uses the tool's pack, it is the server's cache in profile storage. Anywhere else, it is an error. |
 | `macos.developer_dir` | The Apple developer folder that `xcode-select -p` reports, such as `/Library/Developer/CommandLineTools`. Only in a value under `when = "macos"`. If `xcode-select` fails, the tool that names it is skipped. |
 | `macos.toolchain` | The folder in the developer folder that holds `cc`, such as `/Library/Developer/CommandLineTools/usr/bin`. The same rules as `macos.developer_dir`. |
