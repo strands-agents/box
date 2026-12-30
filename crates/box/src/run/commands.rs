@@ -522,8 +522,9 @@ impl OnDemand {
             let mut elements = entry.command.iter();
             let program = elements.next().map(PathBuf::from);
             let paths = elements.flat_map(|element| {
-                let is_path = element.contains('/') && !is_stream(element);
-                match is_path && from_root(element).exists() {
+                // the name of a file can hold a `=` too, and the program can read a path after it
+                let is_path = element.contains('/') && !element.contains('=');
+                match is_path && !is_stream(element) && from_root(element).exists() {
                     true => vec![element.clone()],
                     false => paths_in(element),
                 }
@@ -1205,6 +1206,27 @@ mod tests {
         let refused = commands.validate_reach("[agent]", &reach(&scripts, &writable));
         let text = refused.expect_err("the interpreter").to_string();
         assert!(text.contains("/a\u{fffd}b"), "{text:?}");
+    }
+
+    /// What follows a `=` counts also when a file has the name of the whole element.
+    #[test]
+    fn a_file_with_the_name_of_an_element_hides_no_path_in_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("a real path");
+        let script = directory.join("tools/run");
+        let element = format!("{}={}", directory.join("out").display(), script.display());
+        let mut record = source_record(Path::new("/bin/sh"));
+        let source = record.secret_source.get_mut("op").expect("the source");
+        source.command.push(element.clone());
+        for is_there in [false, true] {
+            if is_there {
+                let parent = Path::new(&element).parent().expect("a folder");
+                std::fs::create_dir_all(parent).expect("a folder with a `=`");
+                std::fs::write(&element, "").expect("a file");
+            }
+            let read = OnDemand::secret_sources(&record.secret_source);
+            assert!(read[0].places.contains(&script), "a file there: {is_there}");
+        }
     }
 
     /// An element names a path at each `/`, and each one that a shell reads in it.
