@@ -141,7 +141,7 @@ fn receive_listener(control: &UnixStream) -> Result<OwnedFd, BoxError> {
     };
 
     // SAFETY: every pointer in `message` refers to a local that outlives the call.
-    while unsafe { libc::recvmsg(control.as_raw_fd(), &mut message, 0) } < 0 {
+    while unsafe { libc::recvmsg(control.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) } < 0 {
         let source = std::io::Error::last_os_error();
         // a stop and `SIGCONT` interrupt a receive with a timeout, also with no handler
         if source.kind() != std::io::ErrorKind::Interrupted {
@@ -268,6 +268,18 @@ mod tests {
             error.to_string().contains("descriptor"),
             "the refusal must name what was missing: {error}"
         );
+    }
+
+    /// **No program that the box starts inherits the listener**, such as the command that reads a secret.
+    #[test]
+    fn the_received_listener_closes_on_exec() {
+        let (box_side, child_side) = NetnsRelay::control_pair().unwrap();
+        let sent = OwnedFd::from(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        send_descriptor(&child_side, &sent);
+        let listener = receive_listener(&box_side).unwrap();
+        // SAFETY: F_GETFD takes no pointer argument.
+        let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
     }
 
     /// Send one descriptor, matching the trampoline's sender.
