@@ -436,7 +436,8 @@ fn a_provider_with_no_package_takes_the_header_of_the_one_it_stands_for() {
     ] {
         assert_eq!(route(&shown, name)[1][0][2], header, "{name}");
     }
-    let out = "not in the box: your provider stranger: box does not know which header takes its key";
+    let out =
+        "not in the box: your provider stranger: box does not know which header takes its key";
     assert!(lines(&shown).contains(&out), "{shown}");
 }
 
