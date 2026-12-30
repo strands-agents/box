@@ -401,8 +401,8 @@ impl Vault {
         // `box run` rather than on the first signed request. Only when a bare `aws://` route exists:
         // a named-profile-only vault or a `credsd://` vault does no resolve at open, so a box that
         // never signs a bare route forces no credentials to exist. The resolve primes the shared
-        // provider cache, `audit_aws_resolve` emits the one prepare-step record, and the vault warns
-        // once here for each bare route.
+        // provider cache when the credential has an expiry, `audit_aws_resolve` emits the one
+        // prepare-step record, and the vault warns once here for each bare route.
         if let Some(locator) = vault
             .signed_aws
             .iter()
