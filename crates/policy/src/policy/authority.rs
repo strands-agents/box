@@ -294,8 +294,8 @@ impl Authority {
     /// about its subject, and returns the facts the decision read. It reads `known` when the caller
     /// holds an answer about this subject, and otherwise skips the question when the installed
     /// rules decide the request alike whatever an entry answers, else asks `enricher` without the
-    /// decision lock. Under that lock it checks a skipped answer again, so a reload between the
-    /// skip and the decision makes it ask and decide again.
+    /// decision lock. Under that lock it checks an answer the screen skipped again, so a reload
+    /// between the skip and the decision makes it ask and decide again.
     #[cfg(feature = "egress-adapter")]
     pub(super) fn decide_enriched(
         &self,
@@ -311,15 +311,19 @@ impl Authority {
                 self.decide(governed, principal, ActionRequest::Request(request));
             return (decision, request_id, EnrichmentFacts::NONE);
         };
-        let facts = known
-            .unwrap_or_else(|| match self.skips(principal, request, subject) {
-                Some(skipped) => enricher.skipped(skipped),
-                None => asked(enricher, request),
-            })
-            .declared(&self.enrichment);
+        // Only facts the screen could have skipped are checked again: an answer the enricher gave,
+        // such as a body to a host its table skips, is already the answer to decide on.
+        let (facts, screened) = match known {
+            Some(known) => (known, true),
+            None => match self.skips(principal, request, subject) {
+                Some(skipped) => (enricher.skipped(skipped), true),
+                None => (asked(enricher, request), false),
+            },
+        };
+        let facts = facts.declared(&self.enrichment);
         if let Some(enriched) = request.with_enrichment(&facts)
             && let Some((decision, request_id)) =
-                self.decide_screened(governed, principal, &enriched)
+                self.decide_screened(governed, principal, &enriched, screened)
         {
             return (decision, request_id, facts);
         }
@@ -661,24 +665,26 @@ impl Authority {
     }
 
     /// Decides the `net:connect` or `http:request` `request` under one hold of the live lock, or
-    /// returns `None`, recording nothing, when it carries an answer the screen skipped that the
-    /// installed rules no longer decide alike whatever an entry answers, so a reload between the
-    /// screen and the decision cannot lend the old rules' skip to the new rules.
+    /// returns `None`, recording nothing, when its `screened` facts carry an answer the screen
+    /// skipped that the installed rules no longer decide alike whatever an entry answers, so a
+    /// reload between the screen and the decision cannot lend the old rules' skip to the new rules.
     #[cfg(feature = "egress-adapter")]
     fn decide_screened(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
         request: &Request<'_>,
+        screened: bool,
     ) -> Option<(Decision, Option<RequestId>)> {
         let Ok(live) = self.live.lock() else {
             return Some((Decision::internal_fault(), None));
         };
-        let skipped = request.enrichment().is_some_and(|facts| {
-            facts
-                .iter()
-                .any(|(_, answer)| answer.how() == EnrichmentHow::Skipped)
-        });
+        let skipped = screened
+            && request.enrichment().is_some_and(|facts| {
+                facts
+                    .iter()
+                    .any(|(_, answer)| answer.how() == EnrichmentHow::Skipped)
+            });
         if skipped
             && (self.reads_enrichment_history
                 || !live.engine.alike_whatever_answered(

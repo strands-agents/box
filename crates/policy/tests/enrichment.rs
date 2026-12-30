@@ -403,6 +403,49 @@ when temporal { formerly within 3600s (Box::Action::"net:connect"::request{ inpu
     assert!(after.to_string().contains("malware_ends_egress"), "{after}");
 }
 
+/// A box whose temporal rule reads the current request's entry beside a past event.
+const CURRENT_READ_IN_TEMPORAL: &str = r#"
+@id("allow_connect")
+permit (principal, action == Box::Action::"net:connect", resource);
+@id("malware_after_a_connect")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when temporal { formerly within 3600s (Box::Action::"net:connect"::request{ input.port: 443 } && context.input.enrichment.threat.malware == true) };
+"#;
+
+/// A temporal clause that reads the current request's entry counts as reading it, so the box asks
+/// the entry's helper and the rule refuses a labelled host.
+#[test]
+fn a_temporal_rule_reading_the_current_entry_reads_it() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let engine = open(
+        CURRENT_READ_IN_TEMPORAL,
+        &names(&["threat"]),
+        directory.path(),
+    )
+    .expect("the policy opens");
+    assert_eq!(
+        engine.read_enrichment().iter().collect::<Vec<_>>(),
+        ["threat"]
+    );
+    assert!(
+        decide(
+            &engine,
+            "clean.example",
+            &threat(EnrichmentAnswer::answered([]))
+        )
+        .is_allow()
+    );
+    let labelled = decide(
+        &engine,
+        "evil.example",
+        &threat(EnrichmentAnswer::answered(["malware".to_string()])),
+    );
+    assert!(
+        labelled.to_string().contains("malware_after_a_connect"),
+        "{labelled}"
+    );
+}
+
 /// A box that declares no entry keeps the shipped schema, so its stored history is unchanged.
 #[test]
 fn a_box_with_no_entry_composes_the_shipped_schema() {
@@ -601,6 +644,34 @@ unless { context.input.enrichment.threat.answered };
             .intercept(&resolve("api.example"))
             .expect("a host the name branch does not match is asked about and admitted");
         assert_eq!(enricher.asked(), 1);
+    }
+
+    /// A temporal clause that reads the current request's entry keeps the screen from skipping
+    /// the helper, also beside a stateless rule on the same entry that cannot match the host, so a
+    /// labelled host is refused.
+    #[test]
+    fn a_temporal_read_of_the_current_entry_is_asked_about() {
+        for text in [
+            super::CURRENT_READ_IN_TEMPORAL.to_string(),
+            format!(
+                "{}{}",
+                super::CURRENT_READ_IN_TEMPORAL,
+                r#"
+@id("no_phishing_elsewhere")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "other.example" && context.input.enrichment.threat.phishing };
+"#
+            ),
+        ] {
+            let enricher = table([(
+                "evil.example",
+                EnrichmentAnswer::answered(["malware".to_string()]),
+            )]);
+            let (_policy, interceptor, _history) = threat_box(&text, enricher.clone());
+            let forbidden = refusal(interceptor.as_ref(), &connect("evil.example"));
+            assert!(forbidden.contains("malware_after_a_connect"), "{forbidden}");
+            assert_eq!(enricher.asked(), 1, "{text}");
+        }
     }
 
     /// A reload changes which hosts are refused whatever the source says along with the rules.
@@ -1338,6 +1409,68 @@ when { context.input.host != "model.example" && (context.input.enrichment.pii.se
                 egress_gateway::BodyContent::Held(SECRET_BODY),
             ))
             .expect("a rule on another label admits the body");
+    }
+
+    /// A body enricher whose `pii` table answers and whose `model` table skips the host, as
+    /// `skip-hosts` does, counting each time it is asked.
+    #[derive(Default)]
+    struct SkipsOneTable(AtomicUsize);
+
+    impl RequestEnricher for SkipsOneTable {
+        fn enrich(&self, _host: &str) -> EnrichmentFacts {
+            EnrichmentFacts::NONE
+        }
+
+        fn enrich_body(&self, _request: &policy::BodyRequest<'_>) -> EnrichmentFacts {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            [
+                ("pii".to_string(), EnrichmentAnswer::answered([])),
+                (
+                    "model".to_string(),
+                    EnrichmentAnswer::unanswered_because(policy::EnrichmentHow::Skipped),
+                ),
+            ]
+            .into_iter()
+            .collect()
+        }
+    }
+
+    /// A body that one table skips by its host and another answers is asked about once, and
+    /// decided on those answers.
+    #[test]
+    fn a_body_a_table_skips_by_host_is_asked_about_once() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let declared = policy::EnrichmentNames::new(["pii", "model"].map(|name| {
+            (
+                name.to_string(),
+                policy::EnrichmentSubject::Body,
+                vec!["secret".to_string()],
+            )
+        }))
+        .expect("the names are valid");
+        let policy = Arc::new(
+            open(
+                r#"
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+@id("no_secret")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.secret || context.input.enrichment.model.secret };
+"#,
+                &declared,
+                directory.path(),
+            )
+            .expect("the policy opens"),
+        );
+        let enricher = Arc::new(SkipsOneTable::default());
+        let interceptor = interceptor(&policy, enricher.clone());
+        interceptor
+            .intercept(&post(
+                "model.example",
+                egress_gateway::BodyContent::Held(CLEAN_BODY),
+            ))
+            .expect("the body is admitted on its answers");
+        assert_eq!(enricher.0.load(Ordering::SeqCst), 1);
     }
 
     /// A body to the exempt host is decided alike whatever the helper says, so no helper reads

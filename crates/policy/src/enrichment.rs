@@ -539,6 +539,17 @@ impl AnswerScreen {
             .policies()
             .map(|policy| policy.uses_temporal())
             .collect();
+        // A temporal clause can read the current request's entries, which the lowered rule hides.
+        let temporal_reads: Vec<bool> = parsed
+            .policies()
+            .map(|policy| {
+                let mut paths = Vec::new();
+                for condition in policy.temporal_conditions() {
+                    crate::dogwood::context_reads(condition, &mut paths);
+                }
+                paths.iter().any(|path| reaches_enrichment(path))
+            })
+            .collect();
         let lowered = parsed
             .lower(&PolicySchema::from_cedarschema_str(installed_schema).ok()?)
             .ok()?;
@@ -561,7 +572,10 @@ impl AnswerScreen {
                 .and_then(|position| temporal.get(position))
                 .is_some_and(|uses_temporal| !uses_temporal);
             let est = policy.to_json().ok()?;
-            let reads = reads_enrichment(&est["conditions"]);
+            let reads = reads_enrichment(&est["conditions"])
+                || position
+                    .and_then(|position| temporal_reads.get(position))
+                    .is_some_and(|reads| *reads);
             if reads && let Some(rule) = position.and_then(|position| rules.get_mut(position)) {
                 rule.1 = true;
             }
@@ -795,19 +809,21 @@ fn unread_branches(est: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// Whether a read of `path` from `context` sees an entry: `input.enrichment…`, or a prefix of it.
+fn reaches_enrichment(path: &[String]) -> bool {
+    path.iter()
+        .zip(["input", ENRICHMENT])
+        .all(|(read, entry)| read == entry)
+}
+
 /// Whether a Cedar condition could see an entry: it reads `context`, `context.input`, or a path
 /// under `context.input.enrichment`, or tests one of them with `has`.
 fn reads_enrichment(node: &Value) -> bool {
-    let reaches = |path: &[String]| {
-        path.iter()
-            .zip(["input", ENRICHMENT])
-            .all(|(read, entry)| read == entry)
-    };
     match node {
         Value::Array(items) => items.iter().any(reads_enrichment),
         Value::Object(fields) => {
             if let Some(path) = context_path(node) {
-                return reaches(&path);
+                return reaches_enrichment(&path);
             }
             // A `has` test on a path from `context` sees only the attribute it tests, so
             // `context.input has ip4` sees no entry and `context.input has enrichment` does.
@@ -815,7 +831,7 @@ fn reads_enrichment(node: &Value) -> bool {
                 && let Some(mut path) = test.get("left").and_then(context_path)
             {
                 path.extend(test.get("attr").and_then(Value::as_str).map(str::to_string));
-                return reaches(&path);
+                return reaches_enrichment(&path);
             }
             fields.values().any(reads_enrichment)
         }
@@ -852,6 +868,28 @@ fn temporal_paths(
         }
     }
     paths
+}
+
+/// Each path from `context` that the temporal clauses of each rule of `expanded` read of the
+/// current request, by the rule's position.
+fn temporal_context_paths(
+    expanded: &[String],
+    service: &dogwood_language::ServiceSchema,
+) -> Vec<Vec<Vec<String>>> {
+    expanded
+        .iter()
+        .map(|rule| {
+            let mut paths = Vec::new();
+            if let Ok(parsed) = dogwood_language::ParsedPolicySet::parse(rule, service) {
+                for policy in parsed.policies() {
+                    for condition in policy.temporal_conditions() {
+                        crate::dogwood::context_reads(condition, &mut paths);
+                    }
+                }
+            }
+            paths
+        })
+        .collect()
 }
 
 /// What the temporal predicates of a policy read of enrichment history.
@@ -905,6 +943,12 @@ pub(crate) fn read_entries(
         .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))?;
     let service = crate::dogwood::service_schema()?;
     let mut paths = temporal_paths(expanded, &service);
+    for (rule_paths, current) in paths
+        .iter_mut()
+        .zip(temporal_context_paths(expanded, &service))
+    {
+        rule_paths.extend(current);
+    }
     for (ordinal, policy) in enriched_policies(expanded, &service, &policy_schema) {
         let est = policy.to_json().map_err(|error| {
             PolicyError::Schema(format!(

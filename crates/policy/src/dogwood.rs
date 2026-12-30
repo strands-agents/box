@@ -2215,6 +2215,59 @@ fn is_request_event(namespace: &[String], action: &str) -> bool {
             .contains(&action)
 }
 
+/// Each path from `context` that `condition` reads of the current request, as `["input", …]`:
+/// a temporal clause reads the decision's own context wherever a term names it.
+pub(crate) fn context_reads(
+    condition: &dogwood_language::temporal_ast::Condition,
+    out: &mut Vec<Vec<String>>,
+) {
+    use dogwood_language::temporal_ast::{AggExprKind, ConditionKind, Term};
+    fn term_reads(term: &Term, out: &mut Vec<Vec<String>>) {
+        match term {
+            Term::ContextField(path) => out.push(path.clone()),
+            Term::Agg(aggregate) => match &aggregate.kind {
+                AggExprKind::Sum { body, .. } | AggExprKind::Count { body, .. } => {
+                    context_reads(body, out);
+                }
+                AggExprKind::Call(_) => {}
+            },
+            Term::Array(items) => items.iter().for_each(|item| term_reads(item, out)),
+            Term::Arith { left, right, .. } => {
+                term_reads(left, out);
+                term_reads(right, out);
+            }
+            _ => {}
+        }
+    }
+    match &condition.kind {
+        ConditionKind::And { left, right }
+        | ConditionKind::Or { left, right }
+        | ConditionKind::Since { left, right, .. } => {
+            context_reads(left, out);
+            context_reads(right, out);
+        }
+        ConditionKind::Not { inner: body }
+        | ConditionKind::Formerly { body, .. }
+        | ConditionKind::Previous { body, .. }
+        | ConditionKind::Exists { body, .. } => context_reads(body, out),
+        ConditionKind::Refine { base, fields, .. } => {
+            context_reads(base, out);
+            fields
+                .iter()
+                .for_each(|field| term_reads(&field.value, out));
+        }
+        ConditionKind::Predicate(predicate) => predicate
+            .args
+            .iter()
+            .for_each(|argument| term_reads(&argument.value, out)),
+        ConditionKind::Comparison { left, right, .. } => {
+            term_reads(left, out);
+            term_reads(right, out);
+        }
+        ConditionKind::Tp { .. } | ConditionKind::Call(_) | ConditionKind::SigilRef { .. } => {}
+    }
+}
+
 /// Collect every predicate in a temporal condition.
 pub(crate) fn predicate_events<'a>(
     condition: &'a dogwood_language::temporal_ast::Condition,

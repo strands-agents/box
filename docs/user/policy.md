@@ -525,7 +525,9 @@ History records each `net:connect` with the `enrichment` record its decision rea
 `http:request` with its body tables' record, so a `when temporal` clause can read a past
 `answered` or a past label, as `Box::Action::"net:connect"::request{
 input.enrichment.threat.malware: true }`. Box records a request before it decides it, so a
-`::request` pattern also matches the request being decided.
+`::request` pattern also matches the request being decided. A `when temporal` clause can also read
+the request being decided, as `context.input.enrichment.threat.malware`, and Box then asks that
+entry's helper as it does for a `when` clause.
 
 A table with a `"response"` subject asks the helper about the body of an HTTP response, and history
 records the answer as `output.enrichment.<name>` on `http:request::response`. A rule reads it only
