@@ -17,7 +17,7 @@ and `$TMPDIR`, use the shell first, so that the box's policy decides and records
 - The programs and toolchains that the profile names, such as git, node, npm, or cargo. Other
   programs on the machine may not start.
 - The model API and the hosts that the profile's routes list. With the profile's `open` policy,
-  every host. With `project`, only the model and the toolchains' package hosts.
+  every host. With `scoped`, only the model and the toolchains' package hosts.
 - Your `HOME` folder and your OpenCode settings, data, and cache folders. They are the box's
   storage for you, not the user's home folder. The user's home folder is refused unless the
   profile adds parts of it.
