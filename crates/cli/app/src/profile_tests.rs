@@ -1394,8 +1394,7 @@ fn an_optional_route_gives_way_to_another_entry_for_its_host() {
     ] {
         let resolved = resolved(&other);
         assert_eq!(resolved.egress.contains_key("maybe"), stays, "{other}");
-        let said =
-            "not in the box: maybe (SET), because another route or an MCP server has its host";
+        let said = "not in the box: maybe (SET), because another route or an MCP server has its host or its variable";
         let lines = resolved.optional_routes.lines();
         assert_eq!(
             lines.iter().any(|line| line == said),
