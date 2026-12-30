@@ -1077,14 +1077,21 @@ pub(crate) fn detect(
             .map(|destination| authority(destination).0.to_string())
             .collect()
     };
-    // A table with no `type` gives a detected server no key of its own, but it can add a backend.
+    let found: BTreeSet<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.name.as_str())
+        .collect();
     let mut keyed: BTreeMap<String, String> = mcp
         .iter()
         .flat_map(|(name, entry)| {
-            let variables = if entry.get("type").and_then(toml::Value::as_str) == Some("http") {
-                key_variables(entry)
-            } else {
-                backend_variables(entry).collect()
+            let variables = match entry.get("type").and_then(toml::Value::as_str) {
+                Some("http") => key_variables(entry),
+                Some(_) => Vec::new(),
+                // A table with no `type` gives the detected server of its name no key of its
+                // own, but it can add a backend. That backend's key goes to no other server,
+                // and not to the host that the agent's settings give the server of that name.
+                None if found.contains(name.as_str()) => backend_variables(entry).collect(),
+                None => Vec::new(),
             };
             variables
                 .into_iter()
@@ -6637,17 +6644,28 @@ mod tests {
     #[test]
     fn a_remote_key_that_a_backend_of_an_addition_takes_is_skipped() {
         let mut host = Host::new();
-        host.set = vec![("FIRST_KEY", "a-key"), ("GATEWAY_KEY", "a-key")];
+        host.set = vec![
+            ("ABSENT_KEY", "a-key"),
+            ("FIRST_KEY", "a-key"),
+            ("GATEWAY_KEY", "a-key"),
+            ("OWN_KEY", "a-key"),
+        ];
         let file = host.file(
             ".claude.json",
             r#"{"s": {
                 "first": {"url": "https://first.example.com", "headers": {"Authorization": "Bearer ${FIRST_KEY}"}},
-                "second": {"url": "https://second.example.com", "headers": {"Authorization": "Bearer ${GATEWAY_KEY}"}}
+                "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}},
+                "second": {"url": "https://second.example.com", "headers": {"Authorization": "Bearer ${GATEWAY_KEY}"}},
+                "third": {"url": "https://third.example.com", "headers": {"Authorization": "Bearer ${ABSENT_KEY}"}}
             }}"#,
         );
         let mut mcp: toml::Table = toml::from_str(
             "[[first.backends]]\nurl = \"https://gateway.example.com\"\n\
-             auth = { ref = \"env://GATEWAY_KEY\" }",
+             auth = { ref = \"env://GATEWAY_KEY\" }\n\
+             [[own.backends]]\nurl = \"https://own-gateway.example.com\"\n\
+             auth = { ref = \"env://OWN_KEY\" }\n\
+             [[absent.backends]]\nurl = \"https://absent-gateway.example.com\"\n\
+             auth = { ref = \"env://ABSENT_KEY\" }",
         )
         .expect("TOML");
         let servers = host.detect(
@@ -6659,16 +6677,33 @@ mod tests {
         );
         assert_eq!(
             reasons(&servers),
-            vec![(
-                "second",
-                "takes its key from GATEWAY_KEY, which the server first takes too; the box gives \
-                 each key to one remote server"
-            )]
+            vec![
+                (
+                    "absent",
+                    "`[mcp.absent]` has no `type`, so it adds to a server this run finds, and \
+                     this run finds no server named absent"
+                ),
+                (
+                    "own",
+                    "takes its key from OWN_KEY, which the server own takes too; the box gives \
+                     each key to one remote server"
+                ),
+                (
+                    "second",
+                    "takes its key from GATEWAY_KEY, which the server first takes too; the box \
+                     gives each key to one remote server"
+                ),
+            ]
         );
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["first"],
-            "the server that the table adds to comes in with its own key"
+            ["first", "third"],
+            "the server that a table adds to comes in with its own key, and so does one whose \
+             key only a table that no server takes names"
+        );
+        assert_eq!(
+            mcp["third"]["secret"]["ref"].as_str(),
+            Some("env://ABSENT_KEY")
         );
         assert_eq!(
             mcp["first"]["secret"]["ref"].as_str(),
