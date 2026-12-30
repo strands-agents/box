@@ -206,7 +206,9 @@ its cursor and its keys. Then end a paused run with `kill %1`, and another by cl
 check that no process of either is left.
 In the view, press **Ctrl+\\** to turn policy off, then click `Ctrl+\ policy on/off` to restore it
 without restarting the agent. Check that `POLICY OFF` stays visible and `POLICY ON` disappears
-after five seconds. With policy off, run
+after five seconds. Turn policy off and press **Ctrl+]**: one line says so for two seconds, then the
+agent's screen comes back. The exit message says so too when you end the run with policy off. With
+policy off, run
 `bash -c 'echo >> ~/.strands/box/profiles/<profile>/policy.dw'` in the box and check that it is
 denied by `box_home_write`. With the view closed, press **Ctrl+\\** and check that the agent gets the
 key and `box runs history` shows no `policy off` row.

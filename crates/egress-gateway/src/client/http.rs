@@ -142,7 +142,8 @@ pub(crate) struct UpstreamResponse {
 }
 
 /// The connection's upstream response, retained until receipt ends even if delivery stops.
-#[derive(Default)]
+// without a cut, shutdown cannot end the response
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ResponseCompletion {
     body: Cell<Option<UpstreamBody>>,
     /// Armed with the upstream socket once the response head arrives.

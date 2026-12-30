@@ -276,6 +276,11 @@ read what follows as part of an open one. An agent that doesn't finish a sequenc
 update within 250 ms (`SEQUENCE_WAIT`) can't put either off: `box` ends the sequence on the terminal and
 drops its rest, which would show as text.
 
+While policy is off, the way back to the agent goes past a line that says so. `box` keeps the agent's
+output for those two seconds (`POLICY_NOTICE`), so the agent can't draw over it, and gives the agent what
+the operator types. When policy goes off only after the view closed, the line comes over the agent's
+screen. It comes again after a pause. A view that fails turns policy on again, because only the view can.
+
 Some answers of the terminal are a string, such as a color or its name. No byte of a string is a key of
 `box`, up to its end or to a second in which no byte comes. The agent gets it, also while the view is open
 when the agent asked for anything in the last five seconds. The Escape key and a capital P typed fast send

@@ -249,6 +249,9 @@ pub const PASSED_OVER: &str = "; passed over ";
 /// The words of a refusal of a filesystem entry with `missing` whose path is not on this host.
 pub const NOT_THERE: &str = ", which is not there. ";
 
+/// The words of a refusal of a value that names the folder of a tool that box skips.
+pub const SKIPPED: &str = ", and box skips that tool: ";
+
 /// Where a `program` input finds its program: the file name, and the folders it lies in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Search {
@@ -4250,7 +4253,7 @@ struct Resolver<'a, S> {
     header_reach: Option<&'static str>,
     commanding: bool,
     command_head: bool,
-    roots: BTreeMap<String, PathBuf>,
+    roots: crate::tool::Roots,
     dropped: Vec<(String, String)>,
     globbing: bool,
     tool: Option<String>,
@@ -4295,7 +4298,7 @@ pub(crate) fn expand(
     sources: &mut impl Sources,
     inputs: &Inputs<'_>,
     credentials: Credentials,
-    roots: BTreeMap<String, PathBuf>,
+    roots: crate::tool::Roots,
 ) -> Result<Expanded, Unresolved> {
     let refused = |reason: String| Unresolved {
         reason,
@@ -4569,6 +4572,15 @@ fn tool_storage_directories(
 /// Every `write` and `write_file` entry of the agent, each tool, each stdio MCP server, and each
 /// `[mcp.<name>]` table with no `type`, which adds to a detected server.
 pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
+    process_paths(table, home, ["write", "write_file"]).concat()
+}
+
+/// Each full path in the two `lists` of each process that [`write_grants`] reads.
+pub(crate) fn process_paths(
+    table: &toml::Table,
+    home: &Path,
+    lists: [&str; 2],
+) -> Vec<Vec<PathBuf>> {
     let mut filesystems: Vec<&toml::Value> = Vec::new();
     filesystems.extend(table.get("agent").and_then(|agent| agent.get("filesystem")));
     for section in ["tool", "mcp"] {
@@ -4590,15 +4602,16 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
     }
     filesystems
         .into_iter()
-        .flat_map(|filesystem| {
-            ["write", "write_file"]
-                .into_iter()
+        .map(|filesystem| {
+            lists
+                .iter()
                 .filter_map(|list| filesystem.get(list).and_then(toml::Value::as_array))
                 .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(|entry| crate::host::expand_home(home, Path::new(entry)))
+                .filter(|path| path.is_absolute())
+                .collect()
         })
-        .filter_map(toml::Value::as_str)
-        .map(|entry| crate::host::expand_home(home, Path::new(entry)))
-        .filter(|grant| grant.is_absolute())
         .collect()
 }
 
@@ -4762,6 +4775,17 @@ const FILESYSTEM_LISTS: &[&str] = &[
     "deny_write",
 ];
 
+/// The outermost folder below the home folder that holds a profile file outside the box home, whose
+/// files and links can have come with that file.
+pub fn cloned_folder(inputs: &Inputs<'_>) -> Option<PathBuf> {
+    let [home, box_home, profile] = [inputs.home, inputs.box_home, inputs.profile].map(resolved);
+    profile
+        .ancestors()
+        .take_while(|folder| !within(&home, folder) && !within(&profile, &box_home))
+        .last()
+        .map(Path::to_path_buf)
+}
+
 impl<S: Sources> Resolver<'_, S> {
     /// `table` with every placeholder filled in, then each program checked.
     fn fill(&mut self, table: toml::Table) -> Result<toml::Table, String> {
@@ -4826,11 +4850,12 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(())
     }
 
-    /// Refuse a filesystem entry that resolves through a link inside a place a box can write: the
-    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`.
+    /// Refuse a filesystem entry that resolves through a link inside a place a box can write (the
+    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or through a link
+    /// that can have come with the profile file.
     fn refuse_planted_links(&self, table: &toml::Table) -> Result<(), String> {
-        let roots: Vec<PathBuf> = self
-            .refusals(table)
+        let refusals = self.refusals(table);
+        let roots: Vec<PathBuf> = refusals
             .roots
             .iter()
             .map(|(root, _)| resolved(root))
@@ -4845,6 +4870,11 @@ impl<S: Sources> Resolver<'_, S> {
                         root.display()
                     ));
                 }
+            }
+            if let Some(reason) = refusals.through_cloned_link(path) {
+                return Err(format!(
+                    "`{at}` = {written:?}: {reason}; name the path that it leads to"
+                ));
             }
         }
         Ok(())
@@ -4954,6 +4984,7 @@ impl<S: Sources> Resolver<'_, S> {
                 .collect(),
             shipped: None,
             protected: Vec::new(),
+            cloned: None,
         };
         let shipped = self
             .inputs
@@ -4965,6 +4996,7 @@ impl<S: Sources> Resolver<'_, S> {
             roots,
             shipped,
             protected: self.credentials.protected(self.inputs.home),
+            cloned: cloned_folder(self.inputs),
         }
     }
 
@@ -6128,7 +6160,7 @@ impl<S: Sources> Resolver<'_, S> {
                 *text = result?;
             }
             toml::Value::Array(items) if is_filesystem_list(at) => {
-                let resolved = at[0] == "tool" && self.roots.contains_key(&at[1]);
+                let resolved = at[0] == "tool" && matches!(self.roots.get(&at[1]), Some(Ok(_)));
                 let deny = at.last().is_some_and(|list| list == "deny");
                 if resolved && deny {
                     refuse_star_in_deny(items, &here)?;
@@ -6597,9 +6629,22 @@ impl<S: Sources> Resolver<'_, S> {
             ("inputs", input) if !input.is_empty() => self.input(input),
             ("tool", rest) if tool_root(rest).is_some() => {
                 let (tool, steps) = tool_root(rest).expect("a tool root");
-                let root = self.roots.get(tool).ok_or_else(|| {
-                    format!("`tool.{tool}.root` names no `[tool.{tool}]` with a `program` that this host has")
-                })?;
+                let root = match self.roots.get(tool) {
+                    Some(Ok(root)) => root,
+                    Some(Err((label, why))) => {
+                        // As a program that is not installed: `box profile create` keeps the profile
+                        // and lists the step, and a run stops.
+                        self.absent = true;
+                        return Err(format!(
+                            "`tool.{tool}.root` names the folder of {label}{SKIPPED}{why}"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "`tool.{tool}.root` names no `[tool.{tool}]` with a `program` that this host has"
+                        ));
+                    }
+                };
                 path_text(&climb(root, steps, "root")?)
             }
             ("macos", "sdk_root") => self.under_developer_dir(name, SDK_ROOTS, ""),
