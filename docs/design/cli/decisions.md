@@ -101,6 +101,7 @@ pull request that changes what an entry says fixes that entry.
   - [`box` guards what it runs and reads, and warns about a host tool that trusts what a box writes](#a-host-tool-that-trusts-the-workspace-gets-a-warning)
   - [A write grant never changes which program runs](#a-write-grant-never-picks-the-program)
   - [No file that the profile's box can write is read as an MCP source or a starter source](#no-file-a-box-can-write-is-an-input)
+  - [`box run` asks once before it uses a file that an earlier box could write](#a-file-an-earlier-box-could-write-needs-a-yes)
 - **Commands**
   - [A command that removes state never also starts a box](#removing-state-never-starts-a-box)
   - [Each `box profile` removal command removes one kind of state, by name or `--all`](#reset-with-no-name-removes-every-profile)
@@ -440,14 +441,26 @@ other write, and a project that holds a recorded profile file outside its own `.
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
 
+`box run` asks before it uses a profile file that it runs by its path, with its policy files and each
+hooks file or MCP settings file that can have come with it, and asks again after a change. Such a file can come with a project, and it names host files, host variables, credentials, log
+destinations, and hosts. The answer is kept with [those about earlier
+boxes](#a-file-an-earlier-box-could-write-needs-a-yes). Without a terminal the run stops unless an
+earlier yes covers these contents, because no one can answer. A script or a CI job passes
+`--no-ask`, which skips the question for that run and records no answer, so a later run at a
+terminal still asks. A file that an earlier box could write, the profile file included, still stops
+the run, because the operator who added the flag has not seen what that box wrote.
+
 **Rejected.** A `--profile` flag: the positional argument already names the profile. The file name
 or a hash of the path as the name: many projects use `profile.toml`, so a file name collides, and a
 hash changes when the project moves, which leaves its storage behind. Reusing the top-level `name`:
 `box.toml` holds the box's name there. `BOX_HOME`: it moves every profile, run, and storage folder,
-not one profile.
+not one profile. A list of the settings that reach the host, such as `[[storage.files]]` or a file in
+`[telemetry]`, to refuse or to name in the question: a new profile key would pass until someone added it
+to the list, and the file itself says more than a summary.
 
 **Cost.** Two clones of one project need two names. A moved profile file is refused until its old
-storage is removed. The editing guide is not refreshed for a profile file.
+storage is removed. The editing guide is not refreshed for a profile file. The operator's own edit asks
+once too, because `box` cannot tell who made it.
 
 <a id="the-binary-owns-the-profile-editing-guide"></a>
 ### The release owns the standalone profile editing guide
@@ -1027,9 +1040,10 @@ Per-server caches: servers that share a launcher outside the box share its cache
 that sharing.
 
 **Cost.** A server can change code that another server later runs from the shared cache, in any
-project of the profile, with that server's keys. `npx` and `bunx` can select project-local
-packages outside this cache, so agent-planted code can run with the server's keys
-([local server key exposure](#a-local-servers-key-is-in-box-toml)). Under the experimental native
+project of the profile, with that server's keys. `bunx` can select a project-local package outside
+this cache, so agent-planted code can run with the server's keys
+([local server key exposure](#a-local-servers-key-is-in-box-toml)); an `npx` server
+[starts in the cache](profile-language.md#launcher-packs) instead. Under the experimental native
 filesystem policy, the policy decides a server's own writes to its cache. The policy has one
 principal and cannot tell the server from the agent, so the box home's forbid would refuse those
 writes. `box run` therefore starts no launcher server that selects native checks, and names
@@ -1182,10 +1196,12 @@ the profile's copy shows them. Only the operator's profile lists authored files 
 
 **Rejected.** Authored rules in packs: an imported rule can permit what no table names. Base rules
 in every run: no operator file showed them, and a policy could only narrow them. A cloud metadata
-floor: a list for each provider, when only the operator knows where the box runs. `@box/open`
-forbids the link-local class instead. A refusal of loopback host names on a route or an http MCP
-server: it read the spelling only, so `localhost4`, `2130706433`, or a name that resolves to
-`127.0.0.1` passed it. `@box/open` forbids loopback by the resolved address instead.
+floor: a list for each provider, when only the operator knows where the box runs. Each shipped
+policy starter forbids the link-local class instead. `@box/scoped` and `@box/locked` need it too: a
+route permits a host by its name, and that name can resolve to a link-local address. A refusal of
+loopback host names on a route or an http MCP server: it read the spelling only, so `localhost4`,
+`2130706433`, or a name that resolves to `127.0.0.1` passed it. `@box/open` forbids loopback by the
+resolved address instead.
 
 **Cost.** A copy without the shell rule runs no command. A metadata endpoint outside link-local
 stays reachable until the operator forbids it. A starter fix never reaches an existing copy. Box
@@ -1853,7 +1869,8 @@ zone, so while two runs share the copy, a live run can see a hook that the other
 A field that a row drops has no effect in the box. Each script runs in the box's shell, so a row
 states the one shell name that a hook can hold, and a hook that names another shell is refused. A `set` form with separate arguments needs a harness that honors it. The writable-place
 check knows only this run's workspace and this profile's write grants, so a script in another
-project's folder is imported, and that project's box can change it. A host file that sets the row's
+project's folder is imported, and `box run` asks about it when
+[an earlier box could write it](#a-file-an-earlier-box-could-write-needs-a-yes). A host file that sets the row's
 `disable-key` reaches the copy with the option off too, because the key only takes hooks away.
 
 <a id="a-run-cannot-write-what-a-later-run-trusts"></a>
@@ -1933,24 +1950,19 @@ including a flag prefix. A literal `${VAR}` can reach the server unchanged.
 ([a run refuses write grants over `box`'s trusted directories](#a-run-cannot-write-what-a-later-run-trusts),
 [no file a box can write is an input](#no-file-a-box-can-write-is-an-input)). A host tool that
 later trusts files a box writes gets a warning in `docs/cli/limitations.md`, not a guard in `box`
-for each tool: `git` hooks, `npm`, `.mcp.json`, `direnv`, and Box Core's `strands-box policy
-generate-schema`, which starts stdio servers with concrete arguments from `box.toml` uncontained, in the caller's working
-directory, to list the tools that per-tool policy names. Such a tool reads files in many ways
+for each tool: `git` hooks, `npm`, `.mcp.json`, and `direnv`. Such a tool reads files in many ways
 `box` cannot see, so one review of the project covers them all and a guard for each does not.
 
-**Rejected.** A guard for `generate-schema`, such as a skip of each server whose argument names a
-file a box can write: the command also trusts the working directory, directory arguments, absent
-files, and `HOME`, so the guard covers one path, and it refuses valid servers such as
-`mcp-server-sqlite --db-path ./data.sqlite`. A contained `generate-schema`: it needs the policy it
-helps write, and it is Box Core's to change.
+**Rejected.** A guard for one of these tools: the tool also trusts its working directory, absent
+files, and `HOME`, so the guard covers one path.
 
 **Cost.** A host tool run in the project after a run, before review, runs what the box planted.
 
 <a id="a-write-grant-never-picks-the-program"></a>
 ### A write grant never changes which program runs
 
-When the program that `box` finds lies under a write grant, as written or real, `box` refuses
-it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
+When the program that `box` finds lies under a write grant, as written, as real, or through a link on
+the way, `box` refuses it and tries no other copy. A `program` input stops the run, and a tool is skipped with the reason.
 A grant says what the agent can write, so it never selects the program that runs.
 
 **Rejected.** Trying the next copy, with or without a message: a `write` entry would then decide
@@ -1977,12 +1989,54 @@ the next run. A project file could become an input only if the box is denied wri
 **Cost.** A server that a repository ships in `.mcp.json` does not come into the box, and nothing
 brings it in yet. Other host files that `box` reads, such as a program's `#!` line, have no such
 check, and [the trusted-directory check](#a-run-cannot-write-what-a-later-run-trusts) refuses a
-program under a write grant. The check knows only this profile's write grants: a box of another
-profile that can write `~/.claude/settings.json` can choose what this profile reads. At create,
-the starter check also knows only the write grants that it can fill before the answers
+program under a write grant. The check knows only this profile's write grants. `box run` asks
+before it reads an MCP source or copies a file that
+[an earlier box could write](#a-file-an-earlier-box-could-write-needs-a-yes), but a starter source
+gets no question, so a box of another profile that can write `~/.claude/settings.json` can choose a
+starter answer. At create, the starter check also knows only the write grants that it can fill before the answers
 ([detection](detection.md#what-detection-never-reads)), and detection reads a file under any other
 grant. If detection refused every source for such a grant, the operator would answer each question
 that the source answers.
+
+<a id="a-file-an-earlier-box-could-write-needs-a-yes"></a>
+### `box run` asks once before it uses a file that an earlier box could write
+
+A box can write a file that a later run uses with other keys and routes: a script that another
+profile runs, or a profile file that the operator runs by its path. The run's own grants do not show
+it, because the box had another profile or another folder. Each run folder holds the `box.toml` that
+its box ran with, and so the exact places that the box could write. Before `box run` starts a
+program, reads an MCP source, copies a file into storage, or uses its own profile file, it compares
+that file with each of those records. If one covers it, `box` names the file and asks. A yes holds
+for these contents, also after other contents were there, such as those of another branch ([profile
+language](profile-language.md#files-that-an-earlier-box-could-write)). Without a terminal a run that
+needs an answer stops, also with `--no-ask`, unless an earlier yes covers the contents. An argument
+or a variable does not ask about earlier boxes of the same profile when the run's own box can write
+the file too, because the profile already accepts that. The answer only starts or stops the run. It changes no grant, so two
+runs of one profile still get the same ones ([a run sets no
+input](#box-run-takes-no-option-values)).
+
+**Rejected.** A comparison with the saved profiles: it guesses which profile runs in which folder, so
+it misses a box that ran in the folder above, a profile file that runs by its path, and a profile that
+is gone. It also asks about a profile that never ran, which wrote nothing. A refusal with no question:
+two profiles that share a project on purpose, where one writes the release script and the other runs
+it, could then not work at all. A warning: it is easy to miss, and the program has started. A check
+when a profile is created: a profile runs in every project, so its project is known only at `box run`.
+A record of each file that a box wrote: Box Core does not see the writes of a program inside its
+sandbox. A rule that tells a script from data, by its `#!` line, its permissions or the program before
+it: the box that wrote the file controls the first two, and `bash --rcfile options script` shows that
+the third needs each program's own argument rules. An answer that holds for good: a box could then
+change the file with no question. The operator closes the folder to the other profile instead, with
+`deny_write`.
+
+**Cost.** Each start reads the `box.toml` of each run folder. When two profiles can write one project, a
+file argument there asks after each change, and a run with no terminal stops for each new one. A record
+says what a box could write, not what it wrote, so an edit by the operator asks too. `box profile clean`
+and `box profile delete` remove the records, so a file can outlive the answer to who wrote it, and a
+later run with `--box-id` replaces its record. A write that the policy permits outside the grant lists
+is in no record, and neither is a write of the Shell or Monty in a `deny_write` folder while [policy is
+off](#policy-off-keeps-the-forbids-box-writes). The check covers the files that `box` can name when the
+run starts: a file that a program loads by itself is not one of them, and neither is a file that a box
+changes after the check.
 
 ## Commands
 
@@ -2027,12 +2081,12 @@ A starter first answers what the agent's host settings decide ([detection](detec
 then asks only when stdin and stderr are terminals. At a terminal it still asks each question that
 detection answered, with the detected choice as the preset, because detection reads no key, so a
 choice whose only sign is a key, such as the Anthropic API or a Claude subscription, has no
-`detect`. With no
-terminal, `box profile reset` and `box profile clean` refuse unless the operator gives
-`--no-ask`, and a starter takes defaults or stops with the flag that answers
-([starters](starters.md#without-a-terminal)). The policy question has no default there, so it
-stops `box` until `--policy` answers it. A profile that runs the agent the way the host runs
-it is worth more than one script writing the same profile on every machine.
+`detect`. With no terminal, `box profile reset`, `box profile clean`, `box profile delete`, and a
+`box run` of a profile file by its path, in a version with no earlier yes, refuse unless the operator gives `--no-ask`, and a
+starter takes defaults or stops with the flag that answers
+([starters](starters.md#without-a-terminal)). The policy question has no default there, so it stops
+`box` until `--policy` answers it. A profile that runs the agent the way the host runs it is worth
+more than one script writing the same profile on every machine.
 
 **Rejected.** Remove without asking when there is no terminal: a script could then delete a
 profile by accident. Skip a question that detection answered at a terminal: a Bedrock setting

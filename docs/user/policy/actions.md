@@ -43,7 +43,9 @@ Eleven actions in four categories, and one generated action per MCP tool:
 - **[Filesystem](#filesystem)**, raised by Strands Shell (the box's shell) and by Monty (the box's
   Python interpreter).
   - `fs:read`: reading content or metadata, listing a directory, reading a symlink target, changing
-    directory, and testing a file for execution.
+    directory, and testing a file for execution. The test for execution is not the spawn: a
+    `forbid` on it does not stop the program from running, because the `shell:spawn` rule decides
+    that.
   - `fs:write`: writing content, creating a directory, changing permission bits, and creating a
     symlink.
   - `fs:delete`: removing a file or an empty directory.
@@ -167,19 +169,45 @@ a program. Each nested command, such as the one `find -exec` or `xargs` runs, is
 | Field | Type | Meaning |
 |---|---|---|
 | `command` | String | The submitted text. |
-| `program` | String | The program the first word resolved to. A shell alias changes `command`; `program` is the resolved target. |
+| `program` | String | The program the first word resolved to. A shell alias changes `command`; `program` is the resolved target. On `shell:spawn`, it is the first word after expansion. |
 | `arg1?` | String | The first argument after the program. |
 | `arg2?` | String | The second argument. |
 | `arg_count` | Long | How many arguments follow the program. |
 | `cwd` | String | The Shell's working directory: `~` for the operator's home, `~/…` below it, and an absolute path elsewhere. |
 
-**`shell:spawn`**, for a program of the surrounding OS, carries the six `shell:exec` fields and two
-more:
+**`shell:spawn`**, for a program of the surrounding OS, carries the six `shell:exec` fields, with
+`program` as the first word after expansion, and two more:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `program_path` | String | The resolved binary, spelled `~/…` under the operator's home and absolute elsewhere. |
 | `credential_reads?` | Set of String | The credential stores that `box.toml` names for this program under its `[tool.<name>]` table, such as `~/.aws`. |
+
+On `shell:spawn`, `program` holds the first word after expansion. `git` and `/usr/bin/git` are two
+values of `program` for one binary, and `program_path` is the same for both. A `forbid` on a spawned
+program compares the name, the typed path, and the file that runs:
+
+```text
+context.input.program == "git" || context.input.program like "*/git" ||
+context.input.program_path like "*/git"
+```
+
+The comparison on `program_path` misses a link to a file with another name, as `npm` can be, and the
+pattern on `program` matches the typed path of that link. To cover the linked file under its own
+name, compare that file's path as well. In a rule that also names `shell:exec`, which carries no
+`program_path`, read it behind a guard, as
+`(context.input has program_path && context.input.program_path like "*/git")`. A `forbid` on
+`shell:spawn` that compares `program` with a name, and neither of the other two, loads with a
+warning.
+
+`credential_reads` covers these credential stores under the operator's home: `~/.aws`, `~/.ssh`,
+`~/.gnupg`, `~/.netrc`, `~/.docker`, `~/.kube`, `~/.config/gcloud`, `~/.config/google-chrome`,
+`~/.mozilla`, `~/Library/Keychains`, `~/Library/Application Support/Google/Chrome`, and
+`~/Library/Application Support/Firefox`. A `[tool.<name>]` filesystem entry that grants one of
+these stores, or a path inside one, sets the attribute. A `deny` or `deny_write` entry does not set
+it, and neither does an entry for a path outside this list, such as `~/.npmrc`. The set holds each
+entry as `box.toml` spells it, so the entry `~/.aws/sso/cache` adds `~/.aws/sso/cache` and not
+`~/.aws`.
 
 On `shell:spawn`, `cwd` names the program's launch directory. For programs launched through
 Strands Shell, the selected `[tool.<name>]` or `[agent]` table's `workspace` takes precedence.
@@ -355,9 +383,10 @@ write failed partway. A rule that counts content writes names
 redirect onto a file records `completed`, even when it writes no bytes; a write to a device such as
 `/dev/null` records only its `descriptor_issued`. An append that writes nothing, such as
 the open by which `touch` creates a file, records only its `descriptor_issued`, and so does an open
-to read. A read-write open (`<>`) of a file outside every
-host folder records `descriptor_issued` too, and nothing when it closes. A time change from
-`touch` records `completed`.
+to read. A read-write open (`<>`) of a file in a host folder records `descriptor_issued` when it
+opens, and `completed` when it closes only if it wrote bytes. One of a file outside every host folder
+records `descriptor_issued`, and nothing when it closes. A time change from `touch` records
+`completed`.
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 

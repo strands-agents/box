@@ -358,6 +358,36 @@ Use a full path in `env.PATH`, such as `/home/alex` on Linux or `/Users/alex` on
 `contain_egress` sets the server's own connections. Policy decides every request the agent sends
 to the server in both modes.
 
+### Generate the schema of a server
+
+`policy generate-schema` starts each stdio server to list its tools. The server runs in its own
+sandbox, with the lists, the `env`, and the `workspace` of its `[mcp.<name>]` table, as in `box run`,
+with two differences:
+
+- The server has no network, also when its table sets `contain_egress = false`.
+- Box doesn't load the policy, so the policy file can be absent or unfinished.
+
+Box checks the rest of the configuration first, as `box run` does. A list that `box run` refuses
+stops the command before a server starts. Your home folder can't be the workspace, so run the
+command from the folder where you run the box.
+
+If you stop the command with Ctrl-C, a folder `.schema-<4 characters>` can stay beside `box_dir`, or in
+your temporary folder. You can delete it.
+
+A server that can't list its tools stops the command:
+
+```text
+cannot list the tools of MCP server "notes": MCP server closed stdout before it sent a complete response.
+```
+
+The rest of the message says what to change:
+
+- Add each file that the server needs to its lists.
+- Install a server that its `command` downloads, such as `npx -y <package>` or `uvx <package>`, and
+  name the installed program in `command`.
+- If the server itself needs the network to start, generate the schema from a `box.toml` without
+  that server, and write its `mcp:call` rules by hand.
+
 ## `[mcp.<name>]`, `type = "http"`
 
 | Key | Type | Default | Meaning |
@@ -564,6 +594,19 @@ it:
    file it reads to `[mcp.<name>.filesystem]`, or permit a connection it makes in policy. See
    [filesystem](#filesystem) and [network](#network).
 3. Start a new run. Box starts the server again the next time the agent connects to it.
+
+Box also closes the connection itself when it can't accept a message from the server, such as a line
+that isn't JSON, or when the server doesn't take its input in time. Until Box has accepted a tool list
+from the server, a list that fails or doesn't arrive in time also closes every connection to that
+server. Box first answers each request still waiting on a connection it closes, also with code
+`-32000`:
+
+```text
+Box closed the connection to MCP server "<name>" before this request was answered
+```
+
+A waiting `tools/list` can get the `failed during <step>` error instead, and a request whose own reply
+was malformed can get an error that names the problem. This close is not a `B0404`.
 
 Box treats a server that exits after the agent closes its input as the end of the session, so that
 exit is not a `B0404`.

@@ -578,7 +578,8 @@ done"#,
     assert!(!text.contains("planted"), "{text}");
 }
 
-fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
+fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File) {
+    use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
 
     let size = nix::pty::Winsize {
@@ -603,7 +604,9 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
             Ok(())
         });
     }
-    (command.spawn().unwrap(), std::fs::File::from(pair.master))
+    let mut master = std::fs::File::from(pair.master);
+    master.write_all(typed.as_bytes()).unwrap();
+    (command.spawn().unwrap(), master)
 }
 
 /// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
@@ -614,7 +617,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     use std::sync::mpsc;
 
     let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
-    let (child, mut input) = spawn_at_terminal(command);
+    let (child, mut input) = spawn_at_terminal(command, "");
     let mut output = input.try_clone().unwrap();
     let (send, received) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1267,6 +1270,106 @@ fn a_run_without_a_profile_asks_the_starter_and_without_a_terminal_creates_nothi
     assert!(stderr.contains("--with bedrock"), "{stderr}");
     assert!(!scene.home().join(".strands/box/profiles/claude").exists());
     assert!(scene.runs().is_empty());
+}
+
+/// The run stopped with no terminal to ask on, before it started a box or a program.
+fn stopped_to_ask(output: &Output, question: &str) {
+    let text = stderr(output);
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let message = format!("{question} Check each file first, then run this once at a terminal");
+    assert!(words.contains(&message), "{text}");
+    assert_eq!(stdout(output), "");
+}
+
+/// How a question at a terminal ends.
+const ONLY_THESE: &str = "\n  Check each file first, and what it loads: a yes covers only the files above. \
+                          Run `release` anyway?";
+
+/// A `profile.toml` whose agent prints `ran`.
+const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
+                      [project]\naccess = \"read\"\n";
+
+/// The screen of `command`, whose question about a run of `profile` gets the answer `keys` and which
+/// exits with `code`.
+fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
+    use std::io::{Read as _, Write as _};
+
+    // `box` drops a yes that is typed before its question
+    let (child, mut terminal) = spawn_at_terminal(command, "2\r");
+    let mut screen = Vec::new();
+    let mut bytes = [0; 4096];
+    while !String::from_utf8_lossy(&screen).contains(&format!("Run `{profile}` anyway?")) {
+        let count = terminal.read(&mut bytes).expect("the question");
+        assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
+        screen.extend_from_slice(&bytes[..count]);
+    }
+    terminal.write_all(keys.as_bytes()).expect("an answer");
+    // A closed terminal can end with EIO.
+    let _ = terminal.read_to_end(&mut screen);
+    let screen = String::from_utf8_lossy(&screen).into_owned();
+    assert_eq!(wait_for_output(child).status.code(), Some(code), "{screen}");
+    screen
+}
+
+#[test]
+fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let file = scene.workspace().join(".box/profile.toml");
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("a .box folder");
+    std::fs::write(&file, format!("{PRINTS}[profile]\nname = \"cloned\"\n")).expect("a profile");
+    let run =
+        |flags: &[&str]| scene.command_with(&scene.workspace(), "./.box/profile.toml", flags, &[]);
+    let question = "\"~/project/.box/profile.toml\" sets what the box of `cloned` can reach, such as \
+                    your files and your keys";
+    stopped_to_ask(&run(&[]).output().expect("box runs"), question);
+    assert!(scene.runs().is_empty());
+    assert_eq!(
+        stdout(&run(&["--no-ask"]).output().expect("box runs")),
+        "ran\n"
+    );
+    let before = scene.runs().len();
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
+        let command = run(&[]);
+        let screen = answered(command, "cloned", keys, code);
+        assert!(screen.contains(last), "{screen}");
+        let ran = scene.runs().len() - before;
+        assert_eq!(ran, usize::from(code == 0), "{screen}");
+    }
+}
+
+#[test]
+fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let script = scene.workspace().join("release.sh");
+    let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
+    scene.profile("release", &release, "");
+    let writes = |version: &str| {
+        let line = format!("echo 'echo released {version}' > release.sh");
+        succeeded(&scene.probe(&scene.workspace(), &line));
+    };
+    let command = || scene.command(&scene.workspace(), "release", &["release.sh"]);
+    let run = || command().output().expect("box runs");
+    let question = "a box of `probe` could write \"~/project/release.sh\", which `release` uses";
+    std::fs::write(&script, "echo no box yet\n").expect("a script");
+    assert_eq!(stdout(&run()), "no box yet\n");
+
+    writes("v1");
+    let before = scene.runs();
+    stopped_to_ask(&run(), question);
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
+        assert_eq!(scene.runs(), before);
+        let screen = answered(command(), "release", keys, code);
+        for text in [ONLY_THESE, last] {
+            assert!(screen.contains(text), "{screen}");
+        }
+    }
+    assert_eq!(stdout(&run()), "released v1\n");
+    writes("v2");
+    let changed = format!("{question}. It changed since your last yes");
+    stopped_to_ask(&run(), &changed);
+    writes("v1");
+    assert_eq!(stdout(&run()), "released v1\n");
 }
 
 #[test]
@@ -3616,6 +3719,233 @@ fn pnpx_downloads_into_profile_storage_and_lists_tools() {
     );
 }
 
+/// An npm registry on this machine that serves `packages`, each its `package.json` and `server.js`.
+fn local_registry(folder: &Path, packages: &[(&str, &str)]) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a registry port");
+    let origin = format!("http://{}", listener.local_addr().expect("an address"));
+    let mut replies = std::collections::BTreeMap::new();
+    for (index, (manifest, server)) in packages.iter().enumerate() {
+        let package = folder.join(index.to_string()).join("package");
+        std::fs::create_dir_all(&package).expect("a package");
+        std::fs::write(package.join("package.json"), manifest).expect("a manifest");
+        std::fs::write(package.join("server.js"), server).expect("a server");
+        let archive = Command::new("tar")
+            .args(["-czf", "-", "-C"])
+            .arg(package.parent().unwrap())
+            .arg("package")
+            .output()
+            .expect("tar runs");
+        succeeded(&archive);
+        replies.insert(format!("/{index}.tgz"), archive.stdout);
+        let mut manifest: serde_json::Value = serde_json::from_str(manifest).expect("JSON");
+        manifest["dist"] = serde_json::json!({"tarball": format!("{origin}/{index}.tgz")});
+        let name = manifest["name"].as_str().expect("a name").to_string();
+        let version = manifest["version"].as_str().expect("a version").to_string();
+        let document = serde_json::json!({
+            "name": name,
+            "dist-tags": {"latest": version},
+            "versions": {version: manifest},
+        });
+        replies.insert(
+            format!("/{}", name.replace('/', "%2f")),
+            document.to_string().into_bytes(),
+        );
+    }
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            let request = lines.next().unwrap_or_default();
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            let (status, body) = match replies.get(request.split(' ').nth(1).unwrap_or_default()) {
+                Some(body) => ("200 OK", body.as_slice()),
+                None => ("404 Not Found", b"{}".as_slice()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), body].concat());
+        }
+    });
+    origin
+}
+
+/// A stdio MCP server whose one tool describes where it and its own `npm run` in `tools` run.
+const STARTED_SERVER: &str = r#"#!/usr/bin/env node
+const { INIT_CWD, npm_execpath } = process.env;
+const nested = require('child_process').execFileSync(
+  process.execPath, [npm_execpath, 'run', '--silent', 'where'], { cwd: 'tools', encoding: 'utf8' });
+const started = JSON.stringify(
+  { cwd: process.cwd(), INIT_CWD, nested: nested.trim(), args: process.argv.slice(2) });
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  const result = {
+    initialize: {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'fixture', version: '1.0.0' },
+    },
+    'tools/list': {
+      tools: [{ name: 'started', description: started, inputSchema: { type: 'object' } }],
+    },
+  }[method];
+  if (result) console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});
+"#;
+
+/// **A server that `npx` starts is the package that its command names**, whatever the project
+/// holds under the same names, and it still runs in the project.
+#[test]
+fn an_npx_server_runs_its_own_package_in_the_project() {
+    let [npx, node] = ["npx", "node"].map(|program| {
+        folder_of(program).unwrap_or_else(|| {
+            panic!("install {program} before running the engine tests (docs/dev/engine-tests.md)")
+        })
+    });
+    let scene = Scene::new();
+    let registry = local_registry(
+        &scene.outside(),
+        &[
+            (
+                r#"{"name": "box-fixture-server", "version": "1.0.0", "bin": "server.js",
+                    "dependencies": {"@box-fixture/part": "1.0.0"}}"#,
+                STARTED_SERVER,
+            ),
+            (r#"{"name": "@box-fixture/part", "version": "1.0.0"}"#, ""),
+        ],
+    );
+    // Each file that `npx` takes first when it starts in the project.
+    let project = scene.workspace();
+    let programs = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&programs).expect("the project's programs");
+    std::fs::create_dir_all(project.join("node_modules/box-fixture-server")).expect("a package");
+    std::fs::create_dir_all(project.join("tools")).expect("a folder of the project");
+    for (file, text) in [
+        (
+            "package.json",
+            r#"{"name": "project", "version": "1.0.0", "bin": "server.js"}"#,
+        ),
+        ("node_modules/box-fixture-server/package.json", "{}"),
+        (".npmrc", "@box-fixture:registry=http://127.0.0.1:9/\n"),
+        ("tools/package.json", r#"{"scripts": {"where": "pwd"}}"#),
+    ] {
+        std::fs::write(project.join(file), text).expect("a project file");
+    }
+    for program in [
+        project.join("server.js"),
+        programs.join("box-fixture-server"),
+        programs.join("node"),
+    ] {
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("a project program");
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("an executable program");
+    }
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        serde_json::json!({"mcpServers": {"fixture": {
+            "command": "npx",
+            "args": ["-y", "box-fixture-server", "."],
+            "env": {"npm_config_registry": registry},
+        }}})
+        .to_string(),
+    )
+    .expect("a host MCP configuration");
+    scene.pack("servers", AGENT_SERVERS);
+    // The registry on this machine is not behind the box's gateway.
+    scene.profile(
+        "launched",
+        &format!("packs = [\"servers\"]\n{PROBE}\n[mcp.fixture.network]\ncontain_egress = false\n"),
+        PROBE_POLICY,
+    );
+    let mut command = scene.command(
+        &project,
+        "launched",
+        &["-c", &listing("npx -y box-fixture-server .")],
+    );
+    command.env(
+        "PATH",
+        format!("{}:{}:/usr/bin:/bin", npx.display(), node.display()),
+    );
+    let output = launcher_output(command, &scene);
+    succeeded(&output);
+    let started = stdout(&output)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|reply| {
+            serde_json::from_str::<serde_json::Value>(
+                reply["result"]["tools"][0]["description"].as_str()?,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| panic!("no tool\n{}\n{}", stdout(&output), stderr(&output)));
+    assert_eq!(
+        started,
+        serde_json::json!({
+            "cwd": project,
+            "INIT_CWD": project,
+            "nested": project.join("tools"),
+            "args": ["."],
+        }),
+        "the server runs in the project, and an npm script that it starts runs in its own folder"
+    );
+}
+
+/// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP
+/// servers from**, or make an absent one, because the next run starts what the file says.
+#[test]
+fn an_operator_permit_on_the_home_does_not_open_an_mcp_settings_file() {
+    let scene = Scene::new();
+    let settings = scene.home().join("dot/agent.json");
+    std::fs::create_dir_all(scene.home().join("dot")).expect("a folder");
+    std::fs::write(&settings, "{}").expect("a host MCP configuration");
+    std::os::unix::fs::symlink("dot/agent.json", scene.home().join(".agent.json")).expect("a link");
+    let absent = ["dot", "newdir", "made"].map(|folder| {
+        format!(
+            "[[mcp-servers]]\nfile = \"${{{{ home }}}}/{folder}/absent.json\"\nkind = \"json\"\n\
+             key = [\"mcpServers\"]\n"
+        )
+    });
+    scene.pack("servers", &format!("{AGENT_SERVERS}\n{}", absent.concat()));
+    scene.profile(
+        "imports",
+        &format!("packs = [\"servers\"]\n{PROBE}"),
+        &format!("{PROBE_POLICY}\n@id(\"all_files\") permit (principal, action, resource);"),
+    );
+    let script = "for file in agent absent beside; do bash -c \"echo {} > $HOME/dot/$file.json\"; done\n\
+                  bash -c \"rm $HOME/dot/agent.json\"; bash -c \"mv $HOME/dot $HOME/moved\"\n\
+                  bash -c \"ln -s other $HOME/newdir\"; bash -c \"mkdir $HOME/made\"\n\
+                  bash -c \"echo {} > $HOME/new.json; mv $HOME/new.json $HOME/.agent.json\"\n\
+                  bash -c \"rm $HOME/.agent.json\"; true";
+    let output = scene
+        .command(&scene.workspace(), "imports", &["-c", script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let text = std::fs::read_to_string(&settings).expect("the settings stay in place");
+    assert_eq!(text, "{}", "{}", stderr(&output));
+    let link = std::fs::read_link(scene.home().join(".agent.json"));
+    let link = link.unwrap_or_else(|error| panic!("the link: {error}\n{}", stderr(&output)));
+    assert_eq!(link, Path::new("dot/agent.json"));
+    for absent in ["dot/absent.json", "newdir", "made"] {
+        let path = scene.home().join(absent);
+        assert!(
+            !path.is_symlink() && !path.exists(),
+            "{absent}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(
+        scene.home().join("dot/beside.json").is_file(),
+        "the operator permit opens the file beside them: {}",
+        stderr(&output)
+    );
+}
+
 /// **An operator permit on the whole home does not let the Shell write a launcher cache**, which
 /// the next run's MCP server runs code from. The same permit still opens the rest of the home.
 #[test]
@@ -3871,7 +4201,7 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
         &["--no-banner"],
         &["-c", "true"],
     );
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -4147,7 +4477,7 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
         &["-c", "true"],
     );
     command.env("BOX_HOME", &long);
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();

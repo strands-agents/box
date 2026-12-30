@@ -133,7 +133,7 @@ through one. See [Declared secret sources](#declared-secret-sources).
 | `file:///path` | File contents, trailing newline stripped. | soft when the file is missing or unreadable |
 | `op://vault/item/field` | The authenticated 1Password CLI. | hard: `op read` returns one exit code for missing, locked, and signed-out, so there is no "absent" signal to trust |
 | `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, assume-role, or web identity) and Box's own `credential_process` runner. Not a single secret, so `Backend::resolve` rejects it. | hard |
-| `aws://` (no profile) | Structured AWS session credentials from the AWS SDK default credential provider chain (the host's ambient identity), driven on a worker thread and cached. Not a single secret, so `Backend::resolve` rejects it. | hard |
+| `aws://` (no profile) | Structured AWS session credentials from the AWS SDK default credential provider chain (the host's ambient identity), driven on a worker thread and cached when it has an expiry. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `SCHEME://NAME` or `SCHEME://NAME#FIELD`, for a declared `SCHEME` | The stdout of the declared program, or one string field of it. Only `Backend::declared` resolves it. | hard: a program cannot signal "absent" |
 | `credsd://credential` on `RouteSpec::signed_aws` | Structured AWS session credentials from one `credential/get` of that credential to the credsd daemon, on each request. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `credsd://credential` on `RouteSpec::opaque` | Box reads the `access_token` when the vault opens. Near expiry, one background `credential/get` replaces it; after expiry, requests wait for a shared one, and are refused while a failed one waits to retry. The daemon must return a usable bearer token. Tokens without an expiry are read only at startup. | hard |
@@ -142,6 +142,16 @@ through one. See [Declared secret sources](#declared-secret-sources).
 protocol version, and with one `credential/list`, that each named credential exists and is
 `session_credentials` for a `signed` name or `access_token` for a `tokens` one. The client
 addresses credsd by credential name, as credsd 0.2 requires; it sends no `environment` member.
+
+`aws_helper_files(reference, folders, left_out)` answers which `credential_process` helper gives an
+`aws://` reference its credentials: the name of the AWS profile and each file that the helper's line
+names, or `None` when no helper runs. The files can be missing or symbolic links. The helper runs outside
+every sandbox, so call it for each `aws://` reference before the workload starts. Keep the files,
+`folders`, and each folder of the operator's `PATH` that doesn't exist from the workload. `folders`
+becomes the `PATH` of the helper, and `left_out` holds each folder of the operator's `PATH` that a
+workload can write, with the reason that the error for a helper found only there gives. From the first
+call on, the process runs a helper only when a call answered for its profile and its line. A line that is
+more than a program with its arguments is an error.
 
 A soft outcome means the vault comes up and the route appears in `skipped()`. A hard one aborts
 the open. A present value is always judged on content, so an empty, whitespace-only, non-UTF-8,
