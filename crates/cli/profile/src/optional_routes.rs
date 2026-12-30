@@ -78,25 +78,23 @@ impl OptionalRoutes {
     /// sends a destination one key and stops at a second one. A route that is not optional and an MCP
     /// server of `servers` take their whole host, and an optional route before it what it names.
     pub(crate) fn keep_apart(&mut self, routes: &mut toml::Table, servers: &toml::Table) {
-        let is_named = |name: &str| self.named.iter().any(|(named, _)| named == name);
-        let others = routes.iter().filter(|(name, _)| !is_named(name));
-        // a route with no credential becomes a policy rule, which takes no key
-        let others = others.filter(|(_, route)| !is_open_route(route));
-        let mut taken: Vec<Taken> = others
-            .chain(servers)
-            .flat_map(|(_, entry)| taken_by(entry, true))
-            .collect();
+        let mut taken = Taken::default();
+        for (_, server) in servers {
+            taken.add(server, true);
+        }
+        for (name, route) in routes.iter() {
+            if !self.named.iter().any(|(named, _)| named == name) {
+                taken.add(route, true);
+            }
+        }
         for (name, place) in std::mem::take(&mut self.named) {
-            let own: Vec<Taken> = taken_by(&routes[&name], false).collect();
-            let is_taken = |one: &Taken| taken.iter().any(|held| held.shares(one));
-            // the same key goes to the same place by another route, so nothing is missing
-            let is_served = |one: &Taken| taken.iter().any(|held| held.serves(one));
-            if !own.iter().any(is_taken) {
-                taken.extend(own);
+            let route = &routes[&name];
+            if !taken.shares(route) {
+                taken.add(route, false);
                 self.kept.push((name, place));
                 continue;
             }
-            if !own.iter().all(is_served) {
+            if !taken.serves(route) {
                 self.gave_way.push((name.clone(), place));
             }
             routes.remove(&name);
@@ -140,25 +138,55 @@ fn list(routes: &[(String, String)]) -> String {
     routes.iter().map(shown).collect::<Vec<_>>().join(", ")
 }
 
-/// A destination that a route or an MCP server takes.
+/// What the routes and servers before one take.
+#[derive(Default)]
 struct Taken {
-    destination: String,
+    destinations: Vec<Destination>,
+}
+
+/// A destination of a route or an MCP server, with its host in lowercase.
+struct Destination {
+    text: String,
     host: String,
+    /// Whether it takes each path and port of its host.
     whole_host: bool,
     /// The `secret.ref` of its key.
     key: Option<String>,
 }
 
-/// Each destination of `entry`, which takes its whole host or not.
-fn taken_by(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Taken> {
+impl Taken {
+    fn add(&mut self, entry: &toml::Value, whole_host: bool) {
+        // a route with no credential becomes a policy rule, which takes no key
+        if !is_open_route(entry) {
+            self.destinations.extend(destinations(entry, whole_host));
+        }
+    }
+
+    /// Whether one request can go to `route` and to another entry.
+    fn shares(&self, route: &toml::Value) -> bool {
+        destinations(route, false).any(|one| self.destinations.iter().any(|held| held.shares(&one)))
+    }
+
+    /// Whether the key of `route` already goes to each of its destinations, so nothing is missing without it.
+    fn serves(&self, route: &toml::Value) -> bool {
+        let serves = |held: &Destination, one: &Destination| {
+            held.key == one.key && (held.text == one.text || held.text == one.host)
+        };
+        destinations(route, false)
+            .all(|one| self.destinations.iter().any(|held| serves(held, &one)))
+    }
+}
+
+/// Each destination of `entry`.
+fn destinations(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Destination> {
     let key = entry.as_table().and_then(secret).map(str::to_string);
     let destinations = strings_in(entry.get("destinations")).into_iter();
-    destinations.map(move |destination| {
-        let (host, _) = authority(destination);
-        let rest = &destination[host.len()..];
+    destinations.map(move |text| {
+        let (host, _) = authority(text);
+        let rest = &text[host.len()..];
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        Taken {
-            destination: format!("{host}{rest}"),
+        Destination {
+            text: format!("{host}{rest}"),
             host,
             whole_host: whole_host || rest.is_empty(),
             key: key.clone(),
@@ -166,20 +194,14 @@ fn taken_by(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Taken
     })
 }
 
-impl Taken {
-    /// Whether one request can go to both.
+impl Destination {
     fn shares(&self, other: &Self) -> bool {
         // `*.example.com` names each host under it
-        let names = |wide: &Self, one: &Self| match wide.host.strip_prefix('*') {
-            Some(end) => one.host.ends_with(end),
-            None => one.host == wide.host,
+        let names = |wide: &str, host: &str| match wide.strip_prefix('*') {
+            Some(end) => host.ends_with(end),
+            None => host == wide,
         };
-        self.destination == other.destination
-            || ((self.whole_host || other.whole_host) && (names(self, other) || names(other, self)))
-    }
-
-    /// Whether the key of `other` goes to all that `other` names.
-    fn serves(&self, other: &Self) -> bool {
-        self.key == other.key && [&other.destination, &other.host].contains(&&self.destination)
+        let one_host = names(&self.host, &other.host) || names(&other.host, &self.host);
+        self.text == other.text || (one_host && (self.whole_host || other.whole_host))
     }
 }
